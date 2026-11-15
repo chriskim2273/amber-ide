@@ -3077,6 +3077,29 @@ mod tests {
     }
 
     #[test]
+    fn embedded_mobile_client_pastes_text_and_agent_images() {
+        let js = include_str!("../assets/app.js");
+        let html = include_str!("../assets/index.html");
+        // Key bar entry wired before the generic keyBytes path.
+        assert!(html.contains(r#"data-key="paste""#), "key bar needs a Paste button");
+        assert!(js.contains("if (key === 'paste')"), "key bar must route paste off the byte path");
+        // Text goes through xterm so bracketed-paste negotiation is honored,
+        // with an explicit frame for a Pi pane that lost its mode on a cold
+        // attach (same case terminalClipboard.ts handles for the React client).
+        assert!(js.contains("function pasteText(text)"));
+        assert!(js.contains("term.paste(text)"));
+        assert!(js.contains("bracketWrap(text)"));
+        // Images ride the existing host-path bridge, attempted for any live
+        // pane the server accepts (all-terminal image paste) — the server 404s
+        // anything else, and the button surfaces that error.
+        assert!(js.contains("/api/clipboard-image?name="));
+        assert!(js.contains(".readText()"));
+        // Prompt fallback keeps paste usable where the async clipboard API is
+        // unavailable or denied (plain http, permissions).
+        assert!(js.contains("Paste text to send:"));
+    }
+
+    #[test]
     fn mobile_flat_list_uses_the_actual_session_kind_for_every_agent() {
         let source = include_str!("../assets/app.js");
         assert!(source.contains("function sessionKindLabel"));
