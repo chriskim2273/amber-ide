@@ -62,6 +62,14 @@ function arrowSeq(dir, appMode, ctrl) {
   return (appMode ? '\x1bO' : '\x1b[') + f;
 }
 
+// Bracketed-paste frame, normalizing newlines to CR. Used when a supervised Pi
+// pane lost its negotiated mode (same cold-attach case terminalClipboard.ts
+// handles for the React client): xterm's own paste would send bare text the Pi
+// editor does not treat as one paste.
+function bracketWrap(text) {
+  return '\x1b[200~' + text.replace(/\r?\n/g, '\r') + '\x1b[201~';
+}
+
 // Key-bar key -> string to send (arrows need the mode, hence the flags).
 function keyBytes(key, appMode, ctrl) {
   switch (key) {
@@ -546,6 +554,84 @@ function main() {
     if (open && ws && ws.readyState === 1) ws.send(bytes);
   }
 
+  // Agent kinds whose TUIs attach an image from a pasted file path (mirrors
+  // CLIPBOARD_IMAGE_KINDS in web.rs — the server 404s anything else).
+  function isImagePasteTarget(name) {
+    var s = sessionByName(name);
+    var k = s && s.kind;
+    return k === 'claude' || k === 'pi' || k === 'muse';
+  }
+
+  // Paste through the same onData -> socket path every keystroke uses, so
+  // bracketed-paste negotiation is honored. A supervised Pi pane whose startup
+  // mode was evicted from the capped backlog never negotiated it here, so its
+  // editor is framed explicitly (same as terminalClipboard.ts).
+  function pasteText(text) {
+    if (!term || !text) return;
+    var s = sessionByName(open);
+    var bracketed = !!(term.modes && term.modes.bracketedPasteMode);
+    if (s && s.kind === 'pi' && !bracketed) sendBytes(ENC.encode(bracketWrap(text)));
+    else term.paste(text);
+  }
+
+  // Paste button: image first (uploaded for its host path, like the React
+  // client), then text. Runs on a tap, so the async clipboard read is inside
+  // the browser's transient-activation window. Falls back to a prompt where
+  // the async API is unavailable or denied (plain http, permissions) — the
+  // prompt's input still accepts a native long-press paste.
+  function doPaste() {
+    if (!open || !term) { banner('open a session first', 'warn'); return; }
+    var nav = (typeof navigator !== 'undefined') ? navigator : null;
+    var clip = nav && nav.clipboard ? nav.clipboard : null;
+    if (!clip) {
+      var manual = window.prompt('Paste text to send:');
+      if (manual) pasteText(manual);
+      term.focus();
+      return;
+    }
+    void (async function () {
+      try {
+        if (isImagePasteTarget(open) && typeof clip.read === 'function') {
+          var items;
+          try { items = await clip.read(); } catch (e) { items = null; }
+          if (items) {
+            for (var i = 0; i < items.length; i++) {
+              var item = items[i];
+              var imageType = null;
+              for (var j = 0; j < item.types.length; j++) {
+                if (item.types[j].indexOf('image/') === 0) { imageType = item.types[j]; break; }
+              }
+              if (!imageType) continue;
+              var blob = await item.getType(imageType);
+              var r = await fetch('/api/clipboard-image?name=' + encodeURIComponent(open), {
+                method: 'POST', credentials: 'same-origin',
+                headers: { 'content-type': blob.type || 'application/octet-stream' },
+                body: blob,
+              });
+              var body = await r.json().catch(function () { return null; });
+              if (r.ok && body && body.ok === true && typeof body.path === 'string') {
+                pasteText(body.path);
+              } else {
+                banner((body && body.error) || ('image paste failed (HTTP ' + r.status + ')'), 'warn');
+              }
+              term.focus();
+              return;
+            }
+          }
+        }
+      } catch (e) { /* fall through to the text path below */ }
+      try {
+        var text = await clip.readText();
+        if (text) pasteText(text);
+        else banner('clipboard is empty', 'warn');
+      } catch (e) {
+        var fallback = window.prompt('Paste text to send:');
+        if (fallback) pasteText(fallback);
+      }
+      term.focus();
+    })();
+  }
+
   /* ---------- pane gestures ---------- */
   // create/kill/move/set-title/suspend/resume are the ONLY browser messages the server
   // accepts (Task 4's whitelist in web.rs); everything else it silently
@@ -739,6 +825,7 @@ function main() {
     if (!btn) return;
     var key = btn.getAttribute('data-key');
     if (key === 'ctrl') { setCtrl(!ctrlSticky); return; }
+    if (key === 'paste') { setCtrl(false); doPaste(); return; }
     var appMode = !!(term && term.modes && term.modes.applicationCursorKeysMode);
     var s = keyBytes(key, appMode, ctrlSticky);
     if (s) sendBytes(ENC.encode(s));
