@@ -63,6 +63,39 @@ describe('store', () => {
     st = reduce(st, { kind: 'Sessions', sessions: [s('amber-1-1-0-a')] })
     expect(st.sessions.map((x) => x.name)).toEqual(['amber-1-1-0-a'])
   })
+
+  it('Sessions keeps the same state when chrome is unchanged', () => {
+    const session: SessionInfo = {
+      ...s('amber-1-1-0-a'), slot: 3, title: 'Work', run_state: 'claude', claude_id: 'id-1', updated: 10,
+    }
+    const st = reduce(initialState(), { kind: 'Sessions', sessions: [session] })
+    const again = reduce(st, { kind: 'Sessions', sessions: [{ ...session, updated: 99 }] })
+    expect(again).toBe(st)
+    const moved = reduce(st, { kind: 'Sessions', sessions: [{ ...session, cwd: '/other' }] })
+    expect(moved.sessions[0]!.cwd).toBe('/other')
+    const renamed = reduce(st, { kind: 'Sessions', sessions: [{ ...session, title: 'Other' }] })
+    expect(renamed.sessions[0]!.title).toBe('Other')
+    const died = reduce(st, { kind: 'Sessions', sessions: [{ ...session, alive: false }] })
+    expect(died.sessions[0]!.alive).toBe(false)
+    const errored = reduce(st, { kind: 'Error', msg: 'boom' })
+    const cleared = reduce(errored, { kind: 'Sessions', sessions: [session] })
+    expect(cleared.error).toBeNull()
+  })
+
+  it('Sessions still prunes a stale map entry and clears a live Exit', () => {
+    let st = reduce(initialState(), { kind: 'Sessions', sessions: [s('amber-1-1-0-a')] })
+    st = reduce(st, { kind: 'Exit', name: 'ghost', code: 1 })
+    st = reduce(st, { kind: 'Activity', name: 'ghost' })
+    const pruned = reduce(st, { kind: 'Sessions', sessions: [s('amber-1-1-0-a')] })
+    expect(pruned).not.toBe(st)
+    expect(pruned.dead.ghost).toBeUndefined()
+    expect(pruned.lastActivity.ghost).toBeUndefined()
+
+    let dead = reduce(initialState(), { kind: 'Sessions', sessions: [s('amber-1-1-0-a', false)] })
+    dead = reduce(dead, { kind: 'Exit', name: 'amber-1-1-0-a', code: 9 })
+    const back = reduce(dead, { kind: 'Sessions', sessions: [s('amber-1-1-0-a', true)] })
+    expect(back.dead['amber-1-1-0-a']).toBeUndefined()
+  })
   it('SessionsChanged adds and removes', () => {
     let st = reduce(initialState(), { kind: 'Sessions', sessions: [s('amber-1-1-0-a')] })
     st = reduce(st, { kind: 'SessionsChanged', added: [s('amber-1-1-1-b')], removed: [] })
@@ -207,6 +240,14 @@ describe('activity', () => {
     expect(hasActivity(st, [p('a')])).toBe(true)
   })
 
+  it('repeats of an already-unseen activity keep the same state', () => {
+    let st = reduce(initialState(), { kind: 'Sessions', sessions: [s('a')] })
+    st = reduce(st, { kind: 'Activity', name: 'a' })
+    const again = reduce(st, { kind: 'Activity', name: 'a' })
+    expect(again).toBe(st)
+    expect(hasActivity(again, [p('a')])).toBe(true)
+  })
+
   it('a frozen pane never reports activity (suppressed via the frozen set)', () => {
     let st = reduce(initialState(), { kind: 'Sessions', sessions: [s('amber-1-1-0-a')] })
     st = reduce(st, { kind: 'Activity', name: 'amber-1-1-0-a' })
@@ -236,6 +277,17 @@ describe('reduce Memory', () => {
     expect(changed.mem['a']).toEqual({ rssKb: 700_000, growing: true })
   })
 
+  it('no-ops a reading that still formats to the same header label', () => {
+    let st = reduce(initialState(), { kind: 'Sessions', sessions: [s('a')] })
+    st = reduce(st, { kind: 'Memory', name: 'a', rssKb: 512_000, growing: false })
+    const jitter = reduce(st, { kind: 'Memory', name: 'a', rssKb: 512_100, growing: false })
+    expect(jitter).toBe(st)
+    const grew = reduce(st, { kind: 'Memory', name: 'a', rssKb: 512_100, growing: true })
+    expect(grew.mem['a']).toEqual({ rssKb: 512_100, growing: true })
+    const crossed = reduce(st, { kind: 'Memory', name: 'a', rssKb: 512_512, growing: false })
+    expect(crossed.mem['a']!.rssKb).toBe(512_512)
+  })
+
   it('drops a removed session\'s memory reading', () => {
     let st = reduce(initialState(), { kind: 'Sessions', sessions: [s('a')] })
     st = reduce(st, { kind: 'Memory', name: 'a', rssKb: 100_000, growing: false })
@@ -255,6 +307,33 @@ describe('reduce MemoryPressure', () => {
       kind: 'MemoryPressure', level: 'critical', currentKb: 7_000_000,
       budgetKb: 8_000_000, blocked: false,
     })).toBe(first)
+    // Critical keeps the exact-KiB gate off: the banner text is the level.
+    expect(reduce(first, {
+      kind: 'MemoryPressure', level: 'critical', currentKb: 7_050_000,
+      budgetKb: 8_000_000, blocked: false,
+    })).toBe(first)
+  })
+
+  it('no-ops warning pressure while the banner label stays the same', () => {
+    const warning = reduce(initialState(), {
+      kind: 'MemoryPressure', level: 'warning', currentKb: 22_940_536,
+      budgetKb: 29_360_128, blocked: false,
+    })
+    const jitter = reduce(warning, {
+      kind: 'MemoryPressure', level: 'warning', currentKb: 23_005_472,
+      budgetKb: 29_360_128, blocked: false,
+    })
+    expect(jitter).toBe(warning)
+    const crossed = reduce(warning, {
+      kind: 'MemoryPressure', level: 'warning', currentKb: 23_068_672,
+      budgetKb: 29_360_128, blocked: false,
+    })
+    expect(crossed.pressure!.currentKb).toBe(23_068_672)
+    const critical = reduce(warning, {
+      kind: 'MemoryPressure', level: 'critical', currentKb: 22_940_536,
+      budgetKb: 29_360_128, blocked: false,
+    })
+    expect(critical.pressure!.level).toBe('critical')
   })
 
   it('clears stale pressure on disconnect and no-ops when already clear', () => {

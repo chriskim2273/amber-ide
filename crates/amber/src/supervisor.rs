@@ -325,6 +325,23 @@ pub fn supervise_agent(
 
         let class = classify_run(&outcome);
         if class.is_user_quit() {
+            // A raw-mode TUI turns ISIG off and exits 130 on its own. A resume
+            // splash has not done that yet, so Ctrl-C is a real SIGINT. Say
+            // which conversation survived: the pane is about to become a shell,
+            // and the recording stays with this session name.
+            if matches!(class, RunClass::UserInterrupt) {
+                match store.read_claude(name).ok().flatten() {
+                    Some(meta) if !meta.session_id.is_empty() => eprintln!(
+                        "amber: interrupted {}; left a shell in this pane. Saved conversation {} is still attached here.",
+                        agent.label(),
+                        meta.session_id
+                    ),
+                    _ => eprintln!(
+                        "amber: interrupted {}; left a shell in this pane.",
+                        agent.label()
+                    ),
+                }
+            }
             return Ok(SuperviseOutcome::CleanExit);
         }
         if let Err(e) = &outcome {
@@ -415,39 +432,56 @@ fn agent_command(
 }
 
 fn spawn_agent(command: &mut Command, slot: Option<u32>) -> std::io::Result<Child> {
-    #[cfg(target_os = "linux")]
-    if let Some(slot) = slot {
-        configure_workload_placement(command, slot);
-    }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(unix)]
+    prepare_agent_child(command, slot);
+    #[cfg(not(unix))]
     let _ = slot;
     command.spawn()
 }
 
-#[cfg(target_os = "linux")]
-fn configure_workload_placement(command: &mut Command, slot: u32) {
+/// Prepare the agent process after fork and before exec.
+///
+/// The supervisor ignores SIGINT/SIGQUIT while it is waiting (a resume splash
+/// still has ISIG on, so Ctrl-C hits the whole foreground group, including
+/// `amber run`). That disposition would otherwise be inherited. Reset it so
+/// the agent still dies, and on Linux move the child into its slot cgroup.
+/// One hook only: `pre_exec` replaces any hook registered before it.
+#[cfg(unix)]
+fn prepare_agent_child(command: &mut Command, slot: Option<u32>) {
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
 
-    match crate::cgroup::open_workload_procs_from_current(slot) {
-        Ok(Some(procs)) => {
-            let fd = procs.as_raw_fd();
-            // SAFETY: the hook captures the opened file to keep `fd` alive and
-            // calls only async-signal-safe `write`; all `/proc` work, opening,
-            // allocation, and logging happened in the parent above.
-            unsafe {
-                command.pre_exec(move || {
-                    let _keep_open = &procs;
-                    libc::write(fd, b"0".as_ptr().cast(), 1);
-                    Ok(())
-                });
+    let placement = workload_placement(slot);
+    // SAFETY: the hook runs after fork and before exec. `signal` and `write`
+    // are async-signal-safe; the cgroup file is opened in the parent and kept
+    // alive by the closure.
+    unsafe {
+        command.pre_exec(move || {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            libc::signal(libc::SIGQUIT, libc::SIG_DFL);
+            if let Some(procs) = placement.as_ref() {
+                let _ = libc::write(procs.as_raw_fd(), b"0".as_ptr().cast(), 1);
             }
-        }
-        Ok(None) => {}
+            Ok(())
+        });
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn workload_placement(slot: Option<u32>) -> Option<std::fs::File> {
+    let slot = slot?;
+    match crate::cgroup::open_workload_procs_from_current(slot) {
+        Ok(file) => file,
         Err(error) => {
-            eprintln!("amber: cgroup placement unavailable; continuing uncontained: {error}")
+            eprintln!("amber: cgroup placement unavailable; continuing uncontained: {error}");
+            None
         }
     }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn workload_placement(_slot: Option<u32>) -> Option<std::fs::File> {
+    None
 }
 
 fn reclaim_workload(child: &mut std::process::Child, slot: Option<u32>) -> anyhow::Result<()> {
@@ -955,6 +989,23 @@ pub fn run_session(
         None => std::env::current_dir()?,
     };
 
+    // The pty child is the session leader, and the agent stays in its
+    // foreground group. Before a TUI turns ISIG off, Ctrl-C delivers SIGINT
+    // to both. The supervisor must survive that so it can leave a shell in
+    // the same pane; if it dies, the daemon reaps the session and deletes
+    // the resume recording. The agent child restores the default disposition
+    // in its own `pre_exec`. Drop the guard before `exec` of the fallback
+    // shell: `exec` skips destructors, and a leftover SIG_IGN would make
+    // that shell ignore Ctrl-C.
+    #[cfg(unix)]
+    let terminal_interrupts = match TerminalInterruptGuard::ignore() {
+        Ok(guard) => Some(guard),
+        Err(error) => {
+            eprintln!("amber: could not shield this pane from Ctrl-C: {error}");
+            None
+        }
+    };
+
     if let Some(agent_path) = agent_path {
         let agent = match agent_kind {
             "grok" => {
@@ -1065,7 +1116,50 @@ pub fn run_session(
     // This thread is about to disappear in `exec`; wait until the terminal
     // state (and every queued predecessor) is acknowledged first.
     reporter.report_and_wait("shell-fallback")?;
+    // `exec` does not run destructors. Drop the guard first so the shell
+    // receives Ctrl-C again; leaving SIG_IGN in place would make the fallback
+    // shell ignore interrupts too.
+    #[cfg(unix)]
+    drop(terminal_interrupts);
     shell_fallback(&cwd)
+}
+
+/// Restores SIGINT and SIGQUIT when dropped. Installed only in the dedicated
+/// `amber run` process. In-process tests share the test process and must not
+/// change its disposition.
+#[cfg(unix)]
+struct TerminalInterruptGuard {
+    previous_int: nix::sys::signal::SigHandler,
+    previous_quit: nix::sys::signal::SigHandler,
+}
+
+#[cfg(unix)]
+impl TerminalInterruptGuard {
+    fn ignore() -> anyhow::Result<Self> {
+        use nix::sys::signal::{signal, SigHandler, Signal};
+
+        // SAFETY: fixed valid signals. The previous handlers are restored on drop.
+        unsafe {
+            let previous_int = signal(Signal::SIGINT, SigHandler::SigIgn)?;
+            let previous_quit = signal(Signal::SIGQUIT, SigHandler::SigIgn)?;
+            Ok(Self {
+                previous_int,
+                previous_quit,
+            })
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for TerminalInterruptGuard {
+    fn drop(&mut self) {
+        use nix::sys::signal::{signal, Signal};
+
+        unsafe {
+            let _ = signal(Signal::SIGINT, self.previous_int);
+            let _ = signal(Signal::SIGQUIT, self.previous_quit);
+        }
+    }
 }
 
 #[cfg(unix)] fn install_suspend_handlers(ctl: &SuspendControl) -> anyhow::Result<()> {

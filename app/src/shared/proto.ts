@@ -25,6 +25,17 @@ export interface RecoveryEvent {
   code?: number
 }
 
+/** One closed daemon session the user can reopen. No scrollback bytes. */
+export interface ClosedSessionInfo {
+  id: string
+  closed_at: number
+  name: string
+  cwd: string
+  kind: string
+  title?: string
+  resumable: boolean
+}
+
 export interface SessionInfo {
   name: string
   cwd: string
@@ -52,6 +63,10 @@ export interface SessionInfo {
   // Powers the "reload claude" action (resume this exact conversation).
   // Optional on the wire (serde default None → undefined); decode-only.
   claude_id?: string | undefined
+  // Manual user protection from automatic suspension. The daemon persists it
+  // in the session record; the guardians never park a protected session.
+  // Optional on the wire (serde default false → undefined from older daemons).
+  protected?: boolean | undefined
 }
 
 /**
@@ -150,6 +165,12 @@ export type ControlMsg =
   | { kind: 'ClearRecoveryEvents' }
   | { kind: 'RecoveryEvents'; events: RecoveryEvent[] }
   | { kind: 'RecoveryEventsCleared' }
+  // Closed-pane history. ListClosed is a request; the reply is ClosedSessions
+  // on this connection only. ReopenClosed mints a new session name in the app.
+  | { kind: 'ListClosed' }
+  | { kind: 'ClosedSessions'; sessions: ClosedSessionInfo[] }
+  | { kind: 'ReopenClosed'; id: string; name: string }
+  | { kind: 'ForgetClosed'; id: string }
   | { kind: 'Backlog'; name: string; data: Uint8Array }
   | { kind: 'Kill'; name: string }
   | { kind: 'Rename'; from: string; to: string }
@@ -158,6 +179,7 @@ export type ControlMsg =
   | { kind: 'TitleSet'; name: string; title: string | null }
   | { kind: 'Suspend'; name: string }
   | { kind: 'Resume'; name: string }
+  | { kind: 'SetProtected'; name: string; protected: boolean }
   | { kind: 'Resize'; name: string; cols: number; rows: number }
   // Agent plan quota (design 2026-09-01). GetUsage is a request; the daemon
   // answers from its 60 s poller cache with Usage.
@@ -209,6 +231,7 @@ function msgToJson(m: ControlMsg): unknown {
     case 'SnapshotOk':
     case 'ClearRecoveryEvents':
     case 'RecoveryEventsCleared':
+    case 'ListClosed':
       return m.kind // unit variant -> bare string
     case 'WatchMemoryPressure':
       return { WatchMemoryPressure: { version: m.version } }
@@ -252,6 +275,24 @@ function msgToJson(m: ControlMsg): unknown {
       return { ListRecoveryEvents: { limit: m.limit } }
     case 'RecoveryEvents':
       return { RecoveryEvents: { events: m.events } }
+    case 'ClosedSessions':
+      return {
+        ClosedSessions: {
+          sessions: m.sessions.map((session) => ({
+            id: session.id,
+            closed_at: session.closed_at,
+            name: session.name,
+            cwd: session.cwd,
+            kind: session.kind,
+            ...(session.title === undefined ? {} : { title: session.title }),
+            resumable: session.resumable,
+          })),
+        },
+      }
+    case 'ReopenClosed':
+      return { ReopenClosed: { id: m.id, name: m.name } }
+    case 'ForgetClosed':
+      return { ForgetClosed: { id: m.id } }
     case 'Backlog':
       // serde encodes Vec<u8> as a JSON numeric array (not base64); mirror it.
       return { Backlog: { name: m.name, data: Array.from(m.data) } }
@@ -267,6 +308,8 @@ function msgToJson(m: ControlMsg): unknown {
       return { Suspend: { name: m.name } }
     case 'Resume':
       return { Resume: { name: m.name } }
+    case 'SetProtected':
+      return { SetProtected: { name: m.name, protected: m.protected } }
     case 'Resize':
       return { Resize: { name: m.name, cols: m.cols, rows: m.rows } }
     case 'GetUsage':
@@ -548,6 +591,7 @@ function jsonToMsg(v: unknown): ControlMsg | null {
     if (v === 'Hello' || v === 'ListSessions' || v === 'WatchSessions' ||
         v === 'ListSessionsDetailed' || v === 'Snapshot' || v === 'SnapshotOk' ||
         v === 'ClearRecoveryEvents' || v === 'RecoveryEventsCleared' ||
+        v === 'ListClosed' ||
         v === 'GetUsage' || v === 'RefreshUsage') {
       return { kind: v }
     }
@@ -613,6 +657,16 @@ function jsonToMsg(v: unknown): ControlMsg | null {
         return { kind: 'ListRecoveryEvents', limit: optionalNumberField(body, 'limit', 0) }
       case 'RecoveryEvents':
         return { kind: 'RecoveryEvents', events: decodeRecoveryEvents(body['events']) }
+      case 'ClosedSessions': {
+        const sessions = decodeClosedSessions(body['sessions'])
+        return sessions === null ? null : { kind: 'ClosedSessions', sessions }
+      }
+      case 'ReopenClosed':
+        return typeof body['id'] === 'string' && typeof body['name'] === 'string'
+          ? { kind: 'ReopenClosed', id: body['id'], name: body['name'] }
+          : null
+      case 'ForgetClosed':
+        return typeof body['id'] === 'string' ? { kind: 'ForgetClosed', id: body['id'] } : null
       // serde encodes Vec<u8> as a JSON numeric array; rebuild the Uint8Array.
       case 'Backlog': return { kind: 'Backlog', name: body['name'] as string, data: Uint8Array.from(body['data'] as number[]) }
       case 'Kill': return { kind: 'Kill', name: body['name'] as string }
@@ -714,6 +768,32 @@ function decodeSearchResults(value: unknown): SearchResult[] {
   })
 }
 
+function decodeClosedSessions(value: unknown): ClosedSessionInfo[] | null {
+  if (!Array.isArray(value)) return null
+  const out: ClosedSessionInfo[] = []
+  for (const entry of value) {
+    if (!entry || typeof entry !== 'object') continue
+    const body = entry as Record<string, unknown>
+    const id = body['id']
+    const name = body['name']
+    const cwd = body['cwd']
+    const kind = body['kind']
+    const closedAt = body['closed_at']
+    if (typeof id !== 'string' || typeof name !== 'string' || typeof cwd !== 'string' || typeof kind !== 'string') continue
+    if (typeof closedAt !== 'number' || !Number.isFinite(closedAt)) continue
+    const title = body['title']
+    if (title !== undefined && title !== null && typeof title !== 'string') continue
+    const resumable = body['resumable']
+    if (resumable !== undefined && typeof resumable !== 'boolean') continue
+    out.push({
+      id, closed_at: closedAt, name, cwd, kind,
+      ...(typeof title === 'string' ? { title } : {}),
+      resumable: resumable === true,
+    })
+  }
+  return out
+}
+
 function decodeRecoveryEvents(value: unknown): RecoveryEvent[] {
   if (!Array.isArray(value)) throw new Error('invalid recovery events')
   return value.map((entry) => {
@@ -735,14 +815,35 @@ function decodeRecoveryEvents(value: unknown): RecoveryEvent[] {
   })
 }
 
+// Kinds a NEWER daemon may send that this client predates (forward
+// compatibility). Rejecting them used to throw away the whole Sessions list,
+// which dropped the connection, which reconnected into the same payload — a
+// steady connect/decode/drop loop that held the UI on "connecting to
+// daemon…" and starved BrowserDaemonWatcher until main() died with
+// DAEMON_STATE_STALE (2026-09-14 outage: the installed AppImage predated
+// kind:"muse"). Unknown entries are skipped with a once-per-kind warning.
+// Only the VALUE set evolves: a non-string kind still throws, since the
+// daemon always serializes the enum as a string and anything else is wire
+// corruption (transient drops recover via reconnect).
+const warnedUnknownSessionKinds = new Set<string>()
+
 function decodeSessionInfos(value: unknown): SessionInfo[] {
   if (!Array.isArray(value)) throw new Error('invalid sessions payload')
-  return value.map((session) => {
-    if (!session || typeof session !== 'object' || !isDaemonSessionKind((session as Record<string, unknown>)['kind'])) {
-      throw new Error('invalid session kind')
+  const infos: SessionInfo[] = []
+  for (const session of value) {
+    if (!session || typeof session !== 'object') throw new Error('invalid session kind')
+    const kind = (session as Record<string, unknown>)['kind']
+    if (typeof kind !== 'string') throw new Error('invalid session kind')
+    if (!isDaemonSessionKind(kind)) {
+      if (!warnedUnknownSessionKinds.has(kind)) {
+        warnedUnknownSessionKinds.add(kind)
+        console.warn(`amber: ignoring session(s) with unknown kind ${JSON.stringify(kind)} (daemon is newer than this client)`)
+      }
+      continue
     }
-    return session as SessionInfo
-  })
+    infos.push(session as SessionInfo)
+  }
+  return infos
 }
 
 export function encode(frame: Frame): Uint8Array {

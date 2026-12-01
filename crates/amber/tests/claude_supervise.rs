@@ -11,6 +11,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1322,6 +1323,176 @@ fn shell_fallback_ignores_late_supervisor_signals() {
     }
     child.kill().unwrap();
     child.wait().unwrap();
+}
+
+/// Ctrl-C during a not-yet-raw resume (Codex sits on "Resuming session…" with
+/// ISIG still on) is delivered to the whole foreground process group. That
+/// group includes `amber run`. The interrupt must stop the agent and leave the
+/// supervisor in a shell; if the supervisor dies, the daemon reaps the session
+/// and deletes the conversation recording with the pane.
+#[test]
+fn interrupt_during_resume_keeps_the_pane_and_recording() {
+    let _exec_guard = exec_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let claude_path = bin_dir.join("claude");
+    fs::write(
+        &claude_path,
+        "#!/bin/sh\necho \"$@\" >> \"$AMBER_STATE_DIR/claude_argv.log\"\ntouch \"$AMBER_STATE_DIR/agent-ready\"\nexec sleep 300\n",
+    )
+    .unwrap();
+    let fallback = root.join("fallback-shell");
+    fs::write(
+        &fallback,
+        "#!/bin/sh\n: > \"$AMBER_STATE_DIR/fallback-ready\"\nwhile :; do sleep 1; done\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&claude_path, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&fallback, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let store = StateStore::new(root);
+    let mut config = store.load_config().unwrap();
+    config.claude_path = Some(claude_path);
+    store.save_config(&config).unwrap();
+    let kept_id = "01a1kept-resume-id";
+    store
+        .write_claude(
+            "work",
+            &ClaudeMeta {
+                session_id: kept_id.to_string(),
+                cwd: root.to_path_buf(),
+                updated: 1,
+                session_file: None,
+                agent_kind: None,
+            },
+        )
+        .unwrap();
+
+    let report_socket = root.join("report.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&report_socket).unwrap();
+    let ack_server = std::thread::spawn(move || {
+        for _ in 0..4 {
+            let Ok((mut stream, _)) = listener.accept() else { break };
+            let mut decoder = Decoder::new();
+            let mut buf = [0u8; 4096];
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let acked = loop {
+                if let Some(Frame::Control(ControlMsg::ReportRunState { name, seq, .. })) =
+                    decoder.next_frame().unwrap()
+                {
+                    break Some((name, seq));
+                }
+                if Instant::now() >= deadline {
+                    break None;
+                }
+                stream.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break None,
+                    Ok(n) => decoder.feed(&buf[..n]),
+                }
+            };
+            if let Some((name, seq)) = acked {
+                let _ = stream.write_all(&proto::encode(&Frame::Control(ControlMsg::RunStateAck {
+                    name,
+                    seq,
+                })));
+            }
+        }
+    });
+
+    let stderr_path = root.join("supervisor.err");
+    let stderr = fs::File::create(&stderr_path).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_amber"));
+    command
+        .args(["run", "work", "--kind", "claude"])
+        .env("AMBER_STATE_DIR", root)
+        .env("AMBER_SOCK", &report_socket)
+        .env("SHELL", &fallback)
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr));
+    // SAFETY: setpgid(0, 0) is async-signal-safe and runs before the
+    // supervisor starts. It makes this process the group leader so the later
+    // killpg matches a real pty session's foreground group.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().unwrap();
+
+    let ready = root.join("agent-ready");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ready.exists() {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "supervisor exited before the agent started"
+        );
+        assert!(Instant::now() < deadline, "agent never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    assert_eq!(
+        unsafe { libc::killpg(child.id() as i32, libc::SIGINT) },
+        0,
+        "could not interrupt the session process group"
+    );
+
+    let fallback_ready = root.join("fallback-ready");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !fallback_ready.exists() {
+        let status = child.try_wait().unwrap();
+        assert!(
+            status.is_none(),
+            "Ctrl-C killed the supervisor ({status:?}); the daemon would reap the pane and delete its recording"
+        );
+        assert!(Instant::now() < deadline, "interrupt did not drop the pane to a shell");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "pane process exited after reaching the shell"
+    );
+    let recording = store.read_claude("work").unwrap().expect("recording deleted");
+    assert_eq!(recording.session_id, kept_id);
+    let err = fs::read_to_string(&stderr_path).unwrap();
+    assert!(
+        err.contains(kept_id),
+        "interrupt message must name the saved conversation so it can be resumed: {err}"
+    );
+
+    // `exec` keeps SIG_IGN. A second interrupt must stop the fallback shell;
+    // otherwise the pane that replaced the agent ignores Ctrl-C.
+    assert_eq!(
+        unsafe { libc::killpg(child.id() as i32, libc::SIGINT) },
+        0,
+        "could not interrupt the fallback shell"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "fallback shell ignored Ctrl-C"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        !status.success(),
+        "fallback shell exited cleanly after Ctrl-C ({status})"
+    );
+    // The ack thread blocks in accept; dropping the listener is not reachable
+    // from here, so detach it. The process exits with the test.
+    std::mem::forget(ack_server);
 }
 
 #[test]

@@ -1,0 +1,48 @@
+import { readFileSync } from 'node:fs'
+import { describe, expect, it } from 'vitest'
+import { fmtMem } from './SplitView'
+import { memoryLabel } from './memoryLabel'
+import { memoryBannerLabel } from './pressureBannerLatch'
+import { initialState, reduce } from './store'
+import type { SessionInfo } from '../shared/proto'
+
+describe('amber web re-render regression', () => {
+  it('shares one memory label across the header, the banner, and the reducer', () => {
+    for (const kb of [0, 512, 512_000, 512_100, 512_512, 22_940_536, 23_005_472, 23_068_672]) {
+      expect(fmtMem(kb)).toBe(memoryLabel(kb))
+      expect(memoryBannerLabel(kb)).toBe(memoryLabel(kb))
+    }
+  })
+
+  it('does not mark the visible tab seen on every activity seq', () => {
+    const src = readFileSync(new URL('./main.tsx', import.meta.url), 'utf8')
+    const marker = 'Deliberately NOT tied to `state.seq`'
+    const at = src.indexOf(marker)
+    expect(at).toBeGreaterThan(0)
+    const effect = src.slice(at, src.indexOf('Place pending splits', at))
+    expect(effect).toContain('}, [visibleKey, pocketCommandActive])')
+    expect(effect).not.toMatch(/\[visibleKey,[^\]]*seq/)
+  })
+
+  it('drops a live telemetry burst that does not change chrome', () => {
+    const session: SessionInfo = {
+      name: 'amber-1-1-0-a', cwd: '/w', kind: 'shell', alive: true, slot: 4, title: 'Work',
+    }
+    let state = reduce(initialState(), { kind: 'Sessions', sessions: [session] })
+    state = reduce(state, { kind: 'Activity', name: session.name })
+    state = reduce(state, { kind: 'Memory', name: session.name, rssKb: 22_940_536, growing: false })
+    state = reduce(state, {
+      kind: 'MemoryPressure', level: 'warning', currentKb: 22_940_536,
+      budgetKb: 29_360_128, blocked: false,
+    })
+    const settled = state
+    state = reduce(state, { kind: 'Sessions', sessions: [{ ...session, updated: 99 }] })
+    state = reduce(state, { kind: 'Activity', name: session.name })
+    state = reduce(state, { kind: 'Memory', name: session.name, rssKb: 23_005_472, growing: false })
+    state = reduce(state, {
+      kind: 'MemoryPressure', level: 'warning', currentKb: 23_005_472,
+      budgetKb: 29_360_128, blocked: false,
+    })
+    expect(state).toBe(settled)
+  })
+})

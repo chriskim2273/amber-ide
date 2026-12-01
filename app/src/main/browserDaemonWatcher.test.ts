@@ -67,7 +67,7 @@ describe('BrowserDaemonWatcher', () => {
     vi.useFakeTimers()
     const connection = new FakeConnection(); const watcher = new BrowserDaemonWatcher(connection, Date.now, 5000, 2000)
     watcher.start(); connection.emit('open')
-    expect(connection.sent.map((f) => f.type === 'control' ? f.msg.kind : '')).toEqual(['WatchSessions', 'ListSessionsDetailed'])
+    expect(connection.sent.map((f) => f.type === 'control' ? f.msg.kind : '')).toEqual(['ListSessionsDetailed'])
     vi.advanceTimersByTime(2000)
     expect(connection.sent.at(-1)).toEqual({ type: 'control', msg: { kind: 'ListSessionsDetailed' } })
     watcher.close(); expect(connection.closed).toBe(true)

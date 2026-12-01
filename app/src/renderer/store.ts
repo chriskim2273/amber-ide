@@ -1,6 +1,7 @@
 import type { SessionInfo } from '../shared/proto'
 import type { WsLayout } from '../shared/layoutFile'
 import { parseName } from '../shared/names'
+import { memoryLabel } from './memoryLabel'
 
 export interface AppState {
   sessions: SessionInfo[]
@@ -67,6 +68,8 @@ export interface PaneModel {
   runState?: string | undefined
   claudeId?: string | undefined
   slot?: number | undefined
+  /** Manual user protection from automatic suspension (daemon-owned). */
+  isProtected?: boolean | undefined
 }
 export interface TabModel { tab: number; panes: PaneModel[] }
 export interface WorkspaceModel { ws: number; tabs: TabModel[] }
@@ -93,6 +96,26 @@ function keepFriendlyTitle(prev: SessionInfo | undefined, next: SessionInfo): Se
   return rest
 }
 
+function sameSessionChrome(state: AppState, next: SessionInfo[]): boolean {
+  if (state.error !== null || state.sessions.length !== next.length) return false
+  const live = new Set<string>()
+  for (let i = 0; i < next.length; i++) {
+    const prev = state.sessions[i]
+    const session = next[i]!
+    if (!prev || prev.name !== session.name || prev.cwd !== session.cwd || prev.kind !== session.kind
+      || prev.alive !== session.alive || prev.title !== session.title || prev.run_state !== session.run_state
+      || (prev.slot ?? 0) !== (session.slot ?? 0) || prev.claude_id !== session.claude_id
+      || (prev.protected ?? false) !== (session.protected ?? false)) return false
+    if (session.alive && state.dead[session.name] !== undefined) return false
+    live.add(session.name)
+  }
+  const covers = (map: object): boolean => {
+    for (const name of Object.keys(map)) if (!live.has(name)) return false
+    return true
+  }
+  return covers(state.dead) && covers(state.lastActivity) && covers(state.lastSeen) && covers(state.mem)
+}
+
 function keepLive<T>(map: Record<string, T>, live: Set<string>): Record<string, T> {
   const out: Record<string, T> = {}
   for (const [n, v] of Object.entries(map)) if (live.has(n)) out[n] = v
@@ -102,6 +125,13 @@ function keepLive<T>(map: Record<string, T>, live: Set<string>): Record<string, 
 export function reduce(state: AppState, ev: DaemonEvent): AppState {
   switch (ev.kind) {
     case 'Sessions': {
+      // The geometry poll hands the web client a fresh array about once a
+      // second. Replacing state when the chrome fields did not change re-renders
+      // the whole tree (and, on amber web, every open pane socket was already
+      // ignoring this frame). `cols`/`rows`/`updated` are intentionally not
+      // compared: nothing in the chrome reads them, and a winsize twitch must
+      // not repaint the workspace.
+      if (sameSessionChrome(state, ev.sessions)) return state
       const names = new Set(ev.sessions.map((x) => x.name))
       // Exit is delivered before the next authoritative session snapshot. A
       // restored/live session with the same name clears that transient code;
@@ -140,20 +170,28 @@ export function reduce(state: AppState, ev: DaemonEvent): AppState {
       }
     }
     case 'Activity': {
+      // One unseen flag is the whole UI signal. A busy pane emits this ~2/s;
+      // folding the repeats into new state re-rendered amber web several times
+      // a second. The next activity after MarkSeen still lights the dot.
+      const prev = state.lastActivity[ev.name] ?? 0
+      if (prev > (state.lastSeen[ev.name] ?? 0)) return state
       const seq = state.seq + 1
       return { ...state, seq, lastActivity: { ...state.lastActivity, [ev.name]: seq } }
     }
     case 'Memory': {
       const prev = state.mem[ev.name]
-      // No-op identical readings so a stable pane doesn't re-render every poll.
-      if (prev && prev.rssKb === ev.rssKb && prev.growing === ev.growing) return state
+      // No-op identical readings, and readings that format to the same header
+      // label. The monitor emits a new KiB value for every live pane every few
+      // seconds; the header only shows rounded MB/GB.
+      if (prev && prev.growing === ev.growing
+        && (prev.rssKb === ev.rssKb || memoryLabel(prev.rssKb) === memoryLabel(ev.rssKb))) return state
       return { ...state, mem: { ...state.mem, [ev.name]: { rssKb: ev.rssKb, growing: ev.growing } } }
     }
     case 'MemoryPressure': {
       const pressure = { level: ev.level, currentKb: ev.currentKb, budgetKb: ev.budgetKb, blocked: ev.blocked }
       const prev = state.pressure
-      if (prev && prev.level === pressure.level && prev.currentKb === pressure.currentKb
-        && prev.budgetKb === pressure.budgetKb && prev.blocked === pressure.blocked) return state
+      if (prev && prev.level === pressure.level && prev.budgetKb === pressure.budgetKb && prev.blocked === pressure.blocked
+        && (pressure.level === 'critical' || memoryLabel(prev.currentKb) === memoryLabel(pressure.currentKb))) return state
       return { ...state, pressure }
     }
     case 'ClearMemoryPressure':
@@ -381,6 +419,7 @@ export function groupSessions(state: AppState): WorkspaceModel[] {
       name: sess.name, cwd: sess.cwd, kind: sess.kind, alive: sess.alive,
       ord: p.ord, deadCode: sess.name in state.dead ? state.dead[sess.name]! : null,
       title: sess.title, runState: sess.run_state, claudeId: sess.claude_id, slot: sess.slot,
+      isProtected: sess.protected ?? false,
     }
     if (!wsMap.has(p.ws)) wsMap.set(p.ws, new Map())
     const tabs = wsMap.get(p.ws)!

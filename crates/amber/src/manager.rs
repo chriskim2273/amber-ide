@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex, Weak};
 use std::sync::mpsc::SyncSender;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use amber_core::proto::{ControlMsg, RecoveryEvent, SearchResult, SessionInfo};
-use amber_core::state::{ClaudeMeta, Config, SessionKind, SessionMeta, StateStore};
+use amber_core::proto::{ClosedSessionInfo, ControlMsg, RecoveryEvent, SearchResult, SessionInfo};
+use amber_core::state::{ClaudeMeta, ClosedSession, Config, SessionKind, SessionMeta, StateStore};
 use portable_pty::CommandBuilder;
 
 use crate::cgroup::{CgroupManager, CgroupRole};
@@ -250,6 +250,13 @@ pub struct SessionManager {
     cgroups: CgroupManager,
     #[cfg(test)]
     test_shell: Option<OsString>,
+    /// When set, an agent create spawns `test_shell` instead of `amber run`.
+    /// The probe reads `claude/$AMBER_SESSION.json` at process start, which is
+    /// the only way a test can prove the resume file existed before spawn.
+    /// Ordinary `test_shell` creates stay shells; this flag is what retargets
+    /// agents, and it is per manager so parallel tests do not share an env var.
+    #[cfg(test)]
+    reopen_probe: bool,
     /// Serialises snapshot against the operations that MOVE a session's stored
     /// artifacts (remove/rename). The snapshot deliberately writes to disk with
     /// `sessions` released — holding it there is what froze typing — so without
@@ -434,6 +441,8 @@ impl SessionManager {
             cgroups,
             #[cfg(test)]
             test_shell: None,
+            #[cfg(test)]
+            reopen_probe: false,
             maintenance: Mutex::new(()),
         })
     }
@@ -457,6 +466,13 @@ impl SessionManager {
     #[cfg(test)]
     fn with_test_shell(mut self, shell: impl Into<OsString>) -> Self {
         self.test_shell = Some(shell.into());
+        self
+    }
+
+    #[cfg(test)]
+    fn with_reopen_probe(mut self, shell: impl Into<OsString>) -> Self {
+        self.test_shell = Some(shell.into());
+        self.reopen_probe = true;
         self
     }
 
@@ -574,21 +590,19 @@ impl SessionManager {
             | SessionKind::Hermes
             | SessionKind::Pi
             | SessionKind::Muse => {
-                let exe = resolve_command_exe()?;
-                // The kind is passed EXPLICITLY, not looked up from the store:
-                // `create` spawns the pty before it persists the metadata (the
-                // slot is allocated under the sessions lock, which the spawn
-                // must stay outside of), so a supervisor that read the store
-                // would race it and fall back to the wrong agent.
-                let args = vec![
-                    "run".into(),
-                    name.into(),
-                    "--kind".into(),
-                    kind.as_str().into(),
-                    "--slot".into(),
-                    slot.to_string().into(),
-                ];
-                (exe.into_os_string(), args, CgroupRole::Supervisor)
+                #[cfg(test)]
+                if self.reopen_probe {
+                    let shell = self.test_shell.clone().unwrap_or_else(|| {
+                        OsString::from("/no/such/amber-reopen-probe")
+                    });
+                    (shell, Vec::new(), CgroupRole::Workload)
+                } else {
+                    Self::agent_launch(kind, name, slot)?
+                }
+                #[cfg(not(test))]
+                {
+                    Self::agent_launch(kind, name, slot)?
+                }
             }
         };
         let mut cmd = if self.cgroups.is_enabled() {
@@ -634,9 +648,39 @@ impl SessionManager {
                 if let Some(sock) = &self.socket {
                     cmd.env("AMBER_SOCK", sock.to_string_lossy().to_string());
                 }
+                // The reopen probe is a shell script standing in for the
+                // agent. It has to see the session name to read the resume
+                // file that was written before this process existed.
+                #[cfg(test)]
+                if self.reopen_probe {
+                    cmd.env("AMBER_SESSION", name);
+                }
             }
         }
         Ok(cmd)
+    }
+
+    /// Argv for a supervised agent. The kind is passed EXPLICITLY, not looked
+    /// up from the store: `create` spawns the pty before it persists the
+    /// metadata, so a supervisor that read the store would race it and fall
+    /// back to the wrong agent. The resume id is the exception: it is written
+    /// to `claude/<name>.json` before spawn because the supervisor reads that
+    /// file, not argv, for the id.
+    fn agent_launch(
+        kind: SessionKind,
+        name: &str,
+        slot: u32,
+    ) -> anyhow::Result<(OsString, Vec<OsString>, CgroupRole)> {
+        let exe = resolve_command_exe()?;
+        let args = vec![
+            "run".into(),
+            name.into(),
+            "--kind".into(),
+            kind.as_str().into(),
+            "--slot".into(),
+            slot.to_string().into(),
+        ];
+        Ok((exe.into_os_string(), args, CgroupRole::Supervisor))
     }
 
     fn spawn(
@@ -736,6 +780,21 @@ impl SessionManager {
         // works across daemon restarts / reboots regardless of launch context.
         let cwd = Self::resolve_cwd(&cwd.into());
         let _maint = self.maintenance.lock().unwrap();
+        self.create_with_title_locked(name, &cwd, kind, title, None)
+    }
+
+    /// `maintenance` is already held. `resume`, when present, is written
+    /// before spawn and removed again if spawn or the session record fails.
+    /// Callers must not call the public `create_with_title` while holding
+    /// `maintenance`: that mutex is not reentrant.
+    fn create_with_title_locked(
+        &self,
+        name: &str,
+        cwd: &Path,
+        kind: SessionKind,
+        title: Option<String>,
+        resume: Option<ClaudeMeta>,
+    ) -> anyhow::Result<Arc<PtySession>> {
         self.finish_pending_rename()?;
         if self.sessions.lock().unwrap().contains_key(name) {
             anyhow::bail!("session {name} already exists");
@@ -747,11 +806,26 @@ impl SessionManager {
         if self.sessions.lock().unwrap().contains_key(name) {
             anyhow::bail!("session {name} already exists");
         }
+        let seeded = if let Some(mut seed) = resume {
+            seed.cwd = cwd.to_path_buf();
+            self.store.write_claude(name, &seed)?;
+            true
+        } else {
+            false
+        };
         let slot = alloc_slot(&Self::used_slots(&stored));
-        self.cgroups.prepare_session(slot)?;
-        let sess = match self.spawn(kind, name, &cwd, slot, false) {
+        if let Err(error) = self.cgroups.prepare_session(slot) {
+            if seeded {
+                let _ = self.store.remove_claude(name);
+            }
+            return Err(error.into());
+        }
+        let sess = match self.spawn(kind, name, cwd, slot, false) {
             Ok(sess) => sess,
             Err(error) => {
+                if seeded {
+                    let _ = self.store.remove_claude(name);
+                }
                 if let Err(cleanup) = self.stop_session(slot, None) {
                     eprintln!("amber daemon: failed-create cleanup for slot {slot}: {cleanup}");
                 }
@@ -760,7 +834,7 @@ impl SessionManager {
         };
         let meta = SessionMeta {
             name: name.to_string(),
-            cwd,
+            cwd: cwd.to_path_buf(),
             kind,
             updated: Self::now(),
             title,
@@ -769,8 +843,12 @@ impl SessionManager {
             resume_as_codex: false,
             run_state: None,
             slot,
+            protected: false,
         };
         if let Err(error) = self.store.write_session(&meta) {
+            if seeded {
+                let _ = self.store.remove_claude(name);
+            }
             if let Err(cleanup) = self.stop_session(slot, Some(&sess)) {
                 eprintln!("amber daemon: failed-create cleanup for slot {slot}: {cleanup}");
             }
@@ -1489,7 +1567,41 @@ impl SessionManager {
     /// child is spawned so a read failure cannot leak a freshly-spawned
     /// process.
     fn restore_one(&self, meta: &SessionMeta) -> anyhow::Result<Arc<PtySession>> {
-        self.restore_one_with_suspension(meta, None)
+        self.restore_one_with_suspension(meta, Self::manual_restore_suspension(meta))
+    }
+
+    /// A user freeze is the only persisted suspend. Pressure parks stay
+    /// live-only so a reboot does not come back "Frozen by you".
+    fn manual_restore_suspension(meta: &SessionMeta) -> Option<(SuspendOrigin, u64)> {
+        if meta.kind.is_agent() && meta.run_state.as_deref() == Some("suspended") {
+            Some((SuspendOrigin::Manual, 0))
+        } else {
+            None
+        }
+    }
+
+    /// Record or clear the manual-freeze marker. Failures are logged: the
+    /// in-memory suspend still happened, and the sidecar can repair it.
+    fn persist_user_suspended(&self, name: &str, suspended: bool) {
+        let Ok(Some(mut meta)) = self.store.read_session(name) else {
+            return;
+        };
+        if !meta.kind.is_agent() {
+            return;
+        }
+        if suspended {
+            if meta.run_state.as_deref() == Some("suspended") {
+                return;
+            }
+            meta.run_state = Some("suspended".to_string());
+        } else if meta.run_state.as_deref() == Some("suspended") {
+            meta.run_state = None;
+        } else {
+            return;
+        }
+        if let Err(error) = self.store.write_session(&meta) {
+            eprintln!("amber daemon: could not persist suspend state for {name}: {error}");
+        }
     }
 
     fn restore_one_with_suspension(
@@ -1526,8 +1638,9 @@ impl SessionManager {
         }
         // Do not infer "claude" merely because the supervisor process spawned:
         // the agent child may still fail to launch. The supervisor reports the
-        // running phase only after its agent spawn succeeds. Persisted state is
-        // deliberately discarded, leaving None until that authoritative report.
+        // running phase only after its agent spawn succeeds. A manual freeze is
+        // the exception: `manual_restore_suspension` already parked this
+        // session, and that marker is kept until the user resumes.
         Ok(sess)
     }
 
@@ -1592,8 +1705,26 @@ impl SessionManager {
                 // still recover the Pi kind and cwd from this authoritative
                 // hook record.
                 self.store.write_claude(name, &recording)?;
+                // Promote the LIVE pane too, not only its persisted record.
+                // The common case is a user typing `pi` inside a plain shell
+                // pane; without this the header, `amber ls` and the Chat
+                // toggle keep saying `shell` until the daemon next restarts,
+                // because only `normalize_restored_meta` flips the kind. The
+                // hook already passed primary-process validation above, so a
+                // nested or unrelated Pi cannot reach this point.
+                let mut meta_changed = false;
+                if meta.kind == SessionKind::Shell {
+                    meta.kind = SessionKind::Pi;
+                    // The tagged Pi record now owns this pane, so a stale
+                    // hand-started-claude flag must not resurrect it as Claude.
+                    meta.resume_as_claude = false;
+                    meta_changed = true;
+                }
                 if meta.cwd != cwd {
                     meta.cwd = cwd.to_path_buf();
+                    meta_changed = true;
+                }
+                if meta_changed {
                     meta.updated = Self::now();
                     self.store.write_session(&meta)?;
                 }
@@ -1716,6 +1847,7 @@ impl SessionManager {
                     running: session.is_alive() && session.run_state().as_deref() == Some("claude"),
                     has_resume_id,
                     suspended: session.suspend_origin() != SuspendOrigin::None,
+                    protected: meta.protected,
                     name,
                 })
             })
@@ -1805,6 +1937,7 @@ impl SessionManager {
                     || !session.is_alive()
                     || session.run_state().as_deref() != Some("claude")
                     || session.suspend_origin() != SuspendOrigin::None
+                    || meta.protected
                     || now_ms.saturating_sub(session.last_user_ms()) < RECENT_USE_MS
                 {
                     return None;
@@ -1823,6 +1956,7 @@ impl SessionManager {
                 has_resume_id.then(|| HostPressureCandidate {
                     memory_kb: per_session_kb.get(&name).copied().unwrap_or(0),
                     last_user_ms: session.last_user_ms(),
+                    protected: meta.protected,
                     name,
                 })
             })
@@ -1883,6 +2017,9 @@ impl SessionManager {
             .ok_or_else(|| anyhow::anyhow!("session {name} vanished from the store"))?;
         if !meta.kind.is_agent() {
             anyhow::bail!("automatic pressure suspend applies only to agent sessions: {name}");
+        }
+        if meta.protected {
+            anyhow::bail!("session {name} is protected from automatic suspend");
         }
         if session.run_state().as_deref() != Some("claude") {
             anyhow::bail!("session {name} no longer has a running agent");
@@ -2094,6 +2231,31 @@ impl SessionManager {
             .ok_or_else(|| anyhow::anyhow!("session {name} vanished after title update"))
     }
 
+    /// Mark a session protected (or clear it) so the automatic
+    /// memory/host-pressure guardians never park it. A manual `Suspend`
+    /// still applies; protection only blocks the automatic path. The flag
+    /// persists in the session record, so it survives daemon restarts, and
+    /// a rename carries it across (it lives in the renamed record).
+    pub fn set_protected(&self, name: &str, protected: bool) -> anyhow::Result<SessionInfo> {
+        let _maint = self.maintenance.lock().unwrap();
+        self.finish_pending_rename()?;
+        let session = self
+            .session(name)
+            .ok_or_else(|| anyhow::anyhow!("no such session: {name}"))?;
+        let meta = self
+            .effective_meta_for(name, &session)?
+            .ok_or_else(|| anyhow::anyhow!("session {name} vanished from the store"))?;
+        // Protection is not session activity: preserve `updated` so
+        // `amber attach`'s newest-session ordering does not change merely
+        // because a user toggled a pane's protection.
+        let updated = SessionMeta { protected, ..meta };
+        self.store.write_session(&updated)?;
+        self.session_infos()?
+            .into_iter()
+            .find(|info| info.name == name)
+            .ok_or_else(|| anyhow::anyhow!("session {name} vanished after protection update"))
+    }
+
     /// Record an agent session's supervision phase (from `ReportRunState`).
     /// Errors — surfaced to the client as an `Error` reply — if the session is
     /// unknown, is not an agent session, or `state` is not one of the four
@@ -2163,12 +2325,16 @@ impl SessionManager {
                 let _ = sess.claim_suspend(SuspendOrigin::Manual);
             }
             if sess.take_pending_resume() {
+                let was_manual = sess.suspend_origin() == SuspendOrigin::Manual;
                 if let Err(error) = self.resume_supervisor(name, &sess) {
                     sess.restore_pending_resume();
                     return Err(error);
                 }
                 sess.clear_suspend_origin();
                 sess.set_memory_suspend_started_ms(0);
+                if was_manual {
+                    self.persist_user_suspended(name, false);
+                }
             }
         } else if release_suspension {
             sess.mark_initial_suspend_ready();
@@ -2255,6 +2421,7 @@ impl SessionManager {
         let current = session.suspend_origin();
         if current == SuspendOrigin::Manual && origin == SuspendOrigin::Manual {
             if state.as_deref() == Some("suspended") {
+                self.persist_user_suspended(name, true);
                 return Ok(());
             }
             return self.suspend_supervisor(name, &session);
@@ -2280,12 +2447,18 @@ impl SessionManager {
             SuspendOrigin::None => unreachable!(),
         }
 
+        if origin == SuspendOrigin::Manual {
+            self.persist_user_suspended(name, true);
+        }
         if previous == SuspendOrigin::Pressure && state.as_deref() == Some("suspended") {
             return Ok(());
         }
         if let Err(error) = self.suspend_supervisor(name, &session) {
             session.restore_suspend_origin(origin, previous);
             session.set_memory_suspend_started_ms(previous_started);
+            if origin == SuspendOrigin::Manual {
+                self.persist_user_suspended(name, false);
+            }
             return Err(error);
         }
         Ok(())
@@ -2317,8 +2490,12 @@ impl SessionManager {
             return Ok(true);
         }
         self.resume_supervisor(name, session)?;
+        let was_manual = origin == SuspendOrigin::Manual;
         session.clear_suspend_origin();
         session.set_memory_suspend_started_ms(0);
+        if was_manual {
+            self.persist_user_suspended(name, false);
+        }
         Ok(true)
     }
 
@@ -2444,6 +2621,7 @@ impl SessionManager {
                     cols: sess.size().map(|(_, c)| c).unwrap_or(0),
                     rows: sess.size().map(|(r, _)| r).unwrap_or(0),
                     slot: meta.slot,
+                    protected: meta.protected,
                 })
             })
             .collect();
@@ -2655,6 +2833,7 @@ impl SessionManager {
             // A rename carries the slot across unchanged (spec §2): the slot
             // keys off the session, not its name.
             slot: meta.slot,
+            protected: meta.protected,
         })
     }
 
@@ -2670,6 +2849,13 @@ impl SessionManager {
             Some(session) => self.effective_meta_for(name, session)?,
             None => self.store.read_session(name)?,
         };
+        // Archive before the child stops and before artifacts are deleted. A
+        // journal failure leaves the live session untouched so the user can
+        // retry. An in-memory orphan with no metadata is killed without a
+        // history row — there is nothing honest to reopen.
+        if let Some(ref meta) = meta {
+            self.archive_removed(meta)?;
+        }
         {
             let _transition = sess
                 .as_ref()
@@ -2690,6 +2876,125 @@ impl SessionManager {
         }
         self.reconcile_cpu_weights();
         Ok(())
+    }
+
+    fn archive_removed(&self, meta: &SessionMeta) -> anyhow::Result<()> {
+        let recording = if meta.kind.is_agent() {
+            self.store.read_claude(&meta.name)?
+        } else {
+            None
+        };
+        let mut bytes = [0u8; 16];
+        crate::platform::random_bytes(&mut bytes)?;
+        let id = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        let (session_id, session_file, agent_kind) = match recording {
+            Some(recording) => (
+                usable_resume_id(&recording.session_id),
+                usable_session_file(recording.session_file),
+                recording.agent_kind,
+            ),
+            None => (None, None, None),
+        };
+        let record = ClosedSession {
+            id,
+            closed_at: Self::now(),
+            name: meta.name.clone(),
+            cwd: meta.cwd.clone(),
+            kind: meta.kind,
+            title: Self::validate_title(meta.title.as_deref()).unwrap_or(None),
+            session_id,
+            session_file,
+            agent_kind,
+        };
+        self.store.archive_closed(&record)
+    }
+
+    /// Rows whose original name is still a live or stored session stay hidden.
+    /// That covers the crash window after a successful archive and a failed
+    /// delete: the pane is still there, so history must not offer a duplicate.
+    pub fn list_closed(&self) -> anyhow::Result<Vec<ClosedSessionInfo>> {
+        let stored = self.store.list_sessions()?;
+        let live: HashSet<String> = self.sessions.lock().unwrap().keys().cloned().collect();
+        Ok(self
+            .store
+            .list_closed()?
+            .into_iter()
+            .filter(|row| !live.contains(&row.name) && stored.iter().all(|meta| meta.name != row.name))
+            .map(|row| ClosedSessionInfo {
+                id: row.id,
+                closed_at: row.closed_at,
+                name: row.name,
+                cwd: row.cwd.to_string_lossy().into_owned(),
+                kind: row.kind.as_str().to_string(),
+                title: row.title,
+                resumable: row.kind.is_agent() && row.session_id.is_some(),
+            })
+            .collect())
+    }
+
+    pub fn forget_closed(&self, id: &str) -> anyhow::Result<()> {
+        self.store.forget_closed(id)
+    }
+
+    /// Consume one archived pane and create `name` from it. The maintenance
+    /// lock is held across the take and the create, so a second reopen cannot
+    /// consume the same row. A failed create puts the row back.
+    pub fn reopen_closed(&self, id: &str, name: &str) -> anyhow::Result<Arc<PtySession>> {
+        Self::validate_name(name)?;
+        let _maint = self.maintenance.lock().unwrap();
+        self.finish_pending_rename()?;
+        let Some(record) = self.store.take_closed(id)? else {
+            anyhow::bail!("no closed session {id}");
+        };
+        match self.reopen_taken(name, &record) {
+            Ok(session) => Ok(session),
+            Err(error) => {
+                if let Err(restore) = self.store.restore_closed(&record) {
+                    eprintln!(
+                        "amber daemon: reopen failed and the closed session could not be restored: {restore}"
+                    );
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn reopen_taken(&self, name: &str, record: &ClosedSession) -> anyhow::Result<Arc<PtySession>> {
+        let cwd = Self::resolve_cwd(&record.cwd);
+        let title = Self::validate_title(record.title.as_deref())?;
+        let resume = if record.kind.is_agent() {
+            record.session_id.as_ref().map(|session_id| ClaudeMeta {
+                session_id: session_id.clone(),
+                cwd: cwd.clone(),
+                updated: Self::now(),
+                session_file: record.session_file.clone(),
+                agent_kind: record.agent_kind,
+            })
+        } else {
+            None
+        };
+        self.create_with_title_locked(name, &cwd, record.kind, title, resume)
+    }
+}
+
+fn usable_resume_id(id: &str) -> Option<String> {
+    if id.is_empty()
+        || id.len() > 200
+        || id.chars().any(|ch| ch.is_control() || ch == '/' || ch == '\\')
+    {
+        None
+    } else {
+        Some(id.to_string())
+    }
+}
+
+fn usable_session_file(path: Option<PathBuf>) -> Option<PathBuf> {
+    let path = path?;
+    let text = path.to_string_lossy();
+    if text.is_empty() || text.len() > 4096 || text.chars().any(char::is_control) {
+        None
+    } else {
+        Some(path)
     }
 }
 
@@ -2826,6 +3131,7 @@ mod tests {
                 resume_as_codex: false,
                 run_state: None,
                 slot,
+                protected: false,
             })
             .unwrap();
         session.set_run_state(Some("claude".into()));
@@ -2906,6 +3212,7 @@ mod tests {
                 resume_as_codex: false,
                 run_state: None,
                 slot: 1,
+                protected: false,
             })
             .unwrap();
         store.write_scrollback(name, b"junk").unwrap();
@@ -3086,6 +3393,251 @@ mod tests {
         let still = mgr.session("s1").unwrap();
         assert!(Arc::ptr_eq(&first, &still), "the live session was replaced");
         assert_eq!(mgr.names().len(), 1);
+    }
+
+    fn stored_meta(name: &str, cwd: &Path, kind: SessionKind, title: Option<&str>) -> SessionMeta {
+        SessionMeta {
+            name: name.to_string(),
+            cwd: cwd.to_path_buf(),
+            kind,
+            updated: 1,
+            title: title.map(str::to_string),
+            resume_as_claude: false,
+            resume_as_muse: false,
+            resume_as_codex: false,
+            run_state: None,
+            slot: 4,
+            protected: false,
+        }
+    }
+
+    fn archived(id: &str, name: &str, cwd: &Path, kind: SessionKind, session_id: Option<&str>) -> ClosedSession {
+        ClosedSession {
+            id: id.to_string(),
+            closed_at: 10,
+            name: name.to_string(),
+            cwd: cwd.to_path_buf(),
+            kind,
+            title: Some("Kept".to_string()),
+            session_id: session_id.map(str::to_string),
+            session_file: Some(cwd.join("session.jsonl")),
+            agent_kind: kind.is_agent().then_some(kind),
+        }
+    }
+
+    #[test]
+    fn remove_archives_the_resume_record_and_does_not_keep_scrollback_bytes() {
+        let dir = tempdir().unwrap();
+        let folder = dir.path().join("proj");
+        std::fs::create_dir(&folder).unwrap();
+        let mgr = SessionManager::new(dir.path()).unwrap();
+        let name = "amber-1-1-0-pi";
+        mgr.store.write_session(&stored_meta(name, &folder, SessionKind::Pi, Some("notes"))).unwrap();
+        let session_file = folder.join("session.jsonl");
+        std::fs::write(&session_file, b"{}\n").unwrap();
+        mgr.store
+            .write_claude(
+                name,
+                &ClaudeMeta {
+                    session_id: "ses_keep".to_string(),
+                    cwd: folder.clone(),
+                    updated: 1,
+                    session_file: Some(session_file.clone()),
+                    agent_kind: Some(SessionKind::Pi),
+                },
+            )
+            .unwrap();
+        let junk = vec![b'Z'; 1000];
+        mgr.store.write_scrollback(name, &junk).unwrap();
+
+        mgr.remove(name).unwrap();
+
+        assert!(mgr.store.read_session(name).unwrap().is_none());
+        assert!(mgr.store.read_claude(name).unwrap().is_none());
+        assert!(mgr.store.read_scrollback(name).unwrap().is_none());
+        let closed = mgr.store.list_closed().unwrap();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].kind, SessionKind::Pi);
+        assert_eq!(closed[0].cwd, folder);
+        assert_eq!(closed[0].title.as_deref(), Some("notes"));
+        assert_eq!(closed[0].session_id.as_deref(), Some("ses_keep"));
+        assert_eq!(closed[0].session_file.as_deref(), Some(session_file.as_path()));
+        assert_eq!(closed[0].agent_kind, Some(SessionKind::Pi));
+        let journal = std::fs::read(dir.path().join("closed-sessions.json")).unwrap();
+        assert!(
+            !journal.windows(1000).any(|window| window == junk.as_slice()),
+            "closed history stored the scrollback"
+        );
+        let listed = mgr.list_closed().unwrap();
+        assert!(listed[0].resumable);
+        assert_eq!(listed[0].kind, "pi");
+    }
+
+    #[test]
+    fn remove_of_a_shell_drops_a_stale_resume_id_and_an_unusable_agent_id() {
+        let dir = tempdir().unwrap();
+        let folder = dir.path().join("proj");
+        std::fs::create_dir(&folder).unwrap();
+        let mgr = SessionManager::new(dir.path()).unwrap();
+        mgr.store
+            .write_session(&stored_meta("amber-1-1-0-sh", &folder, SessionKind::Shell, None))
+            .unwrap();
+        mgr.store
+            .write_claude(
+                "amber-1-1-0-sh",
+                &ClaudeMeta {
+                    session_id: "stale".to_string(),
+                    cwd: folder.clone(),
+                    updated: 1,
+                    session_file: None,
+                    agent_kind: Some(SessionKind::Claude),
+                },
+            )
+            .unwrap();
+        mgr.remove("amber-1-1-0-sh").unwrap();
+        let shell = &mgr.store.list_closed().unwrap()[0];
+        assert_eq!(shell.kind, SessionKind::Shell);
+        assert!(shell.session_id.is_none());
+        assert!(shell.agent_kind.is_none());
+
+        mgr.store
+            .write_session(&stored_meta("amber-1-1-1-pi", &folder, SessionKind::Pi, None))
+            .unwrap();
+        mgr.store
+            .write_claude(
+                "amber-1-1-1-pi",
+                &ClaudeMeta {
+                    session_id: "bad/id".to_string(),
+                    cwd: folder,
+                    updated: 1,
+                    session_file: None,
+                    agent_kind: Some(SessionKind::Pi),
+                },
+            )
+            .unwrap();
+        mgr.remove("amber-1-1-1-pi").unwrap();
+        let agent = mgr.store.list_closed().unwrap().into_iter().find(|row| row.name == "amber-1-1-1-pi").unwrap();
+        assert!(agent.session_id.is_none());
+        assert_eq!(agent.agent_kind, Some(SessionKind::Pi));
+        assert!(!mgr.list_closed().unwrap().iter().find(|row| row.name == "amber-1-1-1-pi").unwrap().resumable);
+    }
+
+    #[test]
+    fn list_closed_hides_a_name_that_is_still_stored() {
+        let dir = tempdir().unwrap();
+        let mgr = SessionManager::new(dir.path()).unwrap();
+        let folder = std::env::temp_dir();
+        mgr.store
+            .write_session(&stored_meta("amber-1-1-0-live", &folder, SessionKind::Shell, None))
+            .unwrap();
+        mgr.store
+            .archive_closed(&archived("aa".repeat(16).as_str(), "amber-1-1-0-live", &folder, SessionKind::Shell, None))
+            .unwrap();
+        assert!(mgr.list_closed().unwrap().is_empty());
+        assert_eq!(mgr.store.list_closed().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn reopen_of_a_live_name_restores_the_archive_and_writes_no_seed() {
+        let dir = tempdir().unwrap();
+        let folder = dir.path().join("proj");
+        std::fs::create_dir(&folder).unwrap();
+        let mgr = SessionManager::new(dir.path()).unwrap();
+        let id = "ab".repeat(16);
+        mgr.store
+            .archive_closed(&archived(&id, "amber-1-1-0-gone", &folder, SessionKind::Pi, Some("ses_seed")))
+            .unwrap();
+        mgr.store
+            .write_session(&stored_meta("amber-1-1-1-live", &folder, SessionKind::Shell, None))
+            .unwrap();
+
+        assert!(mgr.reopen_closed(&id, "amber-1-1-1-live").is_err());
+        let closed = mgr.store.list_closed().unwrap();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].id, id);
+        assert_eq!(closed[0].session_id.as_deref(), Some("ses_seed"));
+        assert!(mgr.store.read_claude("amber-1-1-1-live").unwrap().is_none());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn reopen_shell_starts_a_new_process_in_the_saved_folder() {
+        let dir = tempdir().unwrap();
+        let folder = dir.path().join("work");
+        std::fs::create_dir(&folder).unwrap();
+        let shell = dir.path().join("ready.sh");
+        std::fs::write(&shell, "#!/bin/sh\nprintf READY\\n\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mgr = SessionManager::new(dir.path()).unwrap().with_test_shell(shell.into_os_string());
+        let old = "amber-1-1-0-old";
+        mgr.store
+            .write_session(&stored_meta(old, &folder, SessionKind::Shell, Some("Kept")))
+            .unwrap();
+        mgr.store.write_scrollback(old, &vec![b'Z'; 1000]).unwrap();
+        mgr.remove(old).unwrap();
+        let id = mgr.store.list_closed().unwrap()[0].id.clone();
+
+        let sess = mgr.reopen_closed(&id, "amber-1-1-1-new").unwrap();
+        wait_for_output(&sess, b"READY");
+        let meta = mgr.store.read_session("amber-1-1-1-new").unwrap().unwrap();
+        assert_eq!(meta.cwd, folder);
+        assert_eq!(meta.title.as_deref(), Some("Kept"));
+        assert_eq!(meta.kind, SessionKind::Shell);
+        assert!(mgr.store.list_closed().unwrap().is_empty());
+        let bytes = mgr.store.read_scrollback("amber-1-1-1-new").unwrap().unwrap_or_default();
+        assert!(!bytes.windows(100).any(|window| window.iter().all(|byte| *byte == b'Z')));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn reopen_spawn_failure_restores_the_archive_and_deletes_the_seed() {
+        let dir = tempdir().unwrap();
+        let folder = dir.path().join("work");
+        std::fs::create_dir(&folder).unwrap();
+        let missing = dir.path().join("missing-probe");
+        let mgr = SessionManager::new(dir.path())
+            .unwrap()
+            .with_reopen_probe(missing.into_os_string());
+        let id = "cd".repeat(16);
+        mgr.store
+            .archive_closed(&archived(&id, "amber-1-1-0-old", &folder, SessionKind::Pi, Some("ses_probe")))
+            .unwrap();
+
+        assert!(mgr.reopen_closed(&id, "amber-1-1-2-new").is_err());
+        assert_eq!(mgr.store.list_closed().unwrap()[0].id, id);
+        assert!(mgr.store.read_claude("amber-1-1-2-new").unwrap().is_none());
+        assert!(mgr.session("amber-1-1-2-new").is_none());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn reopen_probe_reads_the_resume_file_before_it_prints_ready() {
+        let dir = tempdir().unwrap();
+        let folder = dir.path().join("work");
+        std::fs::create_dir(&folder).unwrap();
+        let shell = dir.path().join("probe.sh");
+        std::fs::write(
+            &shell,
+            "#!/bin/sh\nfile=\"$AMBER_STATE_DIR/claude/$AMBER_SESSION.json\"\nif grep -q ses_probe \"$file\"; then printf READY\\n; else printf MISSING\\n; fi\nsleep 30\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mgr = SessionManager::new(dir.path()).unwrap().with_reopen_probe(shell.into_os_string());
+        let id = "ef".repeat(16);
+        let mut record = archived(&id, "amber-1-1-0-old", &folder, SessionKind::Pi, Some("ses_probe"));
+        record.session_file = Some(folder.join("exact.jsonl"));
+        mgr.store.archive_closed(&record).unwrap();
+
+        let sess = mgr.reopen_closed(&id, "amber-1-1-3-new").unwrap();
+        wait_for_output(&sess, b"READY");
+        let text = String::from_utf8_lossy(&sess.scrollback()).into_owned();
+        assert!(!text.contains("MISSING"));
+        assert!(mgr.store.list_closed().unwrap().is_empty());
+        let recording = mgr.store.read_claude("amber-1-1-3-new").unwrap().unwrap();
+        assert_eq!(recording.session_id, "ses_probe");
+        assert_eq!(recording.agent_kind, Some(SessionKind::Pi));
+        assert_eq!(recording.session_file.as_deref(), Some(folder.join("exact.jsonl").as_path()));
+        assert_eq!(recording.cwd, folder);
     }
 
     #[test]
@@ -3652,6 +4204,82 @@ mod tests {
     }
 
     #[test]
+    fn manual_restore_suspension_is_only_a_recorded_agent_freeze() {
+        let base = SessionMeta {
+            name: "pane".into(),
+            cwd: PathBuf::from("/tmp"),
+            kind: SessionKind::Pi,
+            updated: 1,
+            title: None,
+            resume_as_claude: false,
+            resume_as_muse: false,
+            resume_as_codex: false,
+            run_state: Some("suspended".into()),
+            slot: 1,
+            protected: false,
+        };
+        assert_eq!(
+            SessionManager::manual_restore_suspension(&base),
+            Some((SuspendOrigin::Manual, 0))
+        );
+        assert_eq!(
+            SessionManager::manual_restore_suspension(&SessionMeta { run_state: None, ..base.clone() }),
+            None
+        );
+        assert_eq!(
+            SessionManager::manual_restore_suspension(&SessionMeta {
+                run_state: Some("resource-suspended".into()),
+                ..base.clone()
+            }),
+            None
+        );
+        assert_eq!(
+            SessionManager::manual_restore_suspension(&SessionMeta {
+                kind: SessionKind::Shell,
+                ..base
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn restore_parks_a_manually_frozen_agent_and_leaves_a_shell_running() {
+        let dir = tempdir().unwrap();
+        let store = StateStore::new(dir.path());
+        let write = |name: &str, kind: SessionKind, run_state: Option<&str>, slot: u32| {
+            store.write_session(&SessionMeta {
+                name: name.to_string(),
+                cwd: dir.path().to_path_buf(),
+                kind,
+                updated: 1,
+                title: None,
+                resume_as_claude: false,
+                resume_as_muse: false,
+                resume_as_codex: false,
+                run_state: run_state.map(str::to_string),
+                slot,
+                protected: false,
+            }).unwrap();
+        };
+        write("parked-agent", SessionKind::Pi, Some("suspended"), 1);
+        write("marked-shell", SessionKind::Shell, Some("suspended"), 2);
+        let mgr = SessionManager::new(dir.path()).unwrap();
+        mgr.restore().unwrap();
+        let parked = mgr.session("parked-agent").unwrap();
+        assert_eq!(parked.run_state().as_deref(), Some("suspended"));
+        assert_eq!(parked.suspend_origin(), SuspendOrigin::Manual);
+        assert_eq!(
+            mgr.store.read_session("parked-agent").unwrap().unwrap().run_state.as_deref(),
+            Some("suspended")
+        );
+        let shell = mgr.session("marked-shell").unwrap();
+        assert_eq!(shell.suspend_origin(), SuspendOrigin::None);
+        assert_ne!(shell.run_state().as_deref(), Some("suspended"));
+        mgr.remove("parked-agent").unwrap();
+        mgr.remove("marked-shell").unwrap();
+    }
+
+    #[test]
     fn restore_starts_the_authoritative_name_while_rename_cleanup_is_pending() {
         let dir = tempdir().unwrap();
         let cgroups = tempdir().unwrap();
@@ -3669,6 +4297,7 @@ mod tests {
             resume_as_codex: false,
             run_state: None,
             slot: 1,
+            protected: false,
         };
         store.write_session(&source).unwrap();
         store
@@ -3716,6 +4345,7 @@ mod tests {
             resume_as_codex: false,
             run_state: None,
             slot: 0,
+            protected: false,
         };
         store.write_session(&source).unwrap();
         store
@@ -3763,6 +4393,7 @@ mod tests {
             resume_as_codex: false,
             run_state: None,
             slot: 1,
+            protected: false,
         };
         store
             .write_session(&SessionMeta {
@@ -3825,6 +4456,7 @@ mod tests {
             resume_as_codex: false,
             run_state: None,
             slot: 1,
+            protected: false,
         };
         store.write_session(&source).unwrap();
         store
@@ -3918,6 +4550,7 @@ mod tests {
                 resume_as_codex: false,
                 run_state: None,
                 slot: 1,
+                protected: false,
             })
             .unwrap();
 
@@ -4008,6 +4641,7 @@ mod tests {
                     resume_as_codex: false,
                     run_state: None,
                     slot: 1,
+                    protected: false,
                 })
                 .unwrap();
         };
@@ -4086,6 +4720,7 @@ mod tests {
                 resume_as_codex: false,
                 run_state: None,
                 slot: 1,
+                protected: false,
             })
             .unwrap();
         let sessions_dir = dir.path().join("sessions");
@@ -4150,15 +4785,30 @@ mod tests {
         wait_for_output(&session, b"SUSPEND_SIGNAL");
         assert_eq!(session.suspend_origin(), SuspendOrigin::Pressure);
         assert_ne!(session.memory_suspend_started_ms(), 0);
+        assert!(
+            mgr.store.read_session("agent").unwrap().unwrap().run_state.is_none(),
+            "a pressure park must not become a durable user freeze"
+        );
 
         session.set_run_state(Some("suspended".into()));
         mgr.suspend("agent", SuspendOrigin::Manual).unwrap();
         assert_eq!(session.suspend_origin(), SuspendOrigin::Manual);
         assert_eq!(session.memory_suspend_started_ms(), 0);
+        assert_eq!(
+            mgr.store.read_session("agent").unwrap().unwrap().run_state.as_deref(),
+            Some("suspended")
+        );
+        mgr.snapshot().unwrap();
+        assert_eq!(
+            mgr.store.read_session("agent").unwrap().unwrap().run_state.as_deref(),
+            Some("suspended"),
+            "a later snapshot must keep the manual freeze"
+        );
 
         assert!(mgr.resume("agent", ResumeCause::Manual).unwrap());
         wait_for_output(&session, b"RESUME_SIGNAL");
         assert_eq!(session.suspend_origin(), SuspendOrigin::None);
+        assert!(mgr.store.read_session("agent").unwrap().unwrap().run_state.is_none());
     }
 
     #[test]
@@ -4304,6 +4954,81 @@ mod tests {
             .collect::<Vec<_>>(),
             vec!["eligible"],
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn protected_sessions_are_never_automatic_suspend_candidates() {
+        let dir = tempdir().unwrap();
+        let mgr = SessionManager::new(dir.path()).unwrap();
+        let guarded = fake_agent_with_slot(&mgr, "guarded", 1);
+        let open = fake_agent_with_slot(&mgr, "open", 2);
+        let manual = fake_agent_with_slot(&mgr, "manual-check", 3);
+        record_resume_id(&mgr, "guarded", dir.path());
+        record_resume_id(&mgr, "open", dir.path());
+        record_resume_id(&mgr, "manual-check", dir.path());
+
+        // Unknown sessions are refused before anything is written.
+        assert!(mgr.set_protected("missing", true).is_err());
+
+        mgr.set_protected("guarded", true).unwrap();
+        mgr.set_protected("manual-check", true).unwrap();
+        assert!(
+            mgr.session_infos().unwrap().into_iter().find(|info| info.name == "guarded").unwrap().protected,
+            "protection must ride the authoritative SessionInfo",
+        );
+        assert!(
+            mgr.store.read_session("guarded").unwrap().unwrap().protected,
+            "protection must persist across daemon restarts",
+        );
+
+        let now_ms = guarded
+            .last_user_ms()
+            .max(open.last_user_ms())
+            .max(manual.last_user_ms())
+            + RECENT_USE_MS;
+        let mem = HashMap::from([
+            ("guarded".to_string(), 999),
+            ("open".to_string(), 1),
+            ("manual-check".to_string(), 1),
+        ]);
+        // The flag stays visible on the candidate so guardians can report why
+        // they skipped it; selection itself must exclude it.
+        assert!(
+            mgr.memory_candidates(&mem).iter().any(|candidate| candidate.name == "guarded" && candidate.protected),
+        );
+        assert_eq!(
+            mgr.host_pressure_candidates(now_ms, &mem)
+                .iter()
+                .map(|candidate| candidate.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["open"],
+            "a protected pane must never be an automatic suspend candidate",
+        );
+
+        let error = mgr.suspend_for_memory("guarded", now_ms).unwrap_err();
+        assert!(error.to_string().contains("protected"), "{error}");
+        let error = mgr.suspend_for_pressure_with_clock("guarded", || now_ms).unwrap_err();
+        assert!(error.to_string().contains("protected"), "{error}");
+        assert_eq!(guarded.suspend_origin(), SuspendOrigin::None);
+
+        // Protection only blocks the automatic path: an explicit freeze still
+        // parks the pane.
+        mgr.suspend("manual-check", SuspendOrigin::Manual).unwrap();
+        assert_eq!(manual.suspend_origin(), SuspendOrigin::Manual);
+
+        // Clearing protection re-admits the pane to the automatic path.
+        mgr.set_protected("guarded", false).unwrap();
+        assert!(
+            !mgr.session_infos().unwrap().into_iter().find(|info| info.name == "guarded").unwrap().protected,
+        );
+        let mut names = mgr
+            .host_pressure_candidates(now_ms, &mem)
+            .iter()
+            .map(|candidate| candidate.name.clone())
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(names, vec!["guarded".to_string(), "open".to_string()]);
     }
 
     #[test]
@@ -4619,6 +5344,7 @@ mod tests {
                     resume_as_codex: false,
                     run_state: None,
                     slot: 0,
+                    protected: false,
                 })
                 .unwrap();
         }
@@ -4661,6 +5387,7 @@ mod tests {
                 resume_as_codex: false,
                 run_state: None,
                 slot: 0,
+                protected: false,
             })
             .unwrap();
 
@@ -5438,6 +6165,7 @@ mod tests {
                 resume_as_codex: false,
                 run_state: None,
                 slot: 1,
+                protected: false,
             })
             .unwrap();
         store
@@ -5452,6 +6180,7 @@ mod tests {
                 resume_as_codex: false,
                 run_state: None,
                 slot: 2,
+                protected: false,
             })
             .unwrap();
         store
@@ -5466,6 +6195,7 @@ mod tests {
                 resume_as_codex: false,
                 run_state: None,
                 slot: 3,
+                protected: false,
             })
             .unwrap();
         let mgr = SessionManager::new(dir.path()).unwrap();
@@ -5502,6 +6232,7 @@ mod tests {
                     resume_as_codex: false,
                     run_state: None,
                     slot,
+                    protected: false,
                 })
                 .unwrap()
         };

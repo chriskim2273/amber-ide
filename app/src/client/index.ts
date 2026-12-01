@@ -1,5 +1,6 @@
 import { resolveSocketPath } from '../shared/socketPath'
 import { Connection } from './connection'
+import { startDesktopSessionSync } from './desktopSync'
 import { Router, type PortLike } from './router'
 import { handleDaemonCommand, type DaemonCommand } from './commands'
 import type { Frame } from '../shared/proto'
@@ -7,6 +8,7 @@ import type { Frame } from '../shared/proto'
 const conn = new Connection(resolveSocketPath(process.env))
 const router = new Router(conn)
 let controlPort: Electron.MessagePortMain | null = null
+let stopSessionSync: (() => void) | null = null
 
 conn.on('frame', (f: Frame) => {
   // Pi semantic payloads have dedicated per-pane ports. Do not duplicate large
@@ -24,12 +26,15 @@ conn.on('frame', (f: Frame) => {
 })
 conn.on('open', () => {
   controlPort?.postMessage({ status: 'connected' })
-  conn.send({ type: 'control', msg: { kind: 'WatchSessions' } })
-  conn.send({ type: 'control', msg: { kind: 'WatchMemoryPressure', version: 2 } })
-  conn.send({ type: 'control', msg: { kind: 'ListSessionsDetailed' } })
+  stopSessionSync?.()
+  stopSessionSync = startDesktopSessionSync(conn)
   router.reattachAll()
 })
-conn.on('close', () => controlPort?.postMessage({ status: 'disconnected' }))
+conn.on('close', () => {
+  stopSessionSync?.()
+  stopSessionSync = null
+  controlPort?.postMessage({ status: 'disconnected' })
+})
 
 process.parentPort.on('message', (event) => {
   const msg = event.data as

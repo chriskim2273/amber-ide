@@ -109,6 +109,7 @@ export function deriveTab(
       kind: p.kind, title: `${paneSlotPrefix(p.slot)}${lead} · ${suffix}`, cwd: p.cwd,
       alive: p.alive, friendlyTitle: friendly, runState: p.runState,
       rssKb: m?.rssKb, growing: m?.growing, claudeId: p.claudeId,
+      isProtected: p.isProtected ?? false,
     }
   })
   const liveIds = panes.map((p) => p.name).filter((n) => !(n in pending))

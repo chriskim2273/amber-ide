@@ -518,6 +518,83 @@ fn set_title_persists_and_replies_with_matching_ack_and_delta() {
 }
 
 #[test]
+fn set_protected_persists_and_broadcasts_authoritative_delta() {
+    let (socket_path, manager, dir) = start_daemon_with_manager();
+    manager
+        .create("guarded-pane", "/tmp", amber_core::state::SessionKind::Shell)
+        .unwrap();
+
+    let mut stream = connect_with_retry(&socket_path);
+    let mut decoder = Decoder::new();
+    send(&mut stream, &Frame::Control(ControlMsg::WatchSessions));
+    read_frame_until(
+        &mut stream,
+        &mut decoder,
+        |frame| matches!(frame, Frame::Control(ControlMsg::Sessions { .. })),
+        Duration::from_secs(5),
+    );
+
+    send(
+        &mut stream,
+        &Frame::Control(ControlMsg::SetProtected {
+            name: "guarded-pane".into(),
+            protected: true,
+        }),
+    );
+    let mut delta = false;
+    let mut buf = [0u8; 8192];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !delta {
+        while let Some(frame) = decoder.next_frame().unwrap() {
+            match frame {
+                Frame::Control(ControlMsg::SessionsChanged { added, removed }) => {
+                    assert!(removed.is_empty());
+                    if added.iter().find(|info| info.name == "guarded-pane").is_some_and(|info| info.protected) {
+                        delta = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if delta {
+            break;
+        }
+        match stream.read_with_timeout(&mut buf, Duration::from_millis(100)) {
+            Ok(0) => panic!("daemon closed the connection unexpectedly"),
+            Ok(n) => decoder.feed(&buf[..n]),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(error) => panic!("read error: {error}"),
+        }
+    }
+    assert!(delta, "daemon did not broadcast the authoritative protection");
+    let stored = amber_core::state::StateStore::new(dir.path().join("state"))
+        .read_session("guarded-pane")
+        .unwrap()
+        .unwrap();
+    assert!(stored.protected);
+
+    send(
+        &mut stream,
+        &Frame::Control(ControlMsg::SetProtected {
+            name: "missing-pane".into(),
+            protected: true,
+        }),
+    );
+    let error = read_frame_until(
+        &mut stream,
+        &mut decoder,
+        |frame| matches!(frame, Frame::Control(ControlMsg::Error { .. })),
+        Duration::from_secs(5),
+    );
+    assert!(
+        matches!(error, Frame::Control(ControlMsg::Error { msg }) if msg.contains("missing-pane")),
+        "unknown sessions must be refused, not silently skipped",
+    );
+}
+
+#[test]
 fn socket_create_pi_reports_pi_session_kind() {
     let (socket_path, _dir) = start_daemon();
     let mut stream = connect_with_retry(&socket_path);

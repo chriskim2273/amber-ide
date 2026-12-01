@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { leaves, splitLeaf, removeLeaf, setRatio, ratioAt, paneRects, equalColumns, reconcile, moveLeaf, nextPaneInDirection, focusCandidates, type Node } from './layout'
+import { leaves, splitLeaf, removeLeaf, setRatio, ratioAt, paneRects, equalColumns, reconcile, moveLeaf, nextPaneInDirection, focusCandidates, shouldWriteReconciledTree, type Node } from './layout'
 
 const leaf = (id: string): Node => ({ kind: 'leaf', paneId: id })
 
@@ -43,6 +43,16 @@ describe('layout', () => {
     expect(leaves(r).sort()).toEqual(['b', 'c'])
     expect(reconcile(t, [])).toBeNull()
     expect(reconcile(null, ['x'])).toEqual(leaf('x'))
+  })
+
+  it('does not persist a reconciled tree before sessions exist or when the list is empty', () => {
+    const tree = leaf('amber-1-1-0-a')
+    const stored = { kind: 'split', dir: 'h', ratio: 0.42, a: leaf('amber-1-1-0-a'), b: leaf('amber-1-1-1-b') } satisfies Node
+    expect(shouldWriteReconciledTree({ loaded: true, sawSessions: false, sessionCount: 0, tree, storedTree: stored })).toBe(false)
+    expect(shouldWriteReconciledTree({ loaded: true, sawSessions: true, sessionCount: 0, tree, storedTree: stored })).toBe(false)
+    expect(shouldWriteReconciledTree({ loaded: true, sawSessions: true, sessionCount: 2, tree: null, storedTree: stored })).toBe(false)
+    expect(shouldWriteReconciledTree({ loaded: true, sawSessions: true, sessionCount: 2, tree, storedTree: stored })).toBe(true)
+    expect(shouldWriteReconciledTree({ loaded: true, sawSessions: true, sessionCount: 2, tree, storedTree: tree })).toBe(false)
   })
 
   it('removes duplicate persisted leaves so one session renders in one pane', () => {

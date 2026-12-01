@@ -560,6 +560,7 @@ mod tests {
                 resume_as_codex: false,
                 run_state: None,
                 slot: 1,
+                protected: false,
             })
             .unwrap();
         record_session(&store, "work", r#"{"session_id":"real-id","cwd":"/home/u/amber-ide"}"#)
@@ -595,6 +596,7 @@ mod tests {
                 resume_as_codex: false,
                 run_state: None,
                 slot: 1,
+                protected: false,
             })
             .unwrap();
         record_session(&store, "work", r#"{"session_id":"first","cwd":"/home/u/amber-ide"}"#)
@@ -637,6 +639,7 @@ mod tests {
                 resume_as_codex: false,
                 run_state: None,
                 slot: 1,
+                protected: false,
             })
             .unwrap();
         record_session(&store, "agent", r#"{"session_id":"real-id","cwd":"/home/u/amber-ide"}"#)
@@ -678,6 +681,7 @@ mod tests {
                 resume_as_codex: false,
                 run_state: None,
                 slot: 1,
+                protected: false,
             })
             .unwrap();
         let result =

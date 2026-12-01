@@ -108,7 +108,15 @@ exception is core rule 9); themes/settings beyond minimal.
 
 ## Build status
 
+- [x] Web reconnect deployment (2026-12-01) — restored the integrated web backend that retains the last session list across upstream drops and routes activity and memory telemetry to control sockets. Installed the rebuilt musl binary as `~/.local/bin/amber-web-bin` via a web-only systemd override. All 65 web unit tests and 29 integration tests passed. The Tailscale /app response matched the built page after the web restart, and all 36 sessions and daemon PID 2538 survived. Backup: `~/recovery/amber-ide/web-redraw-0FiLEvKX`.
+
+- [x] Web banner repaint (2026-12-01) — disconnect, error and notice banners share the pressure overlay. Chrome layout check held pane height at 720px across banner changes. Web bundle deployed and verified over HTTP. Remote laptop behavior awaits confirmation.
+
 - [x] Scrollable tabs (2026-11-10) — the shared desktop/web tab row scrolls horizontally with a mouse wheel, trackpad, or scrollbar, and reveals the selected tab when switching. The scrollbar keeps the row height stable as tabs overflow. Local desktop and web builds passed; app suite 1338 passed / 1 skipped. Typecheck remains blocked by the existing browser-host errors in `electronTabBrowserPage.ts` and `tabBrowserHost.test.ts`. Private packaged-Electron and web-bundle tests each drove 12 fake-daemon tabs, verified wheel scrolling and automatic selection visibility, and reported no renderer errors. **Deployed** the web bundle and a renderer-only AppImage update: only two ASAR renderer assets changed, all web assets matched live HTTP, and all 29 sessions and the daemon/web PIDs (2587/2589) remained unchanged. Reload web to pick up the new bundle. Closing and reopening the desktop window initially reactivated the old resident process; the actual new process PID 3838683 now mounts the hash-verified updated ASAR, and the user confirmed scrolling works and the reported top gap disappeared. Backup and verification receipt: `~/recovery/amber-ide/tab-scroll-deploy-20261110/`.
+
+- [x] Closed pane history (2026-10-10) — killing a session archives kind, folder, title, and the agent resume id (newest 30, no scrollback) before that resume file is deleted. Tools and the command palette open Closed panes. Reopen creates a new pane in the current tab: a shell starts fresh in the same folder, an agent with a recorded id resumes that conversation, an agent without one starts a fresh conversation there, and a closed editor reopens the file from disk. Forget drops the row. A bad history row is skipped and does not empty the layout. The recovery center still lists daemon events and does not resurrect a killed process. App typecheck is clean. Closed-history tests passed for the protocol, the desktop command map, the web wire, the editor sidecar, and the dialog. Installed 2026-10-11 at `~/Applications/amber-ide.AppImage` (sha256 `263ab74a…`) and `~/.local/bin/amber` (sha256 `804d966e…`, the same static binary bundled in that image). systemd `ExecStart=%h/.local/bin/amber daemon`, the launcher, and autostart already exec those paths. The running daemon and app still hold the previous files. **The next daemon restart and the next app launch use this build.** Not restarted in this pass. Backup: `~/recovery/amber-ide/before-closed-history-20261012T035549Z`.
+
+- [x] Pressure banner, freeze durability, tab freeze, layout gate, resource manager (2026-10-10) — memory and host-pressure banners overlay the toolbar (8s show / 20s hide) so a one-sample flash no longer changes pane height. A manual agent freeze is the only `run_state` value restored as suspended; pressure parks stay live-only. The app re-suspends a sidecar freeze that came back running, keeps the frozen map when the session list is empty, flushes a freeze immediately, and refuses to persist a reconciled tree before sessions exist. A tab can be frozen as a group. Tools and the command palette open a resource manager (freeze, unfreeze, kill, freeze tab). The sessions dialog uses that same freeze path. App typecheck is clean. Touched renderer tests passed. Rust `memory_suspend_tracks_pending_until_manual_override_and_resume`, `manual_restore_suspension_is_only_a_recorded_agent_freeze`, and `restore_parks_a_manually_frozen_agent_and_leaves_a_shell_running` passed. A Chrome check of the real stylesheet: an in-flow banner shrunk the pane stage 680→650 and the overlay left it at 680; resource actions are 44px at 390px. **A running daemon must be restarted before it restores a manual freeze.** Not restarted, and the installed AppImage was not rebuilt.
 
 - [x] Codex CLI shell recovery (2026-10-05) — periodic snapshots now flag a
   hand-started primary Codex process independently of Claude/Muse, preserve
@@ -202,6 +210,62 @@ exception is core rule 9); themes/settings beyond minimal.
   With user approval, removed only slot 24's empty `workload/_daemon` cgroup;
   the production daemon reaped the exited pane on its next tick, all other
   26 sessions remained listed, and daemon PID 2523 was unchanged.
+
+- [x] Claude usage rate-limit honesty (2026-09-15) — the tracker showed
+  "usage response carried no readable windows" whenever Anthropic answered
+  anything but 200: curl exits 0 on HTTP errors (no `-f`), the status was never
+  captured, and the error JSON (`{"error":…}`, zero windows) went straight to
+  the usage parser — whose no-windows error masked the real cause. The 60 s
+  poller then kept hitting the limiting endpoint with no backoff. Fix, all in
+  `crates/amber/src/usage.rs`: curl appends `-w '\n__amber_http:%{http_code}'`
+  and the fetch dispatches on the status BEFORE parsing — 429 → "usage
+  rate-limited — backing off for 10 min", 401/403 → needs-auth, other non-200 →
+  "usage request failed (HTTP n)" plus the server's truncated, token-redacted
+  message. Steady claude cadence drops to 1 per 5 min inside the 60 s tick (a
+  5-min-old number is ≤1.6% stale at full burn; 12 req/hour instead of 60),
+  a 429 buys 10 min of silence that even a manual RefreshUsage cannot punch
+  through (refresh still bypasses the steady gate), and reused rows keep their
+  original sample time. Gates: Rust workspace green twice (578 amber lib incl.
+  8 new tests), `clippy -p amber --lib` clean (the `--all-targets` failure is
+  the pre-existing dirty `browser_ops.rs` duplicated `#[test]`, untouched).
+  Live-verified on a private daemon: its first poll caught a REAL 429
+  (direct probe confirmed HTTP 429 + `{"error":…}`) and reported the backoff
+  instead of "no readable windows"; a forced refresh and a natural 60 s tick
+  both reused the claude row (updated frozen) while codex advanced; curl's
+  marker placement verified byte-for-byte against a local HTTP server.
+  **A running daemon must be restarted to pick this up** — until then it keeps
+  polling every 60 s with no backoff, sustaining the limit.
+
+- [x] Session-kind decode outage (2026-09-14) — the installed AppImage could not
+  start: stuck on "connecting to daemon…", then DAEMON_STATE_STALE and exit,
+  three launches in a row. Root cause, two layers: (1) the Sep-11 muse ASAR
+  patch shipped main-process chunks built from a STALE `shared/proto.ts`
+  (verified: installed `isDaemonSessionKind` lacks `muse`, zero `muse` refs in
+  the connection chunk) while the renderer got muse — so ANY `kind:"muse"`
+  session in the daemon's `Sessions` payload threw in `decodeSessionInfos`;
+  (2) the strict decoder threw away the WHOLE session list for one unknown
+  entry → drop connection → reconnect into the same payload, a ~10 Hz loop
+  (272 errors, daemon-side RST storm) that starved `BrowserDaemonWatcher`
+  until `main()` threw before registering any IPC handler (hence the "No
+  handler registered" cascade). Dormant Sep 11–13 (no muse session existed
+  until Sep 13; first failure ever was this boot's first launch). Fix:
+  `decodeSessionInfos` now SKIPS string-typed unknown kinds with a
+  once-per-kind warning (deliberate contract reversal of the old
+  reject-on-unknown-kind test) and still throws on non-string kinds and
+  malformed shapes. Redeploy is a SURGICAL asar swap, not a full rebuild: the
+  installed app bundles Sep-11 browser/remote-frame WIP absent from every
+  branch, so only the two stale main chunks + 3 import lines changed —
+  renderer/preload/web byte-identical (707 asar files compared), daemon and
+  `resources/bin/amber` untouched. Gates: app 1270 passed / 1 skipped on
+  main+fix, 1288 / 1 in the dirty tree; fixture smoke (shell+muse+futurekind)
+  7/7; live headless launch vs the real 25-session daemon 6/6 with 0 new
+  daemon resets and a muse pane on screen. Backup:
+  `~/Applications/amber-ide.AppImage.pre-kindfix-backup`, receipts +
+  smokes under `~/worktrees/amber-ide/kindfix-deploy/`. WARNING: the running
+  artifact remains unreproducible from git (Sep-11 WIP in `out/main/index.js`
+  matches only the `86b50b5` browser checkpoint, not any branch tip) — commit
+  the browser work before the next full rebuild. Daemon was never at fault
+  (up throughout, `amber ls` always answered).
 
 - [x] Remote clipboard image paste (2026-09-14) — screenshots copied on another
   machine now reach claude/pi/muse panes over amber web. Root cause: Ctrl-V
@@ -1162,6 +1226,33 @@ exception is core rule 9); themes/settings beyond minimal.
   listed in the receipt; live provider/package, real-device, IME, macOS, and
   production-state checks remain uncertified.
 
+- [x] Live Pi promotion on a validated hook (2026-09-10) — **the "I start Pi
+  in an Amber pane and it still says shell" bug**. The shell→`kind:"pi"`
+  detector existed only in `normalize_restored_meta`, which runs at daemon
+  STARTUP, so a hand-started `pi` in a shell pane stayed `shell` in the header,
+  `amber ls` and the Chat toggle until the daemon next restarted even though the
+  hook had recorded a valid, source-tagged Pi conversation.
+  `SessionManager::record_pi_hook`'s `start` branch now promotes the LIVE
+  `Shell` session to `SessionKind::Pi` and persists it (clearing a stale
+  `resume_as_claude`); the daemon's existing post-hook `SessionsChanged`
+  broadcast updates every client. No new validation was added: the hook already
+  passed primary-process, start-time, cwd, session-file and id checks before
+  this point, so a nested/unrelated Pi still cannot reach it. Reproduced first
+  (the fixture assertion failed pre-fix), then `cargo test --workspace` all
+  green, `cargo clippy -p amber --lib --bins -- -D warnings` clean, and a live
+  private daemon with the REAL `pi` binary turned a `shell` pane into `pi` with
+  no restart. Release binary built from the working tree (preserving the
+  in-progress browser-host work) and installed to `~/.local/bin/amber`;
+  fixture re-run against the installed artifact passes. **Not restarted** — the
+  running daemon (MainPID 4026874) keeps its old deleted inode; the next restart
+  uses the new binary. Backup sha256 `f4666f12…` at
+  `~/recovery/amber-ide/amber.before-pi-live-promotion-20260910T225853`;
+  installed sha256 `6b710df7…`. Caveat: a packaged AppImage installs its OWN
+  bundled (older) amber over `~/.local/bin/amber` when it launches while the
+  daemon is DOWN; the AppImage has not been rebuilt, so that path would revert
+  this fix. Legacy untagged id-only Pi recordings (no `session_file`) are
+  deliberately still not migrated.
+
 - [x] Prompt enhancement via the model router (2026-09-11) — toolbar
   "enhance" button + command-palette entry open a modal: rough prompt in,
   rewrite out through the router's `auto` alias, editable output, Enhance-again
@@ -1224,6 +1315,43 @@ exception is core rule 9); themes/settings beyond minimal.
   picker→pane gesture remains manual. (Note: the 2026-09-11 prompt-enhancement
   entry's "concurrent SessionKind::Muse" blockage is this work, now complete —
   no competing variant exists in the tree.)
+
+- [x] Manual suspension protection (2026-11-07) — a per-pane **Protect** toggle
+  next to Freeze: the daemon persists `protected` in the session record
+  (`SessionMeta`/`SessionInfo`, serde-defaulted), the memory + host-pressure
+  guardians skip protected sessions (candidates carry the flag; the automatic
+  `suspend_for_*` path refuses with "protected"), and a manual `Suspend`
+  still parks a protected pane. Surfaces: pane context-menu Protect/Unprotect
+  + header `Protected` badge, resource-manager Protect/Unprotect + tag,
+  sessions-dialog Protect/Unprotect, `amber protect`/`unprotect` (ls shows
+  `(protected)`), web `set-protected` (same whitelist class as suspend).
+  Protection survives rename and daemon restart. Gates: Rust lib 614 passed,
+  socket 31, core 138; app 1335 passed / 1 skipped; typecheck clean except the
+  pre-existing browser-host WIP errors. Live-verified on an isolated private
+  daemon (protect → `(protected)` → rename keeps it → restart keeps it;
+  missing name errors). **Deployed 2026-11-07**: static musl daemon installed
+  to `~/.local/bin/amber` + daemon restarted (all 30 sessions restored),
+  fresh AppImage installed to `~/Applications/amber-ide.AppImage` (relaunch
+  the app to pick it up), fresh `/app` web bundle installed to
+  `~/.local/state/amber-ide/web/` (hard-refresh the page — the old bundle has
+  no Protect button). Root cause of the first deploy attempt failing: the
+  deploy script ran in the pane tree, so `systemctl stop` SIGTERMed the script
+  itself before `start` — daemon sat inactive until a manual start. The
+  follow-ups ran fully detached (`setsid`), and a `pipefail` + `grep -q`
+  SIGPIPE trap in the script's preflight was fixed (sink to file, then grep).
+  **Follow-up same night (web gap)**: the production web UI is served by
+  `amber-web.service`, which ran the pre-protect `amber-web-bin` (Oct 19)
+  whose session payload hand-builds fields WITHOUT `protected` — so the new
+  buttons rendered but every row read unprotected. Fixed `session_json` to
+  emit `protected` (unit-tested), rebuilt the static binary, repointed the
+  unit at `%h/.local/bin/amber web --port 7717` (same port, token, daemon
+  socket — tailscale/LAN proxy untouched), and restarted only that service:
+  production `/api/sessions` now carries `protected`. Verified end-to-end on
+  an isolated stack with headless Chrome: resource manager shows
+  Protect/Unprotect + PROTECTED tag, a real UI Protect click flips the daemon
+  to `(protected)`, 60fps with zero jank. The AppImage is being rebuilt again
+  so its bundled `resources/bin/amber` also carries the fix (desktop itself
+  reads full SessionInfo over the socket and never needed it).
 
 - portable-pty: drop the local `slave` after `spawn_command` so the reader sees
   EOF on child exit; keep `master` alive; the reader is a **blocking**

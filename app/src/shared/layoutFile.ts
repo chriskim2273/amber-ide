@@ -44,6 +44,14 @@ export interface EditorEntry {
   wrap?: boolean
 }
 export const RECENT_FILES_MAX = 20
+export const CLOSED_EDITORS_MAX = 30
+/** A closed editor pane. The file on disk can be reopened; unsaved draft text is not here. */
+export interface ClosedEditor {
+  id: string
+  closedAt: number
+  path: string
+  title?: string
+}
 export interface LayoutFile {
   version: number
   activeWorkspace: number
@@ -60,6 +68,9 @@ export interface LayoutFile {
   // optional semantic chat view is selected for this supervised Pi session.
   piViews?: Record<string, 'gui'>
   recentFiles?: string[] // most-recent-first, deduped, capped at RECENT_FILES_MAX
+  // Closed editor panes, newest first. App-local: a daemon restart is not
+  // required, and a blank scratch (no path) is never recorded.
+  closedEditors?: ClosedEditor[]
   browserRevision?: number
   /** In-memory guard only: an unknown future on-disk version must never be overwritten. */
   readOnly?: true
@@ -226,6 +237,52 @@ function parseRecentFiles(v: unknown): string[] | undefined {
 // Add a path to the recents list (most-recent-first, deduped, capped).
 export function pushRecent(list: string[] | undefined, path: string): string[] {
   return [path, ...(list ?? []).filter((p) => p !== path)].slice(0, RECENT_FILES_MAX)
+}
+
+function hasLayoutControl(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) return true
+  }
+  return false
+}
+
+function oneClosedEditor(entry: unknown): ClosedEditor | null {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null
+  const body = entry as Record<string, unknown>
+  const id = body['id']
+  const path = body['path']
+  const closedAt = body['closedAt']
+  if (typeof id !== 'string' || !/^[a-z0-9]{4,64}$/.test(id)) return null
+  if (typeof path !== 'string' || path.length === 0 || hasLayoutControl(path) || utf8Bytes(path) > 4096) return null
+  if (typeof closedAt !== 'number' || !Number.isFinite(closedAt)) return null
+  const title = normalizeFriendlyTitle(body['title'])
+  return { id, closedAt, path, ...(title ? { title } : {}) }
+}
+
+// Never throws. A bad row is dropped; the rest of the sidecar stays.
+export function parseClosedEditors(v: unknown): ClosedEditor[] | undefined {
+  if (!Array.isArray(v)) return undefined
+  const rows: ClosedEditor[] = []
+  for (const entry of v) {
+    const row = oneClosedEditor(entry)
+    if (row) rows.push(row)
+  }
+  rows.sort((a, b) => b.closedAt - a.closedAt)
+  const seen = new Set<string>()
+  const out: ClosedEditor[] = []
+  for (const row of rows) {
+    if (seen.has(row.path)) continue
+    seen.add(row.path)
+    out.push(row)
+    if (out.length === CLOSED_EDITORS_MAX) break
+  }
+  return out.length > 0 ? out : undefined
+}
+
+// Prepend one close. An invalid new row leaves the existing list unchanged.
+export function rememberClosedEditor(list: ClosedEditor[] | undefined, row: ClosedEditor): ClosedEditor[] | undefined {
+  return parseClosedEditors([row, ...(list ?? [])]) ?? list
 }
 
 // Shape-guard each workspace's hand-editable display fields (same lesson as
@@ -471,6 +528,10 @@ export function parseLayout(text: string): LayoutFile {
       ...((): { recentFiles?: string[] } => {
         const r = parseRecentFiles(v.recentFiles)
         return r ? { recentFiles: r } : {}
+      })(),
+      ...((): { closedEditors?: ClosedEditor[] } => {
+        const c = parseClosedEditors(v.closedEditors)
+        return c ? { closedEditors: c } : {}
       })(),
       ...(typeof v.browserRevision === 'number' && Number.isFinite(v.browserRevision) ? { browserRevision: v.browserRevision } : {}),
     }

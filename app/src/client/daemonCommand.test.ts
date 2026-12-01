@@ -38,4 +38,23 @@ describe('handleDaemonCommand', () => {
       { type: 'control', msg: { kind: 'GetMemoryBudget' } },
     ])
   })
+
+  it('maps protection toggles to SetProtected control messages', () => {
+    expect(sent({ cmd: 'setProtected', name: 's', protected: true })).toEqual([
+      { type: 'control', msg: { kind: 'SetProtected', name: 's', protected: true } },
+    ])
+    expect(sent({ cmd: 'setProtected', name: 's', protected: false })).toEqual([
+      { type: 'control', msg: { kind: 'SetProtected', name: 's', protected: false } },
+    ])
+  })
+
+  it('maps closed-pane list, reopen, and forget', () => {
+    expect(sent({ cmd: 'listClosed' })).toEqual([{ type: 'control', msg: { kind: 'ListClosed' } }])
+    expect(sent({ cmd: 'reopenClosed', id: 'ab', name: 'amber-1-1-0-a' })).toEqual([
+      { type: 'control', msg: { kind: 'ReopenClosed', id: 'ab', name: 'amber-1-1-0-a' } },
+    ])
+    expect(sent({ cmd: 'forgetClosed', id: 'ab' })).toEqual([
+      { type: 'control', msg: { kind: 'ForgetClosed', id: 'ab' } },
+    ])
+  })
 })

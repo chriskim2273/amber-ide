@@ -4,12 +4,13 @@ import { PiPane } from './PiPane'
 import { KeyboardDock } from './KeyBar'
 import type { EditorApi } from './Editor'
 import { paneRects, handles, nextPaneInDirection, focusCandidates, ratioAt, leaves, type Node, type Rect, type Zone, type FocusDir } from './layout'
-import { appChord, chordLabel } from './keys'
+import { appChord, chordLabel, findBarPassthrough } from './keys'
 import { isAgentKind, paneDot, parkedOverlayText, piChatAvailable, shouldHintTerminalFocus, shouldResumeMemoryParked } from './store'
 import { ParkedOverlay } from './PressureBanners'
 import { reloadAgentCommand, reloadAgentVisibility } from './reloadAgent'
 import { Icon } from './Icon'
 import { PANE_KIND_OPTIONS, paneHeaderPresentation } from './uiModel'
+import { memoryLabel } from './memoryLabel'
 // CodeMirror + marked (the editor's whole dependency graph) load LAZILY: they
 // are the largest single block in the bundle but matter only when an editor
 // pane actually mounts. A static import here made every app start pay for
@@ -31,6 +32,8 @@ export interface PaneMeta {
   rssKb?: number | undefined
   growing?: boolean | undefined
   claudeId?: string | undefined
+  /** Manual user protection from automatic suspension (daemon-owned). */
+  isProtected?: boolean | undefined
 }
 
 /** Which agent binary a pane's recorded conversation id belongs to. Explicit
@@ -50,11 +53,10 @@ export function shouldDismissContextMenu(target: EventTarget | null): boolean {
   return !(target instanceof Element && target.closest('.ctx-menu'))
 }
 
-// Compact memory label from resident KiB: "0" hidden by the caller; MB up to
-// ~1 GB, then GB with one decimal. Display-only.
+/** Header memory text. Same function the reducer uses to decide that a KiB
+ *  twitch is not a new reading. */
 export function fmtMem(rssKb: number): string {
-  const mb = rssKb / 1024
-  return mb < 1024 ? `${Math.round(mb)} MB` : `${(mb / 1024).toFixed(1)} GB`
+  return memoryLabel(rssKb)
 }
 
 // Per-pane scrollback find bar (chrome). Drives the pane's imperative SearchApi:
@@ -106,6 +108,10 @@ function FindBar({ api, focusSeq, initialQuery, onClose }: { api: SearchApi; foc
       <input ref={inputRef} className="find-input" type="text" placeholder="Find" aria-label="find in pane"
         spellCheck={false} value={query} onChange={(e) => setQuery(e.target.value)}
         onKeyDown={(e) => {
+          // Navigation chords (tab/pane/palette) bubble to the window handlers;
+          // everything else stays local so typing never drives app chords.
+          const chord = appChord(e)
+          if (chord && findBarPassthrough(chord)) return
           e.stopPropagation() // keep typing/Enter out of the global app-chord handlers
           if (e.key === 'Escape') { e.preventDefault(); onClose() }
           else if (e.key === 'Enter') {
@@ -229,6 +235,10 @@ export function SplitView(props: {
   frozen: Record<string, { note?: string }>
   onFreeze: (paneId: string, note: string) => void
   onUnfreeze: (paneId: string) => void
+  // Manual protection from automatic suspension (daemon-owned, like a freeze
+  // button: toggle on/off from the pane menu; a badge labels protected panes).
+  onProtect?: (paneId: string) => void
+  onUnprotect?: (paneId: string) => void
   onBookmark?: (paneId: string, excerpt: string) => void
   onExportHandoff?: (paneId: string) => void
   findRequest?: { paneId: string; query: string; seq: number } | undefined
@@ -888,6 +898,12 @@ export function SplitView(props: {
                   {header.state.label}{header.state.kind === 'zoomed' ? ` · ${chordLabel('zoom')}` : ''}
                 </span>
               )}
+              {meta?.isProtected === true && dead === undefined && (
+                <span className="pane-state-badge protected" title="Protected from automatic suspension — the guardians will never park this pane">
+                  <Icon name="preserve" size={12} />
+                  Protected
+                </span>
+              )}
               <div className="pane-actions">
                 {piChatAvailable(meta, dead) &&
                   <button className="pane-view-toggle" aria-label={isPiGui ? 'Show Pi terminal' : 'Show Pi chat'}
@@ -1115,6 +1131,15 @@ export function SplitView(props: {
               : <button className="ctx-item" role="menuitem" onClick={run(() => setNotePane(paneId))}>
                   <Icon name="snowflake" /><span>Freeze {menuNoun}…</span>
                 </button>}
+            {menuMeta && menuKind !== 'editor' && menuKind !== 'browser' && props.onProtect && props.onUnprotect && (
+              menuMeta.isProtected
+                ? <button className="ctx-item" role="menuitem" onClick={run(() => props.onUnprotect?.(paneId))}>
+                    <Icon name="preserve" /><span>Unprotect {menuNoun}</span>
+                  </button>
+                : <button className="ctx-item" role="menuitem" onClick={run(() => props.onProtect?.(paneId))}>
+                    <Icon name="preserve" /><span>Protect {menuNoun}</span>
+                  </button>
+            )}
             <button className="ctx-item" role="menuitem"
               onClick={run(() => {
                 // Swallow a rejection (clipboard perms) — no unhandled promise rejection.

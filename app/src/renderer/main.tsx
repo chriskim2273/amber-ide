@@ -7,7 +7,12 @@ import { PANE_KIND_OPTIONS, continuityView, machineWindowTitle, type SnapshotSta
 import type { EditorApi } from './Editor'
 import { initialState, reduce, groupSessions, mergeBrowserRailTabs, mergeEditors, tabDot, hasActivity, isAgentKind, type DaemonEvent } from './store'
 import { ResourcePressureBanner } from './PressureBanners'
-import type { ControlMsg } from '../shared/proto'
+import { sameMemoryBanner, sameResourceBanner, usePressureBanner } from './pressureBannerLatch'
+import { ResourceManager } from './ResourceManager'
+import { ClosedHistory } from './ClosedHistory'
+import { resourceRows } from './resourceManager'
+import { planFreezeRepair, pruneFrozenMap, tabSessionNames } from './freezeSync'
+import type { ClosedSessionInfo, ControlMsg } from '../shared/proto'
 import { sessionRows } from './sessionRows'
 import { commandCenterModel, type CommandCenterItem } from './commandCenter'
 import { DesktopAttention, attentionNames } from './DesktopAttention'
@@ -36,9 +41,9 @@ import type { ProjectProfile } from '../shared/projectProfile'
 import { serializeHandoff } from '../shared/handoff'
 import { formatName, makeId, parseName, retargetPane } from '../shared/names'
 import { formatEditorName, isEditorName, parseEditorName } from '../shared/editorName'
-import { splitLeaf, setRatio, reconcile, leaves, moveLeaf, type Node } from './layout'
+import { splitLeaf, setRatio, reconcile, leaves, moveLeaf, shouldWriteReconciledTree, type Node } from './layout'
 import {
-  emptyLayout, normalizeFriendlyTitle, parseLayout, pruneLocalTitles, serializeLayout, trimFriendlyTitle, orderTabs, moveTab, mergeLayout,
+  emptyLayout, normalizeFriendlyTitle, parseLayout, pruneLocalTitles, serializeLayout, trimFriendlyTitle, orderTabs, moveTab, mergeLayout, rememberClosedEditor,
   type LayoutFile, type TabLayout, type LoadLayoutResult, type SaveLayoutResult,
 } from '../shared/layoutFile'
 import {
@@ -76,12 +81,17 @@ declare global {
       setSessionTitle: (name: string, title: string | null) => void
       suspendSession: (name: string) => void
       resumeSession: (name: string) => void
+      setSessionProtected: (name: string, protect: boolean) => void
       focusSession: (name: string) => void
       dumpBacklog: (name: string) => void
       // Desktop-only; amber-web intentionally does not widen its control whitelist.
       searchScrollback?: (requestId: number, query: string, names: string[], limit: number) => void
       listRecoveryEvents?: (limit: number) => void
       clearRecoveryEvents?: () => void
+      // Closed daemon sessions. Optional so an older web bundle does not throw.
+      listClosedSessions?: () => void
+      reopenClosedSession?: (id: string, name: string) => void
+      forgetClosedSession?: (id: string) => void
       // Memory budget view/change; the BudgetApplied reply arrives via
       // onDaemonEvent. mb is MiB, 0 = auto.
       getMemoryBudget: () => void
@@ -396,6 +406,12 @@ function App(): JSX.Element {
   const [recoveryLoading, setRecoveryLoading] = useState(false)
   const [recoveryError, setRecoveryError] = useState<string | null>(null)
   const recoveryTimeout = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const [closedOpen, setClosedOpen] = useState(false)
+  const [closedSessions, setClosedSessions] = useState<ClosedSessionInfo[]>([])
+  const [closedLoading, setClosedLoading] = useState(false)
+  const [closedError, setClosedError] = useState<string | null>(null)
+  const closedTimeout = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const closedAwaiting = useRef(false)
   const [checkpoints, setCheckpoints] = useState<CheckpointSummary[]>([])
   const [projectProfile, setProjectProfile] = useState<{ profile: ProjectProfile; root: string; resolvedCwds: string[] } | null>(null)
   const [projectError, setProjectError] = useState<string | null>(null)
@@ -420,13 +436,14 @@ function App(): JSX.Element {
     timer: ReturnType<typeof setTimeout>
   }>())
   const [titleCreateSeq, setTitleCreateSeq] = useState(0)
-  // A close of a TERMINAL pane, awaiting confirmation. Closing a pane kills its
-  // daemon session — the pty, the shell, and anything running in it — and that
-  // is not undoable, so it is asked rather than assumed.
+  // A close of a TERMINAL pane, awaiting confirmation. Closing a pane ends
+  // the pty. Closed panes can reopen the recorded conversation or a new shell
+  // in the same folder; the old process and its scrollback stay closed.
   const [killAsk, setKillAsk] = useState<string[] | null>(null)
   // Session-cleanup dialog: open flag + the claude conversation labels fetched
   // for it (main reads the transcripts; see claudeNames.ts).
   const [sessionsOpen, setSessionsOpen] = useState(false)
+  const [resourcesOpen, setResourcesOpen] = useState(false)
   const [sessionView, setSessionView] = useState<'all' | 'attention'>('all')
   const [activityQuery, setActivityQuery] = useState('')
   const [activityState, setActivityState] = useState<'all' | 'live' | 'exited' | 'agents' | 'retrying' | 'fallback' | 'suspended'>('all')
@@ -502,6 +519,9 @@ function App(): JSX.Element {
   const baseRef = useRef<LayoutFile>(emptyLayout()) // the tree this chain believes is on disk
   const versionRef = useRef<string | null>(null) // the token that proves it
   const saveChainRef = useRef<Promise<void>>(Promise.resolve()) // serializes overlapping debounced saves
+  // Freeze/unfreeze should hit disk immediately. A 300ms debounce can quit
+  // before a shell's display-only freeze is written.
+  const flushLayoutSoon = useRef(false)
   // App-wide terminal font size lives in the layout sidecar (single source of
   // truth → auto-persists via the debounced save, no separate state to sync).
   // Phone default: 14px ≈ 46 columns at 390 CSS px. Measured, not guessed —
@@ -741,6 +761,13 @@ function App(): JSX.Element {
         setRecoveryLoading(false); setRecoveryEvents([])
         return
       }
+      if (bf?.type === 'control' && bf.msg?.kind === 'ClosedSessions') {
+        if (closedTimeout.current) clearTimeout(closedTimeout.current)
+        closedAwaiting.current = false
+        const m = bf.msg as ControlMsg & { kind: 'ClosedSessions' }
+        setClosedLoading(false); setClosedError(null); setClosedSessions(m.sessions)
+        return
+      }
       if (bf?.type === 'control' && bf.msg?.kind === 'Activity' && typeof bf.msg.name === 'string') {
         deliverNotification('activity', bf.msg.name, 'Background terminal activity', 'A background Amber pane produced output.')
       }
@@ -798,6 +825,12 @@ function App(): JSX.Element {
           cb?.(new Uint8Array())
           return
         }
+      }
+      if (bf?.type === 'control' && bf.msg?.kind === 'Error' && closedAwaiting.current && typeof bf.msg.msg === 'string') {
+        if (closedTimeout.current) clearTimeout(closedTimeout.current)
+        closedAwaiting.current = false
+        setClosedLoading(false)
+        setClosedError(bf.msg.msg)
       }
       const st = (d as { status?: string }).status
       if (st === 'connected') setConnected(true)
@@ -954,10 +987,12 @@ function App(): JSX.Element {
   // resolving them.
   useEffect(() => {
     if (!bridgeReady || !loaded) return
+    const delay = flushLayoutSoon.current ? 0 : 300
+    flushLayoutSoon.current = false
     const id = setTimeout(() => {
       const prev = saveChainRef.current
       saveChainRef.current = prev.then(persistLayout, persistLayout)
-    }, 300)
+    }, delay)
     return () => clearTimeout(id)
   }, [layout, bridgeReady, loaded, persistLayout])
 
@@ -1025,6 +1060,14 @@ function App(): JSX.Element {
   const zoomedPane = zoom[zoomKey] && liveIds.includes(zoom[zoomKey]!) ? zoom[zoomKey]! : null
   const pocketFocused = mobile && zoomedPane !== null
   const pocketCommandActive = mobile && pocketView === 'sessions' && !pocketFocused
+  const memoryBanner = usePressureBanner(
+    !pocketCommandActive && state.pressure && state.pressure.level !== 'normal' ? state.pressure : null,
+    sameMemoryBanner,
+  )
+  const resourceBanner = usePressureBanner(
+    !pocketCommandActive && state.resourcePressure?.level === 'critical' ? state.resourcePressure : null,
+    sameResourceBanner,
+  )
   const pocketMosaicActive = mobile && pocketView === 'mosaic' && !pocketFocused
   const openPocketItem = (item: CommandCenterItem): void => {
     setActiveWs(item.ws)
@@ -1059,6 +1102,18 @@ function App(): JSX.Element {
     })
     return () => cancelAnimationFrame(frame)
   }, [focusRequest])
+  // Same edge discipline for find requests: the target SplitView arms its bar
+  // in its own commit-time effect, then the request must die. Left alive, every
+  // later tree rebuild re-arms the bar — Escape/✕ appear to do nothing because
+  // the bar reopens on the next broadcast (~1 s), and the reopen steals focus.
+  useEffect(() => {
+    if (!findRequest) return
+    const seq = findRequest.seq
+    const frame = requestAnimationFrame(() => {
+      setFindRequest((current) => current?.seq === seq ? undefined : current)
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [findRequest])
   const toggleZoom = (paneId: string): void => setZoom((z) => {
     if (z[zoomKey] === paneId) { const c = { ...z }; delete c[zoomKey]; return c }
     return { ...z, [zoomKey]: paneId }
@@ -1238,13 +1293,17 @@ function App(): JSX.Element {
   // tracking never re-renders. `sessionsRef` gives freezePane the live kind
   // without a dep on state.sessions.
   const suspendedRef = useRef<Set<string>>(new Set())
+  // Names whose unfreeze has been sent and whose daemon run_state may still
+  // say `suspended`. Repair must not put the sidecar freeze back in that window.
+  const resumePendingRef = useRef<Set<string>>(new Set())
 
-  // Freeze/unfreeze a pane. The sidecar `frozen` map is display-only (rule #1/#3).
-  // For a CLAUDE pane, freezing ALSO suspends it on the daemon immediately: the
-  // daemon kills claude (frees RAM) and the supervisor `--resume`s the same
-  // conversation on unfreeze.
+  // Freeze/unfreeze a pane. The sidecar `frozen` map is the display contract.
+  // An agent freeze also Suspends on the daemon, which persists the manual
+  // freeze and restores the pane already parked. Shell freeze is display-only.
   // An empty note is stored as `{}` (exactOptionalPropertyTypes) to keep it clean.
   const freezePane = useCallback((name: string, note: string): void => {
+    flushLayoutSoon.current = true
+    resumePendingRef.current.delete(name)
     setLayout((l) => {
       const n = note.trim()
       const next = { ...(l.frozen ?? {}), [name]: n ? { note: n } : {} }
@@ -1257,6 +1316,7 @@ function App(): JSX.Element {
     }
   }, [])
   const unfreezePane = useCallback((name: string): void => {
+    flushLayoutSoon.current = true
     setLayout((l) => {
       if (!l.frozen || !(name in l.frozen)) return l
       const next = { ...l.frozen }
@@ -1270,25 +1330,68 @@ function App(): JSX.Element {
     if (suspendedRef.current.has(name) || parked) {
       window.amber.resumeSession(name)
       suspendedRef.current.delete(name)
+      resumePendingRef.current.add(name)
     }
   }, [])
+  // Protect/unprotect a pane from AUTOMATIC suspension. Daemon-owned like a
+  // manual freeze, but it never parks the pane itself — it only tells the
+  // memory/host-pressure guardians to skip it. No optimistic state: the
+  // daemon broadcasts the authoritative SessionInfo via SessionsChanged.
+  const setProtected = useCallback((name: string, protect: boolean): void => {
+    window.amber.setSessionProtected(name, protect)
+  }, [])
+  const freezeNamed = useCallback((names: readonly string[], freeze: boolean): void => {
+    for (const name of names) {
+      if (freeze) {
+        if (!frozenSet.has(name)) freezePane(name, '')
+      } else if (frozenSet.has(name) || sessionsRef.current.find((s) => s.name === name)?.run_state === 'suspended') {
+        unfreezePane(name)
+      }
+    }
+  }, [freezePane, unfreezePane, frozenSet])
 
   // Prune frozen entries whose session no longer exists — against the FULL live
   // set (sessions in other workspaces are still live; only drop truly-gone
   // names). Gated on the first Sessions snapshot so we never prune before the
-  // daemon's real list has arrived.
+  // daemon's real list has arrived. An empty list is not authority.
   useEffect(() => {
     if (!loaded || !sawSessions) return
     setLayout((l) => {
-      if (!l.frozen) return l
-      const live = new Set(sessions.map((s) => s.name))
-      const stale = Object.keys(l.frozen).filter((n) => !live.has(n))
-      if (stale.length === 0) return l
-      const next = { ...l.frozen }
-      for (const n of stale) delete next[n]
-      return { ...l, frozen: next }
+      const next = pruneFrozenMap(l.frozen, sessions.map((s) => s.name), sessions.length)
+      if (next === l.frozen) return l
+      return { ...l, ...(next ? { frozen: next } : { frozen: {} }) }
     })
   }, [sessions, loaded, sawSessions])
+
+  // After restart, a sidecar freeze whose agent is running is suspended again,
+  // and a daemon manual suspend missing from the sidecar is recorded. Pressure
+  // parks are not user freezes.
+  useEffect(() => {
+    if (!loaded || !sawSessions || sessions.length === 0) return
+    const plan = planFreezeRepair({
+      frozen: layout.frozen ?? {},
+      sessions,
+      suspended: suspendedRef.current,
+      resumePending: resumePendingRef.current,
+    })
+    for (const name of plan.clearResumePending) resumePendingRef.current.delete(name)
+    if (plan.addFrozen.length > 0) {
+      flushLayoutSoon.current = true
+      setLayout((l) => {
+        const frozen = { ...(l.frozen ?? {}) }
+        let changed = false
+        for (const name of plan.addFrozen) {
+          if (!(name in frozen)) { frozen[name] = {}; changed = true }
+        }
+        return changed ? { ...l, frozen } : l
+      })
+    }
+    for (const name of plan.suspend) {
+      if (suspendedRef.current.has(name) || resumePendingRef.current.has(name)) continue
+      window.amber.suspendSession(name)
+      suspendedRef.current.add(name)
+    }
+  }, [sessions, loaded, sawSessions, layout.frozen])
 
   // Pi view preferences are keyed by daemon session name. Remove dead and
   // non-Pi keys, and omit the map entirely when every pane uses the default
@@ -1309,14 +1412,18 @@ function App(): JSX.Element {
   }, [sessions, loaded, sawSessions])
 
   useEffect(() => {
-    if (!loaded) return
-    if (tree && JSON.stringify(tree) !== JSON.stringify(storedTree)) putTree(tree)
-  }, [tree, storedTree, putTree, loaded])
+    if (!shouldWriteReconciledTree({
+      loaded, sawSessions, sessionCount: sessions.length, tree, storedTree,
+    })) return
+    putTree(tree)
+  }, [tree, storedTree, putTree, loaded, sawSessions, sessions.length])
 
-  // Mark the visible tab's panes as seen whenever it becomes visible (active
-  // tab/ws change) or any activity arrives while it's visible (state.seq bump).
-  // This clears/keeps-clear the active tab's dot; background tabs keep theirs.
-  // MarkSeen never bumps seq, so this cannot loop.
+  // Mark the visible tab's panes seen only when that set changes (a tab or
+  // workspace switch). Deliberately NOT tied to `state.seq`. Activity while
+  // the tab stays visible used to mark-seen and re-light on every coalesced
+  // flush, which re-rendered amber web several times a second. The reducer
+  // drops repeat activity once a pane is unseen; switching tabs consumes it.
+  // Background tabs keep their dots. MarkSeen never bumps seq.
   const visibleNames = tab?.panes.map((p) => p.name) ?? []
   const visibleKey = visibleNames.join(',')
   useEffect(() => {
@@ -1326,7 +1433,7 @@ function App(): JSX.Element {
     if (pocketCommandActive) return
     if (visibleNames.length > 0) dispatch({ kind: 'MarkSeen', names: visibleNames })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [visibleKey, state.seq, pocketCommandActive])
+  }, [visibleKey, pocketCommandActive])
 
   // Place pending splits once their session exists, preserving H/V direction.
   const liveKey = allLive.join(',')
@@ -1435,17 +1542,17 @@ function App(): JSX.Element {
   // Esc dismisses every renderer-owned overlay, including the pane picker even
   // when focus is on a result row rather than its search input.
   useEffect(() => {
-    if (!saveScopeOpen && !loadDoc && !closeAsk && !killAsk && !sessionsOpen && !budgetOpen
+    if (!saveScopeOpen && !loadDoc && !closeAsk && !killAsk && !sessionsOpen && !resourcesOpen && !closedOpen && !budgetOpen
       && productivityOverlay === null && titleEditPane === null && !pocketAction && !pocketNewOpen) return
     const h = (e: KeyboardEvent): void => {
       if (e.key !== 'Escape') return
       setSaveScopeOpen(false); setLoadDoc(null); setCloseAsk(null)
-      setKillAsk(null); setSessionsOpen(false); setBudgetOpen(false); setProductivityOverlay(null); setTitleEditPane(null)
+      setKillAsk(null); setSessionsOpen(false); setResourcesOpen(false); setClosedOpen(false); setBudgetOpen(false); setProductivityOverlay(null); setTitleEditPane(null)
       if (pocketAction || pocketNewOpen) closePocketSheet()
     }
     window.addEventListener('keydown', h)
     return () => window.removeEventListener('keydown', h)
-  }, [saveScopeOpen, loadDoc, closeAsk, killAsk, sessionsOpen, budgetOpen, productivityOverlay, titleEditPane, pocketAction, pocketNewOpen])
+  }, [saveScopeOpen, loadDoc, closeAsk, killAsk, sessionsOpen, resourcesOpen, closedOpen, budgetOpen, productivityOverlay, titleEditPane, pocketAction, pocketNewOpen])
 
   // Opening the budget dialog fetches the daemon's live truth; the reply (and
   // every later one) lands here and refreshes the dialog in place.
@@ -1521,6 +1628,8 @@ function App(): JSX.Element {
   // Force-close: the sidecar purge + draft clear, with no guard. Every guarded
   // path funnels here once the user has decided.
   const dropEditorPane = useCallback((paneId: string): void => {
+    const stored = layoutRef.current.editors?.[paneId]
+    const title = layoutRef.current.titles?.[paneId]
     editorApis.current.delete(paneId)
     setTitles((t) => { if (!(paneId in t)) return t; const c = { ...t }; delete c[paneId]; return c })
     setLayout((l) => {
@@ -1535,7 +1644,15 @@ function App(): JSX.Element {
       if (!l.editors?.[paneId]) return l
       const rest = { ...l.editors }
       delete rest[paneId]
-      return { ...l, editors: rest }
+      const next = { ...l, editors: rest }
+      if (!stored?.path) return next
+      const closed = rememberClosedEditor(l.closedEditors, {
+        id: makeId(),
+        closedAt: Date.now(),
+        path: stored.path,
+        ...(title ? { title } : {}),
+      })
+      return closed ? { ...next, closedEditors: closed } : next
     })
   }, [])
 
@@ -1562,7 +1679,7 @@ function App(): JSX.Element {
     }
     if (isEditorName(paneId)) {
       dropEditorPane(paneId)
-    } else setKillAsk([paneId]) // terminal pane — killing its session is not undoable
+    } else setKillAsk([paneId]) // the process ends; Closed panes can reopen the recorded conversation or a new shell
   }
 
   // Close every pane of a tab. App-local panes go immediately (their own guards
@@ -1815,6 +1932,84 @@ function App(): JSX.Element {
     if (recoveryTimeout.current) clearTimeout(recoveryTimeout.current)
     recoveryTimeout.current = setTimeout(() => { setRecoveryLoading(false); setRecoveryError('History request timed out — restart or update the daemon.') }, 8000)
   }
+  const CLOSED_NEEDS_RESTART = 'Session history needs a daemon restart. Closed editors on this screen can still be reopened.'
+  const armClosedTimeout = (): void => {
+    if (closedTimeout.current) clearTimeout(closedTimeout.current)
+    closedTimeout.current = setTimeout(() => {
+      closedAwaiting.current = false
+      setClosedLoading(false)
+      setClosedError(CLOSED_NEEDS_RESTART)
+    }, 8000)
+  }
+  const refreshClosed = (): void => {
+    if (!window.amber.listClosedSessions) {
+      setClosedLoading(false)
+      setClosedError(CLOSED_NEEDS_RESTART)
+      setClosedSessions([])
+      return
+    }
+    setClosedLoading(true)
+    setClosedError(null)
+    closedAwaiting.current = true
+    window.amber.listClosedSessions()
+    armClosedTimeout()
+  }
+  const openClosedHistory = (): void => {
+    setToolbarMenu(null)
+    setClosedOpen(true)
+    refreshClosed()
+  }
+  const reopenClosedSession = (id: string): void => {
+    if (!window.amber.reopenClosedSession) {
+      setClosedError(CLOSED_NEEDS_RESTART)
+      return
+    }
+    const name = formatName({ ws: currentWs, tab: currentTab, ord: nextOrd, id: makeId() })
+    closedAwaiting.current = true
+    setClosedLoading(true)
+    setClosedError(null)
+    window.amber.reopenClosedSession(id, name)
+    armClosedTimeout()
+  }
+  const forgetClosedSession = (id: string): void => {
+    if (!window.amber.forgetClosedSession) {
+      setClosedError(CLOSED_NEEDS_RESTART)
+      return
+    }
+    closedAwaiting.current = true
+    setClosedLoading(true)
+    setClosedError(null)
+    window.amber.forgetClosedSession(id)
+    armClosedTimeout()
+  }
+  const reopenClosedEditor = (id: string): void => {
+    const row = (layout.closedEditors ?? []).find((entry) => entry.id === id)
+    if (!row) return
+    const name = newEditor(currentTab, nextOrd)
+    setEditorState(name, { path: row.path })
+    setLayout((l) => {
+      const rest = (l.closedEditors ?? []).filter((entry) => entry.id !== id)
+      const titles = row.title ? { ...(l.titles ?? {}), [name]: row.title } : l.titles
+      const next = { ...l, ...(titles ? { titles } : {}) }
+      if (rest.length === 0) {
+        const { closedEditors: _dropped, ...without } = next
+        return without
+      }
+      return { ...next, closedEditors: rest }
+    })
+    if (row.title) setTitles((t) => ({ ...t, [name]: row.title as string }))
+  }
+  const forgetClosedEditor = (id: string): void => {
+    setLayout((l) => {
+      const rest = (l.closedEditors ?? []).filter((entry) => entry.id !== id)
+      if (rest.length === (l.closedEditors ?? []).length) return l
+      if (rest.length === 0) {
+        const { closedEditors: _dropped, ...without } = l
+        return without
+      }
+      return { ...l, closedEditors: rest }
+    })
+  }
   const openProductivity = (overlay: ProductivityOverlay): void => {
     setToolbarMenu(null); setProductivityOverlay(overlay)
     if (overlay === 'recovery') refreshRecovery()
@@ -1893,6 +2088,8 @@ function App(): JSX.Element {
       { id: 'action:project', label: 'Load project profile', detail: `${cwd}/.amber.toml`, keywords: 'local config', run: () => openProductivity('project') },
     ] : []),
     { id: 'action:sessions', label: 'Activity overview', detail: 'Sessions, memory, state, and cleanup', keywords: 'monitor sessions memory', run: () => setSessionsOpen(true) },
+    { id: 'action:resources', label: 'Resource manager', detail: 'Freeze, unfreeze, or kill sessions', keywords: 'task manager memory cpu freeze kill', run: () => setResourcesOpen(true) },
+    { id: 'action:closed', label: 'Closed panes', detail: 'Reopen a session or editor you closed', keywords: 'history undo restore closed', run: () => openClosedHistory() },
     { id: 'action:save', label: 'Save workspace…', detail: 'Structure and retained scrollback', keywords: 'export amberws', run: () => setSaveScopeOpen(true) },
     { id: 'action:load', label: 'Load workspace…', detail: 'Create or replace from .amberws', keywords: 'import restore', run: () => { void doLoad() } },
     { id: 'action:help', label: 'Keyboard shortcuts', detail: chordLabel('help'), keywords: 'help keys', run: () => setShowHelp(true) },
@@ -2130,36 +2327,36 @@ function App(): JSX.Element {
           onClose={() => setDrawerOpen(false)}
         />
       )}
-      {!connected && !pocketCommandActive && <div className="banner" role="status" aria-live="polite"><span className="dot" />daemon disconnected — reconnecting…</div>}
-      {state.error && (
-        <div className="banner error-banner" role="alert">
-          <span className="dot" />
-          <span className="banner-msg">daemon error: {state.error}</span>
-          <button className="banner-close" aria-label="dismiss error" title="dismiss" onClick={() => dispatch({ kind: 'ClearError' })}><Icon name="close" /></button>
-        </div>
-      )}
-      {!pocketCommandActive && state.pressure && state.pressure.level !== 'normal' && (() => {
-        const { level, currentKb, budgetKb, blocked } = state.pressure
-        const message = level === 'warning'
-          ? `Amber memory usage is high: ${fmtMem(currentKb)} of ${fmtMem(budgetKb)}. Idle agent panes may be parked.`
-          : blocked
-            ? 'Amber memory is critical, but no idle resumable agent pane can be parked. Close or freeze active work.'
-            : 'Amber is protecting system memory by parking idle agent panes.'
-        return <div className={`banner memory-banner ${level}`} role={level === 'warning' ? 'status' : 'alert'}>
-          <span className="dot" />
-          <span className="banner-msg">{message}</span>
-        </div>
-      })()}
-      {!pocketCommandActive && state.resourcePressure?.level === 'critical' && (
-        <ResourcePressureBanner pressure={state.resourcePressure} />
-      )}
-      {notice && (
-        <div className="banner notice-banner" role="status" aria-live="polite">
-          <span className="dot" />
-          <span className="banner-msg">{notice}</span>
-          <button className="banner-close" aria-label="dismiss notice" title="dismiss" onClick={() => setNotice(null)}><Icon name="close" /></button>
-        </div>
-      )}
+      <div className="banner-host">
+        {!connected && !pocketCommandActive && <div className="banner" role="status" aria-live="polite"><span className="dot" />daemon disconnected — reconnecting…</div>}
+        {state.error && (
+          <div className="banner error-banner" role="alert">
+            <span className="dot" />
+            <span className="banner-msg">daemon error: {state.error}</span>
+            <button className="banner-close" aria-label="dismiss error" title="dismiss" onClick={() => dispatch({ kind: 'ClearError' })}><Icon name="close" /></button>
+          </div>
+        )}
+        {!pocketCommandActive && memoryBanner && (() => {
+          const { level, currentKb, budgetKb, blocked } = memoryBanner
+          const message = level === 'warning'
+            ? `Amber memory usage is high: ${fmtMem(currentKb)} of ${fmtMem(budgetKb)}. Idle agent panes may be parked.`
+            : blocked
+              ? 'Amber memory is critical, but no idle resumable agent pane can be parked. Close or freeze active work.'
+              : 'Amber is protecting system memory by parking idle agent panes.'
+          return <div className={`banner memory-banner ${level}`} role={level === 'warning' ? 'status' : 'alert'}>
+            <span className="dot" />
+            <span className="banner-msg">{message}</span>
+          </div>
+        })()}
+        {!pocketCommandActive && resourceBanner && <ResourcePressureBanner pressure={resourceBanner} />}
+        {notice && (
+          <div className="banner notice-banner" role="status" aria-live="polite">
+            <span className="dot" />
+            <span className="banner-msg">{notice}</span>
+            <button className="banner-close" aria-label="dismiss notice" title="dismiss" onClick={() => setNotice(null)}><Icon name="close" /></button>
+          </div>
+        )}
+      </div>
       {pocketCommandActive && (
         <PocketCommandCenter
           model={pocketModel}
@@ -2379,6 +2576,12 @@ function App(): JSX.Element {
               <button className="popover-item" role="menuitem" onClick={() => openSessionList('all')}>
                 <Icon name="sessions" /><span><strong>Sessions</strong><small>Inspect activity across every daemon session</small></span>
               </button>
+              <button className="popover-item" role="menuitem" onClick={() => { setToolbarMenu(null); setResourcesOpen(true) }}>
+                <Icon name="memory" /><span><strong>Resources</strong><small>Freeze, unfreeze, or kill sessions</small></span>
+              </button>
+              <button className="popover-item" role="menuitem" onClick={openClosedHistory}>
+                <Icon name="sessions" /><span><strong>Closed panes</strong><small>Reopen a session or editor you closed</small></span>
+              </button>
               <button className="popover-item" role="menuitem" onClick={() => { setToolbarMenu(null); setBudgetError(null); setBudgetOpen(true) }}>
                 <Icon name="memory" /><span><strong>Memory</strong><small>View and set the aggregate budget</small></span>
               </button>
@@ -2424,6 +2627,22 @@ function App(): JSX.Element {
                 : <>
                     <span className="tab-label">{tabLabel ?? `tab ${t.tab}`}</span>
                     <span className="count">{t.panes.length}</span>
+                    {(() => {
+                      const names = tabSessionNames(t.panes)
+                      const allFrozen = names.length > 0 && names.every((name) =>
+                        frozenSet.has(name) || sessions.find((session) => session.name === name)?.run_state === 'suspended')
+                      return (
+                        <button className="tab-close tab-freeze" type="button"
+                          aria-label={allFrozen ? 'unfreeze tab' : 'freeze tab'}
+                          title={allFrozen ? 'unfreeze tab' : 'freeze tab'}
+                          disabled={names.length === 0}
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onDoubleClick={(e) => e.stopPropagation()}
+                          onClick={(e) => { e.stopPropagation(); if (names.length > 0) freezeNamed(names, !allFrozen) }}>
+                          <Icon name={allFrozen ? 'play' : 'snowflake'} size={14} />
+                        </button>
+                      )
+                    })()}
                     <button className="tab-close" aria-label="close tab" title="close tab"
                       onClick={(e) => { e.stopPropagation(); closeTab() }}><Icon name="close" /></button>
                   </>}
@@ -2475,6 +2694,8 @@ function App(): JSX.Element {
                           onPiView={setPiView}
                           onFreeze={freezePane}
                           onUnfreeze={unfreezePane}
+                          onProtect={(paneId) => setProtected(paneId, true)}
+                          onUnprotect={(paneId) => setProtected(paneId, false)}
                           {...(productivityAvailable ? {
                             onBookmark: addBookmark, onExportHandoff: exportHandoff, paneActionRequest,
                             onPresetInputs: choosePresetForPane, hasPresetInputs: productivity.inputSlots.length > 0, insertPresetRequest,
@@ -2652,7 +2873,7 @@ function App(): JSX.Element {
                     routes here too, and it can select a session no pane shows. */}
                 <p className="dialog-text">
                   Ends the pty and everything running inside
-                  {killAsk.length > 1 ? ' each session' : ' it'}. This cannot be undone.
+                  {killAsk.length > 1 ? ' each session' : ' it'}. Closed panes can reopen the recorded conversation or a new shell in the same folder. The old process and its scrollback stay closed.
                 </p>
                 <ul className="session-list">
                   {rows.map((p) => (
@@ -2682,6 +2903,32 @@ function App(): JSX.Element {
           </div>
         )
       })()}
+      {resourcesOpen && (
+        <ResourceManager
+          rows={resourceRows(sessions, state.mem, frozenSet, titles)}
+          onClose={() => setResourcesOpen(false)}
+          onFreeze={(name) => freezePane(name, '')}
+          onUnfreeze={unfreezePane}
+          onProtect={(name) => setProtected(name, true)}
+          onUnprotect={(name) => setProtected(name, false)}
+          onKill={(names) => { setResourcesOpen(false); setKillAsk(names) }}
+          onFreezeTab={(names) => freezeNamed(names, true)}
+          onUnfreezeTab={(names) => freezeNamed(names, false)}
+        />
+      )}
+      {closedOpen && (
+        <ClosedHistory
+          sessions={closedSessions}
+          editors={layout.closedEditors ?? []}
+          loading={closedLoading}
+          error={closedError}
+          onClose={() => setClosedOpen(false)}
+          onReopenSession={reopenClosedSession}
+          onForgetSession={forgetClosedSession}
+          onReopenEditor={reopenClosedEditor}
+          onForgetEditor={forgetClosedEditor}
+        />
+      )}
       {sessionsOpen && (() => {
         // Every session the daemon still lists — including any that no pane can
         // show. The daemon outlives the app by design (core rule #6), so
@@ -2802,11 +3049,21 @@ function App(): JSX.Element {
                           onClick={() => adopt(r.name)}>Adopt</button>
                       )}
                       {r.inPane && <button className="btn btn-ghost session-adopt" onClick={() => { setSessionsOpen(false); navigateTo(r.name) }}>Focus</button>}
-                      {isAgentKind(r.kind) && r.alive && <button className="btn btn-ghost session-adopt" onClick={() => {
+                      {isAgentKind(r.kind) && r.alive && (() => {
                         const live = sessions.find((session) => session.name === r.name)
-                        if (live?.run_state?.includes('suspended')) window.amber.resumeSession(r.name)
-                        else window.amber.suspendSession(r.name)
-                      }}>{sessions.find((session) => session.name === r.name)?.run_state?.includes('suspended') ? 'Resume' : 'Suspend'}</button>}
+                        const userFrozen = frozenSet.has(r.name) || live?.run_state === 'suspended'
+                        return <button className="btn btn-ghost session-adopt" onClick={() => {
+                          if (userFrozen) unfreezePane(r.name)
+                          else freezePane(r.name, '')
+                        }}>{userFrozen ? 'Unfreeze' : 'Freeze'}</button>
+                      })()}
+                      {isAgentKind(r.kind) && r.alive && (() => {
+                        const live = sessions.find((session) => session.name === r.name)
+                        const isProtected = live?.protected === true
+                        return <button className="btn btn-ghost session-adopt"
+                          title={isProtected ? 'Allow automatic suspension again' : 'Never park this session automatically'}
+                          onClick={() => setProtected(r.name, !isProtected)}>{isProtected ? 'Unprotect' : 'Protect'}</button>
+                      })()}
                       <button className="btn btn-ghost session-adopt" onClick={() => { setSessionsOpen(false); openProductivity('bookmarks') }}>Bookmarks</button>
                       <button className="btn btn-ghost session-adopt" onClick={() => exportHandoff(r.name)}>Export</button>
                     </li>

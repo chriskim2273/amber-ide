@@ -100,6 +100,15 @@ describe('deriveTab', () => {
     expect(paneMeta.c!.title).toBe('~ · shell (claude exited)')
   })
 
+  it('carries the daemon protection flag into pane meta for the header badge', () => {
+    const { paneMeta } = deriveTab(
+      [pane({ name: 'a', isProtected: true }), pane({ name: 'b' })],
+      null, {}, {}, home,
+    )
+    expect(paneMeta.a!.isProtected).toBe(true)
+    expect(paneMeta.b!.isProtected).toBe(false)
+  })
+
   it('records deadCodes only for exited panes', () => {
     const { deadCodes } = deriveTab(
       [pane({ name: 'a' }), pane({ name: 'b', deadCode: 130 }), pane({ name: 'c', deadCode: 0 })],

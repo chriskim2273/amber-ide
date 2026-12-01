@@ -1522,6 +1522,7 @@ mod tests {
             cols: 80,
             rows: 24,
             slot: 0,
+            protected: false,
         }
     }
 

@@ -15,11 +15,15 @@
 //!   **bounded** queue of pre-encoded frames. `broadcast()` only `try_send`s
 //!   into those queues — it never blocks, and one wedged watcher cannot delay
 //!   delivery to healthy watchers (their forwarders are independent).
-//! - A watcher whose queue is full at broadcast time has failed to drain
-//!   [`WATCHER_QUEUE_DEPTH`] low-rate control events — it is wedged. It is
-//!   **evicted**: its entry is dropped, closing the queue; the forwarder
-//!   severs the connection when it notices. Losing a wedged watcher's
-//!   subscription is acceptable; blocking the daemon is not.
+//! - A watcher whose queue is full at broadcast time is wedged. The depth
+//!   holds one guardian sweep — one `MemoryStat` per session, emitted in a
+//!   tight loop with no yield to the forwarder. A shorter queue evicts every
+//!   `WatchSessions` client on that tick once the live session count crosses
+//!   it. A full queue still means the forwarder is not draining (or one burst
+//!   exceeded that sweep). The watcher is **evicted**: its entry is dropped,
+//!   closing the queue; the forwarder severs the connection when it notices.
+//!   Losing a wedged watcher's subscription is acceptable; blocking the
+//!   daemon is not.
 //! - The forwarder writes with a bounded [`WRITE_TIMEOUT`] (`SO_SNDTIMEO`).
 //!   On timeout/error it **shuts the socket down** and exits. Shutdown
 //!   matters twice over: (1) the watcher's write half is an
@@ -52,9 +56,17 @@ use std::time::Duration;
 use amber_core::proto::{self, ControlMsg, Frame};
 use crate::transport::LocalWriter;
 
-/// Bounded per-watcher event queue depth. SessionsChanged events are
-/// low-rate; a watcher this far behind is wedged, not merely slow.
-const WATCHER_QUEUE_DEPTH: usize = 32;
+/// Bounded per-watcher event queue depth.
+///
+/// The memory guardian broadcasts one `MemoryStat` per live session in one
+/// tight loop on every third 1 s tick. `try_send` does not yield, so the
+/// forwarder cannot drain a slot mid-sweep. Depth 32 evicts the 33rd stat and
+/// shuts every `WatchSessions` client (amber web and the desktop) about every
+/// 3 s once the host has more sessions than that. 1024 holds a sweep well past
+/// that, plus activity frames that can arrive during a 1 s write. A full queue
+/// is still eviction: the forwarder is not draining, or the burst itself no
+/// longer fits.
+const WATCHER_QUEUE_DEPTH: usize = 1024;
 
 /// Upper bound on one forwarder write (`SO_SNDTIMEO`). Also the worst-case
 /// time a forwarder can hold the shared writer mutex, and thus the worst-case
@@ -251,9 +263,9 @@ impl Watchers {
             }
             match e.tx.try_send(QueuedFrame::Frame(Arc::clone(&frame))) {
                 Ok(()) => true,
-                // Full: WATCHER_QUEUE_DEPTH undelivered low-rate events is
-                // the bounded grace — the watcher is wedged. Dropping the
-                // entry closes the queue; its forwarder severs the socket.
+                // Full: the forwarder is not draining, or one burst exceeded the
+                // sweep-sized queue. Dropping the entry closes the queue; its
+                // forwarder severs the socket.
                 Err(TrySendError::Full(_)) => false,
                 // Forwarder exited (connection gone or already severed).
                 Err(TrySendError::Disconnected(_)) => false,
@@ -415,6 +427,7 @@ mod tests {
                         cols: 80,
                         rows: 24,
                         slot: 0,
+                        protected: false,
                     }]
                 });
             })
@@ -685,6 +698,48 @@ mod tests {
         registering.join().unwrap();
         assert_eof(&mut client);
         assert_eq!(watchers.watcher_count(), 0);
+        drop(writer);
+    }
+
+    #[test]
+    fn memory_stat_sweep_fits_without_evicting_a_blocked_forwarder() {
+        // The guardian's per-session sweep is one tight `broadcast` loop.
+        // The forwarder is held on the initial-snapshot barrier, so nothing
+        // drains the queue. Depth 32 evicts on the 33rd MemoryStat; this
+        // 64-stat sweep must leave the watcher registered.
+        let watchers = Arc::new(Watchers::new());
+        let (_client, server) = pair();
+        let writer = Arc::new(Mutex::new(server));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+        let registering = {
+            let watchers = Arc::clone(&watchers);
+            let writer = Arc::clone(&writer);
+            thread::spawn(move || {
+                watchers.register_sessions(&writer, || {
+                    started_tx.send(()).unwrap();
+                    finish_rx.recv().unwrap();
+                    vec![]
+                });
+            })
+        };
+
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        for index in 0..64 {
+            watchers.broadcast(&ControlMsg::MemoryStat {
+                name: format!("s{index}"),
+                rss_kb: 1024,
+                growing: false,
+            });
+        }
+        assert_eq!(
+            watchers.watcher_count(),
+            1,
+            "a 64-stat sweep must not evict a watcher whose forwarder has not run"
+        );
+
+        finish_tx.send(()).unwrap();
+        registering.join().unwrap();
         drop(writer);
     }
 

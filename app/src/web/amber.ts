@@ -83,8 +83,48 @@ export type ServerMsg =
   | { t: 'resourcePressure'; level: 'normal' | 'critical'; causes: Array<'cpu' | 'io' | 'memory'>; blocked: boolean }
   | { t: 'titleSet'; name: string; title: string | null }
   | { t: 'created'; name: string }
+  | { t: 'closedSessions'; sessions: ClosedWebSession[] }
   | { t: 'piEvent'; name: string; seq: number; event: Record<string, unknown> }
   | { t: 'piStatus'; name: string; available: boolean }
+  | { t: 'browserEvent'; event: unknown }
+  | { t: 'browserAssociation'; ws: number; tab: number; browser?: unknown }
+  | { t: 'browserFrame'; id: string; screenshotId?: string; generation?: number; pageIncarnation?: string }
+
+export interface ClosedWebSession {
+  id: string
+  closedAt: number
+  name: string
+  cwd: string
+  kind: string
+  title?: string
+  resumable: boolean
+}
+
+function parseClosedWebSessions(value: unknown): ClosedWebSession[] | null {
+  if (!Array.isArray(value)) return null
+  const out: ClosedWebSession[] = []
+  for (const entry of value) {
+    if (!entry || typeof entry !== 'object') continue
+    const body = entry as Record<string, unknown>
+    const id = body['id']
+    const name = body['name']
+    const cwd = body['cwd']
+    const kind = body['kind']
+    const closedAt = body['closedAt']
+    if (typeof id !== 'string' || typeof name !== 'string' || typeof cwd !== 'string' || typeof kind !== 'string') continue
+    if (typeof closedAt !== 'number' || !Number.isFinite(closedAt)) continue
+    const title = body['title']
+    if (title !== undefined && title !== null && typeof title !== 'string') continue
+    const resumable = body['resumable']
+    if (resumable !== undefined && typeof resumable !== 'boolean') continue
+    out.push({
+      id, closedAt, name, cwd, kind,
+      ...(typeof title === 'string' ? { title } : {}),
+      resumable: resumable === true,
+    })
+  }
+  return out
+}
 
 /** Parse one JSON text frame from `amber web`. `null` for anything this
  * shim has no use for (malformed JSON, an unknown `t`). */
@@ -148,6 +188,18 @@ export function parseServerMsg(text: string): ServerMsg | null {
       return { t: 'titleSet', name: raw['name'], title: raw['title'] as string | null }
     case 'created':
       return typeof raw['name'] === 'string' ? { t: 'created', name: raw['name'] } : null
+    case 'closedSessions': {
+      const sessions = parseClosedWebSessions(raw['sessions'])
+      return sessions === null ? null : { t: 'closedSessions', sessions }
+    }
+    case 'browserEvent':
+      return { t: 'browserEvent', event: raw['event'] }
+    case 'browserAssociation':
+      if (typeof raw['ws'] !== 'number' || typeof raw['tab'] !== 'number') return null
+      return { t: 'browserAssociation', ws: raw['ws'], tab: raw['tab'], ...(raw['browser'] !== undefined ? { browser: raw['browser'] } : {}) }
+    case 'browserFrame':
+      if (typeof raw['id'] !== 'string') return null
+      return { t: 'browserFrame', id: raw['id'], ...(typeof raw['screenshotId'] === 'string' ? { screenshotId: raw['screenshotId'] } : {}), ...(typeof raw['generation'] === 'number' ? { generation: raw['generation'] } : {}), ...(typeof raw['pageIncarnation'] === 'string' ? { pageIncarnation: raw['pageIncarnation'] } : {}) }
     default:
       return null
   }
@@ -161,7 +213,7 @@ export function parseServerMsg(text: string): ServerMsg | null {
  * arrives in a separate frame — see `ControlLink`. Created/titleSet replies
  * are forwarded only when the web server correlates them to this operation. */
 export function toDaemonEvent(
-  m: Extract<ServerMsg, { t: 'sessions' | 'error' | 'activity' | 'memory' | 'memoryPressure' | 'resourcePressure' | 'titleSet' | 'created' }>,
+  m: Extract<ServerMsg, { t: 'sessions' | 'error' | 'activity' | 'memory' | 'memoryPressure' | 'resourcePressure' | 'titleSet' | 'created' | 'closedSessions' }>,
 ): unknown {
   switch (m.t) {
     case 'sessions':
@@ -201,6 +253,24 @@ export function toDaemonEvent(
       return { frame: { type: 'control', msg: { kind: 'TitleSet', name: m.name, title: m.title } } }
     case 'created':
       return { frame: { type: 'control', msg: { kind: 'Created', name: m.name } } }
+    case 'closedSessions':
+      return {
+        frame: {
+          type: 'control',
+          msg: {
+            kind: 'ClosedSessions',
+            sessions: m.sessions.map((session) => ({
+              id: session.id,
+              closed_at: session.closedAt,
+              name: session.name,
+              cwd: session.cwd,
+              kind: session.kind,
+              ...(session.title === undefined ? {} : { title: session.title }),
+              resumable: session.resumable,
+            })),
+          },
+        },
+      }
   }
 }
 
@@ -275,6 +345,9 @@ export class ControlLink {
       // assume, matching the "unknown t is ignored" discipline `app.js` and
       // `parse_browser_msg` already use.
       if (msg.t === 'backlog' || msg.t === 'exit' || msg.t === 'piEvent' || msg.t === 'piStatus') return
+      if (msg.t === 'browserEvent') { this.dispatch({ browserEvent: msg.event }); return }
+      if (msg.t === 'browserAssociation') { this.dispatch({ browserAssociation: { ws: msg.ws, tab: msg.tab, ...(msg.browser !== undefined ? { browser: msg.browser } : {}) } }); return }
+      if (msg.t === 'browserFrame') { this.dispatch({ browserFrame: msg }); return }
       this.dispatch(toDaemonEvent(msg))
     }
   }
@@ -566,6 +639,11 @@ export interface AmberDeps {
   newChannel: () => { port1: PortLike; port2: unknown }
   postPanePort: (session: string, port2: unknown, mode?: 'terminal' | 'pi') => void
   clipboard: { writeText: (text: string) => Promise<void>; readText: () => Promise<string> }
+  /** Remote image paste: upload one image, resolve its host temp path. The
+   * real implementation (install.ts) POSTs `/api/clipboard-image` behind the
+   * same cookie boundary as `/api/sessions`. Injected so this file stays
+   * fetch-free and testable with fakes. */
+  pasteImage: (session: string, file: File) => Promise<string>
   home: string
   machineName: string
   softwareGl: boolean
@@ -580,13 +658,18 @@ export interface AmberDeps {
   // fetch-free; `install.ts` supplies the real wrappers.
   routerApi: RouterApi
   // Cookie-gated `GET /api/usage`. Returns the raw body; the shim decodes it
-  /** Remote image paste: upload one image, resolve its host temp path. The
-   * real implementation (install.ts) POSTs `/api/clipboard-image` behind the
-   * same cookie boundary as `/api/sessions`. Injected so this file stays
-   * fetch-free and testable with fakes. */
-  pasteImage: (session: string, file: File) => Promise<string>
   // with the same tolerant decoder the control wire uses.
   usageApi: (refresh?: boolean) => Promise<unknown>
+  browserApi: BrowserApi
+}
+
+export interface BrowserApi {
+  context: (value: unknown) => Promise<Record<string, unknown>>
+  command: (value: unknown, context?: unknown) => Promise<Record<string, unknown>>
+  recovery: (value: unknown) => Promise<Record<string, unknown>>
+  snapshot: () => Promise<Record<string, unknown>>
+  importWorkspace: (value: unknown) => Promise<Record<string, unknown>>
+  frame: (id: string) => Promise<Record<string, unknown>>
 }
 
 export interface RouterApi {
@@ -622,12 +705,35 @@ export type WebAmber = Window['amber'] & {
    * must not keep the desktop squeezed to phone width.
    */
   releaseGrids: () => void
+  browserFrame: (id: string) => Promise<Record<string, unknown>>
+}
+
+function fanBrowserPayload(reply: Record<string, unknown>, emitEvent: (event: unknown) => void, emitAssociation: (value: unknown) => void): void {
+  const association = reply['association']
+  if (association && typeof association === 'object' && !Array.isArray(association)) {
+    const record = association as Record<string, unknown>
+    emitAssociation({ ws: record['ws'], tab: record['tab'], ...(record['browser'] !== undefined ? { browser: record['browser'] } : {}) })
+  }
+  const events = reply['events']
+  if (Array.isArray(events)) {
+    for (const entry of events) {
+      if (entry && typeof entry === 'object' && !Array.isArray(entry) && 'event' in entry) emitEvent((entry as { event: unknown }).event)
+    }
+  }
 }
 
 export function createAmber(deps: AmberDeps): WebAmber {
   let onEvent: ((d: unknown) => void) | null = null
   const pending: unknown[] = []
+  const tabBrowserListeners = new Set<(event: unknown) => void>()
+  let associationListener: ((value: unknown) => void) | null = null
+  const emitBrowserEvent = (event: unknown): void => { for (const listener of tabBrowserListeners) listener(event) }
+  const emitAssociation = (value: unknown): void => { associationListener?.(value) }
   const dispatch = (ev: unknown): void => {
+    if (ev && typeof ev === 'object') {
+      if ('browserEvent' in ev) { emitBrowserEvent((ev as { browserEvent: unknown }).browserEvent); return }
+      if ('browserAssociation' in ev) { emitAssociation((ev as { browserAssociation: unknown }).browserAssociation); return }
+    }
     if (onEvent) onEvent(ev)
     else pending.push(ev)
   }
@@ -635,6 +741,7 @@ export function createAmber(deps: AmberDeps): WebAmber {
   const control = new ControlLink(deps.connectSocket, dispatch)
   const panes = new Map<string, PaneLink>()
   const piPanes = new Map<string, PiPaneLink>()
+  let lastBrowserContext: unknown
 
   const api: Window['amber'] = {
     softwareGl: deps.softwareGl,
@@ -690,22 +797,39 @@ export function createAmber(deps: AmberDeps): WebAmber {
     renameSession: (from, to): void => control.send({ t: 'move', from, to }),
     suspendSession: (name): void => control.send({ t: 'suspend', name }),
     resumeSession: (name): void => control.send({ t: 'resume', name }),
+    setSessionProtected: (name, protect): void => control.send({ t: 'set-protected', name, protected: protect }),
     focusSession: (name): void => control.send({ t: 'focus', name }),
     dumpBacklog: (name): void => control.send({ t: 'dumpBacklog', name }),
-    // A hosted Pocket/web client never owns a local Electron WebContentsView.
-    setBrowserContext: async (): Promise<unknown> => ({ ok: true }),
-    browserCommand: async (): Promise<unknown> => ({ ok: false, error: 'BROWSER_HOST_UNAVAILABLE' }),
-    importWorkspaceBrowsers: async (): Promise<unknown> => ({ ok: false, error: 'BROWSER_HOST_UNAVAILABLE' }),
-    snapshotWorkspaceBrowsers: async (): Promise<unknown> => ({ ok: true, result: {} }),
-    browserRecovery: async (): Promise<unknown> => ({ ok: false, error: 'BROWSER_HOST_UNAVAILABLE' }),
-    onTabBrowserEvent: (): (() => void) => () => {},
-    onBrowserAssociation: (): void => {},
+    listClosedSessions: (): void => control.send({ t: 'listClosed' }),
+    reopenClosedSession: (id, name): void => control.send({ t: 'reopenClosed', id, name }),
+    forgetClosedSession: (id): void => control.send({ t: 'forgetClosed', id }),
+    setBrowserContext: async (context): Promise<unknown> => {
+      lastBrowserContext = context
+      const reply = await deps.browserApi.context(context)
+      fanBrowserPayload(reply, emitBrowserEvent, emitAssociation)
+      return reply
+    },
+    browserCommand: async (command): Promise<unknown> => {
+      const reply = await deps.browserApi.command(command, lastBrowserContext)
+      fanBrowserPayload(reply, emitBrowserEvent, emitAssociation)
+      return { ok: reply['ok'] === true, ...(reply['result'] !== undefined ? { result: reply['result'] } : {}), ...(typeof reply['error'] === 'string' ? { error: reply['error'] } : {}) }
+    },
+    importWorkspaceBrowsers: async (value): Promise<unknown> => deps.browserApi.importWorkspace(value),
+    snapshotWorkspaceBrowsers: async (): Promise<unknown> => deps.browserApi.snapshot(),
+    browserRecovery: async (value): Promise<unknown> => deps.browserApi.recovery(value),
+    onTabBrowserEvent: (cb): (() => void) => {
+      tabBrowserListeners.add(cb)
+      return () => { tabBrowserListeners.delete(cb) }
+    },
+    onBrowserAssociation: (cb): void => { associationListener = cb },
 
     // --- native browser API, not a stub (spec §3 "Clipboard" row) ----------
     clipboardWrite: (text): void => {
       void deps.clipboard.writeText(text)
     },
     clipboardRead: (): Promise<string> => deps.clipboard.readText(),
+    // --- remote image paste: the injected upload, nothing else --------------
+    pasteImage: (session, file): Promise<string> => deps.pasteImage(session, file),
 
     // --- layout CAS (spec §6): thin passthrough to the injected HTTP hooks.
     // `main.tsx`'s persist effect is what actually implements the CAS retry/
@@ -765,8 +889,6 @@ export function createAmber(deps: AmberDeps): WebAmber {
     // business reading the host's token. These report their own absence
     // rather than throwing, because `main.tsx` calls `webStatus` on mount and
     // an uncaught throw there would take the whole toolbar down.
-    // --- remote image paste: the injected upload, nothing else --------------
-    pasteImage: (session, file): Promise<string> => deps.pasteImage(session, file),
     webStatus: (): Promise<WebStatus> =>
       Promise.resolve({
         // A page served BY `amber web` cannot manage the service serving it.

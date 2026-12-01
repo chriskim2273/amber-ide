@@ -394,6 +394,8 @@ select:focus-visible {
 .tab.active .tab-close,
 .tab-close:focus-visible { opacity: 1; }
 .tab-close:hover { background: var(--danger-soft); color: var(--danger); }
+.tab-close.tab-freeze:hover { background: var(--surface-3); color: var(--text); }
+.tab-close.tab-freeze:disabled { opacity: 0.35; cursor: default; }
 .tab-close:focus-visible { outline: var(--focus-ring); outline-offset: 1px; }
 .tab-add {
   align-self: center;
@@ -531,6 +533,9 @@ select:focus-visible {
 .pane-state-badge.parked { color: var(--accent-2); background: rgba(77, 159, 255, 0.14); }
 .pane-state-badge.attention { color: var(--warn); background: rgba(255, 180, 84, 0.14); }
 .pane-state-badge.zoomed { color: var(--accent); background: var(--accent-soft); }
+/* Manual protection from automatic suspension: a durable shield tone, distinct
+   from the freeze/park blue, so a protected-but-running pane reads at a glance. */
+.pane-state-badge.protected { color: var(--accent); background: var(--accent-soft); }
 
 .pane-body { position: absolute; inset: 28px 0 0 0; }
 
@@ -880,6 +885,19 @@ select:focus-visible {
 .memory-banner .banner-msg { flex: 1; min-width: 0; }
 .memory-banner.warning { background: var(--surface-2); color: var(--warn); border-bottom-color: var(--border-strong); }
 .memory-banner.critical { background: var(--danger-soft); color: var(--danger); }
+/* Overlay, not a flex sibling of the pane stage. Mounting a banner must not
+   change pane height and SIGWINCH every live pty. */
+.banner-host {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 15;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+}
+.banner-host .banner { pointer-events: auto; }
 
 /* ---------- pane-stage placeholders ---------- */
 /* Quiet "still connecting" state — shown until the daemon's first Sessions
@@ -1022,6 +1040,17 @@ select:focus-visible {
    conversation) and scrolls: a daemon that has been up for days can list a few
    dozen sessions, which is the whole reason the view exists. */
 .sessions-card { width: min(660px, calc(100vw - 2 * var(--sp-4))); }
+.resource-card { width: min(820px, calc(100vw - 2 * var(--sp-4))); }
+.resource-row .session-main { flex: 1; }
+.resource-mem {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  min-width: 64px;
+  text-align: right;
+  color: var(--text-dim);
+  flex: none;
+}
+.resource-actions { margin-left: auto; display: flex; gap: 4px; flex: none; flex-wrap: wrap; justify-content: flex-end; }
 .session-view-tabs {
   display: inline-flex;
   gap: 3px;
@@ -1090,6 +1119,7 @@ select:focus-visible {
   color: var(--text-faint);
 }
 .session-tag.dead { color: var(--danger); }
+.session-tag.protected { color: var(--accent); }
 /* Pushed to the row's right edge; reveal existing panes or adopt orphans. */
 .session-show,
 .session-adopt { margin-left: auto; flex: none; padding: 2px 8px; font-size: 11px; }
@@ -1944,4 +1974,5 @@ select:focus-visible {
   .pi-subagent-children { margin-left: 6px; padding-left: 7px; }
   .pi-subagent-actions .btn, .pi-subagent-steer .btn { min-height: 44px; }
   .pi-subagent-steer input { min-height: 44px; font-size: 16px; }
+  .resource-actions .btn { min-height: 44px; }
 }

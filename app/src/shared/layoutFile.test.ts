@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { emptyLayout, normalizeFriendlyTitle, parseLayout, pruneLocalTitles, serializeLayout, orderTabs, moveTab, pushRecent, mergeLayout, LAYOUT_FILE_MAX_BYTES, LAYOUT_MAX_MAP_ENTRIES, LAYOUT_MAX_TREE_DEPTH, LAYOUT_VERSION, type LayoutFile } from './layoutFile'
+import { emptyLayout, normalizeFriendlyTitle, parseLayout, pruneLocalTitles, serializeLayout, orderTabs, moveTab, pushRecent, rememberClosedEditor, mergeLayout, LAYOUT_FILE_MAX_BYTES, LAYOUT_MAX_MAP_ENTRIES, LAYOUT_MAX_TREE_DEPTH, LAYOUT_VERSION, type LayoutFile } from './layoutFile'
 
 describe('layout v2 tab browser compatibility', () => {
   it('reads tab browser metadata without reintroducing browser leaves', () => {
@@ -107,6 +107,52 @@ describe('layout recentFiles', () => {
   it('non-array → undefined; missing → undefined', () => {
     expect(parseLayout(JSON.stringify({ version: 1, activeWorkspace: 1, workspaces: {}, recentFiles: 'x' })).recentFiles).toBeUndefined()
     expect(parseLayout(JSON.stringify({ version: 1, activeWorkspace: 1, workspaces: {} })).recentFiles).toBeUndefined()
+  })
+})
+
+describe('layout closedEditors', () => {
+  const keep = { id: 'newer1', closedAt: 9, path: '/keep', title: 'Notes' }
+
+  it('keeps a closed editor across a merge that edits a different key', () => {
+    const base: LayoutFile = {
+      version: 1, activeWorkspace: 1, workspaces: { '1': { activeTab: 1, tabs: {} } },
+      closedEditors: [{ id: 'older1', closedAt: 1, path: '/old' }],
+    }
+    const local: LayoutFile = { ...base, fontSize: 16 }
+    const remote: LayoutFile = { ...base, closedEditors: [keep] }
+    const merged = mergeLayout(base, local, remote)
+    expect(merged.fontSize).toBe(16)
+    expect(merged.closedEditors).toEqual([keep])
+    expect(merged.workspaces['1']).toBeDefined()
+  })
+
+  it('drops a bad entry without emptying the layout and keeps the newest path', () => {
+    const text = JSON.stringify({
+      version: 1, activeWorkspace: 1, workspaces: { '1': { activeTab: 1, tabs: {} } },
+      closedEditors: [
+        { id: 'BAD-ID', closedAt: 5, path: '/bad' },
+        { id: 'nanrow', closedAt: Number.NaN, path: '/nan' },
+        { id: 'good2', closedAt: 3, path: '/ok\n' },
+        { id: 'older1', closedAt: 1, path: '/keep' },
+        keep,
+        { id: 'titlebad', closedAt: 8, path: '/titled', title: 'bad\u0007title' },
+      ],
+    })
+    const parsed = parseLayout(text)
+    expect(parsed.workspaces['1']).toBeDefined()
+    expect(parsed.closedEditors).toEqual([
+      keep,
+      { id: 'titlebad', closedAt: 8, path: '/titled' },
+    ])
+  })
+
+  it('prepends a valid close, drops the same path, and skips an invalid row', () => {
+    const next = rememberClosedEditor(
+      [{ id: 'older1', closedAt: 1, path: '/keep' }, { id: 'other1', closedAt: 2, path: '/other' }],
+      keep,
+    )
+    expect(next).toEqual([keep, { id: 'other1', closedAt: 2, path: '/other' }])
+    expect(rememberClosedEditor(next, { id: 'nope', closedAt: 3, path: '' })).toEqual(next)
   })
 })
 

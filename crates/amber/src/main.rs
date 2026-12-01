@@ -92,6 +92,21 @@ enum Command {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
+    /// Protect a session from automatic suspension (memory/host pressure).
+    /// A manual freeze still applies; only the automatic path is blocked.
+    Protect {
+        /// Session to protect: a name, or the slot number `amber ls` prints.
+        name: String,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+    /// Clear a session's automatic-suspend protection.
+    Unprotect {
+        /// Session to unprotect: a name, or the slot number `amber ls` prints.
+        name: String,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
     /// Rename a session (spec §2). Because a pane's workspace/tab is encoded in
     /// its session name, this is also how a pane moves between tabs. A shell is
     /// renamed in place (same child); a claude session is respawned under the
@@ -408,6 +423,8 @@ fn main() -> anyhow::Result<()> {
         Command::Kill { name, socket } => run_kill(&resolve_socket(socket)?, &name),
         Command::Freeze { name, socket } => run_suspend(&resolve_socket(socket)?, &name, true),
         Command::Unfreeze { name, socket } => run_suspend(&resolve_socket(socket)?, &name, false),
+        Command::Protect { name, socket } => run_protect(&resolve_socket(socket)?, &name, true),
+        Command::Unprotect { name, socket } => run_protect(&resolve_socket(socket)?, &name, false),
         Command::Rename { from, to, socket } => {
             run_rename(&resolve_socket(socket)?, &from, &to)
         }
@@ -1237,20 +1254,7 @@ fn run_handoff(session_id: &str) -> anyhow::Result<()> {
 }
 
 fn browser_host_socket(explicit: Option<PathBuf>) -> PathBuf {
-    if let Some(path) = explicit {
-        return path;
-    }
-    if let Some(path) = std::env::var_os("AMBER_BROWSER_HOST_SOCKET") {
-        return PathBuf::from(path);
-    }
-    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").filter(|value| !value.is_empty()) {
-        return PathBuf::from(runtime).join("amber-ide").join("browser-host.sock");
-    }
-    #[cfg(unix)]
-    let fallback = format!("amber-ide-{}", unsafe { libc::geteuid() });
-    #[cfg(not(unix))]
-    let fallback = "amber-ide-unsupported".to_string();
-    std::env::temp_dir().join(fallback).join("browser-host.sock")
+    amber::browser_host_ctl::socket_path(explicit)
 }
 
 fn run_ctl_browser_host(
@@ -1921,9 +1925,19 @@ fn ls_status(s: &proto::SessionInfo) -> String {
     if !s.alive {
         return "  (exited)".to_string();
     }
-    match &s.run_state {
-        Some(state) if *state != s.kind => format!("  ({state})"),
-        _ => String::new(),
+    let mut notes: Vec<&str> = Vec::new();
+    if let Some(state) = &s.run_state {
+        if *state != s.kind {
+            notes.push(state.as_str());
+        }
+    }
+    if s.protected {
+        notes.push("protected");
+    }
+    if notes.is_empty() {
+        String::new()
+    } else {
+        format!("  ({})", notes.join(", "))
     }
 }
 
@@ -2208,6 +2222,53 @@ fn run_suspend(socket: &Path, arg: &str, freeze: bool) -> anyhow::Result<()> {
     } else {
         ControlMsg::Resume { name: name.clone() }
     };
+    let mut stream = transport::connect(socket)?;
+    stream.write_all(&proto::encode(&Frame::Control(msg)))?;
+    stream.write_all(&proto::encode(&Frame::Control(ControlMsg::ListSessionsDetailed)))?;
+
+    let mut decoder = Decoder::new();
+    let mut buf = [0u8; 8192];
+    let mut err = None;
+    let deadline = std::time::Instant::now() + DAEMON_REPLY_TIMEOUT;
+    loop {
+        while let Some(frame) = decoder.next_frame()? {
+            match frame {
+                Frame::Control(ControlMsg::Error { msg }) => {
+                    err = Some(msg);
+                }
+                Frame::Control(ControlMsg::Sessions { sessions }) => {
+                    if let Some(msg) = err {
+                        anyhow::bail!("{verb} failed: {msg}");
+                    }
+                    if !sessions.iter().any(|s| s.name == name) {
+                        anyhow::bail!("no such session: {name}");
+                    }
+                    println!("{ok} {name}");
+                    return Ok(());
+                }
+                Frame::Control(_) => {}
+                _ => {}
+            }
+        }
+        let n = read_daemon_reply_chunk(&mut stream, &mut buf, deadline)?;
+        if n == 0 {
+            if let Some(msg) = err {
+                anyhow::bail!("{verb} failed: {msg}");
+            }
+            anyhow::bail!("daemon closed the connection before replying");
+        }
+        decoder.feed(&buf[..n]);
+    }
+}
+
+/// `amber protect` / `amber unprotect`: send SetProtected. Success is
+/// fire-and-forget (no ack); a failure comes back as `Error` before the
+/// follow-up listing. A missing name/slot is refused before we send anything.
+fn run_protect(socket: &Path, arg: &str, protect: bool) -> anyhow::Result<()> {
+    let name = resolve_existing(socket, arg)?;
+    let verb = if protect { "protect" } else { "unprotect" };
+    let ok = if protect { "protected" } else { "unprotected" };
+    let msg = ControlMsg::SetProtected { name: name.clone(), protected: protect };
     let mut stream = transport::connect(socket)?;
     stream.write_all(&proto::encode(&Frame::Control(msg)))?;
     stream.write_all(&proto::encode(&Frame::Control(ControlMsg::ListSessionsDetailed)))?;
@@ -2586,6 +2647,7 @@ mod tests {
             cols: 80,
             rows: 24,
             slot: 1,
+            protected: false,
         }
     }
 
@@ -2704,6 +2766,12 @@ mod tests {
         assert_eq!(ls_status(&info("claude", true, Some("claude"))), "");
         assert_eq!(ls_status(&info("claude", true, Some("suspended"))), "  (suspended)");
         assert_eq!(ls_status(&info("grok", true, Some("shell-fallback"))), "  (shell-fallback)");
+        let mut guarded = info("claude", true, Some("claude"));
+        guarded.protected = true;
+        assert_eq!(ls_status(&guarded), "  (protected)");
+        let mut guarded_parked = info("claude", true, Some("suspended"));
+        guarded_parked.protected = true;
+        assert_eq!(ls_status(&guarded_parked), "  (suspended, protected)");
     }
 
     use amber_core::proto::Gauge;

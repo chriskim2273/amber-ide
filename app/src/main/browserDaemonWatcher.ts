@@ -44,7 +44,8 @@ export class BrowserDaemonWatcher {
     if (nextEpoch < this.activeEpoch) return
     this.activeEpoch = nextEpoch
     this.connected = true; this.hasFullList = false; this.fullListAt = 0; this.sessions.clear()
-    this.connection.send({ type: 'control', msg: { kind: 'WatchSessions' } })
+    // No WatchSessions: that subscription is evicted by the per-session memory
+    // sweep, and this socket would reconnect on the same cadence.
     this.connection.send({ type: 'control', msg: { kind: 'ListSessionsDetailed' } })
     if (this.timer) clearInterval(this.timer)
     const sourceEpoch = this.activeEpoch

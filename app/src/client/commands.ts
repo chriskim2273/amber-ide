@@ -20,8 +20,12 @@ export type DaemonCommand =
   | { cmd: 'searchScrollback'; requestId: number; query: string; names: string[]; limit: number }
   | { cmd: 'listRecoveryEvents'; limit: number }
   | { cmd: 'clearRecoveryEvents' }
+  | { cmd: 'listClosed' }
+  | { cmd: 'reopenClosed'; id: string; name: string }
+  | { cmd: 'forgetClosed'; id: string }
   | { cmd: 'suspend'; name: string }
   | { cmd: 'resume'; name: string }
+  | { cmd: 'setProtected'; name: string; protected: boolean }
   | { cmd: 'focus'; name: string }
   | { cmd: 'getMemoryBudget' }
   | { cmd: 'setMemoryBudget'; mb: number }
@@ -57,10 +61,18 @@ export function handleDaemonCommand(conn: { send: (f: Frame) => void }, cmd: Dae
     conn.send({ type: 'control', msg: { kind: 'ListRecoveryEvents', limit: cmd.limit } })
   } else if (cmd.cmd === 'clearRecoveryEvents') {
     conn.send({ type: 'control', msg: { kind: 'ClearRecoveryEvents' } })
+  } else if (cmd.cmd === 'listClosed') {
+    conn.send({ type: 'control', msg: { kind: 'ListClosed' } })
+  } else if (cmd.cmd === 'reopenClosed') {
+    conn.send({ type: 'control', msg: { kind: 'ReopenClosed', id: cmd.id, name: cmd.name } })
+  } else if (cmd.cmd === 'forgetClosed') {
+    conn.send({ type: 'control', msg: { kind: 'ForgetClosed', id: cmd.id } })
   } else if (cmd.cmd === 'suspend') {
     conn.send({ type: 'control', msg: { kind: 'Suspend', name: cmd.name } })
   } else if (cmd.cmd === 'resume') {
     conn.send({ type: 'control', msg: { kind: 'Resume', name: cmd.name } })
+  } else if (cmd.cmd === 'setProtected') {
+    conn.send({ type: 'control', msg: { kind: 'SetProtected', name: cmd.name, protected: cmd.protected } })
   } else if (cmd.cmd === 'focus') {
     conn.send({ type: 'control', msg: { kind: 'Focus', name: cmd.name } })
   } else if (cmd.cmd === 'getMemoryBudget') {

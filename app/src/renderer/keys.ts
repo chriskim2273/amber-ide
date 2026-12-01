@@ -122,3 +122,26 @@ export function chordLabel(action: ChordAction): string {
   const entry = CHORD_TABLE.find((c) => c.action === action)
   return modLabel(entry?.label ?? '', entry?.macShift ?? false)
 }
+
+// Chords that keep working while typing in the find bar: pure navigation
+// (tab/pane/palette/help). Everything else stays swallowed — copy/paste must
+// keep their native input behavior, and a mid-find keypress must never mutate
+// panes (close/zoom/freeze/font) or type into the pty (insert-skip-perms).
+export function findBarPassthrough(c: Chord): boolean {
+  switch (c.type) {
+    case 'prev-tab':
+    case 'next-tab':
+    case 'tab':
+    case 'focus-left':
+    case 'focus-right':
+    case 'focus-up':
+    case 'focus-down':
+    case 'command-palette':
+    case 'pane-picker':
+    case 'global-search':
+    case 'help':
+      return true
+    default:
+      return false
+  }
+}

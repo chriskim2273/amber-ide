@@ -183,6 +183,24 @@ function pruneToLiveUnique(tree: Node, live: Set<string>, seen: Set<string>): No
   return { ...tree, a, b }
 }
 
+/**
+ * Persist a reconciled tree only after the daemon's session list is real and
+ * non-empty. Before that, reconcile drops every daemon leaf (the only live ids
+ * are sidecar editors) and a save would rewrite the shared layout for the
+ * other client.
+ */
+export function shouldWriteReconciledTree(opts: {
+  loaded: boolean
+  sawSessions: boolean
+  sessionCount: number
+  tree: unknown
+  storedTree: unknown
+}): boolean {
+  if (!opts.loaded || !opts.sawSessions || opts.sessionCount === 0) return false
+  if (opts.tree == null) return false
+  return JSON.stringify(opts.tree) !== JSON.stringify(opts.storedTree)
+}
+
 export function reconcile(tree: Node | null, liveIds: string[]): Node | null {
   const uniqueLiveIds = [...new Set(liveIds)]
   const live = new Set(uniqueLiveIds)

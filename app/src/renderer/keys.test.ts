@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, vi } from 'vitest'
-import { appChord, chordLabel, CHORD_TABLE, modLabel } from './keys'
+import { appChord, chordLabel, CHORD_TABLE, findBarPassthrough, modLabel } from './keys'
 
 // keys.ts branches on navigator.platform (mac -> Cmd, else -> Ctrl+Shift). The
 // tests stub the global per case; Node ships a read-only `navigator`, so use
@@ -254,5 +254,34 @@ describe('chordLabel / modLabel', () => {
     expect(chordLabel('close')).toBe('Ctrl+Shift+W')
     expect(chordLabel('help')).toBe('Ctrl+Shift+/')
     expect(modLabel('1–9')).toBe('Ctrl+Shift+1–9')
+  })
+})
+
+describe('findBarPassthrough', () => {
+  // Linux chords: Ctrl+Shift+key. Navigation must bubble out of the find input
+  // (tab/pane/palette/help); editing and mutating chords stay swallowed.
+  const passthrough = (k: string): boolean | null => {
+    const c = appChord(key({ key: k, ctrl: true, shift: true }))
+    return c && findBarPassthrough(c)
+  }
+  it('lets tab and pane navigation through', () => {
+    setPlatform('Linux x86_64')
+    for (const k of ['[', ']', '1', '9', 'arrowleft', 'arrowright', 'arrowup', 'arrowdown']) {
+      expect(passthrough(k)).toBe(true)
+    }
+  })
+  it('lets palette and help through', () => {
+    setPlatform('Linux x86_64')
+    for (const k of ['k', 'o', 'g', '/']) expect(passthrough(k)).toBe(true)
+  })
+  it('keeps editing, mutating, and find chords local', () => {
+    setPlatform('Linux x86_64')
+    // copy/paste (native input behavior), close/zoom/freeze/font (pane
+    // mutation), insert-skip-perms (pty write), find (re-fire), new-tab/pane.
+    for (const k of ['c', 'v', 'w', 'm', 'p', '=', '-', '0', 'y', 'f', 't', 'enter']) {
+      const c = appChord(key({ key: k, ctrl: true, shift: true }))
+      expect(c).not.toBeNull()
+      expect(c && findBarPassthrough(c)).toBe(false)
+    }
   })
 })

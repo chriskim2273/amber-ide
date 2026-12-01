@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import { encode, Decoder, type Frame } from './proto'
 
 function roundtrip(f: Frame): Frame {
@@ -142,6 +142,58 @@ describe('proto', () => {
     )).toThrow(/at/)
   })
 
+  it('roundtrips closed-pane history and skips a bad row without dropping the socket', () => {
+    const list: Frame = { type: 'control', msg: { kind: 'ListClosed' } }
+    expect(roundtrip(list)).toEqual(list)
+    expect(new TextDecoder().decode(encode(list).slice(5))).toBe('"ListClosed"')
+    const reopen: Frame = { type: 'control', msg: { kind: 'ReopenClosed', id: 'ab', name: 'amber-1-1-0-a' } }
+    const forget: Frame = { type: 'control', msg: { kind: 'ForgetClosed', id: 'ab' } }
+    expect(roundtrip(reopen)).toEqual(reopen)
+    expect(roundtrip(forget)).toEqual(forget)
+    expect(new TextDecoder().decode(encode(reopen).slice(5)))
+      .toBe('{"ReopenClosed":{"id":"ab","name":"amber-1-1-0-a"}}')
+
+    const untitled: Frame = {
+      type: 'control',
+      msg: {
+        kind: 'ClosedSessions',
+        sessions: [{ id: 'cd', closed_at: 9, name: 't', cwd: '/home', kind: 'shell', resumable: false }],
+      },
+    }
+    expect(roundtrip(untitled)).toEqual(untitled)
+    expect(new TextDecoder().decode(encode(untitled).slice(5))).not.toContain('title')
+
+    const reply = decodeControlJson(JSON.stringify({
+      ClosedSessions: {
+        sessions: [
+          { id: 1, name: 'x', cwd: '/a', kind: 'shell', closed_at: 1 },
+          { id: 'ab', name: 's', cwd: '/proj', kind: 'pi', closed_at: 10, resumable: true, title: 'Build' },
+          { id: 'bad', name: 's', cwd: '/proj', kind: 'pi', closed_at: 8, resumable: 'yes' },
+          { id: 'cd', name: 't', cwd: '/home', kind: 'shell', closed_at: 9 },
+        ],
+      },
+    }))
+    expect(reply).toEqual({
+      type: 'control',
+      msg: {
+        kind: 'ClosedSessions',
+        sessions: [
+          { id: 'ab', closed_at: 10, name: 's', cwd: '/proj', kind: 'pi', title: 'Build', resumable: true },
+          { id: 'cd', closed_at: 9, name: 't', cwd: '/home', kind: 'shell', resumable: false },
+        ],
+      },
+    })
+
+    const jsonBytes = new TextEncoder().encode('{"ClosedSessions":{"sessions":{}}}')
+    const wire = new Uint8Array(5 + jsonBytes.length)
+    new DataView(wire.buffer).setUint32(0, 1 + jsonBytes.length, false)
+    wire[4] = 0
+    wire.set(jsonBytes, 5)
+    const decoder = new Decoder()
+    decoder.feed(wire)
+    expect(decoder.next()).toBeNull()
+  })
+
   it('decodes additive defaults on a search request', () => {
     expect(decodeControlJson('{"SearchScrollback":{"request_id":1,"query":"x"}}')).toEqual({
       type: 'control',
@@ -185,6 +237,14 @@ describe('proto', () => {
     )
   })
 
+  it('encodes SetProtected with a plain boolean', () => {
+    const f: Frame = { type: 'control', msg: { kind: 'SetProtected', name: 'a', protected: true } }
+    const wire = encode(f)
+    const bodyLen = new DataView(wire.buffer).getUint32(0, false)
+    const json = new TextDecoder().decode(wire.slice(5, 4 + bodyLen))
+    expect(json).toBe('{"SetProtected":{"name":"a","protected":true}}')
+  })
+
   it('parses an AttachBacklog announcement', () => {
     // Shape-lock against the Rust decoder: epoch is a JSON string (it exceeds
     // Number's 2^53 precision), full is a bool, end_offset a plain number.
@@ -219,9 +279,60 @@ describe('proto', () => {
     })
   })
 
-  it('rejects a session with an unknown daemon kind from the wire', () => {
-    expect(() => decodeControlJson('{"Sessions":{"sessions":[{"name":"amber-1-1-0-x","cwd":"/tmp","kind":"unknown","alive":true}]}}'))
+  it('skips (never rejects) a session with an unknown daemon kind from the wire', () => {
+    // Forward compatibility (2026-09-14 outage): a newer daemon's kind must
+    // degrade to a skipped entry, not throw away the whole Sessions list and
+    // wedge the client in a connect/decode/drop loop. This deliberately
+    // reverses the old reject-on-unknown-kind contract.
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const frame = decodeControlJson('{"Sessions":{"sessions":[' +
+        '{"name":"amber-1-1-0-a","cwd":"/tmp","kind":"shell","alive":true},' +
+        '{"name":"amber-1-1-0-x","cwd":"/tmp","kind":"futurekind","alive":true}]}}')
+      expect(frame).toEqual({
+        type: 'control',
+        msg: { kind: 'Sessions', sessions: [{ name: 'amber-1-1-0-a', cwd: '/tmp', kind: 'shell', alive: true }] },
+      })
+      expect(warn).toHaveBeenCalledTimes(1)
+      expect(warn.mock.calls[0]?.[0]).toContain('futurekind')
+      // A repeat frame with the same unknown kind stays silent (once-per-kind).
+      const again = decodeControlJson('{"Sessions":{"sessions":[{"name":"amber-1-1-0-x","cwd":"/tmp","kind":"futurekind","alive":true}]}}')
+      expect(again).toEqual({ type: 'control', msg: { kind: 'Sessions', sessions: [] } })
+      expect(warn).toHaveBeenCalledTimes(1)
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
+  it('decodes a kind:muse session from the daemon wire', () => {
+    // The exact 2026-09-14 outage payload shape: the daemon serves
+    // kind:"muse" sessions and the client must accept them.
+    const frame = decodeControlJson('{"Sessions":{"sessions":[{"name":"amber-1-1-33-x","cwd":"/tmp","kind":"muse","alive":true,"slot":6}]}}')
+    expect(frame).toEqual({
+      type: 'control',
+      msg: { kind: 'Sessions', sessions: [{ name: 'amber-1-1-33-x', cwd: '/tmp', kind: 'muse', alive: true, slot: 6 }] },
+    })
+  })
+
+  it('skips unknown kinds in SessionsChanged.added too', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const frame = decodeControlJson('{"SessionsChanged":{"added":[' +
+        '{"name":"amber-1-1-0-n","cwd":"/tmp","kind":"nextkind","alive":true}],"removed":[]}}')
+      expect(frame).toEqual({ type: 'control', msg: { kind: 'SessionsChanged', added: [], removed: [] } })
+      expect(warn).toHaveBeenCalledTimes(1)
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
+  it('still rejects malformed session entries', () => {
+    expect(() => decodeControlJson('{"Sessions":{"sessions":[null]}}')).toThrow(/session kind/)
+    expect(() => decodeControlJson('{"Sessions":{"sessions":[{"name":"amber-1-1-0-x","cwd":"/tmp","alive":true}]}}'))
       .toThrow(/session kind/)
+    expect(() => decodeControlJson('{"Sessions":{"sessions":[{"name":"amber-1-1-0-x","cwd":"/tmp","kind":42,"alive":true}]}}'))
+      .toThrow(/session kind/)
+    expect(() => decodeControlJson('{"Sessions":{"sessions":{"nope":true}}}')).toThrow(/sessions payload/)
   })
 
   it('roundtrips an Activity control frame (daemon -> app)', () => {

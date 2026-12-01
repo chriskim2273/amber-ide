@@ -64,6 +64,11 @@ pub struct SessionInfo {
     /// (an older daemon) decode as `0` = unassigned, which never resolves.
     #[serde(default)]
     pub slot: u32,
+    /// Manual user protection from automatic suspension (see
+    /// `SessionMeta::protected`). `#[serde(default)]` keeps the wire
+    /// back-compatible: peers that omit it decode as false.
+    #[serde(default)]
+    pub protected: bool,
 }
 
 /// One bounded, printable hit from a daemon-side retained-scrollback search.
@@ -88,6 +93,21 @@ pub struct RecoveryEvent {
     pub detail: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<i32>,
+}
+
+/// A closed pane the user can reopen. The resume id stays on the daemon;
+/// `resumable` only says an agent conversation was recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClosedSessionInfo {
+    pub id: String,
+    pub closed_at: u64,
+    pub name: String,
+    pub cwd: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub resumable: bool,
 }
 
 /// Epochs ride the JSON wire as STRINGS: they are nanos-derived u64s whose
@@ -596,6 +616,11 @@ pub enum ControlMsg {
     /// the supervisor (SIGUSR2) to relaunch `claude --resume`. Non-claude /
     /// unknown sessions reply `Error`.
     Resume { name: String },
+    /// Client -> daemon: mark a session protected (or clear it) so the
+    /// automatic memory/host-pressure guardians never park it. A manual
+    /// `Suspend` still applies; protection only blocks the automatic path.
+    /// Unknown sessions reply `Error`.
+    SetProtected { name: String, protected: bool },
     /// Ask the daemon to flush a snapshot to the state store now.
     Snapshot,
     /// Daemon reply: the snapshot completed successfully.
@@ -627,6 +652,16 @@ pub enum ControlMsg {
     ClearRecoveryEvents,
     RecoveryEvents { events: Vec<RecoveryEvent> },
     RecoveryEventsCleared,
+    /// Client -> daemon: list panes closed on this machine. Reply is
+    /// `ClosedSessions` on the requesting connection only — never a watcher
+    /// broadcast, so an older strict client is not forced to decode it.
+    ListClosed,
+    ClosedSessions { sessions: Vec<ClosedSessionInfo> },
+    /// Reopen one archived pane as a new session `name`. The daemon replies
+    /// `Created`, then `TitleSet` when a title was stored, then
+    /// `ClosedSessions` with the row consumed.
+    ReopenClosed { id: String, name: String },
+    ForgetClosed { id: String },
     /// Daemon -> client: the requested session's full scrollback bytes.
     ///
     /// **Superseded by [`Frame::Backlog`] (wire tag 2) and no longer emitted.**
@@ -823,6 +858,7 @@ fn known_control_variant(name: &str) -> bool {
             | "ReportRunState"
             | "Suspend"
             | "Resume"
+            | "SetProtected"
             | "Snapshot"
             | "SnapshotOk"
             | "DumpBacklog"
@@ -1562,6 +1598,7 @@ mod tests {
             cols: 120,
             rows: 40,
             slot: 3,
+            protected: false,
         };
         let full = Frame::Control(ControlMsg::Sessions { sessions: vec![info.clone()] });
         assert_eq!(roundtrip(&full), full);
@@ -1666,6 +1703,7 @@ mod tests {
             cols: 80,
             rows: 24,
             slot: 1,
+            protected: false,
         };
         let f = Frame::Control(ControlMsg::Sessions { sessions: vec![info] });
         assert_eq!(roundtrip(&f), f);

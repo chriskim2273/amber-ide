@@ -33,6 +33,7 @@ pub struct Candidate {
     pub running: bool,
     pub has_resume_id: bool,
     pub suspended: bool,
+    pub protected: bool,
 }
 
 /// A host-pressure victim. It carries only host-policy truth: user activity
@@ -41,6 +42,7 @@ pub struct HostPressureCandidate {
     pub name: String,
     pub memory_kb: u64,
     pub last_user_ms: u64,
+    pub protected: bool,
 }
 
 pub fn pressure_level(previous: PressureLevel, current_kb: u64, budget_kb: u64) -> PressureLevel {
@@ -69,6 +71,7 @@ pub fn select_candidate(now_ms: u64, candidates: &[Candidate]) -> Option<&Candid
                 && candidate.running
                 && candidate.has_resume_id
                 && !candidate.suspended
+                && !candidate.protected
                 && now_ms.saturating_sub(candidate.last_used_ms) >= RECENT_USE_MS
         })
         .min_by(|left, right| {
@@ -209,7 +212,10 @@ fn host_step(
                 blocked = now_ms.saturating_sub(started) >= SUSPEND_STALL_MS;
                 None
             } else {
-                let candidate = candidates.first().map(|candidate| candidate.name.clone());
+                let candidate = candidates
+                    .iter()
+                    .find(|candidate| !candidate.protected)
+                    .map(|candidate| candidate.name.clone());
                 blocked = candidate.is_none();
                 candidate
             };
@@ -545,6 +551,7 @@ mod tests {
         running: bool,
         has_resume_id: bool,
         suspended: bool,
+        protected: bool,
     ) -> Candidate {
         Candidate {
             name: name.to_string(),
@@ -554,6 +561,7 @@ mod tests {
             running,
             has_resume_id,
             suspended,
+            protected,
         }
     }
 
@@ -634,10 +642,10 @@ mod tests {
     fn selects_oldest_safe_candidate_then_largest_then_name() {
         let now = 500_000;
         let candidates = vec![
-            candidate("focused", 1, 400_000, true, true, true, false),
-            candidate("b", 900, 100_000, true, true, true, false),
-            candidate("a", 900, 100_000, true, true, true, false),
-            candidate("shell", 2000, 0, false, true, true, false),
+            candidate("focused", 1, 400_000, true, true, true, false, false),
+            candidate("b", 900, 100_000, true, true, true, false, false),
+            candidate("a", 900, 100_000, true, true, true, false, false),
+            candidate("shell", 2000, 0, false, true, true, false, false),
         ];
         assert_eq!(
             select_candidate(now, &candidates).map(|c| c.name.as_str()),
@@ -649,17 +657,18 @@ mod tests {
     fn excludes_recent_unrecorded_nonrunning_and_suspended_sessions() {
         let now = 500_000;
         let cases = [
-            candidate("recent", 1, now - 1, true, true, true, false),
-            candidate("no-id", 1, 0, true, true, false, false),
-            candidate("retrying", 1, 0, true, false, true, false),
-            candidate("manual", 1, 0, true, true, true, true),
+            candidate("recent", 1, now - 1, true, true, true, false, false),
+            candidate("no-id", 1, 0, true, true, false, false, false),
+            candidate("retrying", 1, 0, true, false, true, false, false),
+            candidate("manual", 1, 0, true, true, true, true, false),
+            candidate("protected", 1, 0, true, true, true, false, true),
         ];
         assert!(select_candidate(now, &cases).is_none());
     }
 
     #[test]
     fn below_warning_and_warning_never_select_a_victim() {
-        let candidates = [candidate("old", 10, 0, true, true, true, false)];
+        let candidates = [candidate("old", 10, 0, true, true, true, false, false)];
         let normal = step(PressureLevel::Normal, 500_000, 699, 1000, None, &candidates);
         assert_eq!(normal.level, PressureLevel::Normal);
         assert_eq!(normal.candidate, None);
@@ -674,8 +683,8 @@ mod tests {
     #[test]
     fn critical_parks_exactly_one_oldest_candidate_after_snapshot() {
         let candidates = [
-            candidate("newer", 20, 200_000, true, true, true, false),
-            candidate("oldest", 10, 100_000, true, true, true, false),
+            candidate("newer", 20, 200_000, true, true, true, false, false),
+            candidate("oldest", 10, 100_000, true, true, true, false, false),
         ];
         let mut decision = step(
             PressureLevel::Warning,
@@ -706,7 +715,7 @@ mod tests {
 
     #[test]
     fn next_step_remeasures_before_selecting_a_second_victim() {
-        let candidates = [candidate("old", 10, 0, true, true, true, false)];
+        let candidates = [candidate("old", 10, 0, true, true, true, false, false)];
         let first = step(
             PressureLevel::Warning,
             500_000,
@@ -724,7 +733,7 @@ mod tests {
 
     #[test]
     fn pending_cleanup_delays_blocking_for_ten_seconds_and_prevents_a_second_victim() {
-        let candidates = [candidate("other", 10, 0, true, true, true, false)];
+        let candidates = [candidate("other", 10, 0, true, true, true, false, false)];
         let pending = step(
             PressureLevel::Critical,
             10_999,
@@ -750,7 +759,7 @@ mod tests {
 
     #[test]
     fn snapshot_failure_marks_pressure_blocked_without_suspending() {
-        let candidates = [candidate("old", 10, 0, true, true, true, false)];
+        let candidates = [candidate("old", 10, 0, true, true, true, false, false)];
         let mut decision = step(PressureLevel::Normal, 500_000, 900, 1000, None, &candidates);
         let suspended = std::cell::Cell::new(0);
         let error = apply_action(
@@ -814,7 +823,7 @@ mod tests {
 
     #[test]
     fn clearing_pressure_never_calls_snapshot_or_suspend() {
-        let candidates = [candidate("old", 10, 0, true, true, true, false)];
+        let candidates = [candidate("old", 10, 0, true, true, true, false, false)];
         let mut decision = step(
             PressureLevel::Critical,
             500_000,
@@ -845,6 +854,7 @@ mod tests {
             name: name.to_string(),
             memory_kb: 10,
             last_user_ms: 0,
+            protected: false,
         }
     }
 

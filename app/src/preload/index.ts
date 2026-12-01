@@ -33,6 +33,9 @@ contextBridge.exposeInMainWorld('amber', {
   // Slice 3 freeze grace: park/un-park a claude session to free its RAM.
   suspendSession: (name: string) => ipcRenderer.send('daemon-command', { cmd: 'suspend', name }),
   resumeSession: (name: string) => ipcRenderer.send('daemon-command', { cmd: 'resume', name }),
+  // Manual protection from automatic suspension: the guardians never park a
+  // protected session. A manual freeze still applies.
+  setSessionProtected: (name: string, protect: boolean) => ipcRenderer.send('daemon-command', { cmd: 'setProtected', name, protected: protect }),
   focusSession: (name: string) => ipcRenderer.send('daemon-command', { cmd: 'focus', name }),
   // Request the daemon dump a session's scrollback ring; the reply arrives as a
   // `Backlog` control frame via onDaemonEvent (correlated by name renderer-side).
@@ -41,6 +44,9 @@ contextBridge.exposeInMainWorld('amber', {
     ipcRenderer.send('daemon-command', { cmd: 'searchScrollback', requestId, query, names, limit }),
   listRecoveryEvents: (limit: number) => ipcRenderer.send('daemon-command', { cmd: 'listRecoveryEvents', limit }),
   clearRecoveryEvents: () => ipcRenderer.send('daemon-command', { cmd: 'clearRecoveryEvents' }),
+  listClosedSessions: () => ipcRenderer.send('daemon-command', { cmd: 'listClosed' }),
+  reopenClosedSession: (id: string, name: string) => ipcRenderer.send('daemon-command', { cmd: 'reopenClosed', id, name }),
+  forgetClosedSession: (id: string) => ipcRenderer.send('daemon-command', { cmd: 'forgetClosed', id }),
   // Memory budget: view (`getMemoryBudget`) / change (`setMemoryBudget`, MiB;
   // 0 = auto). The `BudgetApplied` reply arrives via onDaemonEvent.
   getMemoryBudget: () => ipcRenderer.send('daemon-command', { cmd: 'getMemoryBudget' }),

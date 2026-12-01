@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import {
   parseServerMsg, toDaemonEvent, ControlLink, PaneLink, PiPaneLink, createAmber,
-  type SocketLike, type PortLike, type AmberDeps, type RouterApi,
+  type SocketLike, type PortLike, type AmberDeps, type RouterApi, type BrowserApi,
 } from './amber'
 
 class FakeSocket implements SocketLike {
@@ -54,6 +54,10 @@ describe('parseServerMsg', () => {
       .toEqual({ t: 'piEvent', name: 'pi', seq: 2, event: { kind: 'agent_start' } })
     expect(parseServerMsg('{"t":"piStatus","name":"pi","available":true}'))
       .toEqual({ t: 'piStatus', name: 'pi', available: true })
+    expect(parseServerMsg('{"t":"browserEvent","event":{"type":"runtime","id":"browser-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}'))
+      .toEqual({ t: 'browserEvent', event: { type: 'runtime', id: 'browser-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' } })
+    expect(parseServerMsg('{"t":"browserAssociation","ws":1,"tab":2,"browser":{"id":"browser-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","width":420,"collapsed":false}}'))
+      .toEqual({ t: 'browserAssociation', ws: 1, tab: 2, browser: { id: 'browser-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', width: 420, collapsed: false } })
   })
 
   it('returns null for an unknown t or malformed JSON', () => {
@@ -84,6 +88,37 @@ describe('toDaemonEvent', () => {
       .toEqual({ frame: { type: 'control', msg: { kind: 'MemoryPressure', level: 'warning', current_kb: 7, budget_kb: 10, blocked: true } } })
     expect(toDaemonEvent({ t: 'resourcePressure', level: 'critical', causes: ['memory'], blocked: false }))
       .toEqual({ frame: { type: 'control', msg: { kind: 'ResourcePressure', level: 'critical', causes: ['memory'], blocked: false } } })
+  })
+
+  it('maps closedSessions onto the desktop ClosedSessions frame', () => {
+    const parsed = parseServerMsg(JSON.stringify({
+      t: 'closedSessions',
+      sessions: [
+        { id: 'ab', closedAt: 10, name: 's', cwd: '/proj', kind: 'pi', title: 'Build', resumable: true },
+        { nope: true },
+        { id: 'cd', closedAt: 9, name: 't', cwd: '/home', kind: 'shell' },
+      ],
+    }))
+    expect(parsed).toEqual({
+      t: 'closedSessions',
+      sessions: [
+        { id: 'ab', closedAt: 10, name: 's', cwd: '/proj', kind: 'pi', title: 'Build', resumable: true },
+        { id: 'cd', closedAt: 9, name: 't', cwd: '/home', kind: 'shell', resumable: false },
+      ],
+    })
+    expect(parsed && parsed.t === 'closedSessions' ? toDaemonEvent(parsed) : null).toEqual({
+      frame: {
+        type: 'control',
+        msg: {
+          kind: 'ClosedSessions',
+          sessions: [
+            { id: 'ab', closed_at: 10, name: 's', cwd: '/proj', kind: 'pi', title: 'Build', resumable: true },
+            { id: 'cd', closed_at: 9, name: 't', cwd: '/home', kind: 'shell', resumable: false },
+          ],
+        },
+      },
+    })
+    expect(parseServerMsg('{"t":"closedSessions","sessions":{}}')).toBeNull()
   })
 })
 
@@ -271,11 +306,11 @@ describe('PaneLink', () => {
       newChannel: () => ({ port1: new FakePort(), port2: {} }),
       postPanePort: (session, port2) => posted.push({ session, port2 }),
       clipboard: { writeText: () => Promise.resolve(), readText: () => Promise.resolve('') },
+      pasteImage: () => Promise.resolve('/tmp/x.png'),
       home: '/home/x',
       machineName: 'teapot-dev',
       softwareGl: false,
       layoutGet: () => Promise.resolve({ text: null, version: null }),
-      pasteImage: () => Promise.resolve('/tmp/x.png'),
       layoutSave: () => Promise.resolve({ ok: true, version: null }),
       usageApi: () => Promise.resolve({ providers: [] }),
       routerApi: {
@@ -285,6 +320,14 @@ describe('PaneLink', () => {
         saveSlots: async () => ({ ok: true }),
         revealKey: async () => '',
         logTail: async () => '',
+      },
+      browserApi: {
+        context: async () => ({ ok: false, error: 'BROWSER_HOST_UNAVAILABLE' }),
+        command: async () => ({ ok: false, error: 'BROWSER_HOST_UNAVAILABLE' }),
+        recovery: async () => ({ ok: false, error: 'BROWSER_HOST_UNAVAILABLE' }),
+        snapshot: async () => ({ ok: false, error: 'BROWSER_HOST_UNAVAILABLE' }),
+        importWorkspace: async () => ({ ok: false, error: 'BROWSER_HOST_UNAVAILABLE' }),
+        frame: async () => ({ ok: false, error: 'BROWSER_HOST_UNAVAILABLE' }),
       },
     }
     const amber = createAmber(deps)
@@ -439,6 +482,7 @@ describe('createAmber', () => {
       newChannel: () => ({ port1: new FakePort(), port2: {} }),
       postPanePort: () => {},
       clipboard: { writeText: () => Promise.resolve(), readText: () => Promise.resolve('clip') },
+      pasteImage: () => Promise.resolve('/tmp/x.png'),
       home: '/home/x',
       machineName: 'teapot-dev',
       softwareGl: false,
@@ -446,12 +490,23 @@ describe('createAmber', () => {
       layoutSave: () => Promise.resolve({ ok: true, version: null }),
       usageApi: () => Promise.resolve({ providers: [] }),
       routerApi: silentRouterApi(),
+      browserApi: silentBrowserApi(),
       ...overrides,
     }
   }
 
+  function silentBrowserApi(): BrowserApi {
+    return {
+      context: async () => ({ ok: false, error: 'BROWSER_HOST_UNAVAILABLE' }),
+      command: async () => ({ ok: false, error: 'BROWSER_HOST_UNAVAILABLE' }),
+      recovery: async () => ({ ok: false, error: 'BROWSER_HOST_UNAVAILABLE' }),
+      snapshot: async () => ({ ok: false, error: 'BROWSER_HOST_UNAVAILABLE' }),
+      importWorkspace: async () => ({ ok: false, error: 'BROWSER_HOST_UNAVAILABLE' }),
+      frame: async () => ({ ok: false, error: 'BROWSER_HOST_UNAVAILABLE' }),
+    }
+  }
+
   function silentRouterApi(): RouterApi {
-      pasteImage: () => Promise.resolve('/tmp/x.png'),
     return {
       status: async () => JSON.stringify({ managed: true, unit: 'inactive', port: 7719, error: 'router unreachable' }),
       action: async () => ({ ok: false, error: 'router unreachable' }),
@@ -519,6 +574,7 @@ describe('createAmber', () => {
     amber.renameSession('n', 'm')
     amber.suspendSession('n')
     amber.resumeSession('n')
+    amber.setSessionProtected('n', true)
     amber.dumpBacklog('n')
 
     expect(socket.sent).toEqual([
@@ -527,11 +583,30 @@ describe('createAmber', () => {
       JSON.stringify({ t: 'move', from: 'n', to: 'm' }),
       JSON.stringify({ t: 'suspend', name: 'n' }),
       JSON.stringify({ t: 'resume', name: 'n' }),
+      JSON.stringify({ t: 'set-protected', name: 'n', protected: true }),
       JSON.stringify({ t: 'dumpBacklog', name: 'n' }),
     ])
     // None of the whitelist ever includes a resize — the daemon-facing gate
     // (`map_browser_msg`) is Rust-side tested; this locks the shim never even
     // tries.
+    for (const raw of socket.sent) {
+      expect(JSON.parse(raw as string).t).not.toBe('resize')
+    }
+  })
+
+  it('listClosedSessions/reopenClosedSession/forgetClosedSession send the closed-history shapes', () => {
+    const socket = new FakeSocket()
+    const amber = createAmber(deps({ connectSocket: () => socket }))
+    socket.open()
+    socket.sent.length = 0
+    amber.listClosedSessions?.()
+    amber.reopenClosedSession?.('ab'.repeat(16), 'amber-1-1-0-a')
+    amber.forgetClosedSession?.('ab'.repeat(16))
+    expect(socket.sent).toEqual([
+      JSON.stringify({ t: 'listClosed' }),
+      JSON.stringify({ t: 'reopenClosed', id: 'ab'.repeat(16), name: 'amber-1-1-0-a' }),
+      JSON.stringify({ t: 'forgetClosed', id: 'ab'.repeat(16) }),
+    ])
     for (const raw of socket.sent) {
       expect(JSON.parse(raw as string).t).not.toBe('resize')
     }
@@ -561,6 +636,14 @@ describe('createAmber', () => {
     await expect(amber.clipboardRead()).resolves.toBe('hi')
   })
 
+  it('pasteImage delegates to the injected upload with session and file', async () => {
+    const upload = vi.fn(async () => '/tmp/amber-clip-remote.png')
+    const amber = createAmber(deps({ pasteImage: upload }))
+    const file = new File([new Uint8Array(10)], 'paste.png', { type: 'image/png' })
+    await expect(amber.pasteImage!('amber-1-1-0-aa', file)).resolves.toBe('/tmp/amber-clip-remote.png')
+    expect(upload).toHaveBeenCalledWith('amber-1-1-0-aa', file)
+  })
+
   it('loadLayout/saveLayout are a thin passthrough to the injected HTTP hooks', async () => {
     const layoutGet = vi.fn(() => Promise.resolve({ text: '{"a":1}', version: 'v1' }))
     const layoutSave = vi.fn((text: string, version: string | null) =>
@@ -585,14 +668,6 @@ describe('createAmber', () => {
       () => amber.saveWorkspaceFile('{}', 'x.amberws'),
       () => amber.openWorkspaceFile(),
       () => amber.pickFolder(),
-  it('pasteImage delegates to the injected upload with session and file', async () => {
-    const upload = vi.fn(async () => '/tmp/amber-clip-remote.png')
-    const amber = createAmber(deps({ pasteImage: upload }))
-    const file = new File([new Uint8Array(10)], 'paste.png', { type: 'image/png' })
-    await expect(amber.pasteImage!('amber-1-1-0-aa', file)).resolves.toBe('/tmp/amber-clip-remote.png')
-    expect(upload).toHaveBeenCalledWith('amber-1-1-0-aa', file)
-  })
-
       () => amber.revealPath('/x'),
       () => amber.editorOpenDialog(),
       () => amber.editorRead('/x'),
@@ -666,5 +741,46 @@ describe('createAmber', () => {
       ['save', [{ id: 'a' }]],
       ['key', 'alpha'],
     ])
+  })
+
+  it('browserCommand uses the injected host proxy and fans association to listeners', async () => {
+    const calls: unknown[] = []
+    const associations: unknown[] = []
+    const events: unknown[] = []
+    const amber = createAmber(deps({
+      browserApi: {
+        context: async (value) => { calls.push(['context', value]); return { ok: true, workspace: 1, tab: 2, browserId: null } },
+        command: async (value, context) => {
+          calls.push(['command', value, context])
+          return {
+            ok: true,
+            result: { id: 'browser-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', presentation: 'remote' },
+            association: { kind: 'association', ws: 1, tab: 2, browser: { id: 'browser-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', width: 420, collapsed: false } },
+            events: [{ kind: 'event', event: { type: 'runtime', id: 'browser-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' } }],
+          }
+        },
+        recovery: async () => ({ ok: true, result: [] }),
+        snapshot: async () => ({ ok: true, result: {} }),
+        importWorkspace: async () => ({ ok: false, error: 'BROWSER_HOST_UNAVAILABLE' }),
+        frame: async () => ({ ok: false, error: 'BROWSER_HOST_UNAVAILABLE' }),
+      },
+    }))
+    const onAssociation = amber.onBrowserAssociation
+    const onEvent = amber.onTabBrowserEvent
+    if (onAssociation) onAssociation((value) => { associations.push(value) })
+    if (onEvent) onEvent((value) => { events.push(value) })
+    const setContext = amber.setBrowserContext
+    expect(setContext).toBeTypeOf('function')
+    await expect(setContext!({ workspace: 1, tab: 2, collapsed: false })).resolves.toMatchObject({ ok: true })
+    await expect(amber.browserCommand({ type: 'open' })).resolves.toMatchObject({
+      ok: true,
+      result: { id: 'browser-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', presentation: 'remote' },
+    })
+    expect(calls).toEqual([
+      ['context', { workspace: 1, tab: 2, collapsed: false }],
+      ['command', { type: 'open' }, { workspace: 1, tab: 2, collapsed: false }],
+    ])
+    expect(associations).toEqual([{ ws: 1, tab: 2, browser: { id: 'browser-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', width: 420, collapsed: false } }])
+    expect(events).toEqual([{ type: 'runtime', id: 'browser-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' }])
   })
 })

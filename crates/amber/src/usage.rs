@@ -1,6 +1,6 @@
 //! Agent plan-quota collection (design 2026-09-01).
 //!
-//! Two real sources, one honest absence:
+//! Three real sources, two honest absences:
 //! - **claude**: `GET https://api.anthropic.com/api/oauth/usage` with the
 //!   user's own stored OAuth token — the call `/usage` makes. HTTPS happens by
 //!   INVOKING `curl`, never by linking a TLS stack: `amber` stays std-only
@@ -9,16 +9,23 @@
 //! - **codex**: live `account/rateLimits/read` through its local app-server.
 //!   Rollout helpers remain diagnostic only; production never calls stale logs
 //!   a live quota. Codex owns its login; Amber never copies its credentials.
-//! - **grok**: nothing exists to read. It gets a row that says so.
+//! - **antigravity**: `POST .../v1internal:retrieveUserQuotaSummary` with the
+//!   user's own pi OAuth token — the call the agy CLI's `/usage` panel makes.
+//!   Same curl-invocation rule as claude. The backend 403s any User-Agent
+//!   without the `antigravity` prefix (verified live 2026-09-22), so the
+//!   request identifies as `antigravity/amber-quota`: the required prefix,
+//!   honestly suffixed.
+//! - **grok**, **muse**: nothing exists to read. They get rows that say so.
 //!
-//! The Claude token is read per poll, passed only as a `curl` argv element, and never
-//! logged, persisted, or placed in any frame. Amber never refreshes it: minting
+//! OAuth tokens are read per poll, passed only as a `curl` argv element, and never
+//! logged, persisted, or placed in any frame. Amber never refreshes them: minting
 //! or rotating a credential as a side effect of a read-only status poll is the
 //! mistake `load_token()` exists to avoid.
 //!
-//! Claude polls at most every 5 min with a 10-min backoff after a 429: the
-//! endpoint is undocumented and rate-limits, so amber stays a polite client
-//! and names the real HTTP failure instead of parsing error bodies as usage.
+//! Claude and antigravity poll at most every 5 min with a 10-min backoff after
+//! a 429: the endpoints are undocumented and rate-limit, so amber stays a
+//! polite client and names the real HTTP failure instead of parsing error
+//! bodies as usage.
 
 use amber_core::proto::{Gauge, ProviderUsage};
 use std::path::{Path, PathBuf};
@@ -41,6 +48,12 @@ pub struct RunOutput {
 pub type Runner = dyn Fn(&[&str]) -> std::io::Result<RunOutput> + Send + Sync;
 
 const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+const ANTIGRAVITY_QUOTA_URL: &str =
+    "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary";
+/// The backend's UA gate keys on the `antigravity` prefix (verified live
+/// 2026-09-22: `curl/8.0`, `node`, and `amber-quota/1.0` all 403 with
+/// `SUBSCRIPTION_REQUIRED`; `antigravity/amber-quota` 200s).
+const ANTIGRAVITY_USER_AGENT: &str = "antigravity/amber-quota";
 const CURL_TIMEOUT_SECS: &str = "5";
 /// Marker curl appends via `-w` so the HTTP status survives the stdout-only
 /// runner seam. Always its own final line; a body without one (unit fixtures)
@@ -83,6 +96,18 @@ pub fn claude_config_dir() -> Option<PathBuf> {
         }
     }
     crate::platform::user_home().map(|home| home.join(".claude"))
+}
+
+/// `$PI_AGENT_DIR` when it is an existing directory, else `~/.pi/agent` —
+/// where pi keeps `auth.json` (the same override pi's own extensions honor).
+pub fn pi_agent_dir() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("PI_AGENT_DIR") {
+        let p = PathBuf::from(dir);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    crate::platform::user_home().map(|home| home.join(".pi").join("agent"))
 }
 
 /// Parse an RFC3339 timestamp to unix seconds without pulling in chrono.
@@ -319,6 +344,185 @@ fn fetch_claude(dir: Option<&Path>, now: i64, run: &Runner) -> (ProviderUsage, b
     }
 }
 
+/// A quota pool from a `retrieveUserQuotaSummary` bucket id: the `(kind slug,
+/// label)` pair, or `None` for a prefix amber cannot name. Unknown prefixes
+/// are skipped like claude's codename keys — no gauge for a pool with no
+/// user-interpretable meaning.
+fn antigravity_pool(bucket_id: &str) -> Option<(&'static str, &'static str)> {
+    if bucket_id.starts_with("gemini-") {
+        Some(("gemini", "Gemini"))
+    } else if bucket_id.starts_with("3p-") {
+        Some(("claude-gpt", "Claude+GPT"))
+    } else {
+        None
+    }
+}
+
+/// Gauges from a `retrieveUserQuotaSummary` body, in server order.
+///
+/// The endpoint states REMAINING fractions while [`Gauge`] carries USED
+/// percent, so each gauge is the exact complement `100 * (1 - remaining)`.
+/// That is not a derived percentage in the design's sense: no plan limit is
+/// guessed, the server's own number is only flipped to the wire's polarity.
+pub fn parse_antigravity_quota(body: &str, now: i64) -> Result<Vec<Gauge>, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("unreadable usage response: {e}"))?;
+    let mut gauges = Vec::new();
+    if let Some(groups) = v.get("groups").and_then(|g| g.as_array()) {
+        for group in groups {
+            let buckets = group.get("buckets").and_then(|b| b.as_array());
+            for bucket in buckets.into_iter().flatten() {
+                let Some(id) = bucket.get("bucketId").and_then(|b| b.as_str()) else {
+                    continue;
+                };
+                let Some((slug, pool)) = antigravity_pool(id) else {
+                    continue;
+                };
+                let Some(remaining) = bucket
+                    .get("remainingFraction")
+                    .and_then(serde_json::Value::as_f64)
+                else {
+                    continue;
+                };
+                let window = bucket.get("window").and_then(|w| w.as_str()).unwrap_or("?");
+                let resets = bucket
+                    .get("resetTime")
+                    .and_then(|r| r.as_str())
+                    .and_then(rfc3339_to_unix);
+                let used = ((1.0 - remaining) * 100.0).clamp(0.0, 100.0);
+                gauges.push(gauge(
+                    &format!("{slug}-{window}"),
+                    &format!("{pool} {window}"),
+                    used,
+                    resets,
+                    now,
+                ));
+            }
+        }
+    }
+    if gauges.is_empty() {
+        return Err("usage response carried no readable windows".into());
+    }
+    Ok(gauges)
+}
+
+/// Collect antigravity's quota. `dir` defaults to [`pi_agent_dir`].
+pub fn antigravity_usage_with(dir: Option<&Path>, now: i64, run: &Runner) -> ProviderUsage {
+    fetch_antigravity(dir, now, run).0
+}
+
+/// The raw antigravity fetch, plus whether the endpoint rate-limited us. The
+/// bool drives the backoff gate; matching on detail strings would be fragile.
+fn fetch_antigravity(dir: Option<&Path>, now: i64, run: &Runner) -> (ProviderUsage, bool) {
+    let provider = "antigravity";
+    let not_limited = |u: ProviderUsage| (u, false);
+    let Some(dir) = dir.map(Path::to_path_buf).or_else(pi_agent_dir) else {
+        return not_limited(unavailable(provider, "no home directory", now));
+    };
+    let Ok(raw) = std::fs::read_to_string(dir.join("auth.json")) else {
+        return not_limited(unavailable(provider, "pi antigravity not logged in", now));
+    };
+    let Ok(creds) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return not_limited(unavailable(provider, "pi auth.json unreadable", now));
+    };
+    let Some(oauth) = creds.get("google-antigravity") else {
+        return not_limited(unavailable(provider, "pi antigravity not logged in", now));
+    };
+    let Some(token) = oauth.get("access").and_then(|t| t.as_str()) else {
+        return not_limited(unavailable(provider, "pi antigravity not logged in", now));
+    };
+    let Some(project) = oauth
+        .get("projectId")
+        .and_then(|p| p.as_str())
+        .filter(|p| !p.is_empty())
+    else {
+        return not_limited(unavailable(provider, "pi antigravity has no project id", now));
+    };
+    // `expires` is milliseconds. Like claude: amber never spends the refresh
+    // token — a read-only status poll must not mint credentials. Pi refreshes
+    // on its own next use; until then the row says so.
+    if let Some(exp_ms) = oauth.get("expires").and_then(serde_json::Value::as_i64) {
+        if exp_ms / 1000 <= now {
+            let mut u = unavailable(provider, "antigravity token expired — run pi to refresh", now);
+            u.state = "needs-auth".into();
+            return not_limited(u);
+        }
+    }
+    let auth = format!("Authorization: Bearer {token}");
+    // Built with serde, not string interpolation: the project id comes from
+    // the user's own disk and must not be able to break the JSON body.
+    let data = serde_json::json!({"project": project}).to_string();
+    let out = run(&[
+        "-sS",
+        "--max-time",
+        CURL_TIMEOUT_SECS,
+        "-w",
+        "\n__amber_http:%{http_code}",
+        "-X",
+        "POST",
+        "-H",
+        &auth,
+        "-H",
+        "Content-Type: application/json",
+        "-A",
+        ANTIGRAVITY_USER_AGENT,
+        "--data",
+        &data,
+        ANTIGRAVITY_QUOTA_URL,
+    ]);
+    let out = match out {
+        Ok(out) if out.ok => out,
+        // Never surface curl's stderr verbatim: it can echo the request line,
+        // and the request line carries the Bearer [REDACTED]
+        Ok(out) => {
+            return not_limited(errored(
+                provider,
+                format!("usage request failed ({})", out.status),
+                now,
+            ));
+        }
+        Err(e) => {
+            return not_limited(errored(provider, format!("could not run curl: {e}"), now));
+        }
+    };
+    // Dispatch on the captured status BEFORE the parser ever sees the body —
+    // an error JSON carries no windows and would otherwise surface as the
+    // misleading "no readable windows".
+    let (body, status) = split_status(&out.stdout);
+    match status.unwrap_or(200) {
+        200 => match parse_antigravity_quota(body, now) {
+            Ok(gauges) => not_limited(ProviderUsage {
+                provider: provider.into(),
+                plan: None,
+                gauges,
+                updated: now.max(0) as u64,
+                state: "ok".into(),
+                detail: None,
+            }),
+            Err(e) => not_limited(errored(provider, e, now)),
+        },
+        429 => (errored(provider, RATE_LIMIT_DETAIL.into(), now), true),
+        401 => {
+            let mut u =
+                unavailable(provider, "antigravity token rejected — run pi to refresh", now);
+            u.state = "needs-auth".into();
+            not_limited(u)
+        }
+        // A 403 with a fresh token is NOT an expired credential: it names a
+        // license or client-gate problem (observed: `SUBSCRIPTION_REQUIRED`
+        // when the User-Agent lacks the `antigravity` prefix), so the
+        // server's own message is the diagnosis.
+        s => {
+            let mut detail = format!("usage request failed (HTTP {s})");
+            if let Some(msg) = server_message(body, token) {
+                detail.push_str(": ");
+                detail.push_str(&msg);
+            }
+            not_limited(errored(provider, detail, now))
+        }
+    }
+}
+
 /// Bounds on the rollout walk: a large `~/.codex` must never turn a 60 s poll
 /// into a disk storm.
 const MAX_ROLLOUT_FILES: usize = 200;
@@ -443,9 +647,9 @@ pub fn codex_usage(now: i64) -> ProviderUsage {
 }
 
 /// How often the daemon refreshes. A 5h window moves ~0.33%/min at full burn,
-/// so 60 s is already finer than the number's own resolution. Claude fetches
-/// at most once per [`CLAUDE_POLL_SECS`] inside this tick; the tick itself
-/// stays 60 s for the live codex reader and the other rows.
+/// so 60 s is already finer than the number's own resolution. Claude and
+/// antigravity fetch at most once per their poll windows inside this tick;
+/// the tick itself stays 60 s for the live codex reader and the other rows.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Steady claude cadence, in seconds. A 5-min-old number is at most ~1.6%
@@ -457,6 +661,16 @@ pub const CLAUDE_POLL_SECS: i64 = 300;
 /// The endpoint is telling us to stop; a held refresh button must not turn
 /// a nudge into a hammer.
 pub const CLAUDE_BACKOFF_SECS: i64 = 600;
+
+/// Steady antigravity cadence, in seconds. Same reasoning as
+/// [`CLAUDE_POLL_SECS`]: an undocumented endpoint gets 12 requests/hour, not
+/// 60, and a 5-min-old number is immaterially stale.
+pub const ANTIGRAVITY_POLL_SECS: i64 = 300;
+
+/// After a 429, no antigravity fetch for this long — not even a manual
+/// refresh. Independent of the claude backoff: one provider telling us to
+/// stop must not silence the other.
+pub const ANTIGRAVITY_BACKOFF_SECS: i64 = 600;
 
 /// Grok exposes no quota anywhere: no `x-ratelimit` header string and no usage
 /// endpoint in its binary, no token or limit data in `~/.grok/logs`, and its
@@ -505,11 +719,38 @@ fn claude_poll(cache: &UsageCache, dir: Option<&Path>, now: i64, run: &Runner) -
     row
 }
 
-/// One snapshot per provider, always in this order, always all four rows.
+/// The gated antigravity fetch: at most one fetch per
+/// [`ANTIGRAVITY_POLL_SECS`], a [`ANTIGRAVITY_BACKOFF_SECS`] silence after a
+/// 429, and reuse of the last stored row otherwise. Mirrors [`claude_poll`];
+/// the gates are independent per provider.
+fn antigravity_poll(cache: &UsageCache, dir: Option<&Path>, now: i64, run: &Runner) -> ProviderUsage {
+    let backed_off = cache.antigravity_backoff.lock().map(|g| now < *g).unwrap_or(false);
+    let forced = cache
+        .antigravity_force
+        .lock()
+        .map(|mut f| std::mem::replace(&mut *f, false))
+        .unwrap_or(false);
+    let due = cache.antigravity_next.lock().map(|g| now >= *g).unwrap_or(true);
+    if backed_off || (!due && !forced) {
+        return cache.antigravity_reuse(now);
+    }
+    let (row, limited) = fetch_antigravity(dir, now, run);
+    if let Ok(mut next) = cache.antigravity_next.lock() {
+        *next = now.saturating_add(ANTIGRAVITY_POLL_SECS);
+    }
+    if limited {
+        if let Ok(mut until) = cache.antigravity_backoff.lock() {
+            *until = now.saturating_add(ANTIGRAVITY_BACKOFF_SECS);
+        }
+    }
+    row
+}
+
+/// One snapshot per provider, always in this order, always all five rows.
 ///
-/// `cache` is both the scheduling input (the claude gate reads it) and the
-/// store the caller writes the result into — the cache owns fetch scheduling
-/// for the rows it protects.
+/// `cache` is both the scheduling input (the claude/antigravity gates read
+/// it) and the store the caller writes the result into — the cache owns
+/// fetch scheduling for the rows it protects.
 pub fn collect_all(
     now: i64,
     run: &Runner,
@@ -518,6 +759,7 @@ pub fn collect_all(
 ) -> Vec<ProviderUsage> {
     let began = std::time::Instant::now();
     let claude = claude_poll(cache, None, now, run);
+    let antigravity = antigravity_poll(cache, None, now, run);
     let quota_now = now.saturating_add(began.elapsed().as_secs() as i64);
     vec![
         claude,
@@ -525,6 +767,7 @@ pub fn collect_all(
             .unwrap_or_else(|| unavailable("codex", "Codex not installed; live quota unavailable", 0)),
         grok_usage(now),
         muse_usage(now),
+        antigravity,
     ]
 }
 
@@ -554,6 +797,13 @@ pub struct UsageCache {
     /// A manual RefreshUsage asked for a fresh sample; consumed by the next
     /// poll. Bypasses the steady gate, never the 429 backoff.
     claude_force: Mutex<bool>,
+    /// Next unix second a steady antigravity fetch is due.
+    antigravity_next: Mutex<i64>,
+    /// No antigravity fetch before this instant, even forced: set on HTTP 429.
+    antigravity_backoff: Mutex<i64>,
+    /// A manual RefreshUsage asked for a fresh sample; consumed by the next
+    /// poll. Bypasses the steady gate, never the 429 backoff.
+    antigravity_force: Mutex<bool>,
 }
 
 impl UsageCache {
@@ -603,10 +853,20 @@ impl UsageCache {
             .unwrap_or_else(|| unavailable("claude", "waiting for next poll", now))
     }
 
+    /// The last stored antigravity row, sample time intact.
+    fn antigravity_reuse(&self, now: i64) -> ProviderUsage {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|guard| guard.iter().find(|r| r.provider == "antigravity").cloned())
+            .unwrap_or_else(|| unavailable("antigravity", "waiting for next poll", now))
+    }
+
     /// Coalesced wake only: socket handlers never spawn a process or wait on IO.
     pub fn request_refresh(&self) {
         *self.refresh.lock().unwrap() = true;
         *self.claude_force.lock().unwrap() = true;
+        *self.antigravity_force.lock().unwrap() = true;
         self.wake.notify_one();
     }
 
@@ -1069,7 +1329,7 @@ mod tests {
     fn collect_all_returns_one_row_per_provider_in_order() {
         let rows = collect_all(0, &ok_runner("{}"), None, &UsageCache::new());
         let names: Vec<&str> = rows.iter().map(|r| r.provider.as_str()).collect();
-        assert_eq!(names, vec!["claude", "codex", "grok", "muse"]);
+        assert_eq!(names, vec!["claude", "codex", "grok", "muse", "antigravity"]);
     }
 
     #[test]
@@ -1086,12 +1346,14 @@ mod tests {
         // A runner that always fails stands in for a dead network.
         let boom = |_a: &[&str]| Err(std::io::Error::other("no network"));
         let rows = collect_all(0, &boom, None, &UsageCache::new());
-        assert_eq!(rows.len(), 4);
+        assert_eq!(rows.len(), 5);
         assert_eq!(rows[0].provider, "claude");
         assert!(rows[0].state == "error" || rows[0].state == "unavailable");
         assert_eq!(rows[2].state, "unavailable"); // grok row still present
         assert_eq!(rows[3].provider, "muse");
         assert_eq!(rows[3].state, "unavailable"); // muse row still present
+        assert_eq!(rows[4].provider, "antigravity");
+        assert!(rows[4].state == "error" || rows[4].state == "unavailable");
     }
 
     #[test]
@@ -1132,5 +1394,273 @@ mod tests {
         let snap = cache.snapshot();
         assert_eq!(snap.len(), 1);
         assert_eq!(snap[0].updated, 7);
+    }
+
+    /// A fake `$PI_AGENT_DIR` holding one unexpired antigravity credential.
+    fn ag_creds_dir(token: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("auth.json"),
+            format!(
+                r#"{{"google-antigravity":{{"access":"{token}","expires":9999999999999,"projectId":"rising-fact-p41fc"}}}}"#
+            ),
+        )
+        .unwrap();
+        dir
+    }
+
+    /// The live `retrieveUserQuotaSummary` shape, captured 2026-09-22.
+    const AG_LIVE_BODY: &str = r#"{
+      "groups": [
+        {"displayName": "Gemini Models",
+         "description": "Models within this group: Gemini Flash, Gemini Pro",
+         "buckets": [
+           {"bucketId": "gemini-weekly", "window": "weekly",
+            "resetTime": "2026-09-25T10:04:23Z", "remainingFraction": 0.0165918},
+           {"bucketId": "gemini-5h", "window": "5h",
+            "resetTime": "2026-09-23T03:51:44Z", "remainingFraction": 1.0}
+         ]},
+        {"displayName": "Claude and GPT models",
+         "description": "Models within this group: Claude Opus, Claude Sonnet, GPT-OSS",
+         "buckets": [
+           {"bucketId": "3p-weekly", "window": "weekly",
+            "resetTime": "2026-09-29T22:51:44Z", "remainingFraction": 1.0},
+           {"bucketId": "3p-5h", "window": "5h",
+            "resetTime": "2026-09-23T03:51:44Z", "remainingFraction": 1.0}
+         ]}
+      ]
+    }"#;
+
+    #[test]
+    fn antigravity_reports_four_gauges_with_inverted_percents() {
+        // The endpoint states REMAINING; the wire carries USED.
+        let gauges = parse_antigravity_quota(AG_LIVE_BODY, 1_790_000_000).unwrap();
+        assert_eq!(gauges.len(), 4);
+        assert_eq!(gauges[0].kind, "gemini-weekly");
+        assert_eq!(gauges[0].label, "Gemini weekly");
+        assert!((gauges[0].percent - 98.34082).abs() < 1e-9, "got {}", gauges[0].percent);
+        assert_eq!(gauges[0].resets_at, Some(1_790_330_663));
+        assert!(!gauges[0].stale);
+        assert_eq!(gauges[1].kind, "gemini-5h");
+        assert_eq!(gauges[1].label, "Gemini 5h");
+        assert_eq!(gauges[1].percent, 0.0);
+        assert_eq!(gauges[1].resets_at, Some(1_790_135_504));
+        assert_eq!(gauges[2].kind, "claude-gpt-weekly");
+        assert_eq!(gauges[2].label, "Claude+GPT weekly");
+        assert_eq!(gauges[2].percent, 0.0);
+        assert_eq!(gauges[2].resets_at, Some(1_790_722_304));
+        assert_eq!(gauges[3].kind, "claude-gpt-5h");
+        assert_eq!(gauges[3].label, "Claude+GPT 5h");
+        assert_eq!(gauges[3].percent, 0.0);
+    }
+
+    #[test]
+    fn antigravity_skips_buckets_it_cannot_name_or_measure() {
+        // Unknown prefixes are claude's codename keys: skip, never invent.
+        // Buckets without a remaining fraction carry no number to report.
+        let body = r#"{"groups": [
+          {"buckets": [
+            {"bucketId": "mystery-5h", "window": "5h",
+             "resetTime": "2026-09-23T03:51:44Z", "remainingFraction": 0.5},
+            {"bucketId": "gemini-5h", "window": "5h",
+             "resetTime": "2026-09-23T03:51:44Z"},
+            {"bucketId": "gemini-weekly", "window": "weekly",
+             "resetTime": "2026-09-25T10:04:23Z", "remainingFraction": 0.5}
+          ]}]}"#;
+        let gauges = parse_antigravity_quota(body, 1_790_000_000).unwrap();
+        assert_eq!(gauges.len(), 1);
+        assert_eq!(gauges[0].kind, "gemini-weekly");
+        assert_eq!(gauges[0].percent, 50.0);
+    }
+
+    #[test]
+    fn antigravity_clamps_a_wild_fraction_to_the_wire_contract() {
+        let body = r#"{"groups": [{"buckets": [
+          {"bucketId": "gemini-5h", "window": "5h",
+           "resetTime": "2026-09-23T03:51:44Z", "remainingFraction": 1.5},
+          {"bucketId": "gemini-weekly", "window": "weekly",
+           "resetTime": "2026-09-25T10:04:23Z", "remainingFraction": -0.5}
+        ]}]}"#;
+        let gauges = parse_antigravity_quota(body, 1_790_000_000).unwrap();
+        assert_eq!(gauges[0].percent, 0.0);
+        assert_eq!(gauges[1].percent, 100.0);
+    }
+
+    #[test]
+    fn antigravity_without_windows_is_an_error() {
+        assert_eq!(
+            parse_antigravity_quota(r#"{"groups": []}"#, 0).unwrap_err(),
+            "usage response carried no readable windows"
+        );
+        assert!(parse_antigravity_quota("<html>502</html>", 0).is_err());
+    }
+
+    #[test]
+    fn antigravity_429_names_the_rate_limit() {
+        let dir = ag_creds_dir("SECRET-TOKEN");
+        let u = antigravity_usage_with(Some(dir.path()), 1_000, &http_runner(429, RATE_LIMIT_BODY));
+        assert_eq!(u.state, "error");
+        let d = u.detail.unwrap();
+        assert!(d.contains("rate"), "must name the rate limit, got: {d}");
+        assert!(!d.contains("no readable windows"), "must not mask a 429, got: {d}");
+    }
+
+    #[test]
+    fn antigravity_401_is_needs_auth() {
+        let dir = ag_creds_dir("SECRET-TOKEN");
+        let body = r#"{"error":{"code":401,"message":"Request had invalid authentication credentials."}}"#;
+        let u = antigravity_usage_with(Some(dir.path()), 1_000, &http_runner(401, body));
+        assert_eq!(u.state, "needs-auth");
+    }
+
+    #[test]
+    fn antigravity_403_names_the_server_message_instead_of_blaming_the_token() {
+        // A 403 with a fresh token is a license/client gate, not an expired
+        // credential — the observed live body for a missing UA prefix.
+        let dir = ag_creds_dir("SECRET-TOKEN");
+        let body = r#"{"error":{"code":403,"message":"You do not have a valid license of this product.","status":"PERMISSION_DENIED"}}"#;
+        let u = antigravity_usage_with(Some(dir.path()), 1_000, &http_runner(403, body));
+        assert_eq!(u.state, "error");
+        let d = u.detail.unwrap();
+        assert!(d.contains("HTTP 403"), "got: {d}");
+        assert!(d.contains("valid license"), "got: {d}");
+    }
+
+    #[test]
+    fn antigravity_sends_the_post_shape_the_backend_requires() {
+        // The UA prefix is load-bearing: without it the backend 403s (verified
+        // live 2026-09-22). `static`, not a local: a `&Runner` is a `'static`
+        // trait object, so a closure borrowing a local cannot be passed as one.
+        static ARGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        ARGS.lock().unwrap().clear();
+        let run = |a: &[&str]| {
+            *ARGS.lock().unwrap() = a.iter().map(|s| s.to_string()).collect();
+            Ok(RunOutput {
+                ok: true,
+                status: String::new(),
+                stdout: format!("{AG_LIVE_BODY}\n__amber_http:200"),
+            })
+        };
+        let dir = ag_creds_dir("SECRET-TOKEN");
+        let u = antigravity_usage_with(Some(dir.path()), 1_790_000_000, &run);
+        assert_eq!(u.state, "ok");
+        assert_eq!(u.provider, "antigravity");
+        assert_eq!(u.gauges.len(), 4);
+        let args = ARGS.lock().unwrap().join(" ");
+        assert!(args.contains("-X POST"), "must POST, got: {args}");
+        assert!(args.contains("-A antigravity/amber-quota"), "must send the UA prefix, got: {args}");
+        assert!(args.contains("retrieveUserQuotaSummary"), "got: {args}");
+        assert!(args.contains(r#"{"project":"rising-fact-p41fc"}"#), "got: {args}");
+    }
+
+    #[test]
+    fn antigravity_expired_token_is_needs_auth_and_never_spawns() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("auth.json"),
+            r#"{"google-antigravity":{"access":"sk-expired","expires":1000,"projectId":"p"}}"#,
+        )
+        .unwrap();
+        static CALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        CALLED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let run = |_a: &[&str]| {
+            CALLED.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(RunOutput { ok: true, status: String::new(), stdout: String::new() })
+        };
+        let u = antigravity_usage_with(Some(dir.path()), 2_000, &run);
+        assert_eq!(u.state, "needs-auth");
+        assert!(!CALLED.load(std::sync::atomic::Ordering::SeqCst), "must not spawn curl");
+    }
+
+    #[test]
+    fn antigravity_missing_login_is_unavailable() {
+        let empty = tempfile::tempdir().unwrap();
+        let u = antigravity_usage_with(Some(empty.path()), 0, &ok_runner("{}"));
+        assert_eq!(u.state, "unavailable");
+        assert!(u.gauges.is_empty(), "absence must never render as 0% used");
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(other.path().join("auth.json"), r#"{"openrouter":{"type":"api_key"}}"#).unwrap();
+        let u = antigravity_usage_with(Some(other.path()), 0, &ok_runner("{}"));
+        assert_eq!(u.state, "unavailable");
+    }
+
+    #[test]
+    fn antigravity_render_never_contains_the_token() {
+        let dir = ag_creds_dir("SECRET-TOKEN");
+        let u = antigravity_usage_with(Some(dir.path()), 1_790_000_000, &ok_runner(AG_LIVE_BODY));
+        assert_eq!(u.state, "ok");
+        let rendered = format!("{u:?}") + &serde_json::to_string(&u).unwrap();
+        assert!(!rendered.contains("SECRET"), "token leaked into the snapshot: {rendered}");
+        let bad = r#"{"error":{"message":"bad key SECRET-TOKEN rejected"}}"#;
+        let u = antigravity_usage_with(Some(dir.path()), 1_000, &http_runner(500, bad));
+        let rendered = format!("{u:?}") + &serde_json::to_string(&u).unwrap();
+        assert!(!rendered.contains("SECRET"), "token leaked via server message: {rendered}");
+    }
+
+    #[test]
+    fn antigravity_fetches_at_most_once_per_window_and_reuses_the_row() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        CALLS.store(0, Ordering::SeqCst);
+        let run = |_a: &[&str]| {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            Ok(RunOutput { ok: true, status: String::new(), stdout: AG_LIVE_BODY.to_string() })
+        };
+        let dir = ag_creds_dir("SECRET-TOKEN");
+        let cache = UsageCache::new();
+        let first = antigravity_poll(&cache, Some(dir.path()), 10_000, &run);
+        assert_eq!(first.state, "ok");
+        cache.store(vec![first.clone()]);
+        let reused = antigravity_poll(&cache, Some(dir.path()), 10_100, &run);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1, "second poll inside the window must not fetch");
+        assert_eq!(reused.updated, first.updated, "reuse keeps the honest sample time");
+        let _ = antigravity_poll(&cache, Some(dir.path()), 10_000 + ANTIGRAVITY_POLL_SECS, &run);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 2, "an elapsed window fetches again");
+    }
+
+    #[test]
+    fn antigravity_backoff_is_independent_and_refresh_cannot_punch_through() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        CALLS.store(0, Ordering::SeqCst);
+        let run = |_a: &[&str]| {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            Ok(RunOutput {
+                ok: true,
+                status: String::new(),
+                stdout: format!("{RATE_LIMIT_BODY}\n__amber_http:429"),
+            })
+        };
+        let dir = ag_creds_dir("SECRET-TOKEN");
+        let cache = UsageCache::new();
+        let first = antigravity_poll(&cache, Some(dir.path()), 20_000, &run);
+        assert_eq!(first.state, "error");
+        cache.store(vec![first]);
+        let _ = antigravity_poll(&cache, Some(dir.path()), 20_060, &run);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1, "backoff must skip the fetch");
+        cache.request_refresh();
+        let _ = antigravity_poll(&cache, Some(dir.path()), 20_061, &run);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1, "a manual refresh must not punch through a 429 backoff");
+        let _ = antigravity_poll(&cache, Some(dir.path()), 20_000 + ANTIGRAVITY_BACKOFF_SECS, &run);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 2, "an elapsed backoff fetches again");
+    }
+
+    #[test]
+    fn antigravity_manual_refresh_forces_a_fetch_inside_the_window() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        CALLS.store(0, Ordering::SeqCst);
+        let run = |_a: &[&str]| {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            Ok(RunOutput { ok: true, status: String::new(), stdout: AG_LIVE_BODY.to_string() })
+        };
+        let dir = ag_creds_dir("SECRET-TOKEN");
+        let cache = UsageCache::new();
+        let first = antigravity_poll(&cache, Some(dir.path()), 30_000, &run);
+        cache.store(vec![first]);
+        cache.request_refresh();
+        let second = antigravity_poll(&cache, Some(dir.path()), 30_060, &run);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 2, "a manual refresh bypasses the steady gate");
+        assert_eq!(second.updated, 30_060);
     }
 }

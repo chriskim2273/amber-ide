@@ -60,13 +60,13 @@
 //!   [`RESIZE_MAX_COLS`] / [`RESIZE_MIN_ROWS`]..=[`RESIZE_MAX_ROWS`] — a
 //!   crushed/backgrounded browser window must not be able to shrink a pty to
 //!   something degenerate that corrupts the desktop's layout when it returns.
-//! - **The browser can create/kill/move/suspend/resume/resize panes,
+//! - **The browser can create/kill/move/suspend/resume/protect/resize panes,
 //!   validated at the boundary** (pane-parity pass, widened by the resize
-//!   reversal above): `Create`/`Kill`/`Rename`/`Suspend`/`Resume`/`Resize` are
-//!   reachable, but only ever CONSTRUCTED from validated parts — never passed
-//!   through. `Snapshot` and `ReportRunState` remain unreachable from
-//!   [`map_browser_msg`] by construction (no `BrowserMsg` variant parses to
-//!   them).
+//!   reversal above): `Create`/`Kill`/`Rename`/`Suspend`/`Resume`/
+//!   `SetProtected`/`Resize` are reachable, but only ever CONSTRUCTED from
+//!   validated parts — never passed through. `Snapshot` and `ReportRunState`
+//!   remain unreachable from [`map_browser_msg`] by construction (no
+//!   `BrowserMsg` variant parses to them).
 //! - A large `Attach` backlog is delivered on the per-client writer thread,
 //!   never on the shared daemon-read thread (the backlog head-of-line lesson
 //!   in CLAUDE.md).
@@ -82,11 +82,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use amber_core::proto::{self, ControlMsg, Decoded, Decoder, Frame, SessionInfo};
+use serde_json::Value;
 use crate::transport::{self, LocalReader, LocalWriter};
 
 use crate::layout_cas;
 use crate::manager::SessionManager;
 use crate::mosaic;
+use crate::browser_ops;
 use crate::router_ops;
 use crate::routerctl;
 
@@ -164,11 +166,11 @@ struct Head {
 /// head terminator appears within `MAX_HEAD_LEN` (garbage or a hostile head).
 fn parse_head(buf: &[u8]) -> anyhow::Result<Option<Head>> {
     let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return Ok(None);
-    };
         if buf.len() > MAX_HEAD_LEN {
             anyhow::bail!("request head exceeds {MAX_HEAD_LEN} bytes");
         }
+        return Ok(None);
+    };
     let head = std::str::from_utf8(&buf[..head_end])?;
     let mut lines = head.split("\r\n");
     let start = lines.next().unwrap_or_default();
@@ -250,8 +252,6 @@ pub fn origin_ok(origin: Option<&str>, host: Option<&str>, fwd_host: Option<&str
         .flatten()
         .any(|h| authority.eq_ignore_ascii_case(h))
 }
-
-// ---- browser message → daemon control ----------------------------------
 
 // ---- remote clipboard image paste ----------------------------------------
 //
@@ -396,6 +396,8 @@ fn write_clipboard_image_in(dir: &Path, ext: &str, bytes: &[u8]) -> std::io::Res
     ))
 }
 
+// ---- browser message → daemon control ----------------------------------
+
 /// The complete set of browser-originated control messages (spec §5, widened
 /// by the pane-parity pass).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -411,6 +413,7 @@ pub enum BrowserMsg {
     Move { from: String, to: String },
     Suspend { name: String },
     Resume { name: String },
+    SetProtected { name: String, protected: bool },
     /// One-shot scrollback dump request (spec §3 "Backlog" row). Reply rides
     /// its own `backlogReply` marker + a binary frame — see [`Hub::on_frame`].
     DumpBacklog { name: String },
@@ -462,6 +465,11 @@ pub enum BrowserMsg {
     /// page unload). Maps to NO daemon control message of its own — it only
     /// tells the [`Hub`] to hand a borrowed pty grid back (spec §2.3).
     Release,
+    /// List panes closed on this machine. Valid with an empty live set: the
+    /// journal is not a property of the sessions currently open.
+    ListClosed,
+    ReopenClosed { id: String, name: String },
+    ForgetClosed { id: String },
 }
 
 /// Parse a browser control (JSON text) frame. `None` for malformed JSON, an
@@ -491,6 +499,7 @@ pub fn parse_browser_msg(text: &str) -> Option<BrowserMsg> {
         "move" => Some(BrowserMsg::Move { from: f("from")?, to: f("to")? }),
         "suspend" => Some(BrowserMsg::Suspend { name: f("name")? }),
         "resume" => Some(BrowserMsg::Resume { name: f("name")? }),
+        "set-protected" => Some(BrowserMsg::SetProtected { name: f("name")?, protected: v.get("protected")?.as_bool()? }),
         "dumpBacklog" => Some(BrowserMsg::DumpBacklog { name: f("name")? }),
         "piOpen" => Some(BrowserMsg::PiOpen { name: f("name")? }),
         "piClose" => Some(BrowserMsg::PiClose { name: f("name")? }),
@@ -576,6 +585,9 @@ pub fn parse_browser_msg(text: &str) -> Option<BrowserMsg> {
         "piAbort" => Some(BrowserMsg::PiAbort { name: f("name")? }),
         "piThinking" => Some(BrowserMsg::PiThinking { name: f("name")?, level: f("level")? }),
         "release" => Some(BrowserMsg::Release),
+        "listClosed" => Some(BrowserMsg::ListClosed),
+        "reopenClosed" => Some(BrowserMsg::ReopenClosed { id: f("id")?, name: f("name")? }),
+        "forgetClosed" => Some(BrowserMsg::ForgetClosed { id: f("id")? }),
         "resize" => Some(BrowserMsg::Resize {
             name: f("name")?,
             cols: v.get("cols")?.as_u64().and_then(|n| u16::try_from(n).ok())?,
@@ -708,6 +720,12 @@ pub fn map_browser_msg(
                 return Vec::new();
             }
             vec![ControlMsg::Resume { name: name.clone() }]
+        }
+        BrowserMsg::SetProtected { name, protected } => {
+            if !live(name) {
+                return Vec::new();
+            }
+            vec![ControlMsg::SetProtected { name: name.clone(), protected: *protected }]
         }
         BrowserMsg::DumpBacklog { name } => {
             if !live(name) {
@@ -846,6 +864,19 @@ pub fn map_browser_msg(
         // restore `Resize` built by this same function, so a browser can never
         // name a geometry through it.
         BrowserMsg::Release => Vec::new(),
+        BrowserMsg::ListClosed => vec![ControlMsg::ListClosed],
+        BrowserMsg::ReopenClosed { id, name } => {
+            if !closed_id_ok(id) || mosaic::parse_pane_name(name).is_none() || live(name) {
+                return Vec::new();
+            }
+            vec![ControlMsg::ReopenClosed { id: id.clone(), name: name.clone() }]
+        }
+        BrowserMsg::ForgetClosed { id } => {
+            if !closed_id_ok(id) {
+                return Vec::new();
+            }
+            vec![ControlMsg::ForgetClosed { id: id.clone() }]
+        }
         BrowserMsg::Resize { name, cols, rows } => {
             if !live(name)
                 || !(RESIZE_MIN_COLS..=RESIZE_MAX_COLS).contains(cols)
@@ -856,6 +887,12 @@ pub fn map_browser_msg(
             vec![ControlMsg::Resize { name: name.clone(), cols: *cols, rows: *rows }]
         }
     }
+}
+
+/// Archive ids are 16 random bytes, rendered as 32 lowercase hex characters.
+/// Anything else, including a path, is not a closed-session id.
+fn closed_id_ok(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 // ---- embedded front-end (spec §7) --------------------------------------
@@ -1122,6 +1159,13 @@ const DAEMON_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const RECONNECT_MIN: Duration = Duration::from_millis(250);
 const RECONNECT_MAX: Duration = Duration::from_secs(5);
+/// A link that dies sooner than this counts toward leaving `WatchSessions`.
+/// The daemon watcher-queue eviction repeats every 3 s (sometimes 6 s). One
+/// such drop still resubscribes; two in a row latch the unsubscribe for the
+/// rest of this process. A link that lasts this long clears the count, so a
+/// single blip does not combine with a later one.
+const QUICK_LINK_DROP: Duration = Duration::from_secs(10);
+const QUICK_DROPS_BEFORE_SESSION_UNSUBSCRIBE: u8 = 2;
 /// Cadence of the pty-geometry refresh (see the call site in [`serve`]).
 const GEOMETRY_POLL: Duration = Duration::from_secs(1);
 /// Agent plan quota refresh — matches the daemon's own poller interval.
@@ -1226,6 +1270,10 @@ fn session_json(s: &SessionInfo) -> serde_json::Value {
         "cols": s.cols,
         "rows": s.rows,
         "slot": s.slot,
+        // Manual protection from automatic suspension. Always emitted (like
+        // slot/cols/rows) so the web UI can label protected panes; the
+        // desktop renderer reads the same field off SessionInfo.
+        "protected": s.protected,
     });
     // Keep the additive field absent for old/untitled sessions rather than
     // emitting a noisy JSON null. This mirrors SessionInfo's wire shape.
@@ -1310,8 +1358,6 @@ impl Hub {
         Self::payload(&inner.sessions, &inner.layout)
     }
 
-    fn payload(sessions: &[SessionInfo], layout: &str) -> String {
-        let list: Vec<_> = sessions.iter().map(session_json).collect();
     /// Whether `name` is a listed session whose TUI attaches an image from a
     /// pasted file path — the only valid target of a clipboard-image upload.
     /// Reads the Hub's cached daemon session list (refreshed on the 1 s poll),
@@ -1327,6 +1373,8 @@ impl Hub {
             .any(|s| s.name == name && CLIPBOARD_IMAGE_KINDS.contains(&s.kind.as_str()))
     }
 
+    fn payload(sessions: &[SessionInfo], layout: &str) -> String {
+        let list: Vec<_> = sessions.iter().map(session_json).collect();
         let layout: serde_json::Value =
             serde_json::from_str(layout).unwrap_or(serde_json::Value::Null);
         serde_json::to_string(&serde_json::json!({ "sessions": list, "layout": layout }))
@@ -1392,13 +1440,18 @@ impl Hub {
     /// so the supervisor reconnects.
     fn write_daemon(inner: &mut HubInner, frame: &Frame) {
         let bytes = proto::encode(frame);
-        let ok = match inner.daemon.as_mut() {
-            Some(s) => crate::daemon::write_bounded(s, &bytes, DAEMON_WRITE_TIMEOUT)
-                .and_then(|()| s.flush())
-                .is_ok(),
-            None => false,
+        let failed = match inner.daemon.as_mut() {
+            Some(stream) => {
+                let wrote = crate::daemon::write_bounded(stream, &bytes, DAEMON_WRITE_TIMEOUT)
+                    .and_then(|()| stream.flush());
+                if let Err(error) = &wrote {
+                    eprintln!("amber web: daemon write failed: {error}");
+                }
+                wrote.is_err()
+            }
+            None => true,
         };
-        if !ok {
+        if failed {
             if let Some(mut writer) = inner.daemon.take() {
                 // The read half shares this local connection. Dropping only
                 // the writer leaves a Windows named-pipe reader polling the
@@ -1521,6 +1574,16 @@ impl Hub {
         for client in clients {
             Self::queue(inner, |candidate| candidate.id == client, out.clone());
         }
+    }
+
+    /// Activity / memory / pressure are chrome for the one control socket.
+    /// A pane socket (and a Pi semantic socket) ignores them, but they were
+    /// queued there anyway — ~20 small frames a second per open terminal.
+    /// That filled the bounded queue on a slow phone and the eviction closed
+    /// the socket, which the client treats as a fresh attach and a terminal
+    /// reset. The legacy single-socket UI also ignores these `t`s.
+    fn wants_ui_telemetry(client: &Client) -> bool {
+        client.open.is_none() && client.pi.is_none()
     }
 
     /// Queue `msg` to every client matching `want`, evicting any whose queue
@@ -1697,6 +1760,7 @@ impl Hub {
             | BrowserMsg::Move { .. }
             | BrowserMsg::Suspend { .. }
             | BrowserMsg::Resume { .. }
+            | BrowserMsg::SetProtected { .. }
             | BrowserMsg::DumpBacklog { .. }
             | BrowserMsg::PiClose { .. }
             | BrowserMsg::PiPrompt { .. }
@@ -1711,6 +1775,9 @@ impl Hub {
             | BrowserMsg::PiAbort { .. }
             | BrowserMsg::PiThinking { .. }
             | BrowserMsg::Release
+            | BrowserMsg::ListClosed
+            | BrowserMsg::ReopenClosed { .. }
+            | BrowserMsg::ForgetClosed { .. }
             | BrowserMsg::Resize { .. } => previous,
         };
         for control in controls {
@@ -1847,22 +1914,22 @@ impl Hub {
                 ));
                 Self::queue(&mut inner, |c| c.pi.as_deref() == Some(name.as_str()), out);
             }
-            // Broadcast like Sessions/Error. The web-app shim (spec 2026-08-01
-            // §3 "the same event stream the Electron client emits") only lets
-            // its ONE control connection forward these into `onDaemonEvent` —
-            // every per-pane connection ignores them — so this reaching every
-            // client here does not fan out into duplicate app-level events.
-            // The hand-written mobile UI (`app.js`) ignores unknown `t`s.
+            // Control socket only. Pane sockets and Pi semantic sockets ignore
+            // these frames, but they were still queued there (~20/s per open
+            // terminal). That filled the bounded client queue, the hub closed
+            // the socket, and the page treated the reconnect as a fresh attach
+            // and reset the terminal. The legacy single-socket UI ignores
+            // these `t`s as well. Do not widen this back to every client.
             Frame::Control(ControlMsg::Activity { name }) => {
                 let out = Out::Text(Arc::new(serde_json::json!({ "t": "activity", "name": name }).to_string()));
-                Self::queue(&mut inner, |_| true, out);
+                Self::queue(&mut inner, Self::wants_ui_telemetry, out);
             }
             Frame::Control(ControlMsg::MemoryStat { name, rss_kb, growing }) => {
                 let out = Out::Text(Arc::new(
                     serde_json::json!({ "t": "memory", "name": name, "rss_kb": rss_kb, "growing": growing })
                         .to_string(),
                 ));
-                Self::queue(&mut inner, |_| true, out);
+                Self::queue(&mut inner, Self::wants_ui_telemetry, out);
             }
             Frame::Control(ControlMsg::MemoryPressure {
                 level,
@@ -1880,7 +1947,7 @@ impl Hub {
                     })
                     .to_string(),
                 ));
-                Self::queue(&mut inner, |_| true, out);
+                Self::queue(&mut inner, Self::wants_ui_telemetry, out);
             }
             Frame::Control(ControlMsg::ResourcePressure {
                 level,
@@ -1896,6 +1963,26 @@ impl Hub {
                     })
                     .to_string(),
                 ));
+                Self::queue(&mut inner, Self::wants_ui_telemetry, out);
+            }
+            Frame::Control(ControlMsg::ClosedSessions { sessions }) => {
+                let rows: Vec<_> = sessions
+                    .iter()
+                    .map(|row| {
+                        serde_json::json!({
+                            "id": row.id,
+                            "closedAt": row.closed_at,
+                            "name": row.name,
+                            "cwd": row.cwd,
+                            "kind": row.kind,
+                            "title": row.title,
+                            "resumable": row.resumable,
+                        })
+                    })
+                    .collect();
+                let out = Out::Text(Arc::new(
+                    serde_json::json!({ "t": "closedSessions", "sessions": rows }).to_string(),
+                ));
                 Self::queue(&mut inner, |_| true, out);
             }
             // Other acks (Killed/SessionList/…): nothing the UI needs.
@@ -1908,7 +1995,14 @@ impl Hub {
         let mut buf = [0u8; 65536];
         loop {
             let n = match stream.read(&mut buf) {
-                Ok(0) | Err(_) => return,
+                Ok(0) => {
+                    eprintln!("amber web: daemon link closed");
+                    return;
+                }
+                Err(error) => {
+                    eprintln!("amber web: daemon link read failed: {error}");
+                    return;
+                }
                 Ok(n) => n,
             };
             decoder.feed(&buf[..n]);
@@ -1930,20 +2024,32 @@ impl Hub {
 }
 
 /// Keep the single daemon connection up, with the app's reconnect discipline
-/// (spec §6): while it is down the UI is served a "daemon unreachable" state,
-/// and on reconnect every session a browser still has open is re-attached.
+/// (spec §6). A connect that fails is reported as "daemon unreachable". A
+/// link that drops after it was up keeps the last session list: publishing
+/// `sessions:[]` remounts the UI. The drop this guards against is the daemon
+/// watcher queue overflowing one `MemoryStat` per session. After two links
+/// that die within [`QUICK_LINK_DROP`], this process stops sending
+/// `WatchSessions` so that sweep cannot evict the socket. Pressure watches
+/// and the 1 s session poll stay. The unsubscribe latches until amber-web
+/// restarts, which is how activity returns after the daemon queue can hold a
+/// sweep. On reconnect every session a browser still has open is re-attached.
 fn run_daemon_link(hub: Arc<Hub>) {
     let mut backoff = RECONNECT_MIN;
+    let mut quick_drops: u8 = 0;
+    let mut watch_sessions = true;
     loop {
         match transport::connect(&hub.socket) {
             Ok(stream) => {
                 backoff = RECONNECT_MIN;
                 let Ok((read_half, writer)) = stream.into_split() else { continue };
                 let _ = writer.set_write_timeout(Some(DAEMON_WRITE_TIMEOUT));
+                let connected_at = Instant::now();
                 {
                     let mut inner = hub.inner.lock().unwrap();
                     inner.daemon = Some(writer);
-                    Hub::write_daemon(&mut inner, &Frame::Control(ControlMsg::WatchSessions));
+                    if watch_sessions {
+                        Hub::write_daemon(&mut inner, &Frame::Control(ControlMsg::WatchSessions));
+                    }
                     Hub::write_daemon(
                         &mut inner,
                         &Frame::Control(ControlMsg::WatchMemoryPressure { version: 2 }),
@@ -1985,26 +2091,31 @@ fn run_daemon_link(hub: Arc<Hub>) {
                     }
                 }
                 hub.read_loop(read_half);
+                if watch_sessions {
+                    if connected_at.elapsed() < QUICK_LINK_DROP {
+                        quick_drops = quick_drops.saturating_add(1);
+                        if quick_drops >= QUICK_DROPS_BEFORE_SESSION_UNSUBSCRIBE {
+                            watch_sessions = false;
+                            eprintln!(
+                                "amber web: daemon link dropped twice within 10s; leaving WatchSessions off so a per-session memory sweep cannot evict this connection"
+                            );
+                        }
+                    } else {
+                        quick_drops = 0;
+                    }
+                }
                 let mut inner = hub.inner.lock().unwrap();
                 inner.daemon = None;
-                inner.sessions.clear();
-                inner.layout.clear();
                 // Bounded hygiene: an Attach/DumpBacklog that never got its
                 // reply because the daemon died mid-flight would otherwise
                 // leak its entry forever. Reattaching on the next reconnect
                 // (above) re-inserts pending_backlog fresh; a dropped
                 // DumpBacklog is not retried, so its client-side caller times
-                // out on its own (same as any other daemon-unreachable gap).
+                // out on its own. The session list and layout stay: a
+                // transient gap must not publish `sessions:[]`.
                 inner.pending_backlog.clear();
                 inner.dump_pending.clear();
                 inner.title_pending.clear();
-                // An empty session list with a stale non-empty layout would be
-                // incoherent (every leaf it names is now unreachable); "" here
-                // renders as `"layout":null`, matching the empty session list.
-                let sessions = Hub::sessions_msg(&[], "");
-                Hub::queue(&mut inner, |_| true, sessions);
-                let err = Hub::error_msg("daemon unreachable");
-                Hub::queue(&mut inner, |_| true, err);
             }
             Err(_) => {
                 let mut inner = hub.inner.lock().unwrap();
@@ -2129,6 +2240,23 @@ fn respond(
     stream.flush()
 }
 
+fn browser_err(stream: &mut TcpStream, err: browser_ops::OpsError) -> std::io::Result<()> {
+    let status = match err.status {
+        400 => "400 Bad Request",
+        401 => "401 Unauthorized",
+        502 => "502 Bad Gateway",
+        503 => "503 Service Unavailable",
+        _ if err.status >= 500 => "500 Internal Server Error",
+        _ => "400 Bad Request",
+    };
+    let (_, body) = browser_ops::json_err(&err);
+    respond(stream, status, CT_JSON, &[], body.as_bytes())
+}
+
+fn browser_request_id(hub: &Hub) -> String {
+    format!("web-{}", hub.next_id.fetch_add(1, Ordering::Relaxed))
+}
+
 fn router_err(stream: &mut TcpStream, err: router_ops::OpsError) -> std::io::Result<()> {
     let status = match err.status {
         400 => "400 Bad Request",
@@ -2143,25 +2271,6 @@ fn router_err(stream: &mut TcpStream, err: router_ops::OpsError) -> std::io::Res
     respond(stream, status, CT_JSON, &[], body.as_bytes())
 }
 
-fn handle_conn(
-    mut stream: TcpStream,
-    hub: &Arc<Hub>,
-    auth: &Arc<Auth>,
-    port: u16,
-) -> anyhow::Result<()> {
-    let peer = stream.peer_addr()?.ip();
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-    let mut buf: Vec<u8> = Vec::new();
-    let mut chunk = [0u8; 4096];
-    let req = loop {
-        if let Some(req) = parse_request(&buf)? {
-            break req;
-        }
-        let n = stream.read(&mut chunk)?;
-        if n == 0 {
-            return Ok(());
-        }
-        buf.extend_from_slice(&chunk[..n]);
 /// `POST /api/clipboard-image?name=<session>` — remote clipboard image paste.
 ///
 /// The head was already read (auth, origin, session and `Content-Length` all
@@ -2251,16 +2360,16 @@ fn handle_clipboard_image(
     Ok(respond(&mut stream, "200 OK", CT_JSON, &[], out.as_bytes())?)
 }
 
-    };
-
-    let (path, query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
-    match (req.method.as_str(), path) {
-        ("POST", "/api/auth") => {
-            if auth.throttled(peer) {
-                return Ok(respond(&mut stream, "429 Too Many Requests", "", &[], b"")?);
-            }
-            match auth.authenticate(peer, &req.body) {
-                Some(id) => {
+fn handle_conn(
+    mut stream: TcpStream,
+    hub: &Arc<Hub>,
+    auth: &Arc<Auth>,
+    port: u16,
+) -> anyhow::Result<()> {
+    let peer = stream.peer_addr()?.ip();
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
     // The head first: the clipboard-image route authorizes and validates from
     // head headers before reading its multi-MiB body (see above). Every other
     // route falls through to the existing whole-request read unchanged.
@@ -2279,6 +2388,25 @@ fn handle_clipboard_image(
         let prefix: Vec<u8> = buf.get(head.body_start..).unwrap_or(&[]).to_vec();
         return handle_clipboard_image(stream, head, &prefix, hub, auth, peer);
     }
+    let req = loop {
+        if let Some(req) = parse_request(&buf)? {
+            break req;
+        }
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            return Ok(());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+
+    let (path, query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
+    match (req.method.as_str(), path) {
+        ("POST", "/api/auth") => {
+            if auth.throttled(peer) {
+                return Ok(respond(&mut stream, "429 Too Many Requests", "", &[], b"")?);
+            }
+            match auth.authenticate(peer, &req.body) {
+                Some(id) => {
                     // `Secure` only when the hop really was https — that is
                     // exactly when `tailscale serve` terminated TLS for us.
                     let secure = req.header("x-forwarded-proto") == Some("https");
@@ -2452,6 +2580,188 @@ fn handle_clipboard_image(
                 Err(e) => Ok(router_err(&mut stream, e)?),
             }
         }
+        ("POST", "/api/browser/context") => {
+            if !auth.authorized(peer, &req) {
+                return Ok(respond(&mut stream, "401 Unauthorized", "", &[], b"")?);
+            }
+            if !origin_ok(req.header("origin"), req.header("host"), req.header("x-forwarded-host")) {
+                return Ok(respond(&mut stream, "403 Forbidden", "", &[], b"")?);
+            }
+            let body = serde_json::from_slice::<Value>(&req.body).unwrap_or(Value::Null);
+            let request = serde_json::json!({
+                "version": 1,
+                "requestId": browser_request_id(hub),
+                "kind": "context",
+                "workspace": body.get("workspace"),
+                "tab": body.get("tab"),
+                "collapsed": body.get("collapsed"),
+            });
+            match browser_ops::send(&hub.root, std::slice::from_ref(&request)) {
+                Ok(reply) => {
+                    let out = browser_ops::json_ok(&reply);
+                    Ok(respond(&mut stream, "200 OK", CT_JSON, &[], out.as_bytes())?)
+                }
+                Err(e) => Ok(browser_err(&mut stream, e)?),
+            }
+        }
+        ("POST", "/api/browser/command") => {
+            if !auth.authorized(peer, &req) {
+                return Ok(respond(&mut stream, "401 Unauthorized", "", &[], b"")?);
+            }
+            if !origin_ok(req.header("origin"), req.header("host"), req.header("x-forwarded-host")) {
+                return Ok(respond(&mut stream, "403 Forbidden", "", &[], b"")?);
+            }
+            let body = serde_json::from_slice::<Value>(&req.body).unwrap_or(Value::Null);
+            let id = browser_request_id(hub);
+            let (command, context) = if body.get("command").is_some() {
+                (
+                    body.get("command").cloned().unwrap_or(Value::Null),
+                    body.get("context").cloned().filter(|value| !value.is_null()),
+                )
+            } else {
+                (body, None)
+            };
+            let mut requests = Vec::new();
+            if let Some(ctx) = context {
+                requests.push(serde_json::json!({
+                    "version": 1,
+                    "requestId": format!("{id}-ctx"),
+                    "kind": "context",
+                    "workspace": ctx.get("workspace"),
+                    "tab": ctx.get("tab"),
+                    "collapsed": ctx.get("collapsed"),
+                }));
+            }
+            requests.push(serde_json::json!({
+                "version": 1,
+                "requestId": id,
+                "kind": "command",
+                "command": command,
+            }));
+            match browser_ops::send(&hub.root, &requests) {
+                Ok(reply) => {
+                    let out = browser_ops::json_ok(&reply);
+                    Ok(respond(&mut stream, "200 OK", CT_JSON, &[], out.as_bytes())?)
+                }
+                Err(e) => Ok(browser_err(&mut stream, e)?),
+            }
+        }
+        ("POST", "/api/browser/recovery") => {
+            if !auth.authorized(peer, &req) {
+                return Ok(respond(&mut stream, "401 Unauthorized", "", &[], b"")?);
+            }
+            if !origin_ok(req.header("origin"), req.header("host"), req.header("x-forwarded-host")) {
+                return Ok(respond(&mut stream, "403 Forbidden", "", &[], b"")?);
+            }
+            let recovery = serde_json::from_slice::<Value>(&req.body).unwrap_or(Value::Null);
+            let request = serde_json::json!({
+                "version": 1,
+                "requestId": browser_request_id(hub),
+                "kind": "recovery",
+                "recovery": recovery,
+            });
+            match browser_ops::send(&hub.root, std::slice::from_ref(&request)) {
+                Ok(reply) => {
+                    let out = browser_ops::json_ok(&reply);
+                    Ok(respond(&mut stream, "200 OK", CT_JSON, &[], out.as_bytes())?)
+                }
+                Err(e) => Ok(browser_err(&mut stream, e)?),
+            }
+        }
+        ("GET", "/api/browser/snapshot") => {
+            if !auth.authorized(peer, &req) {
+                return Ok(respond(&mut stream, "401 Unauthorized", "", &[], b"")?);
+            }
+            if !origin_ok(req.header("origin"), req.header("host"), req.header("x-forwarded-host")) {
+                return Ok(respond(&mut stream, "403 Forbidden", "", &[], b"")?);
+            }
+            let request = serde_json::json!({
+                "version": 1,
+                "requestId": browser_request_id(hub),
+                "kind": "snapshot",
+            });
+            match browser_ops::send(&hub.root, std::slice::from_ref(&request)) {
+                Ok(reply) => {
+                    let out = browser_ops::json_ok(&reply);
+                    Ok(respond(&mut stream, "200 OK", CT_JSON, &[], out.as_bytes())?)
+                }
+                Err(e) => Ok(browser_err(&mut stream, e)?),
+            }
+        }
+        ("POST", "/api/browser/import") => {
+            if !auth.authorized(peer, &req) {
+                return Ok(respond(&mut stream, "401 Unauthorized", "", &[], b"")?);
+            }
+            if !origin_ok(req.header("origin"), req.header("host"), req.header("x-forwarded-host")) {
+                return Ok(respond(&mut stream, "403 Forbidden", "", &[], b"")?);
+            }
+            let body = serde_json::from_slice::<Value>(&req.body).unwrap_or(Value::Null);
+            let request = serde_json::json!({
+                "version": 1,
+                "requestId": browser_request_id(hub),
+                "kind": "import",
+                "mode": body.get("mode"),
+                "text": body.get("text"),
+            });
+            match browser_ops::send(&hub.root, std::slice::from_ref(&request)) {
+                Ok(reply) => {
+                    let out = browser_ops::json_ok(&reply);
+                    Ok(respond(&mut stream, "200 OK", CT_JSON, &[], out.as_bytes())?)
+                }
+                Err(e) => Ok(browser_err(&mut stream, e)?),
+            }
+        }
+        ("GET", "/api/browser/frame") => {
+            if !auth.authorized(peer, &req) {
+                return Ok(respond(&mut stream, "401 Unauthorized", "", &[], b"")?);
+            }
+            if !origin_ok(req.header("origin"), req.header("host"), req.header("x-forwarded-host")) {
+                return Ok(respond(&mut stream, "403 Forbidden", "", &[], b"")?);
+            }
+            let id = router_ops::query_param(query, "id").unwrap_or("");
+            let request = serde_json::json!({
+                "version": 1,
+                "requestId": browser_request_id(hub),
+                "kind": "frame",
+                "id": id,
+            });
+            match browser_ops::send(&hub.root, std::slice::from_ref(&request)) {
+                Ok(reply) => {
+                    if let Some(bytes) = reply.attachment {
+                        let media = reply
+                            .value
+                            .pointer("/result/mediaType")
+                            .and_then(Value::as_str)
+                            .unwrap_or("image/png");
+                        let screenshot = reply
+                            .value
+                            .pointer("/result/observation/screenshotId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let generation = reply
+                            .value
+                            .pointer("/result/generation")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let incarnation = reply
+                            .value
+                            .pointer("/result/pageIncarnation")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let extra = [
+                            format!("X-Amber-Screenshot-Id: {screenshot}"),
+                            format!("X-Amber-Generation: {generation}"),
+                            format!("X-Amber-Page-Incarnation: {incarnation}"),
+                        ];
+                        Ok(respond(&mut stream, "200 OK", media, &extra, &bytes)?)
+                    } else {
+                        let out = browser_ops::json_ok(&reply);
+                        Ok(respond(&mut stream, "200 OK", CT_JSON, &[], out.as_bytes())?)
+                    }
+                }
+                Err(e) => Ok(browser_err(&mut stream, e)?),
+            }
+        }
         ("GET", "/ws") => {
             if !auth.authorized(peer, &req) {
                 return Ok(respond(&mut stream, "401 Unauthorized", "", &[], b"")?);
@@ -2608,6 +2918,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ui_telemetry_stays_on_the_control_socket() {
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+        let control = Client { id: 1, open: None, pi: None, tx: tx.clone() };
+        let pane = Client {
+            id: 2,
+            open: Some("amber-1-1-0-a".into()),
+            pi: None,
+            tx: tx.clone(),
+        };
+        let pi = Client { id: 3, open: None, pi: Some("amber-1-1-0-p".into()), tx };
+        assert!(Hub::wants_ui_telemetry(&control));
+        assert!(!Hub::wants_ui_telemetry(&pane));
+        assert!(!Hub::wants_ui_telemetry(&pi));
+    }
+
+    #[test]
+    fn ui_telemetry_frames_do_not_reach_pane_or_pi_sockets() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::new(dir.path().join("daemon.sock"), dir.path().to_path_buf());
+        let (_control, rx_control) = hub.add_client();
+        let (pane_id, rx_pane) = hub.add_client();
+        let (pi_id, rx_pi) = hub.add_client();
+        for rx in [&rx_control, &rx_pane, &rx_pi] {
+            let _ = recv_out(rx);
+            let _ = recv_out(rx);
+        }
+        {
+            let mut inner = hub.inner.lock().unwrap();
+            inner.clients.iter_mut().find(|c| c.id == pane_id).unwrap().open =
+                Some("amber-1-1-0-a".into());
+            inner.clients.iter_mut().find(|c| c.id == pi_id).unwrap().pi =
+                Some("amber-1-1-0-p".into());
+        }
+
+        hub.on_frame(Frame::Control(ControlMsg::Activity { name: "amber-1-1-0-a".into() }));
+        hub.on_frame(Frame::Control(ControlMsg::MemoryStat {
+            name: "amber-1-1-0-a".into(),
+            rss_kb: 512_000,
+            growing: false,
+        }));
+        hub.on_frame(Frame::Control(ControlMsg::MemoryPressure {
+            level: "warning".into(),
+            current_kb: 22_940_536,
+            budget_kb: 29_360_128,
+            blocked: false,
+        }));
+        hub.on_frame(Frame::Control(ControlMsg::ResourcePressure {
+            level: amber_core::proto::ResourcePressureLevel::Normal,
+            causes: Vec::new(),
+            blocked: false,
+        }));
+
+        let mut kinds = Vec::new();
+        while let Ok(Out::Text(text)) = rx_control.try_recv() {
+            let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+            kinds.push(json["t"].as_str().unwrap().to_string());
+        }
+        assert_eq!(
+            kinds,
+            vec!["activity", "memory", "memoryPressure", "resourcePressure"]
+        );
+        assert!(rx_pane.try_recv().is_err(), "pane socket took chrome telemetry");
+        assert!(rx_pi.try_recv().is_err(), "pi socket took chrome telemetry");
+    }
+
+    #[test]
     fn ct_eq_matches_semantics_of_equality() {
         assert!(ct_eq(b"abc", b"abc"));
         assert!(!ct_eq(b"abc", b"abd"));
@@ -2661,229 +3037,6 @@ mod tests {
         assert!(parse_request(b"GARBAGE\r\n\r\n").is_err());
     }
 
-    #[test]
-    fn cookie_value_extracts_the_named_cookie() {
-        assert_eq!(cookie_value("amber_web=abc", "amber_web"), Some("abc"));
-        assert_eq!(cookie_value("x=1; amber_web=abc; y=2", "amber_web"), Some("abc"));
-        assert_eq!(cookie_value("x=1;amber_web=abc", "amber_web"), Some("abc"));
-        assert_eq!(cookie_value("x=1", "amber_web"), None);
-        // A cookie whose name merely ends with ours must not match.
-        assert_eq!(cookie_value("not_amber_web=abc", "amber_web"), None);
-        assert_eq!(cookie_value("", "amber_web"), None);
-    }
-
-    #[test]
-    fn origin_ok_requires_same_host() {
-        assert!(origin_ok(Some("https://box.tailnet.ts.net"), Some("box.tailnet.ts.net"), None));
-        assert!(origin_ok(Some("http://127.0.0.1:7717"), Some("127.0.0.1:7717"), None));
-        // Cross-origin page on the phone driving the socket via the cookie.
-        assert!(!origin_ok(Some("https://evil.example"), Some("box.tailnet.ts.net"), None));
-        // No Origin at all: not a browser page (curl / tests) — allowed.
-        assert!(origin_ok(None, Some("127.0.0.1:7717"), None));
-        // An Origin with no host at all to compare against is refused.
-        assert!(!origin_ok(Some("https://evil.example"), None, None));
-
-        // Behind `tailscale serve`: Host is rewritten to the backend and the
-        // real tailnet name arrives in X-Forwarded-Host. Matching Host alone
-        // would 403 every real phone — the headline use case.
-        assert!(origin_ok(Some("https://box.ts.net"), Some("127.0.0.1:7717"), Some("box.ts.net")));
-        assert!(!origin_ok(
-            Some("https://evil.example"),
-            Some("127.0.0.1:7717"),
-            Some("box.ts.net")
-        ));
-    }
-
-    fn serve_req(extra: &[u8]) -> Request {
-        let mut buf = b"GET /api/sessions HTTP/1.1\r\nHost: 127.0.0.1:7717\r\n".to_vec();
-        buf.extend_from_slice(extra);
-        buf.extend_from_slice(b"\r\n");
-        parse_request(&buf).unwrap().unwrap()
-    }
-
-    #[test]
-    fn serve_identity_ok_accepts_a_real_serve_hop() {
-        let req = serve_req(
-            b"X-Forwarded-Proto: https\r\n\
-              X-Forwarded-Host: teapot-dev.tail3d57b4.ts.net\r\n\
-              Tailscale-User-Login: alice@github\r\n",
-        );
-        assert!(serve_identity_ok("127.0.0.1".parse().unwrap(), &req));
-        assert!(serve_identity_ok("::1".parse().unwrap(), &req));
-    }
-
-    #[test]
-    fn serve_identity_ok_rejects_funnel_lan_and_spoofs() {
-        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
-        let real = serve_req(
-            b"X-Forwarded-Proto: https\r\n\
-              X-Forwarded-Host: teapot-dev.tail3d57b4.ts.net\r\n\
-              Tailscale-User-Login: alice@github\r\n",
-        );
-        assert!(!serve_identity_ok("8.8.8.8".parse().unwrap(), &real));
-
-        let funnel = serve_req(
-            b"X-Forwarded-Proto: https\r\nX-Forwarded-Host: teapot-dev.tail3d57b4.ts.net\r\n",
-        );
-        assert!(!serve_identity_ok(loopback, &funnel));
-
-        let http = serve_req(
-            b"X-Forwarded-Proto: http\r\n\
-              X-Forwarded-Host: teapot-dev.tail3d57b4.ts.net\r\n\
-              Tailscale-User-Login: alice@github\r\n",
-        );
-        assert!(!serve_identity_ok(loopback, &http));
-
-        let evil = serve_req(
-            b"X-Forwarded-Proto: https\r\n\
-              X-Forwarded-Host: evil.example\r\n\
-              Tailscale-User-Login: alice@github\r\n",
-        );
-        assert!(!serve_identity_ok(loopback, &evil));
-
-        let empty = serve_req(
-            b"X-Forwarded-Proto: https\r\n\
-              X-Forwarded-Host: teapot-dev.tail3d57b4.ts.net\r\n\
-              Tailscale-User-Login:   \r\n",
-        );
-        assert!(!serve_identity_ok(loopback, &empty));
-    }
-
-    /// Build a `SessionInfo` for the tests below with only the fields the
-    /// mapping logic reads set meaningfully.
-    fn s(name: &str, kind: &str) -> SessionInfo {
-        SessionInfo {
-            name: name.into(),
-            cwd: "/tmp".into(),
-            kind: kind.into(),
-            alive: true,
-            updated: 0,
-            title: None,
-            run_state: None,
-            claude_id: None,
-            cols: 80,
-            rows: 24,
-            slot: 1,
-        }
-    }
-
-    #[test]
-    fn embedded_mobile_client_handles_title_ack_and_bounded_timeout() {
-        let source = include_str!("../assets/app.js");
-        assert!(source.contains("msg.t === 'titleSet'"));
-        assert!(source.contains("daemon does not support session titles; restart/update amber"));
-        assert!(source.contains("pendingTitle"));
-        assert!(source.contains("titleKey(name, normalized)"));
-        assert!(source.contains("TITLE_ACK_TIMEOUT_MS"));
-    }
-
-    #[test]
-    fn title_ack_routes_only_to_the_correlated_browser_request() {
-        let hub = borrow_hub(vec![s("amber-1-1-0-title", "shell")]);
-        let (requester, requester_rx) = hub.add_client();
-        let (_other, other_rx) = hub.add_client();
-        let _ = recv_out(&requester_rx);
-        let _ = recv_out(&requester_rx);
-        let _ = recv_out(&other_rx);
-        let _ = recv_out(&other_rx);
-
-        hub.handle_browser(requester, r#"{"t":"set-title","name":"amber-1-1-0-title","title":"  Build  "}"#);
-        hub.on_frame(Frame::Control(ControlMsg::TitleSet {
-            name: "amber-1-1-0-title".into(),
-            title: Some("Build".into()),
-        }));
-
-        let Out::Text(text) = recv_out(&requester_rx) else { panic!("expected title acknowledgement") };
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&text).unwrap(),
-            serde_json::json!({ "t": "titleSet", "name": "amber-1-1-0-title", "title": "Build" }),
-        );
-        assert!(other_rx.try_recv().is_err(), "title ack leaked to another browser client");
-    }
-
-    #[test]
-    fn title_bearing_create_forwards_created_then_title_ack() {
-        let hub = borrow_hub(vec![]);
-        let (requester, requester_rx) = hub.add_client();
-        let _ = recv_out(&requester_rx);
-        let _ = recv_out(&requester_rx);
-        hub.handle_browser(requester, r#"{"t":"create","name":"amber-1-1-0-created","cwd":"/tmp","kind":"shell","title":"Build"}"#);
-
-        hub.on_frame(Frame::Control(ControlMsg::Created { name: "amber-1-1-0-created".into() }));
-        hub.on_frame(Frame::Control(ControlMsg::TitleSet {
-            name: "amber-1-1-0-created".into(),
-            title: Some("Build".into()),
-        }));
-
-        let Out::Text(created) = recv_out(&requester_rx) else { panic!("expected Created acknowledgement") };
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&created).unwrap(), serde_json::json!({
-            "t": "created", "name": "amber-1-1-0-created",
-        }));
-        let Out::Text(title) = recv_out(&requester_rx) else { panic!("expected TitleSet acknowledgement") };
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&title).unwrap(), serde_json::json!({
-            "t": "titleSet", "name": "amber-1-1-0-created", "title": "Build",
-        }));
-    }
-
-    #[test]
-+    #[test]
-    fn embedded_mobile_client_pastes_text_and_agent_images() {
-        let js = include_str!("../assets/app.js");
-        let html = include_str!("../assets/index.html");
-        // Key bar entry wired before the generic keyBytes path.
-        assert!(html.contains(r#"data-key="paste""#), "key bar needs a Paste button");
-        assert!(js.contains("if (key === 'paste')"), "key bar must route paste off the byte path");
-        // Text goes through xterm so bracketed-paste negotiation is honored,
-        // with an explicit frame for a Pi pane that lost its mode on a cold
-        // attach (same case terminalClipboard.ts handles for the React client).
-        assert!(js.contains("function pasteText(text)"));
-        assert!(js.contains("term.paste(text)"));
-        assert!(js.contains("bracketWrap(text)"));
-        // Images ride the existing host-path bridge, gated to the agent kinds
-        // the server accepts (CLIPBOARD_IMAGE_KINDS).
-        assert!(js.contains("/api/clipboard-image?name="));
-        assert!(js.contains(".readText()"));
-        // Prompt fallback keeps paste usable where the async clipboard API is
-        // unavailable or denied (plain http, permissions).
-        assert!(js.contains("Paste text to send:"));
-    }
-
-    fn mobile_flat_list_uses_the_actual_session_kind_for_every_agent() {
-        let source = include_str!("../assets/app.js");
-        assert!(source.contains("function sessionKindLabel"));
-        assert!(source.contains("sessionKindLabel(s.kind)"));
-        assert!(!source.contains("s.kind === 'claude' ? 'claude' : 'shell'"));
-    }
-
-    #[test]
-    fn session_json_omits_unset_title_and_emits_set_title() {
-        let plain = session_json(&s("amber-1-1-0-a", "shell"));
-        assert!(plain.get("title").is_none());
-        let mut titled = s("amber-1-1-0-a", "shell");
-        titled.title = Some("Build monitor".into());
-        assert_eq!(session_json(&titled)["title"], "Build monitor");
-    }
-
-    // ---- grid borrowing (spec §2.2) -----------------------------------
-
-    /// A hub whose session list the test controls, with no daemon attached
-    /// (writes are dropped — these tests assert on Hub STATE, which is what a
-    /// restore decision is actually made from).
-    fn borrow_hub(sessions: Vec<SessionInfo>) -> std::sync::Arc<Hub> {
-        let dir = tempfile::tempdir().unwrap();
-        let hub = Hub::new(dir.path().join("d.sock"), dir.path().to_path_buf());
-        hub.inner.lock().unwrap().sessions = sessions;
-        std::mem::forget(dir);
-        hub
-    }
-
-    fn grid(hub: &Hub, name: &str) -> Option<(u16, u16)> {
-        let inner = hub.inner.lock().unwrap();
-        inner.sessions.iter().find(|s| s.name == name).map(|s| (s.cols, s.rows))
-    }
-
-    /// Pretend the daemon applied a resize (the geometry poll would refresh
-    /// `sessions` in the real thing).
     #[test]
     fn parse_head_reads_headers_without_the_body() {
         assert!(parse_head(b"POST /x HT").unwrap().is_none());
@@ -3105,6 +3258,238 @@ mod tests {
         assert!(res_text.contains("PNG"), "{res_text}");
     }
 
+    #[test]
+    fn cookie_value_extracts_the_named_cookie() {
+        assert_eq!(cookie_value("amber_web=abc", "amber_web"), Some("abc"));
+        assert_eq!(cookie_value("x=1; amber_web=abc; y=2", "amber_web"), Some("abc"));
+        assert_eq!(cookie_value("x=1;amber_web=abc", "amber_web"), Some("abc"));
+        assert_eq!(cookie_value("x=1", "amber_web"), None);
+        // A cookie whose name merely ends with ours must not match.
+        assert_eq!(cookie_value("not_amber_web=abc", "amber_web"), None);
+        assert_eq!(cookie_value("", "amber_web"), None);
+    }
+
+    #[test]
+    fn origin_ok_requires_same_host() {
+        assert!(origin_ok(Some("https://box.tailnet.ts.net"), Some("box.tailnet.ts.net"), None));
+        assert!(origin_ok(Some("http://127.0.0.1:7717"), Some("127.0.0.1:7717"), None));
+        // Cross-origin page on the phone driving the socket via the cookie.
+        assert!(!origin_ok(Some("https://evil.example"), Some("box.tailnet.ts.net"), None));
+        // No Origin at all: not a browser page (curl / tests) — allowed.
+        assert!(origin_ok(None, Some("127.0.0.1:7717"), None));
+        // An Origin with no host at all to compare against is refused.
+        assert!(!origin_ok(Some("https://evil.example"), None, None));
+
+        // Behind `tailscale serve`: Host is rewritten to the backend and the
+        // real tailnet name arrives in X-Forwarded-Host. Matching Host alone
+        // would 403 every real phone — the headline use case.
+        assert!(origin_ok(Some("https://box.ts.net"), Some("127.0.0.1:7717"), Some("box.ts.net")));
+        assert!(!origin_ok(
+            Some("https://evil.example"),
+            Some("127.0.0.1:7717"),
+            Some("box.ts.net")
+        ));
+    }
+
+    fn serve_req(extra: &[u8]) -> Request {
+        let mut buf = b"GET /api/sessions HTTP/1.1\r\nHost: 127.0.0.1:7717\r\n".to_vec();
+        buf.extend_from_slice(extra);
+        buf.extend_from_slice(b"\r\n");
+        parse_request(&buf).unwrap().unwrap()
+    }
+
+    #[test]
+    fn serve_identity_ok_accepts_a_real_serve_hop() {
+        let req = serve_req(
+            b"X-Forwarded-Proto: https\r\n\
+              X-Forwarded-Host: teapot-dev.tail3d57b4.ts.net\r\n\
+              Tailscale-User-Login: alice@github\r\n",
+        );
+        assert!(serve_identity_ok("127.0.0.1".parse().unwrap(), &req));
+        assert!(serve_identity_ok("::1".parse().unwrap(), &req));
+    }
+
+    #[test]
+    fn serve_identity_ok_rejects_funnel_lan_and_spoofs() {
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let real = serve_req(
+            b"X-Forwarded-Proto: https\r\n\
+              X-Forwarded-Host: teapot-dev.tail3d57b4.ts.net\r\n\
+              Tailscale-User-Login: alice@github\r\n",
+        );
+        assert!(!serve_identity_ok("8.8.8.8".parse().unwrap(), &real));
+
+        let funnel = serve_req(
+            b"X-Forwarded-Proto: https\r\nX-Forwarded-Host: teapot-dev.tail3d57b4.ts.net\r\n",
+        );
+        assert!(!serve_identity_ok(loopback, &funnel));
+
+        let http = serve_req(
+            b"X-Forwarded-Proto: http\r\n\
+              X-Forwarded-Host: teapot-dev.tail3d57b4.ts.net\r\n\
+              Tailscale-User-Login: alice@github\r\n",
+        );
+        assert!(!serve_identity_ok(loopback, &http));
+
+        let evil = serve_req(
+            b"X-Forwarded-Proto: https\r\n\
+              X-Forwarded-Host: evil.example\r\n\
+              Tailscale-User-Login: alice@github\r\n",
+        );
+        assert!(!serve_identity_ok(loopback, &evil));
+
+        let empty = serve_req(
+            b"X-Forwarded-Proto: https\r\n\
+              X-Forwarded-Host: teapot-dev.tail3d57b4.ts.net\r\n\
+              Tailscale-User-Login:   \r\n",
+        );
+        assert!(!serve_identity_ok(loopback, &empty));
+    }
+
+    /// Build a `SessionInfo` for the tests below with only the fields the
+    /// mapping logic reads set meaningfully.
+    fn s(name: &str, kind: &str) -> SessionInfo {
+        SessionInfo {
+            name: name.into(),
+            cwd: "/tmp".into(),
+            kind: kind.into(),
+            alive: true,
+            updated: 0,
+            title: None,
+            run_state: None,
+            claude_id: None,
+            cols: 80,
+            rows: 24,
+            slot: 1,
+            protected: false,
+        }
+    }
+
+    #[test]
+    fn embedded_mobile_client_handles_title_ack_and_bounded_timeout() {
+        let source = include_str!("../assets/app.js");
+        assert!(source.contains("msg.t === 'titleSet'"));
+        assert!(source.contains("daemon does not support session titles; restart/update amber"));
+        assert!(source.contains("pendingTitle"));
+        assert!(source.contains("titleKey(name, normalized)"));
+        assert!(source.contains("TITLE_ACK_TIMEOUT_MS"));
+    }
+
+    #[test]
+    fn title_ack_routes_only_to_the_correlated_browser_request() {
+        let hub = borrow_hub(vec![s("amber-1-1-0-title", "shell")]);
+        let (requester, requester_rx) = hub.add_client();
+        let (_other, other_rx) = hub.add_client();
+        let _ = recv_out(&requester_rx);
+        let _ = recv_out(&requester_rx);
+        let _ = recv_out(&other_rx);
+        let _ = recv_out(&other_rx);
+
+        hub.handle_browser(requester, r#"{"t":"set-title","name":"amber-1-1-0-title","title":"  Build  "}"#);
+        hub.on_frame(Frame::Control(ControlMsg::TitleSet {
+            name: "amber-1-1-0-title".into(),
+            title: Some("Build".into()),
+        }));
+
+        let Out::Text(text) = recv_out(&requester_rx) else { panic!("expected title acknowledgement") };
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+            serde_json::json!({ "t": "titleSet", "name": "amber-1-1-0-title", "title": "Build" }),
+        );
+        assert!(other_rx.try_recv().is_err(), "title ack leaked to another browser client");
+    }
+
+    #[test]
+    fn title_bearing_create_forwards_created_then_title_ack() {
+        let hub = borrow_hub(vec![]);
+        let (requester, requester_rx) = hub.add_client();
+        let _ = recv_out(&requester_rx);
+        let _ = recv_out(&requester_rx);
+        hub.handle_browser(requester, r#"{"t":"create","name":"amber-1-1-0-created","cwd":"/tmp","kind":"shell","title":"Build"}"#);
+
+        hub.on_frame(Frame::Control(ControlMsg::Created { name: "amber-1-1-0-created".into() }));
+        hub.on_frame(Frame::Control(ControlMsg::TitleSet {
+            name: "amber-1-1-0-created".into(),
+            title: Some("Build".into()),
+        }));
+
+        let Out::Text(created) = recv_out(&requester_rx) else { panic!("expected Created acknowledgement") };
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&created).unwrap(), serde_json::json!({
+            "t": "created", "name": "amber-1-1-0-created",
+        }));
+        let Out::Text(title) = recv_out(&requester_rx) else { panic!("expected TitleSet acknowledgement") };
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&title).unwrap(), serde_json::json!({
+            "t": "titleSet", "name": "amber-1-1-0-created", "title": "Build",
+        }));
+    }
+
+    #[test]
+    fn embedded_mobile_client_pastes_text_and_agent_images() {
+        let js = include_str!("../assets/app.js");
+        let html = include_str!("../assets/index.html");
+        // Key bar entry wired before the generic keyBytes path.
+        assert!(html.contains(r#"data-key="paste""#), "key bar needs a Paste button");
+        assert!(js.contains("if (key === 'paste')"), "key bar must route paste off the byte path");
+        // Text goes through xterm so bracketed-paste negotiation is honored,
+        // with an explicit frame for a Pi pane that lost its mode on a cold
+        // attach (same case terminalClipboard.ts handles for the React client).
+        assert!(js.contains("function pasteText(text)"));
+        assert!(js.contains("term.paste(text)"));
+        assert!(js.contains("bracketWrap(text)"));
+        // Images ride the existing host-path bridge, gated to the agent kinds
+        // the server accepts (CLIPBOARD_IMAGE_KINDS).
+        assert!(js.contains("/api/clipboard-image?name="));
+        assert!(js.contains(".readText()"));
+        // Prompt fallback keeps paste usable where the async clipboard API is
+        // unavailable or denied (plain http, permissions).
+        assert!(js.contains("Paste text to send:"));
+    }
+
+    #[test]
+    fn mobile_flat_list_uses_the_actual_session_kind_for_every_agent() {
+        let source = include_str!("../assets/app.js");
+        assert!(source.contains("function sessionKindLabel"));
+        assert!(source.contains("sessionKindLabel(s.kind)"));
+        assert!(!source.contains("s.kind === 'claude' ? 'claude' : 'shell'"));
+    }
+
+    #[test]
+    fn session_json_omits_unset_title_and_emits_set_title() {
+        let plain = session_json(&s("amber-1-1-0-a", "shell"));
+        assert!(plain.get("title").is_none());
+        let mut titled = s("amber-1-1-0-a", "shell");
+        titled.title = Some("Build monitor".into());
+        assert_eq!(session_json(&titled)["title"], "Build monitor");
+    }
+
+    #[test]
+    fn session_json_emits_protection_for_the_web_ui() {
+        let mut guarded = s("amber-1-1-0-a", "pi");
+        guarded.protected = true;
+        assert_eq!(session_json(&guarded)["protected"], true);
+        assert_eq!(session_json(&s("amber-1-1-0-b", "pi"))["protected"], false);
+    }
+
+    // ---- grid borrowing (spec §2.2) -----------------------------------
+
+    /// A hub whose session list the test controls, with no daemon attached
+    /// (writes are dropped — these tests assert on Hub STATE, which is what a
+    /// restore decision is actually made from).
+    fn borrow_hub(sessions: Vec<SessionInfo>) -> std::sync::Arc<Hub> {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::new(dir.path().join("d.sock"), dir.path().to_path_buf());
+        hub.inner.lock().unwrap().sessions = sessions;
+        std::mem::forget(dir);
+        hub
+    }
+
+    fn grid(hub: &Hub, name: &str) -> Option<(u16, u16)> {
+        let inner = hub.inner.lock().unwrap();
+        inner.sessions.iter().find(|s| s.name == name).map(|s| (s.cols, s.rows))
+    }
+
+    /// Pretend the daemon applied a resize (the geometry poll would refresh
+    /// `sessions` in the real thing).
     fn set_grid(hub: &Hub, name: &str, cols: u16, rows: u16) {
         let mut inner = hub.inner.lock().unwrap();
         if let Some(s) = inner.sessions.iter_mut().find(|s| s.name == name) {
@@ -3261,6 +3646,10 @@ mod tests {
         assert_eq!(
             parse_browser_msg(r#"{"t":"resume","name":"s"}"#),
             Some(BrowserMsg::Resume { name: "s".into() })
+        );
+        assert_eq!(
+            parse_browser_msg(r#"{"t":"set-protected","name":"s","protected":true}"#),
+            Some(BrowserMsg::SetProtected { name: "s".into(), protected: true })
         );
         assert_eq!(
             parse_browser_msg(r#"{"t":"resize","name":"s","cols":80,"rows":24}"#),
@@ -3993,14 +4382,20 @@ mod tests {
     }
 
     #[test]
-    fn memory_pressure_is_broadcast_to_every_browser_client() {
+    fn memory_pressure_reaches_control_sockets_only() {
         let dir = tempfile::tempdir().unwrap();
         let hub = Hub::new(dir.path().join("daemon.sock"), dir.path().to_path_buf());
         let (_a, rx_a) = hub.add_client();
         let (_b, rx_b) = hub.add_client();
-        for rx in [&rx_a, &rx_b] {
+        let (pane_id, rx_pane) = hub.add_client();
+        for rx in [&rx_a, &rx_b, &rx_pane] {
             let _ = recv_out(rx);
             let _ = recv_out(rx);
+        }
+        {
+            let mut inner = hub.inner.lock().unwrap();
+            inner.clients.iter_mut().find(|c| c.id == pane_id).unwrap().open =
+                Some("amber-1-1-0-a".into());
         }
 
         hub.on_frame(Frame::Control(ControlMsg::MemoryPressure {
@@ -4023,17 +4418,24 @@ mod tests {
                 })
             );
         }
+        assert!(rx_pane.try_recv().is_err(), "pane socket took memory pressure");
     }
 
     #[test]
-    fn resource_pressure_is_broadcast_to_every_browser_client() {
+    fn resource_pressure_reaches_control_sockets_only() {
         let dir = tempfile::tempdir().unwrap();
         let hub = Hub::new(dir.path().join("daemon.sock"), dir.path().to_path_buf());
         let (_a, rx_a) = hub.add_client();
         let (_b, rx_b) = hub.add_client();
-        for rx in [&rx_a, &rx_b] {
+        let (pane_id, rx_pane) = hub.add_client();
+        for rx in [&rx_a, &rx_b, &rx_pane] {
             let _ = recv_out(rx);
             let _ = recv_out(rx);
+        }
+        {
+            let mut inner = hub.inner.lock().unwrap();
+            inner.clients.iter_mut().find(|c| c.id == pane_id).unwrap().open =
+                Some("amber-1-1-0-a".into());
         }
 
         hub.on_frame(Frame::Control(ControlMsg::ResourcePressure {
@@ -4054,6 +4456,7 @@ mod tests {
                 })
             );
         }
+        assert!(rx_pane.try_recv().is_err(), "pane socket took resource pressure");
     }
 
     #[cfg(unix)]
@@ -4079,6 +4482,99 @@ mod tests {
             [Frame::Control(ControlMsg::WatchSessions), Frame::Control(ControlMsg::WatchMemoryPressure { version: 2 })]
                 | [Frame::Control(ControlMsg::WatchMemoryPressure { version: 2 }), Frame::Control(ControlMsg::WatchSessions)]
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quick_daemon_drops_keep_sessions_and_drop_watch_sessions() {
+        // Two links that die immediately are the live watcher-queue eviction.
+        // The browser must not see `sessions:[]` or "daemon unreachable" from
+        // those drops, the cached list must stay, and the third link must
+        // stop sending WatchSessions so the sweep cannot evict it again.
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("fake-daemon.sock");
+        let listener = transport::bind(&sock).unwrap();
+        let hub = Hub::new(sock, dir.path().to_path_buf());
+        {
+            let hub = Arc::clone(&hub);
+            thread::spawn(move || run_daemon_link(hub));
+        }
+
+        let conn = listener.accept().unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (mut conn_read, mut daemon_tx) = conn.into_split().unwrap();
+        let mut reader = FrameReader::new(&mut conn_read);
+        let _ = reader.next();
+        let _ = reader.next();
+        conn_write(
+            &mut daemon_tx,
+            &Frame::Control(ControlMsg::Sessions {
+                sessions: vec![s("amber-1-1-0-a", "shell")],
+            }),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while hub.inner.lock().unwrap().sessions.is_empty() {
+            assert!(Instant::now() < deadline, "hub never learned the session");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let (_id, rx) = hub.add_client();
+        match recv_out(&rx) {
+            Out::Text(text) => assert!(text.contains("amber-1-1-0-a"), "{text}"),
+            other => panic!("expected the initial sessions push, got {other:?}"),
+        }
+        drop(reader);
+        daemon_tx.shutdown().unwrap();
+
+        let conn2 = listener.accept().unwrap();
+        conn2.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (mut conn2_read, mut conn2_write) = conn2.into_split().unwrap();
+        let mut reader2 = FrameReader::new(&mut conn2_read);
+        let mut saw_watch = false;
+        let mut saw_pressure = false;
+        for _ in 0..2 {
+            match reader2.next() {
+                Frame::Control(ControlMsg::WatchSessions) => saw_watch = true,
+                Frame::Control(ControlMsg::WatchMemoryPressure { version: 2 }) => saw_pressure = true,
+                other => panic!("unexpected second-link frame: {other:?}"),
+            }
+        }
+        assert!(saw_watch && saw_pressure, "one quick drop must still watch sessions");
+        drop(reader2);
+        conn2_write.shutdown().unwrap();
+
+        let conn3 = listener.accept().unwrap();
+        conn3.set_read_timeout(Some(Duration::from_millis(400))).unwrap();
+        let (mut conn3_read, _conn3_write) = conn3.into_split().unwrap();
+        let frames = read_frames_for(&mut conn3_read, Duration::from_millis(700));
+        assert!(
+            frames.iter().any(|frame| matches!(
+                frame,
+                Frame::Control(ControlMsg::WatchMemoryPressure { version: 2 })
+            )),
+            "third link dropped pressure watch: {frames:?}"
+        );
+        assert!(
+            !frames.iter().any(|frame| matches!(frame, Frame::Control(ControlMsg::WatchSessions))),
+            "third link still subscribed to session events: {frames:?}"
+        );
+
+        let quiet_until = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < quiet_until {
+            match rx.try_recv() {
+                Ok(Out::Text(text)) => {
+                    assert!(!text.contains("daemon unreachable"), "{text}");
+                    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    if value["t"] == "sessions" {
+                        let count = value["sessions"].as_array().map(|rows| rows.len()).unwrap_or(0);
+                        assert!(count > 0, "daemon drop published an empty session list: {text}");
+                    }
+                }
+                Ok(other) => panic!("unexpected frame after daemon drop: {other:?}"),
+                Err(std::sync::mpsc::TryRecvError::Empty) => thread::sleep(Duration::from_millis(20)),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => panic!("browser queue closed"),
+            }
+        }
+        assert_eq!(hub.inner.lock().unwrap().sessions.len(), 1);
     }
 
     #[cfg(unix)]
@@ -4192,6 +4688,34 @@ mod tests {
                 self.dec.feed(&buf[..n]);
             }
         }
+    }
+
+    /// Read frames until `bound` elapses. A quiet socket times out; EOF ends
+    /// the read. Used where the next frame is not guaranteed.
+    #[cfg(unix)]
+    fn read_frames_for(stream: &mut LocalReader, bound: Duration) -> Vec<Frame> {
+        let mut dec = Decoder::new();
+        let mut buf = [0u8; 4096];
+        let mut frames = Vec::new();
+        let deadline = Instant::now() + bound;
+        while Instant::now() < deadline {
+            while let Some(frame) = dec.next_frame().unwrap() {
+                frames.push(frame);
+            }
+            let slice = bound.min(Duration::from_millis(200));
+            match stream.read_with_timeout(&mut buf, slice) {
+                Ok(0) => break,
+                Ok(n) => dec.feed(&buf[..n]),
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        || error.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(error) => panic!("reading daemon frames failed: {error}"),
+            }
+        }
+        while let Some(frame) = dec.next_frame().unwrap() {
+            frames.push(frame);
+        }
+        frames
     }
 
     fn recv_out(rx: &Receiver<Out>) -> Out {
@@ -4370,15 +4894,76 @@ mod tests {
     }
 
     #[test]
+    fn closed_history_reopen_requires_a_new_pane_name_and_a_32_hex_id() {
+        let id = "ab".repeat(16);
+        let live = [s("amber-1-1-0-a", "shell")];
+        assert_eq!(
+            map_browser_msg(&BrowserMsg::ListClosed, None, &[]),
+            vec![ControlMsg::ListClosed]
+        );
+        assert_eq!(
+            map_browser_msg(
+                &BrowserMsg::ReopenClosed { id: id.clone(), name: "amber-1-1-1-b".into() },
+                None,
+                &live,
+            ),
+            vec![ControlMsg::ReopenClosed { id: id.clone(), name: "amber-1-1-1-b".into() }]
+        );
+        assert!(
+            map_browser_msg(
+                &BrowserMsg::ReopenClosed { id: id.clone(), name: "amber-1-1-0-a".into() },
+                None,
+                &live,
+            )
+            .is_empty(),
+            "a live name must not be reopened over"
+        );
+        assert!(map_browser_msg(
+            &BrowserMsg::ReopenClosed { id: "not-an-id".into(), name: "amber-1-1-1-b".into() },
+            None,
+            &[],
+        )
+        .is_empty());
+        assert!(map_browser_msg(
+            &BrowserMsg::ReopenClosed { id: id.clone(), name: "amber-+1-1-0-b".into() },
+            None,
+            &[],
+        )
+        .is_empty());
+        assert_eq!(
+            map_browser_msg(&BrowserMsg::ForgetClosed { id: id.clone() }, None, &[]),
+            vec![ControlMsg::ForgetClosed { id: id.clone() }]
+        );
+        assert!(map_browser_msg(&BrowserMsg::ForgetClosed { id: "../closed".into() }, None, &[]).is_empty());
+        for msg in [
+            BrowserMsg::ListClosed,
+            BrowserMsg::ReopenClosed { id, name: "amber-1-1-1-b".into() },
+            BrowserMsg::ForgetClosed { id: "cd".repeat(16) },
+        ] {
+            for control in map_browser_msg(&msg, None, &live) {
+                assert!(
+                    !matches!(
+                        control,
+                        ControlMsg::GetUsage | ControlMsg::Snapshot | ControlMsg::ReportRunState { .. }
+                    ),
+                    "closed history reached a forbidden control: {control:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn no_browser_message_can_reach_get_usage() {
-        // The browser whitelist is unchanged by this feature: usage is served
-        // over HTTP, so no new control message becomes socket-reachable.
+        // Usage stays on the HTTP route. Closed-history messages are on the
+        // whitelist and still cannot reach these controls.
         let live = [s("a", "shell"), s("b", "claude")];
         let msgs = [
             BrowserMsg::Open { name: "a".into() },
             BrowserMsg::Close { name: "a".into() },
             BrowserMsg::Focus { name: "a".into() },
             BrowserMsg::Resize { name: "a".into(), cols: 80, rows: 24 },
+            BrowserMsg::ListClosed,
+            BrowserMsg::ForgetClosed { id: "ab".repeat(16) },
         ];
         for msg in msgs {
             for control in map_browser_msg(&msg, None, &live) {

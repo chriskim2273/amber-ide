@@ -6,6 +6,7 @@
 //! sessions/<name>.json     { name, cwd, kind: "shell"|"claude"|"grok"|"codex"|"opencode"|"hermes"|"pi", updated }
 //! claude/<name>.json       { session_id, cwd, updated, session_file?, agent_kind? }   (all agent ids live here)
 //! scrollback/<name>.bin     raw bytes
+//! closed-sessions.json      newest-first archive of closed panes (cap 30; no scrollback)
 //! ```
 //! All writes are atomic: write to a `.tmp` file in the same directory as the
 //! final file, then `fs::rename` over it. Missing/partial files are tolerated
@@ -23,6 +24,27 @@ use crate::proto::RecoveryEvent;
 
 const RECOVERY_EVENT_CAP: usize = 500;
 const RECOVERY_DETAIL_CAP: usize = 512;
+const CLOSED_SESSION_CAP: usize = 30;
+const CLOSED_NAME_MAX: usize = 200;
+const CLOSED_PATH_MAX: usize = 4096;
+const CLOSED_TITLE_MAX: usize = 120;
+
+fn is_closed_id(id: &str) -> bool {
+    (16..=64).contains(&id.len())
+        && id.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+fn is_closed_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= CLOSED_NAME_MAX
+        && !name.chars().any(|ch| ch.is_control() || ch == '/' || ch == '\\')
+}
+
+fn is_closed_token(value: &str, max: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max
+        && !value.chars().any(|ch| ch.is_control() || ch == '/' || ch == '\\')
+}
 /// Unique across concurrent state writes and Windows removal tombstones in
 /// this process. The pid disambiguates processes.
 static STATE_FILE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -98,11 +120,10 @@ pub struct SessionMeta {
     /// Restore promotes it to a supervised Codex pane using its hook-recorded id.
     #[serde(default)]
     pub resume_as_codex: bool,
-    /// Last-known claude supervision phase (see
-    /// [`amber_core::proto::SessionInfo::run_state`]). Persisted so a snapshot
-    /// round-trips; on restore a claude session is reset to `"claude"` (its
-    /// supervisor re-reports), so the stored value is never read back — it
-    /// exists for wire/format completeness. Defaulted for older records.
+    /// Manual user freeze. `Some("suspended")` means the user froze this agent
+    /// and restore must spawn it already parked (`AMBER_START_SUSPENDED`).
+    /// Any other value, including `None`, starts the agent running. Pressure
+    /// parks are not written here — they are live-only. Older records omit it.
     #[serde(default)]
     pub run_state: Option<String>,
     /// Stable per-session number: what `amber ls` prints and `amber attach <n>`
@@ -112,6 +133,13 @@ pub struct SessionMeta {
     /// hand-edited store; `SessionManager::restore` repairs those.
     #[serde(default)]
     pub slot: u32,
+    /// Manual user protection from automatic suspension. When true the
+    /// memory/host-pressure guardians never park this session; only an
+    /// explicit `Suspend` (freeze) or `SetProtected { protected: false }`
+    /// changes its state. Persisted like a title so it survives daemon
+    /// restarts and renames. Older records omit it and deserialize as false.
+    #[serde(default)]
+    pub protected: bool,
 }
 
 /// Metadata for a Claude sub-session, persisted as `claude/<name>.json`.
@@ -128,6 +156,26 @@ pub struct ClaudeMeta {
     /// Agent that emitted this recording. Pi source-tags its hook and Muse
     /// tags its store-discovered recording; absent keeps legacy
     /// Claude/Codex/OpenCode/Hermes recordings valid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_kind: Option<SessionKind>,
+}
+
+/// One closed pane, kept so it can be reopened. Scrollback is deliberately
+/// absent: the live ring is deleted with the session, and this file must stay
+/// a small journal rather than a second copy of every killed pane.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClosedSession {
+    pub id: String,
+    pub closed_at: u64,
+    pub name: String,
+    pub cwd: PathBuf,
+    pub kind: SessionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_kind: Option<SessionKind>,
 }
@@ -338,6 +386,9 @@ pub struct StateStore {
     /// Serializes the recovery journal's complete read-modify-atomic-write
     /// transaction so concurrent connection/reap threads cannot lose appends.
     recovery_lock: Mutex<()>,
+    /// Own lock for the closed-pane journal. Recovery events and closed
+    /// sessions must not share one, or a long recovery rewrite stalls reopen.
+    closed_lock: Mutex<()>,
 }
 
 /// Stat-keyed parse cache for small metadata files that are read far more
@@ -457,6 +508,7 @@ impl StateStore {
             session_cache: FileCache::new(),
             claude_cache: FileCache::new(),
             recovery_lock: Mutex::new(()),
+            closed_lock: Mutex::new(()),
         }
     }
 
@@ -494,6 +546,10 @@ impl StateStore {
 
     fn recovery_events_path(&self) -> PathBuf {
         self.root.join("recovery-events.json")
+    }
+
+    fn closed_sessions_path(&self) -> PathBuf {
+        self.root.join("closed-sessions.json")
     }
 
     /// Atomically write `bytes` to `path`: create parent dirs, write a
@@ -1070,6 +1126,135 @@ impl StateStore {
         Self::write_json(&self.recovery_events_path(), &Vec::<RecoveryEvent>::new())
     }
 
+    /// Record a closed pane at the front of the journal. The same id replaces
+    /// its previous row. Past the cap, the oldest row is dropped.
+    pub fn archive_closed(&self, record: &ClosedSession) -> anyhow::Result<()> {
+        let _guard = self.closed_lock.lock().unwrap();
+        let record = Self::normalize_closed(record)?;
+        let mut rows = self.load_closed_rows()?;
+        rows.retain(|row| row.id != record.id);
+        rows.insert(0, record);
+        if rows.len() > CLOSED_SESSION_CAP {
+            rows.truncate(CLOSED_SESSION_CAP);
+        }
+        Self::write_json(&self.closed_sessions_path(), &rows)
+    }
+
+    /// Newest first. A record that fails validation is skipped so one corrupt
+    /// row cannot hide the rest of the journal.
+    pub fn list_closed(&self) -> anyhow::Result<Vec<ClosedSession>> {
+        let _guard = self.closed_lock.lock().unwrap();
+        self.load_closed_rows()
+    }
+
+    /// Remove one row and return it. Missing id is `Ok(None)`.
+    pub fn take_closed(&self, id: &str) -> anyhow::Result<Option<ClosedSession>> {
+        let _guard = self.closed_lock.lock().unwrap();
+        let mut rows = self.load_closed_rows()?;
+        let Some(pos) = rows.iter().position(|row| row.id == id) else {
+            return Ok(None);
+        };
+        let taken = rows.remove(pos);
+        Self::write_json(&self.closed_sessions_path(), &rows)?;
+        Ok(Some(taken))
+    }
+
+    /// Put a taken row back at the front. Used when reopen fails after the
+    /// row was consumed. Over cap, the oldest other row is dropped.
+    pub fn restore_closed(&self, record: &ClosedSession) -> anyhow::Result<()> {
+        let _guard = self.closed_lock.lock().unwrap();
+        let record = Self::normalize_closed(record)?;
+        let mut rows = self.load_closed_rows()?;
+        rows.retain(|row| row.id != record.id);
+        rows.insert(0, record);
+        if rows.len() > CLOSED_SESSION_CAP {
+            rows.truncate(CLOSED_SESSION_CAP);
+        }
+        Self::write_json(&self.closed_sessions_path(), &rows)
+    }
+
+    /// Drop one row. Missing id is success. Does not call `take_closed`:
+    /// that method takes `closed_lock`, and this mutex is not reentrant.
+    pub fn forget_closed(&self, id: &str) -> anyhow::Result<()> {
+        let _guard = self.closed_lock.lock().unwrap();
+        let mut rows = self.load_closed_rows()?;
+        let before = rows.len();
+        rows.retain(|row| row.id != id);
+        if rows.len() != before {
+            Self::write_json(&self.closed_sessions_path(), &rows)?;
+        }
+        Ok(())
+    }
+
+    fn normalize_closed(record: &ClosedSession) -> anyhow::Result<ClosedSession> {
+        let mut record = record.clone();
+        if !is_closed_id(&record.id) {
+            anyhow::bail!("closed session id is not 16-64 lowercase hex characters");
+        }
+        if !is_closed_name(&record.name) {
+            anyhow::bail!("closed session name is empty, too long, or contains a control or slash");
+        }
+        let cwd = record.cwd.to_string_lossy();
+        if cwd.is_empty()
+            || cwd.len() > CLOSED_PATH_MAX
+            || cwd.chars().any(char::is_control)
+        {
+            anyhow::bail!("closed session cwd is empty, too long, or contains a control character");
+        }
+        record.title = match record.title.as_deref() {
+            None => None,
+            Some(title) => {
+                let title = title.trim_matches(char::is_whitespace);
+                if title.is_empty() {
+                    None
+                } else if title.len() > CLOSED_TITLE_MAX || title.chars().any(char::is_control) {
+                    anyhow::bail!("closed session title is too long or contains a control character");
+                } else {
+                    Some(title.to_string())
+                }
+            }
+        };
+        record.session_id = match record.session_id.as_deref() {
+            None => None,
+            Some(id) if is_closed_token(id, CLOSED_NAME_MAX) => Some(id.to_string()),
+            Some(_) => anyhow::bail!("closed session id is empty, too long, or contains a control or slash"),
+        };
+        record.session_file = match record.session_file.as_deref() {
+            None => None,
+            Some(path) => {
+                let text = path.to_string_lossy();
+                if text.is_empty()
+                    || text.len() > CLOSED_PATH_MAX
+                    || text.chars().any(char::is_control)
+                {
+                    anyhow::bail!("closed session file is empty, too long, or contains a control character");
+                }
+                Some(PathBuf::from(text.as_ref()))
+            }
+        };
+        Ok(record)
+    }
+
+    fn load_closed_rows(&self) -> anyhow::Result<Vec<ClosedSession>> {
+        let path = self.closed_sessions_path();
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        if text.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let values: Vec<serde_json::Value> = serde_json::from_str(&text)?;
+        Ok(values
+            .into_iter()
+            .filter_map(|value| {
+                let row = serde_json::from_value::<ClosedSession>(value).ok()?;
+                Self::normalize_closed(&row).ok()
+            })
+            .collect())
+    }
+
     pub fn write_scrollback(&self, name: &str, bytes: &[u8]) -> anyhow::Result<()> {
         Self::atomic_write(&self.scrollback_path(name), bytes)
     }
@@ -1166,6 +1351,7 @@ mod tests {
             resume_as_codex: false,
             run_state: None,
             slot: 1,
+            protected: false,
         }
     }
 
@@ -1948,6 +2134,104 @@ mod tests {
         std::fs::remove_dir(&blocked).unwrap();
         store.remove_session("retryable").unwrap();
         assert_eq!(store.read_session("retryable").unwrap(), None);
+    }
+
+    fn closed(id: &str, name: &str, closed_at: u64) -> ClosedSession {
+        ClosedSession {
+            id: id.to_string(),
+            closed_at,
+            name: name.to_string(),
+            cwd: PathBuf::from("/tmp/proj"),
+            kind: SessionKind::Pi,
+            title: Some("notes".to_string()),
+            session_id: Some("ses_abc".to_string()),
+            session_file: Some(PathBuf::from("/tmp/proj/session.jsonl")),
+            agent_kind: Some(SessionKind::Pi),
+        }
+    }
+
+    #[test]
+    fn closed_sessions_keep_kind_cwd_title_and_resume_id_newest_first() {
+        let dir = tempdir().unwrap();
+        let store = StateStore::new(dir.path());
+        store.archive_closed(&closed("a".repeat(32).as_str(), "old", 10)).unwrap();
+        let newer = closed("b".repeat(32).as_str(), "new", 20);
+        store.archive_closed(&newer).unwrap();
+
+        let listed = store.list_closed().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].name, "new");
+        assert_eq!(listed[0].kind, SessionKind::Pi);
+        assert_eq!(listed[0].cwd, PathBuf::from("/tmp/proj"));
+        assert_eq!(listed[0].title.as_deref(), Some("notes"));
+        assert_eq!(listed[0].session_id.as_deref(), Some("ses_abc"));
+        assert_eq!(listed[0].agent_kind, Some(SessionKind::Pi));
+        assert_eq!(
+            listed[0].session_file.as_deref(),
+            Some(Path::new("/tmp/proj/session.jsonl"))
+        );
+
+        // Same id replaces and moves to the front.
+        let mut replaced = newer.clone();
+        replaced.title = Some("renamed".to_string());
+        replaced.closed_at = 30;
+        store.archive_closed(&replaced).unwrap();
+        let listed = store.list_closed().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].title.as_deref(), Some("renamed"));
+        assert_eq!(listed[0].id, "b".repeat(32));
+    }
+
+    #[test]
+    fn closed_sessions_cap_drops_the_oldest_and_skips_a_bad_record() {
+        let dir = tempdir().unwrap();
+        let store = StateStore::new(dir.path());
+        for n in 0..31 {
+            let id = format!("{n:032x}");
+            store.archive_closed(&closed(&id, &format!("pane-{n}"), n)).unwrap();
+        }
+        let listed = store.list_closed().unwrap();
+        assert_eq!(listed.len(), 30);
+        assert_eq!(listed.last().unwrap().name, "pane-1");
+        assert_eq!(listed[0].name, "pane-30");
+
+        let path = dir.path().join("closed-sessions.json");
+        let mut raw: Vec<serde_json::Value> = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        raw.push(serde_json::json!({
+            "id": "not-hex",
+            "closed_at": 99,
+            "name": "bad\nname",
+            "cwd": "/tmp",
+            "kind": "shell"
+        }));
+        fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let listed = store.list_closed().unwrap();
+        assert!(listed.iter().all(|row| row.id.chars().all(|c| c.is_ascii_hexdigit())));
+        assert_eq!(listed.len(), 30);
+    }
+
+    #[test]
+    fn closed_sessions_reject_controls_and_take_restores() {
+        let dir = tempdir().unwrap();
+        let store = StateStore::new(dir.path());
+        let mut bad = closed("c".repeat(32).as_str(), "ok", 1);
+        bad.name = "has\nnewline".to_string();
+        assert!(store.archive_closed(&bad).is_err());
+        assert!(store.list_closed().unwrap().is_empty());
+
+        let mut slash = closed("d".repeat(32).as_str(), "ok/name", 1);
+        slash.session_id = Some("id/with/slash".to_string());
+        assert!(store.archive_closed(&slash).is_err());
+
+        let good = closed("e".repeat(32).as_str(), "kept", 2);
+        store.archive_closed(&good).unwrap();
+        let taken = store.take_closed(&good.id).unwrap().unwrap();
+        assert_eq!(taken.name, "kept");
+        assert!(store.list_closed().unwrap().is_empty());
+        store.restore_closed(&taken).unwrap();
+        assert_eq!(store.list_closed().unwrap()[0].name, "kept");
+        store.forget_closed(&good.id).unwrap();
+        assert!(store.list_closed().unwrap().is_empty());
     }
 
     #[test]

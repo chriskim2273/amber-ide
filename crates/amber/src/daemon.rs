@@ -1079,6 +1079,95 @@ fn handle_control(
                 removed: vec![],
             });
         }
+        ControlMsg::SetProtected { name, protected } => {
+            let info = match manager.set_protected(&name, protected) {
+                Ok(info) => info,
+                Err(e) => {
+                    let _ = write_frame(
+                        writer,
+                        &Frame::Control(ControlMsg::Error { msg: e.to_string() }),
+                    );
+                    return;
+                }
+            };
+            // Metadata-only update like SetTitle: no new wire event, publish
+            // the authoritative SessionInfo through the watcher delta.
+            manager.record_recovery_event(
+                "info",
+                if protected { "session.protected" } else { "session.unprotected" },
+                Some(&name),
+                if protected {
+                    "manually protected from automatic suspend"
+                } else {
+                    "automatic suspend protection cleared"
+                },
+                None,
+            );
+            watchers.broadcast(&ControlMsg::SessionsChanged {
+                added: vec![info],
+                removed: vec![],
+            });
+        }
+        ControlMsg::ListClosed => {
+            let reply = match manager.list_closed() {
+                Ok(sessions) => ControlMsg::ClosedSessions { sessions },
+                Err(error) => ControlMsg::Error { msg: error.to_string() },
+            };
+            let _ = write_frame(writer, &Frame::Control(reply));
+        }
+        ControlMsg::ForgetClosed { id } => {
+            let reply = match manager.forget_closed(&id).and_then(|()| manager.list_closed()) {
+                Ok(sessions) => ControlMsg::ClosedSessions { sessions },
+                Err(error) => ControlMsg::Error { msg: error.to_string() },
+            };
+            let _ = write_frame(writer, &Frame::Control(reply));
+        }
+        ControlMsg::ReopenClosed { id, name } => match manager.reopen_closed(&id, &name) {
+            Ok(_) => {
+                let _ = write_frame(
+                    writer,
+                    &Frame::Control(ControlMsg::Created { name: name.clone() }),
+                );
+                let info = manager.session_infos().ok().and_then(|infos| {
+                    infos.into_iter().find(|info| info.name == name)
+                });
+                if let Some(info) = &info {
+                    if info.title.is_some() {
+                        let _ = write_frame(
+                            writer,
+                            &Frame::Control(ControlMsg::TitleSet {
+                                name: name.clone(),
+                                title: info.title.clone(),
+                            }),
+                        );
+                    }
+                }
+                if let Some(info) = info {
+                    watchers.broadcast(&ControlMsg::SessionsChanged {
+                        added: vec![info],
+                        removed: vec![],
+                    });
+                }
+                let reply = match manager.list_closed() {
+                    Ok(sessions) => ControlMsg::ClosedSessions { sessions },
+                    Err(error) => ControlMsg::Error { msg: error.to_string() },
+                };
+                let _ = write_frame(writer, &Frame::Control(reply));
+                manager.record_recovery_event(
+                    "info",
+                    "session.reopened",
+                    Some(&name),
+                    format!("reopened closed session {id} as {name}"),
+                    None,
+                );
+            }
+            Err(error) => {
+                let _ = write_frame(
+                    writer,
+                    &Frame::Control(ControlMsg::Error { msg: error.to_string() }),
+                );
+            }
+        },
         request @ (ControlMsg::GetUsage | ControlMsg::RefreshUsage) => {
             // Only wake the one background collector. Never put provider IO
             // on this multiplexed connection's read thread.
