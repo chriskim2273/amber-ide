@@ -17,6 +17,12 @@ session.
 > regardless; "restore" is just save-metadata → re-run). Full rationale and
 > design: `docs/superpowers/specs/2026-07-12-amber-session-daemon-design.md`.
 
+## Amber Web release baseline
+
+Start new work from current `main`. The tag `deployed-web-2026-12-01` records the source used for the December 1 browser bundle and web backend. When resuming an older branch, integrate current main and run the Web terminal continuity CI job before release.
+
+Keep terminals mounted through transient upstream disconnects, keep activity and memory telemetry on the web control socket, and display banners without resizing the terminal. On this Linux host, systemd starts the dedicated `~/.local/bin/amber-web-bin` for `amber-web.service`. For each web release, verify the intended backend and frontend together with `scripts/verify-web-release.sh <built-amber> <built-web-directory> <server-origin>`. Restart only the web service when its executable changes. Record the release commit and verification result.
+
 ## Core architecture (never violate without asking first)
 
 1. **The `amber` daemon is the single source of truth** for session existence,
@@ -108,9 +114,13 @@ exception is core rule 9); themes/settings beyond minimal.
 
 ## Build status
 
+- [x] Web baseline reconciliation (2026-12-01) — integrated the deployed source with main’s replay, clipboard, and Pocket changes. The Web terminal continuity job tests the web backend and a real Chromium terminal through banner and connection changes. Linux Rust workspace tests, workspace Clippy, app typecheck, Vitest, desktop/web builds, and the browser check passed locally. A clean rebuild of the tagged frontend matched the live assets. The release verifier rejected a different backend and a different bundle.
+
 - [x] Web reconnect deployment (2026-12-01) — restored the integrated web backend that retains the last session list across upstream drops and routes activity and memory telemetry to control sockets. Installed the rebuilt musl binary as `~/.local/bin/amber-web-bin` via a web-only systemd override. All 65 web unit tests and 29 integration tests passed. The Tailscale /app response matched the built page after the web restart, and all 36 sessions and daemon PID 2538 survived. Backup: `~/recovery/amber-ide/web-redraw-0FiLEvKX`.
 
 - [x] Web banner repaint (2026-12-01) — disconnect, error and notice banners share the pressure overlay. Chrome layout check held pane height at 720px across banner changes. Web bundle deployed and verified over HTTP. Remote laptop behavior awaits confirmation.
+
+- [x] Main merge reconciliation (2026-11-10) — integrated the session-recovery branch and scrollable tabs with main's replay, clipboard, and Pocket changes. Replay settlement runs after xterm parses the backlog; a known stopped supervisor gets the branch's alt-screen and mouse reset, while an unknown or future state in an alternate buffer is preserved because it may be a live shell TUI. Limitation: an unreported shell whose TUI died while leaving the alternate screen cannot be safely distinguished from a live one without a daemon foreground-liveness signal, so it is not automatically cleared. Merged-tree gates: Rust workspace 983 passed / 3 ignored; workspace Clippy with warnings denied passed; app 1308 passed / 1 skipped, typecheck and desktop/web builds passed; private two-pane Codex clean/unclean restart proof passed; real-browser legacy replay checks covered unknown shell, future state, live supervisor, and stopped supervisor. The existing dirty checkout was preserved.
 
 - [x] Scrollable tabs (2026-11-10) — the shared desktop/web tab row scrolls horizontally with a mouse wheel, trackpad, or scrollbar, and reveals the selected tab when switching. The scrollbar keeps the row height stable as tabs overflow. Local desktop and web builds passed; app suite 1338 passed / 1 skipped. Typecheck remains blocked by the existing browser-host errors in `electronTabBrowserPage.ts` and `tabBrowserHost.test.ts`. Private packaged-Electron and web-bundle tests each drove 12 fake-daemon tabs, verified wheel scrolling and automatic selection visibility, and reported no renderer errors. **Deployed** the web bundle and a renderer-only AppImage update: only two ASAR renderer assets changed, all web assets matched live HTTP, and all 29 sessions and the daemon/web PIDs (2587/2589) remained unchanged. Reload web to pick up the new bundle. Closing and reopening the desktop window initially reactivated the old resident process; the actual new process PID 3838683 now mounts the hash-verified updated ASAR, and the user confirmed scrolling works and the reported top gap disappeared. Backup and verification receipt: `~/recovery/amber-ide/tab-scroll-deploy-20261110/`.
 
@@ -182,6 +192,49 @@ exception is core rule 9); themes/settings beyond minimal.
   (needs a daemon liveness signal); new-tab daemon creates don't surface a
   new tab in the app (pre-existing gap found during smoke).
 
+
+- [x] Pi resume operational repair (2026-10-02) — removed seven obsolete hook
+  registrations, reinstated the owned v10 extension, and validated all twelve
+  current exact-file bindings. Private installed-artifact restoration passed
+  12/12 twice; five hook lifecycle checks passed. This is a sanitized operational
+  receipt only, not an application-code merge or binary deployment; unrelated
+  implementation work and private backups remain untouched. Receipt:
+  `docs/pi-session-resume-repair-2026-10-02.md`.
+
+- [x] Web clipboard consistency — merged all-live-terminal image path paste,
+  image-aware menu paste, visible upload errors, stale-upload guards, and
+  revision-guarded copy retries. Merged-tree gates: Rust 977 passed / 3 ignored,
+  app 1290 passed / 1 skipped, TypeScript, workspace all-target Clippy, desktop
+  and web builds, and mounted-Pane 35/35. Removed an orphaned web browserFrame
+  callback whose dependency was absent from committed main. Pi `/copy` may
+  still write only the host clipboard; physical macOS gestures remain manual.
+  Release receipt: `docs/web-clipboard-release.md`. Deployment is next-start
+  only for binaries: do not restart the daemon as part of this release.
+
+- [x] Claude usage rate-limit honesty (2026-09-15) — the tracker showed
+  "usage response carried no readable windows" whenever Anthropic answered
+  anything but 200: curl exits 0 on HTTP errors (no `-f`), the status was never
+  captured, and the error JSON (`{"error":…}`, zero windows) went straight to
+  the usage parser — whose no-windows error masked the real cause. The 60 s
+  poller then kept hitting the limiting endpoint with no backoff. Fix, all in
+  `crates/amber/src/usage.rs`: curl appends `-w '\n__amber_http:%{http_code}'`
+  and the fetch dispatches on the status BEFORE parsing — 429 → "usage
+  rate-limited — backing off for 10 min", 401/403 → needs-auth, other non-200 →
+  "usage request failed (HTTP n)" plus the server's truncated, token-redacted
+  message. Steady claude cadence drops to 1 per 5 min inside the 60 s tick (a
+  5-min-old number is ≤1.6% stale at full burn; 12 req/hour instead of 60),
+  a 429 buys 10 min of silence that even a manual RefreshUsage cannot punch
+  through (refresh still bypasses the steady gate), and reused rows keep their
+  original sample time. Gates: Rust workspace green twice (578 amber lib incl.
+  8 new tests), `clippy -p amber --lib` clean (the `--all-targets` failure is
+  the pre-existing dirty `browser_ops.rs` duplicated `#[test]`, untouched).
+  Live-verified on a private daemon: its first poll caught a REAL 429
+  (direct probe confirmed HTTP 429 + `{"error":…}`) and reported the backoff
+  instead of "no readable windows"; a forced refresh and a natural 60 s tick
+  both reused the claude row (updated frozen) while codex advanced; curl's
+  marker placement verified byte-for-byte against a local HTTP server.
+  **A running daemon must be restarted to pick this up** — until then it keeps
+  polling every 60 s with no backoff, sustaining the limit.
 - [ ] Nested-cgroup pane-close fix (2026-09-16) — live exited slot 24 had
   `populated 0` but retained `workload/_daemon`, blocking the fixed three-path
   cleanup with EBUSY. Cleanup now removes descendant directories bottom-up
@@ -297,6 +350,29 @@ exception is core rule 9); themes/settings beyond minimal.
   turning the pasted path into pixels) verified by code inspection only —
   a real-browser Ctrl-V into a live agent TUI remains a manual check.
 
+- [x] Pi pane recovery after daemon restart (2026-09-10) — a daemon restart left
+  **11 panes as plain shells**. Root cause: those were `kind=shell` panes where
+  the user had started `pi` by hand, so Pi was only a child of that shell; amber
+  restores agent-kind panes only, so nothing re-ran it. The daemon itself lost
+  nothing (`restored 28 of 28 sessions; skipped 0`), and every supervised Pi pane
+  resumed its exact conversation. The 11 panes were converted to supervised
+  `kind=pi` sessions that resume their original Pi conversations: each was
+  matched to a conversation from the last screen still present in its scrollback
+  ring (winner scores 5–39 with every other conversation at 0), then
+  `kill` → write the per-session recording → `create --kind pi` with the same
+  name, so pane identity, workspace/tab/split position and order were preserved
+  (verified: zero tabs changed their pane list or order). Supervised Pi panes
+  went 11 → 22; the session daemon was never restarted. Receipt and reusable
+  tooling: `docs/pi-pane-recovery-2026-09-10.md`,
+  `scripts/pi-pane-recovery/`. **Follow-up landed same day:** a validated Pi
+  hook now promotes its LIVE pane from `shell` to `pi` (`SessionManager`, hook
+  path), so the header, `amber ls`, the Chat toggle and the next restore all see
+  the Pi kind immediately instead of only after a daemon restart. Covered by the
+  `pi_reboot` proof, which fails with
+  `AssertionError: live shell pane running Pi was not promoted to the Pi kind`
+  when the promotion is reverted. Panes converted by hand before this fix remain
+  supervised Pi sessions.
+
 - [x] Pi terminal clipboard repair — copied Pi selections drop literal trailing
   row padding while preserving indentation, interior spacing and blank lines.
   Native and Amber copy/paste actions share one policy; Pi pastes remain
@@ -315,7 +391,11 @@ exception is core rule 9); themes/settings beyond minimal.
   unchanged; real Mac/phone/provider checks remain manual. Combined dirty checkout:
   1250 tests / 1 skipped and all 11 clipboard cases pass, but existing uncommitted
   browser-host type errors block its typecheck. All 39 unrelated dirty/untracked
-  files were hash-preserved. Receipt: `docs/pi-terminal-clipboard-verification.md`.
+  files were hash-preserved. Final main integration preserves newer Pocket work:
+  clean merged tree passes 1241 app tests / 1 skipped, typecheck, desktop/web
+  builds, 11 clipboard cases, Rust 922 passed / 2 ignored and Clippy. The existing
+  Pi reboot fixture race failed once before focused/full reruns passed; all logs
+  retained. Receipt: `docs/pi-terminal-clipboard-verification.md`.
 
 - [x] Mobile direct chat entry — Pocket session rows offer **Open chat** for
   live Pi sessions; the action selects the saved graphical view and opens/focuses

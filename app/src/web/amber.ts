@@ -933,9 +933,9 @@ export function createAmber(deps: AmberDeps): WebAmber {
   }
   return {
     ...api,
+    browserFrame: (id: string) => deps.browserApi.frame(id),
     releaseGrids: (): void => {
       for (const link of panes.values()) link.release()
     },
-    browserFrame: (id: string): Promise<Record<string, unknown>> => deps.browserApi.frame(id),
   }
 }

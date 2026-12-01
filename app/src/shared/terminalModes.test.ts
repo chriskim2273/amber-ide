@@ -16,7 +16,7 @@ describe('isLiveTuiRunState', () => {
 })
 
 describe('shouldSettleReplayedModes', () => {
-  it('settles shells and unknown states (nothing alive owns the modes)', () => {
+  it('allows callers to settle unreported or unknown states when safe', () => {
     expect(shouldSettleReplayedModes(undefined)).toBe(true)
     expect(shouldSettleReplayedModes('')).toBe(true)
     expect(shouldSettleReplayedModes('bogus-future-state')).toBe(true)

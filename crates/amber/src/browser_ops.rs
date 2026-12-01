@@ -319,7 +319,6 @@ mod tests {
         server.join().unwrap();
     }
 
-    #[test]
     #[cfg(unix)]
     #[test]
     fn send_talks_to_a_live_host_without_registering_a_launcher() {

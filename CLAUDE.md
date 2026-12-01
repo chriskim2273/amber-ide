@@ -17,6 +17,12 @@ session.
 > regardless; "restore" is just save-metadata → re-run). Full rationale and
 > design: `docs/superpowers/specs/2026-07-12-amber-session-daemon-design.md`.
 
+## Amber Web release baseline
+
+Start new work from current `main`. The tag `deployed-web-2026-12-01` records the source used for the December 1 browser bundle and web backend. When resuming an older branch, integrate current main and run the Web terminal continuity CI job before release.
+
+Keep terminals mounted through transient upstream disconnects, keep activity and memory telemetry on the web control socket, and display banners without resizing the terminal. On this Linux host, systemd starts the dedicated `~/.local/bin/amber-web-bin` for `amber-web.service`. For each web release, verify the intended backend and frontend together with `scripts/verify-web-release.sh <built-amber> <built-web-directory> <server-origin>`. Restart only the web service when its executable changes. Record the release commit and verification result.
+
 ## Core architecture (never violate without asking first)
 
 1. **The `amber` daemon is the single source of truth** for session existence,

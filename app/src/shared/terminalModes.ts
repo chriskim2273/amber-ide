@@ -9,11 +9,9 @@
 // The settle must NOT fire while a live agent TUI owns the terminal: a running
 // TUI enabled those modes at its own startup and never re-asserts them, so a
 // reset would silently kill its mouse (and an alt-exit would hide its screen).
-// Buffer type cannot tell the two apart — a dead TUI's replay leaves the alt
-// screen entered exactly like a live one — so the gate is the daemon's
-// run_state, which names a live TUI and nothing else. Shell panes (no
-// run_state) and parked/retrying/fallback agents (TUI dead; a relaunch
-// re-enables what it needs) always settle.
+// Buffer type cannot tell a dead TUI from a live one. Supervised run_state
+// identifies live and stopped agents; existing shell panes have no reliable
+// liveness signal, so callers must guard unknown alternate-screen state.
 
 // Every mouse/focus tracking mode xterm.js implements. Each `l` is a no-op
 // when its mode is already off. ?1004 (focus reports) is included: a stale
@@ -26,9 +24,8 @@ export const MOUSE_RESET =
 export const ALT_SCREEN_EXIT = '\x1b[?1049l'
 
 // run_state values that mean an agent TUI is alive RIGHT NOW and owns the
-// terminal modes. Every other state — including absent (shells, and agents
-// whose supervisor has not reported yet) — means nothing alive can own them:
-// a TUI that starts later emits its own enables after this settle lands.
+// terminal modes. Callers must handle absent or unknown state before using
+// this helper on an existing pane: a shell may run an unsupervised TUI.
 // Must stay in lockstep with the daemon's allowlist in
 // `SessionManager::set_run_state_report` (`crates/amber/src/manager.rs`).
 const LIVE_TUI_RUN_STATES = new Set(['claude', 'suspend-failed'])
@@ -48,7 +45,8 @@ type WritableTerminal = { write(data: string): void }
 /**
  * After a backlog replay, return a TUI-less terminal to known-good modes:
  * out of a stale alt screen, mouse/focus tracking off. Skips live agent TUIs
- * (see `shouldSettleReplayedModes`).
+ * (see `shouldSettleReplayedModes`). Unknown state is safe here only when the
+ * caller has established that no application owns the terminal.
  */
 export function settleReplayedModes(
   term: WritableTerminal,

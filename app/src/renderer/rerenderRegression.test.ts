@@ -24,6 +24,15 @@ describe('amber web re-render regression', () => {
     expect(effect).not.toMatch(/\[visibleKey,[^\]]*seq/)
   })
 
+  it('refreshes session metadata when the Git branch changes', () => {
+    const session: SessionInfo = {
+      name: 'amber-1-1-0-a', cwd: '/w', kind: 'shell', alive: true, branch: 'main',
+    }
+    const state = reduce(initialState(), { kind: 'Sessions', sessions: [session] })
+    const changed = reduce(state, { kind: 'Sessions', sessions: [{ ...session, branch: 'topic' }] })
+    expect(changed.sessions[0]?.branch).toBe('topic')
+  })
+
   it('drops a live telemetry burst that does not change chrome', () => {
     const session: SessionInfo = {
       name: 'amber-1-1-0-a', cwd: '/w', kind: 'shell', alive: true, slot: 4, title: 'Work',

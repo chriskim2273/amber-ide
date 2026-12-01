@@ -141,7 +141,7 @@ declare global {
       clipboardRead: () => Promise<string>
       // Web-only remote image paste. Uploads one image file to the host and
       // resolves its absolute host temp path, which the caller pastes as text
-      // (claude/pi/muse TUIs attach images from pasted file paths). Rejects on
+      // (agent TUIs attach images from pasted paths; shells receive the path). Rejects on
       // auth/validation/network failure. Absent on desktop, where Ctrl-V
       // reaches the agent natively and the agent reads the host clipboard.
       pasteImage?: (session: string, file: File) => Promise<string>
@@ -2652,7 +2652,7 @@ function App(): JSX.Element {
         <button className="btn btn-ghost tab-add" data-drop-tab={nextTab}
           title="new tab · drop a pane here to move it to a new tab" onClick={openTab}>+ Tab</button>
       </div>
-      <div className="tab-browser-workarea">
+      <div className={`tab-browser-workarea${pocketCommandActive ? ' pocket-stage-hidden' : ''}`}>
       <div className={`pane-stage${pocketCommandActive ? ' pocket-stage-hidden' : ''}`}>
         {/* Keep-alive: render ONE SplitView per tab in the workspace, hiding the
             inactive ones with display:none instead of unmounting them. Switching

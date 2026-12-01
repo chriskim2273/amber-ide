@@ -554,12 +554,12 @@ function main() {
     if (open && ws && ws.readyState === 1) ws.send(bytes);
   }
 
-  // Agent kinds whose TUIs attach an image from a pasted file path (mirrors
-  // CLIPBOARD_IMAGE_KINDS in web.rs — the server 404s anything else).
+  // Image paste targets mirror the server (all-terminal image paste): any live
+  // pane whose supervisor is not suspended. The server 404s anything else
+  // (dead/unknown session), and the button surfaces that error.
   function isImagePasteTarget(name) {
     var s = sessionByName(name);
-    var k = s && s.kind;
-    return k === 'claude' || k === 'pi' || k === 'muse';
+    return !!s && s.run_state !== 'suspended';
   }
 
   // Paste through the same onData -> socket path every keystroke uses, so
@@ -742,23 +742,29 @@ function main() {
     ws.onmessage = function (ev) {
       if (typeof ev.data !== 'string') {
         if (!term) return;
-        term.write(new Uint8Array(ev.data));
         if (freshBacklog) {
-          // The replayed scrollback re-executes old escape codes, including a
-          // dead program's mouse-tracking enable and its alt-screen enter
-          // (Pane.tsx settles the same way via shared/terminalModes.ts). Skip
-          // only while a live agent TUI owns the terminal: it never
-          // re-asserts its modes, and an alt-exit would hide its screen. A
-          // buffer-type check cannot gate this — a dead TUI's replay leaves
-          // alt-screen entered exactly like a live one.
           freshBacklog = false;
-          var bs = sessionByName(open);
-          var liveTui = bs && (bs.run_state === 'claude' || bs.run_state === 'suspend-failed');
-          if (!liveTui) {
-            term.write(ALT_SCREEN_EXIT);
-            term.write(MOUSE_RESET);
-          }
-          applyScale();
+          var replayTerm = term;
+          var replayName = open;
+          // Buffer state is accurate only after xterm finishes parsing replay.
+          term.write(new Uint8Array(ev.data), function () {
+            if (term !== replayTerm || open !== replayName) return;
+            var bs = sessionByName(open);
+            var state = bs && bs.run_state;
+            if (state !== 'claude' && state !== 'suspend-failed') {
+              var stopped = state === 'claude-retrying' || state === 'shell-fallback' ||
+                state === 'suspended' || state === 'resource-suspended';
+              if (stopped) {
+                term.write(ALT_SCREEN_EXIT);
+                term.write(MOUSE_RESET);
+              } else {
+                if (!altScreen()) term.write(MOUSE_RESET);
+              }
+            }
+            applyScale();
+          });
+        } else {
+          term.write(new Uint8Array(ev.data));
         }
         return;
       }

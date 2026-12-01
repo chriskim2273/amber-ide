@@ -171,6 +171,9 @@ fn parse_head(buf: &[u8]) -> anyhow::Result<Option<Head>> {
         }
         return Ok(None);
     };
+    if head_end + 4 > MAX_HEAD_LEN {
+        anyhow::bail!("request head exceeds {MAX_HEAD_LEN} bytes");
+    }
     let head = std::str::from_utf8(&buf[..head_end])?;
     let mut lines = head.split("\r\n");
     let start = lines.next().unwrap_or_default();
@@ -277,9 +280,8 @@ pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 /// Bodies ride past this only on the clipboard-image route, bounded by
 /// `MAX_CLIPBOARD_IMAGE_BYTES` via an early `Content-Length` check.
 const MAX_HEAD_LEN: usize = 16 * 1024;
-/// Session kinds whose TUIs attach an image from a pasted file path. Deliberately
-/// narrow: other agent kinds are untested here and stay on today's behavior.
-const CLIPBOARD_IMAGE_KINDS: [&str; 3] = ["claude", "pi", "muse"];
+// All live daemon terminals accept a pasted file path, regardless of agent
+// kind: agents attach images from pasted paths; shells receive the path text.
 /// Temp-file prefix for clipboard-image uploads (`amber-clip-<random>.<ext>`).
 const CLIPBOARD_IMAGE_PREFIX: &str = "amber-clip-";
 /// Best-effort age sweep on every upload (mirrors Pi's 24 h attachment expiry).
@@ -1280,6 +1282,11 @@ fn session_json(s: &SessionInfo) -> serde_json::Value {
     if let Some(title) = s.title.as_deref() {
         out["title"] = serde_json::Value::String(title.to_string());
     }
+    // What tells two panes in the SAME repository apart on the phone, where
+    // project, kind and slot are identical for both. Absent outside a repo.
+    if let Some(branch) = s.branch.as_deref() {
+        out["branch"] = serde_json::Value::String(branch.to_string());
+    }
     out
 }
 
@@ -1358,8 +1365,8 @@ impl Hub {
         Self::payload(&inner.sessions, &inner.layout)
     }
 
-    /// Whether `name` is a listed session whose TUI attaches an image from a
-    /// pasted file path — the only valid target of a clipboard-image upload.
+    /// Whether `name` is a live daemon terminal that can receive a file path.
+    /// Shells and agent fallback states receive text, not an executed command.
     /// Reads the Hub's cached daemon session list (refreshed on the 1 s poll),
     /// so no daemon round trip happens on the paste path.
     fn image_paste_target(&self, name: &str) -> bool {
@@ -1370,7 +1377,7 @@ impl Hub {
         inner
             .sessions
             .iter()
-            .any(|s| s.name == name && CLIPBOARD_IMAGE_KINDS.contains(&s.kind.as_str()))
+            .any(|s| s.name == name && s.alive)
     }
 
     fn payload(sessions: &[SessionInfo], layout: &str) -> String {
@@ -2370,9 +2377,7 @@ fn handle_conn(
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 4096];
-    // The head first: the clipboard-image route authorizes and validates from
-    // head headers before reading its multi-MiB body (see above). Every other
-    // route falls through to the existing whole-request read unchanged.
+    // Authorize uploads from headers before accepting their larger bodies.
     let head = loop {
         if let Some(head) = parse_head(&buf)? {
             break head;
@@ -2385,8 +2390,8 @@ fn handle_conn(
     };
     let head_path = head.path.split_once('?').map(|(p, _)| p).unwrap_or(head.path.as_str());
     if head.method == "POST" && head_path == "/api/clipboard-image" {
-        let prefix: Vec<u8> = buf.get(head.body_start..).unwrap_or(&[]).to_vec();
-        return handle_clipboard_image(stream, head, &prefix, hub, auth, peer);
+        let prefix = buf.get(head.body_start..).unwrap_or(&[]);
+        return handle_clipboard_image(stream, head, prefix, hub, auth, peer);
     }
     let req = loop {
         if let Some(req) = parse_request(&buf)? {
@@ -3110,8 +3115,14 @@ mod tests {
     }
 
     #[test]
-    fn image_paste_target_accepts_only_the_three_agent_kinds() {
+    fn image_paste_target_accepts_all_live_terminal_kinds() {
+        let mut dead = s("dead", "shell");
+        dead.alive = false;
         let hub = borrow_hub(vec![
+            dead,
+            s("amber-1-1-5-codex", "codex"),
+            s("amber-1-1-6-opencode", "opencode"),
+            s("amber-1-1-7-hermes", "hermes"),
             s("amber-1-1-0-claude", "claude"),
             s("amber-1-1-1-pi", "pi"),
             s("amber-1-1-2-muse", "muse"),
@@ -3121,8 +3132,12 @@ mod tests {
         assert!(hub.image_paste_target("amber-1-1-0-claude"));
         assert!(hub.image_paste_target("amber-1-1-1-pi"));
         assert!(hub.image_paste_target("amber-1-1-2-muse"));
-        assert!(!hub.image_paste_target("amber-1-1-3-shell"));
-        assert!(!hub.image_paste_target("amber-1-1-4-grok"));
+        assert!(hub.image_paste_target("amber-1-1-3-shell"));
+        assert!(hub.image_paste_target("amber-1-1-4-grok"));
+        for name in ["amber-1-1-5-codex", "amber-1-1-6-opencode", "amber-1-1-7-hermes"] {
+            assert!(hub.image_paste_target(name));
+        }
+        assert!(!hub.image_paste_target("dead"));
         assert!(!hub.image_paste_target("amber-1-1-9-ghost"));
         assert!(!hub.image_paste_target(""));
     }
@@ -3178,7 +3193,7 @@ mod tests {
 
     #[test]
     fn clipboard_image_round_trip_writes_a_private_host_file() {
-        let hub = borrow_hub(vec![s("amber-1-1-0-aa", "claude")]);
+        let hub = borrow_hub(vec![s("amber-1-1-0-aa", "shell")]);
         let auth = Arc::new(Auth::new("test-token".into()));
         let cookie = authed(&auth);
         let body = png_bytes(300);
@@ -3197,6 +3212,8 @@ mod tests {
         assert_eq!(json["ok"], true);
         let path = json["path"].as_str().unwrap().to_string();
         assert!(path.ends_with(".png"), "{path}");
+        assert!(Path::new(&path).is_absolute(), "{path}");
+        assert!(Path::new(&path).starts_with(clipboard_image_dir()), "{path}");
         assert!(!path.contains(' '), "{path}");
         assert_eq!(std::fs::read(&path).unwrap(), body);
         #[cfg(unix)]
@@ -3226,8 +3243,8 @@ mod tests {
         assert!(String::from_utf8_lossy(&res).starts_with("HTTP/1.1 401"), "{}",
             String::from_utf8_lossy(&res));
 
-        // Unknown session and wrong-kind session: 404, body unsent.
-        for name in ["amber-9-9-9-ghost", "amber-1-1-1-bb", ""] {
+        // Unknown session: 404, body unsent. Shells now accept path paste.
+        for name in ["amber-9-9-9-ghost", ""] {
             let head = format!(
                 "POST /api/clipboard-image?name={name} HTTP/1.1\r\nHost: x\r\nCookie: {cookie}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
@@ -3350,6 +3367,7 @@ mod tests {
     /// mapping logic reads set meaningfully.
     fn s(name: &str, kind: &str) -> SessionInfo {
         SessionInfo {
+            branch: None,
             name: name.into(),
             cwd: "/tmp".into(),
             kind: kind.into(),
@@ -3424,6 +3442,18 @@ mod tests {
     }
 
     #[test]
+    fn embedded_mobile_client_keeps_a_live_apps_mouse_protocol() {
+        // A replayed window can re-execute a dead program's mouse-tracking
+        // enable, which a shell must not keep — but a full-screen app owns its
+        // protocol: Pi/claude negotiate it once, at startup, and clearing it
+        // turns the wheel into up/down arrows. Same rule as the desktop
+        // client's `settleReplayedModes`, and the daemon now leads a full
+        // replay with the app's real modes for exactly this reason.
+        let source = include_str!("../assets/app.js");
+        assert!(source.contains("if (!altScreen()) term.write(MOUSE_RESET);"));
+    }
+
+    #[test]
     fn embedded_mobile_client_pastes_text_and_agent_images() {
         let js = include_str!("../assets/app.js");
         let html = include_str!("../assets/index.html");
@@ -3436,8 +3466,9 @@ mod tests {
         assert!(js.contains("function pasteText(text)"));
         assert!(js.contains("term.paste(text)"));
         assert!(js.contains("bracketWrap(text)"));
-        // Images ride the existing host-path bridge, gated to the agent kinds
-        // the server accepts (CLIPBOARD_IMAGE_KINDS).
+        // Images ride the existing host-path bridge, attempted for any live
+        // pane the server accepts (all-terminal image paste) — the server 404s
+        // anything else, and the button surfaces that error.
         assert!(js.contains("/api/clipboard-image?name="));
         assert!(js.contains(".readText()"));
         // Prompt fallback keeps paste usable where the async clipboard API is

@@ -179,7 +179,9 @@ export class ElectronTabBrowserPage implements TabBrowserPage {
     // A page `window.close()` (or our own close after the owner is gone) must
     // not be treated as Amber's window chrome. Depth is held until `destroyed`
     // because Electron posts the actual teardown off this turn.
-    contents.on('close', () => {
+    // The internal WebContents close notification is absent from Electron’s public overloads.
+    const guestEvents: NodeJS.EventEmitter = contents
+    guestEvents.on('close', () => {
       if (this.window.isDestroyed() || ownerWindowCloseIsFromGuest(this.window)) return
       noteGuestWebContentsClosing(this.window)
     })

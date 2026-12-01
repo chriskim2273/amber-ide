@@ -14,6 +14,7 @@ import { installTerminalUnicode } from './terminalUnicode'
 import { loadOptionalWebgl } from './terminalRenderer'
 import { installTerminalClipboard } from './terminalClipboard'
 import { isLiveTuiRunState, settleReplayedModes } from '../shared/terminalModes'
+import { settleReplayForRunState } from './terminalModes'
 
 // Imperative scrollback-search handle handed to the chrome (the find bar in
 // SplitView) via `onSearchReady`. Search execution stays outside React — the
@@ -36,6 +37,8 @@ export interface SearchApi {
   // Paste through xterm's onData → port, honoring negotiated paste mode and
   // protecting Pi pastes even when its startup mode was evicted from backlog.
   paste(text: string): void
+  /** Read image or text data through the pane's clipboard policy. */
+  pasteClipboard?(): Promise<void>
 }
 
 /**
@@ -121,6 +124,7 @@ export const Pane = memo(function Pane(
   // Floating "Open" button state: shown when the current selection resolves to a
   // real path (main-process stat). `path` is the abs path revealed on click.
   const [openBtn, setOpenBtn] = useState<{ x: number; y: number; path: string } | null>(null)
+  const [clipboardError, setClipboardError] = useState<string | null>(null)
   // Latest pointer position (container-relative) from the selection's mouseup —
   // where the button anchors. cwd (for relative-path resolution) lives in a ref
   // so it stays fresh without re-running the once-only [session] mount effect.
@@ -147,13 +151,12 @@ export const Pane = memo(function Pane(
   // The daemon's fallback state can change without replacing this terminal.
   const piClipboardRef = useRef(false)
   piClipboardRef.current = kind === 'pi' && runState !== 'shell-fallback'
-  // Remote image paste targets: the agent must be running to attach the
-  // pasted path (a suspended/fallback pane has no TUI reading input).
+  // Every terminal can receive a host file path, including shells and agent
+  // fallbacks. Never queue input into a suspended supervisor. The server also
+  // verifies that the target daemon session is still alive.
   const imagePasteRef = useRef(false)
-  imagePasteRef.current = (kind === 'claude' || kind === 'pi' || kind === 'muse')
-    && runState !== 'shell-fallback' && runState !== 'suspended'
-  // Supervision phase can flip (running -> fallback) without replacing this
-  // terminal; the backlog handler reads the live value, not the mount-time one.
+  imagePasteRef.current = runState !== 'suspended'
+  // The backlog handler reads the current supervision phase after replay.
   const runStateRef = useRef(runState)
   runStateRef.current = runState
   // True once this Pane has consumed one Attach backlog. A LATER backlog is a
@@ -193,6 +196,8 @@ export const Pane = memo(function Pane(
       isImagePasteTarget: () => imagePasteRef.current,
       ...(uploadImage ? { pasteImage: (file: File) => uploadImage(session, file) } : {}),
       sendRaw: (data) => port?.postMessage({ data: new TextEncoder().encode(data) }),
+      readText: () => window.amber.clipboardRead(),
+      onError: setClipboardError,
     })
     term.loadAddon(fit)
     // WebGL is the fast path on hardware GL, but pathologically slow on
@@ -232,6 +237,7 @@ export const Pane = memo(function Pane(
         return lines.join('\n').slice(0, 500)
       },
       paste: clipboard.paste,
+      pasteClipboard: clipboard.pasteClipboard,
     })
 
     // OSC 52 clipboard writes: a TUI sets the system clipboard by emitting
@@ -558,6 +564,18 @@ export const Pane = memo(function Pane(
         // instead of de-duplicating it (observed on a real daemon restart —
         // the pane went blank while the daemon still held the history).
         const isBacklog = m.backlog === true
+        // An EMPTY replay frame is a real answer, not a no-op: the daemon tags
+        // it to consume this pane's "next frame is the replay" arm (an empty
+        // replay that were simply omitted would leave that arm to tag the next
+        // LIVE frame as scrollback). There is nothing to de-duplicate and
+        // nothing to draw, so neither the buffer nor the modes may be touched —
+        // a reset here would blank a live pane whose session had no scrollback
+        // to hand back. The arm still gets set: a LATER replay is history this
+        // terminal now shows.
+        if (isBacklog && m.data.length === 0) {
+          attachedOnceRef.current = true
+          return
+        }
         // A re-attach replays history this terminal ALREADY shows, so without a
         // clear each reconnect appended a duplicate copy — cosmetically wrong,
         // and it grew the buffer by up to a full backlog every time until
@@ -571,14 +589,13 @@ export const Pane = memo(function Pane(
           keyboardMode.reset()
         }
         keyboardMode.feed(m.data)
-        term.write(m.data) // xterm.write accepts Uint8Array (UTF-8)
         if (isBacklog) {
           attachedOnceRef.current = true
-          // Clear modes the replayed bytes re-enabled — unless a live agent
-          // TUI owns them. Gated on daemon run_state, NOT on buffer type: a
-          // dead TUI's replay leaves alt-screen entered exactly like a live
-          // one, so a buffer check would skip precisely the stuck shells.
-          settleReplayedModes(term, runStateRef.current)
+          // xterm parses writes asynchronously. Settle only once the replay
+          // has been parsed, and retain modes while a live agent owns them.
+          term.write(m.data, () => settleReplayForRunState(term, runStateRef.current))
+        } else {
+          term.write(m.data) // xterm.write accepts Uint8Array (UTF-8)
         }
       }
       port.start()
@@ -652,22 +669,21 @@ export const Pane = memo(function Pane(
 
   // On reconnect (epoch increments): nudge a resize so an alt-screen TUI
   // (claude — whose screen isn't in scrollback) repaints. Staggered because
-  // claude may still be re-resuming when the socket comes back. The mouse-mode
-  // reset is no longer armed here — the client tags the actual backlog frame
-  // (`m.backlog`), which is exact where this was a guess that raced it.
+  // claude may still be re-resuming when the socket comes back.
+  //
+  // This nudge must NOT touch the terminal's modes. It used to write the mouse
+  // reset here, which disarmed the live application's wheel handling on every
+  // daemon reconnect: Pi negotiates its mouse protocol once, at TUI start, and
+  // a later reset is never re-asserted. What the replay needs is applied by the
+  // client's backlog tag (exact, frame-scoped) and the daemon's mode preamble.
   useEffect(() => {
     if (epoch === 0) return
     const nudge = (): void => {
       const term = termRef.current, fit = fitRef.current, port = portRef.current
       if (!term || !port) return
-      // No mode reset here (the backlog settle above is the one true mechanism:
-      // an unconditional write here would strip a live TUI's mouse on every
-      // reconnect). The RE-FIT is not safe either in scale mode: this pane is a
-      // tile whose pixels are CSS-scaled, and fitting it would reflow the
-      // shared pty to tile size on every reconnect.
-      if (fitModeRef.current === 'scale') {
-        return
-      }
+      // In scale mode this pane is a tile whose pixels are CSS-scaled, and
+      // fitting it would reflow the shared pty to tile size.
+      if (fitModeRef.current === 'scale') return
       try { fit?.fit() } catch { /* ignore */ }
       port.postMessage({ resize: { cols: term.cols, rows: term.rows } })
     }
@@ -700,7 +716,7 @@ export const Pane = memo(function Pane(
     if (!isLiveTuiRunState(prev) || isLiveTuiRunState(runState)) return
     const term = termRef.current
     if (!term) return
-    settleReplayedModes(term, runState)
+    settleReplayForRunState(term, runState)
   }, [runState])
 
   // Font-size changes (chord). memo re-renders on the new `fontSize` prop but the
@@ -767,6 +783,9 @@ export const Pane = memo(function Pane(
   return (
     <div ref={containerRef} style={{ position: 'relative', width: '100%', height: '100%', background: 'var(--bg)' }}>
       <div ref={hostRef} className="terminal-host" style={{ width: '100%', height: '100%' }} />
+      {clipboardError && <div role="alert" style={{ position: 'absolute', bottom: 4, left: 4, right: 4, zIndex: 2, background: 'var(--bg)' }}>
+        {clipboardError} <button onClick={() => setClipboardError(null)} aria-label="Dismiss paste error">Dismiss</button>
+      </div>}
       {openBtn &&
         <button
           className="open-path-btn"

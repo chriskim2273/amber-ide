@@ -546,14 +546,9 @@ fn set_protected_persists_and_broadcasts_authoritative_delta() {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline && !delta {
         while let Some(frame) = decoder.next_frame().unwrap() {
-            match frame {
-                Frame::Control(ControlMsg::SessionsChanged { added, removed }) => {
-                    assert!(removed.is_empty());
-                    if added.iter().find(|info| info.name == "guarded-pane").is_some_and(|info| info.protected) {
-                        delta = true;
-                    }
-                }
-                _ => {}
+            if let Frame::Control(ControlMsg::SessionsChanged { added, removed }) = frame {
+                assert!(removed.is_empty());
+                delta |= added.iter().any(|info| info.name == "guarded-pane" && info.protected);
             }
         }
         if delta {

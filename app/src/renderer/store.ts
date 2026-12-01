@@ -70,6 +70,8 @@ export interface PaneModel {
   slot?: number | undefined
   /** Manual user protection from automatic suspension (daemon-owned). */
   isProtected?: boolean | undefined
+  /** Git branch of `cwd`; what separates two panes in one repository. */
+  branch?: string | undefined
 }
 export interface TabModel { tab: number; panes: PaneModel[] }
 export interface WorkspaceModel { ws: number; tabs: TabModel[] }
@@ -103,7 +105,7 @@ function sameSessionChrome(state: AppState, next: SessionInfo[]): boolean {
     const prev = state.sessions[i]
     const session = next[i]!
     if (!prev || prev.name !== session.name || prev.cwd !== session.cwd || prev.kind !== session.kind
-      || prev.alive !== session.alive || prev.title !== session.title || prev.run_state !== session.run_state
+      || prev.alive !== session.alive || prev.title !== session.title || prev.branch !== session.branch || prev.run_state !== session.run_state
       || (prev.slot ?? 0) !== (session.slot ?? 0) || prev.claude_id !== session.claude_id
       || (prev.protected ?? false) !== (session.protected ?? false)) return false
     if (session.alive && state.dead[session.name] !== undefined) return false
@@ -420,6 +422,7 @@ export function groupSessions(state: AppState): WorkspaceModel[] {
       ord: p.ord, deadCode: sess.name in state.dead ? state.dead[sess.name]! : null,
       title: sess.title, runState: sess.run_state, claudeId: sess.claude_id, slot: sess.slot,
       isProtected: sess.protected ?? false,
+      branch: sess.branch,
     }
     if (!wsMap.has(p.ws)) wsMap.set(p.ws, new Map())
     const tabs = wsMap.get(p.ws)!

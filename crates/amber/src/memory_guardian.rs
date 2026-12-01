@@ -543,6 +543,7 @@ mod tests {
     use std::sync::Arc;
     use tempfile::tempdir;
 
+    #[allow(clippy::too_many_arguments)] // Test fixture mirrors the guardian input fields.
     fn candidate(
         name: &str,
         memory_kb: u64,

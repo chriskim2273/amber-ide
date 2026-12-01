@@ -9,7 +9,7 @@ import { createInputEventHandlers } from './electronTabBrowserPage'
 class FakePage implements TabBrowserPage {
   url = 'about:blank'; destroyed = false; visible = false; stopped = false
   automation?: BrowserAutomation
-  captureFrame?: TabBrowserPage['captureFrame']
+  captureFrame?: NonNullable<TabBrowserPage['captureFrame']>
   remoteEvents: import('./remoteBrowserInput').RemoteInputEvent[] = []
   dispatchRemoteInput(events: import('./remoteBrowserInput').RemoteInputEvent[]): void { this.remoteEvents.push(...events) }
   async loadURL(url: string) { this.url = url }
