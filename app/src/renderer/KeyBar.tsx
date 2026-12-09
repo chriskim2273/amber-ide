@@ -90,7 +90,7 @@ export function KeyBar({ target }: { target: KeyBarTarget | null }): JSX.Element
           key={k.key}
           className={`key${k.wide === true ? ' wide' : ''}${k.key === 'ctrl' && ctrl ? ' armed' : ''}`}
           data-key={k.key}
-          aria-label={k.key}
+          aria-label={k.key === 'page-up' ? 'Page Up' : k.key === 'page-down' ? 'Page Down' : k.key}
           aria-pressed={k.key === 'ctrl' ? ctrl : undefined}
           onClick={() => press(k.key)}
         >

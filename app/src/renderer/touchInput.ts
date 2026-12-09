@@ -50,6 +50,8 @@ export const KEY_BAR: KeyBarKey[] = [
   { key: 'down', label: '↓' },
   { key: 'up', label: '↑' },
   { key: 'right', label: '→' },
+  { key: 'page-up', label: 'PgUp' },
+  { key: 'page-down', label: 'PgDn' },
 ]
 
 /**
@@ -71,6 +73,10 @@ export function keyBytes(key: string, appMode: boolean, ctrl: boolean): string {
       return '/'
     case 'ctrl-c':
       return '\x03'
+    case 'page-up':
+      return ctrl ? '\x1b[5;5~' : '\x1b[5~'
+    case 'page-down':
+      return ctrl ? '\x1b[6;5~' : '\x1b[6~'
     case 'up':
     case 'down':
     case 'left':
@@ -96,7 +102,7 @@ export const FLICK_DECAY = 0.94
 export const FLICK_MIN_LINES = 0.15
 /** Axis lock threshold, in CSS px. */
 export const AXIS_LOCK_PX = 6
-/** Cap on the arrow keys one alt-screen gesture may burst. */
+/** Cap on wheel reports or fallback arrow keys in one alt-screen scroll update. */
 export const MAX_ALT_KEYS = 24
 
 /**

@@ -2,7 +2,7 @@ import { memo, useEffect, useRef, useState } from 'react'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { WebglAddon } from '@xterm/addon-webgl'
-import { altScrollKeys, takeWholeLines, AXIS_LOCK_PX, FLICK_DECAY, FLICK_MIN_LINES } from './touchInput'
+import { altScrollKeys, takeWholeLines, AXIS_LOCK_PX, FLICK_DECAY, FLICK_MIN_LINES, MAX_ALT_KEYS } from './touchInput'
 import { keyboardInset, keyboardOpen, terminalLift } from './keyboardViewport'
 import { SearchAddon } from '@xterm/addon-search'
 import '@xterm/xterm/css/xterm.css'
@@ -148,6 +148,8 @@ export const Pane = memo(function Pane(
   onInputReadyRef.current = onInputReady
   const fitModeRef = useRef(fitMode)
   fitModeRef.current = fitMode
+  const kindRef = useRef(kind)
+  kindRef.current = kind
   // The daemon's fallback state can change without replacing this terminal.
   const piClipboardRef = useRef(false)
   piClipboardRef.current = kind === 'pi' && runState !== 'shell-fallback'
@@ -414,10 +416,6 @@ export const Pane = memo(function Pane(
 
     // ---- touch scrolling (spec §5) --------------------------------------
     //
-    // xterm ships none: on a phone a drag inside the terminal selects text, so
-    // the scrollback is simply unreachable. Ported from the hand-written phone
-    // UI (assets/app.js:634-720), which is device-proven.
-    //
     // Capability-gated, not host-gated — a touch laptop gets it too.
     const coarse = window.matchMedia?.('(pointer: coarse)').matches ?? false
     let touch: { x: number; y: number; last: number; acc: number; axis: 'x' | 'y' | null; t: number; v: number } | null = null
@@ -427,19 +425,35 @@ export const Pane = memo(function Pane(
 
     const cellPx = (): number => {
       const scr = term.element?.querySelector('.xterm-screen') as HTMLElement | null
-      const h = (scr?.offsetHeight ?? 0) / (term.rows || 1)
-      return h > 4 ? h : 0
+      return (scr?.getBoundingClientRect().height ?? 0) / term.rows
     }
     const onAltScreen = (): boolean => term.buffer.active.type === 'alternate'
+    const claudeFullscreen = (): boolean => kindRef.current === 'claude' && onAltScreen()
+    const reportsWheel = (): boolean => {
+      const mode = term.modes.mouseTrackingMode
+      return mode === 'vt200' || mode === 'drag' || mode === 'any'
+    }
     // Positive `lines` scrolls DOWN (towards newer output), matching wheel sign.
-    const scrollLines = (lines: number): void => {
+    const scrollLines = (lines: number, point?: Touch): void => {
       if (!lines) return
       if (!onAltScreen()) {
         term.scrollLines(lines)
         return
       }
-      // A full-screen TUI owns its own paging and has no scrollback of its own,
-      // so send arrows instead — mirroring xterm's alternateScrollMode.
+      if (kindRef.current === 'claude') {
+        // Claude uses arrows for prompt history. Let xterm encode wheel reports
+        // using the negotiated mouse mode. PgUp/PgDn cover mouse-disabled mode.
+        if (!point || !reportsWheel()) return
+        const element = term.element
+        const count = Math.min(Math.abs(lines), MAX_ALT_KEYS)
+        for (let i = 0; i < count; i++) {
+          element?.dispatchEvent(new WheelEvent('wheel', {
+            clientX: point.clientX, clientY: point.clientY,
+            deltaMode: WheelEvent.DOM_DELTA_LINE, deltaY: Math.sign(lines), cancelable: true,
+          }))
+        }
+        return
+      }
       const keys = altScrollKeys(lines, term.modes.applicationCursorKeysMode)
       if (keys) port?.postMessage({ data: new TextEncoder().encode(keys) })
     }
@@ -499,20 +513,26 @@ export const Pane = memo(function Pane(
       touch.acc += -step / cell
       const { whole, rest } = takeWholeLines(touch.acc)
       touch.acc = rest
-      if (whole) scrollLines(whole)
+      if (whole) scrollLines(whole, t)
     }
     const onTouchEnd = (): void => {
-      if (touch && touch.axis === 'y' && Math.abs(touch.v) > FLICK_MIN_LINES) {
+      if (!claudeFullscreen() && touch && touch.axis === 'y' && Math.abs(touch.v) > FLICK_MIN_LINES) {
         flick = touch.v
         flickTimer = requestAnimationFrame(runFlick)
       }
       touch = null
     }
+    const onTouchCancel = (): void => {
+      touch = null
+      stopFlick()
+    }
     if (coarse) {
+      term.attachCustomWheelEventHandler(() => !claudeFullscreen() || reportsWheel())
+      term.onBinary((s) => port?.postMessage({ data: Uint8Array.from(s, (c) => c.charCodeAt(0)) }))
       host.addEventListener('touchstart', onTouchStart, { passive: true })
       host.addEventListener('touchmove', onTouchMove, { passive: false })
       host.addEventListener('touchend', onTouchEnd, { passive: true })
-      host.addEventListener('touchcancel', onTouchEnd, { passive: true })
+      host.addEventListener('touchcancel', onTouchCancel, { passive: true })
     }
 
     // OSC 2 title changes (e.g. shell PROMPT_COMMAND). Registered once; the
@@ -626,7 +646,7 @@ export const Pane = memo(function Pane(
         host.removeEventListener('touchstart', onTouchStart)
         host.removeEventListener('touchmove', onTouchMove)
         host.removeEventListener('touchend', onTouchEnd)
-        host.removeEventListener('touchcancel', onTouchEnd)
+        host.removeEventListener('touchcancel', onTouchCancel)
       }
       ro.disconnect()
       resultsSub.dispose()

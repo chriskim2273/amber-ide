@@ -29,6 +29,7 @@ jobs:
       - run: python3 -m pip install playwright==1.56.0
       - run: python3 -m playwright install --with-deps chromium
       - run: python3 app/test/web-banner-layout.py
+      - run: python3 app/test/web-touch-scroll.py
 
   rust:
     name: rust (clippy + test)

@@ -1,0 +1,111 @@
+"""Drive phone swipes through both Amber Web terminals and inspect PTY input."""
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Thread
+import json
+import os
+import re
+
+from playwright.sync_api import expect, sync_playwright
+
+
+app = Path(__file__).resolve().parents[1]
+legacy = app.parent / "crates" / "amber" / "assets"
+session = {
+    "name": "amber-1-1-0-scroll", "title": "Scroll fixture", "cwd": "/tmp",
+    "kind": "claude", "run_state": "claude", "alive": True, "cols": 80, "rows": 24,
+}
+
+
+class Assets(SimpleHTTPRequestHandler):
+    def translate_path(self, path):
+        if path in {"/", "/app.js", "/style.css", "/xterm.js", "/xterm.css", "/xterm-unicode-graphemes.js"}:
+            return str(legacy / (path[1:] or "index.html"))
+        if path == "/app":
+            path = "/index.html"
+        return super().translate_path(path)
+
+    def log_message(self, *_):
+        pass
+
+
+def swipe(cdp, bounds, dy, fingers=1):
+    x = round(bounds["x"] + bounds["width"] / 2)
+    y = round(bounds["y"] + bounds["height"] / 2)
+    points = [{"x": x + 20 * n, "y": y, "id": n} for n in range(fingers)]
+    cdp.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": points})
+    moved = [{**point, "y": y + dy} for point in points]
+    cdp.send("Input.dispatchTouchEvent", {"type": "touchMove", "touchPoints": moved})
+    cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+
+
+def check_scroll(browser, origin, path):
+    page = browser.new_page(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
+    page.route("**/api/**", lambda route: route.fulfill(json={"sessions": [session]}))
+    inputs = []
+    terminals = []
+
+    def connect(socket):
+        socket.send(json.dumps({"t": "sessions", "sessions": [session]}))
+
+        def on_message(message):
+            if isinstance(message, bytes):
+                inputs.append(message)
+            elif json.loads(message).get("t") == "open":
+                terminals.append(socket)
+                if path != "/":
+                    socket.send(json.dumps({"t": "backlog", "name": session["name"]}))
+                socket.send(b"\x1b[?1049h\x1b[?1000h\x1b[?1006hFullscreen ready")
+
+        socket.on_message(on_message)
+
+    page.route_web_socket("**/ws", connect)
+    page.goto(origin + path)
+    page.get_by_role("button", name="Scroll fixture" if path == "/" else "Open Scroll fixture").tap()
+    screen = page.locator(".xterm-screen:visible")
+    expect(screen.get_by_text("Fullscreen ready", exact=False)).to_be_visible()
+    bounds = screen.bounding_box()
+    cdp = page.context.new_cdp_session(page)
+
+    for dy, button in [(100, 64), (-100, 65)]:
+        inputs.clear()
+        swipe(cdp, bounds, dy)
+        assert inputs, f"{path}: swipe did not reach the PTY"
+        expected = rb"\x1b\[<%d;[1-9]\d*;[1-9]\d*M" % button
+        assert all(re.fullmatch(expected, data) for data in inputs), (path, inputs)
+
+    inputs.clear()
+    swipe(cdp, bounds, 100, fingers=2)
+    assert inputs == [], (path, inputs)
+
+    terminals[-1].send(b"\x1b[?1000l\x1b[?1006l\r\nMouse disabled")
+    expect(screen.get_by_text("Mouse disabled", exact=False)).to_be_visible()
+    swipe(cdp, bounds, 100)
+    page.get_by_role("button", name="Page Up").tap()
+    page.get_by_role("button", name="Page Down").tap()
+    # The websocket route callback runs asynchronously after each tap.
+    for _ in range(20):
+        if len(inputs) >= 2:
+            break
+        page.wait_for_timeout(25)
+    assert inputs == [b"\x1b[5~", b"\x1b[6~"], (path, inputs)
+
+    inputs.clear()
+    terminals[-1].send(b"\x1b[?1049l" + b"Output line\r\n" * 70 + b"Latest line")
+    latest = screen.get_by_text("Latest line", exact=False)
+    expect(latest).to_be_visible()
+    swipe(cdp, bounds, 100)
+    expect(latest).to_have_count(0)
+    assert inputs == [], (path, inputs)
+    page.close()
+
+
+with ThreadingHTTPServer(("127.0.0.1", 0), partial(Assets, directory=app / "out" / "web")) as server:
+    Thread(target=server.serve_forever, daemon=True).start()
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=os.environ.get("CHROME_BIN"), args=["--disable-webgl"])
+        origin = f"http://127.0.0.1:{server.server_port}"
+        for path in ("/app", "/"):
+            check_scroll(browser, origin, path)
+        browser.close()

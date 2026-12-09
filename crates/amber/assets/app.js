@@ -76,6 +76,8 @@ function keyBytes(key, appMode, ctrl) {
     case 'esc': return '\x1b';
     case 'tab': return '\t';
     case 'ctrl-c': return '\x03';
+    case 'page-up': return ctrl ? '\x1b[5;5~' : '\x1b[5~';
+    case 'page-down': return ctrl ? '\x1b[6;5~' : '\x1b[6~';
     case 'up': case 'down': case 'left': case 'right': return arrowSeq(key, appMode, ctrl);
     default: return '';
   }
@@ -463,6 +465,7 @@ function main() {
     // as ❤️). Without this, OpenTUI's absolute-column diffs leave stale glyphs.
     term.loadAddon(new window.UnicodeGraphemesAddon.UnicodeGraphemesAddon());
     term.open(hostEl);
+    term.attachCustomWheelEventHandler(function () { return !claudeFullscreen() || reportsWheel(); });
     // Input path: raw bytes, BINARY frame. Sticky Ctrl applies here too, so the
     // phone keyboard's next letter gets modified after tapping Ctrl.
     term.onData(function (d) {
@@ -844,16 +847,10 @@ function main() {
 
   /* ---------- touch scrolling ---------- */
 
-  // xterm has no touch scrolling of its own: on a phone a drag inside the
-  // terminal selects text, so scrollback was unreachable. Translate a vertical
-  // one-finger drag into scrolling:
-  //   normal screen -> term.scrollLines() over the scrollback buffer
-  //   ALT screen    -> arrow keys, mirroring xterm's alternateScrollMode for the
-  //                    wheel; a full-screen TUI (claude, vim, less) has no
-  //                    scrollback of its own, so its own pager must do the work.
+  // Vertical drags move the normal scrollback or drive the full-screen app.
+  // Claude needs mouse wheel reports because arrows recall previous prompts.
   // Horizontal drags are left alone so #screen keeps panning when zoomed in.
   // Two-finger gestures are left alone too (browser pinch-zoom).
-  var CELL_MIN = 8;              // guard against a 0-height cell before layout
   var FLICK_DECAY = 0.94;        // per frame; ~1s of glide from a fast flick
   var FLICK_MIN_LINES = 0.15;    // stop when a frame moves less than this
   var touch = null, flick = 0, flickAcc = 0, flickTimer = null;
@@ -861,33 +858,47 @@ function main() {
   function cellPx() {
     if (!term || !term.element) return 0;
     var scr = term.element.querySelector('.xterm-screen');
-    var h = (scr ? scr.offsetHeight : 0) / (term.rows || 1);
-    if (!(h > CELL_MIN)) return 0;
-    // The stage is transform-scaled, so a finger travels fewer CSS px per line
-    // than the unscaled cell height.
-    var m = /matrix\(([\d.]+)/.exec(stageEl.style.transform || '');
-    return h * (m ? parseFloat(m[1]) : 1);
+    return scr ? scr.getBoundingClientRect().height / term.rows : 0;
   }
 
   function altScreen() {
     return !!(term && term.buffer && term.buffer.active && term.buffer.active.type === 'alternate');
   }
 
+  function claudeFullscreen() {
+    var session = sessionByName(open);
+    return !!(session && session.kind === 'claude' && altScreen());
+  }
+
+  function reportsWheel() {
+    var mode = term.modes.mouseTrackingMode;
+    return mode === 'vt200' || mode === 'drag' || mode === 'any';
+  }
+
   // Positive `lines` scrolls DOWN (towards newer output), matching wheel sign.
-  function scrollLines(lines) {
+  function scrollLines(lines, point) {
     if (!term || !lines) return;
     if (!altScreen()) { term.scrollLines(lines); return; }
+    var n = Math.min(Math.abs(lines), 24);
+    if (claudeFullscreen()) {
+      if (!point || !reportsWheel()) return; // PgUp/PgDn work without mouse reporting.
+      for (var i = 0; i < n; i++) {
+        term.element.dispatchEvent(new WheelEvent('wheel', {
+          clientX: point.clientX, clientY: point.clientY,
+          deltaMode: WheelEvent.DOM_DELTA_LINE, deltaY: Math.sign(lines), cancelable: true
+        }));
+      }
+      return;
+    }
     var appMode = !!(term.modes && term.modes.applicationCursorKeysMode);
     var seq = arrowSeq(lines > 0 ? 'down' : 'up', appMode, false);
-    var n = Math.min(Math.abs(lines), 24); // cap one gesture's burst of keys
-    var out = '';
-    for (var i = 0; i < n; i++) out += seq;
-    if (out) sendBytes(ENC.encode(out));
+    sendBytes(ENC.encode(seq.repeat(n)));
   }
 
   function stopFlick() {
     if (flickTimer) { cancelAnimationFrame(flickTimer); flickTimer = null; }
     flick = 0;
+    flickAcc = 0;
   }
 
   // Glide after a flick: `flick` is lines-per-frame, decaying; fractional
@@ -931,11 +942,11 @@ function main() {
     // Dragging the content DOWN reveals older output -> scroll up.
     touch.acc += -step / cell;
     var whole = touch.acc > 0 ? Math.floor(touch.acc) : Math.ceil(touch.acc);
-    if (whole) { touch.acc -= whole; scrollLines(whole); }
+    if (whole) { touch.acc -= whole; scrollLines(whole, t); }
   }, { passive: false });
 
   screenEl.addEventListener('touchend', function () {
-    if (touch && touch.axis === 'y' && Math.abs(touch.v) > 0.4) {
+    if (!claudeFullscreen() && touch && touch.axis === 'y' && Math.abs(touch.v) > 0.4) {
       flick = Math.max(-6, Math.min(6, touch.v));
       flickTimer = requestAnimationFrame(runFlick);
     }
@@ -947,6 +958,7 @@ function main() {
   // the wheel itself on the normal screen, but the transform-scaled host can
   // swallow it, so route it through the same path.
   screenEl.addEventListener('wheel', function (ev) {
+    if (claudeFullscreen()) return; // xterm handles the negotiated mouse report.
     var cell = cellPx();
     if (!term || !cell) return;
     if (ev.cancelable) ev.preventDefault();
