@@ -8,7 +8,8 @@ on:
 jobs:
   web-continuity:
     name: Web terminal continuity
-    runs-on: ubuntu-latest
+    # Playwright 1.56 cannot install browser dependencies on Ubuntu 26.04.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
