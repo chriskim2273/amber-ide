@@ -18,7 +18,7 @@ jobs:
           node-version: lts/*
           cache: npm
           cache-dependency-path: app/package-lock.json
-      - run: cargo test -p amber --lib web::tests::
+      - run: 'cargo test -p amber --lib web::tests::'
       - run: cargo test -p amber --test web
       - run: npm ci
         working-directory: app
