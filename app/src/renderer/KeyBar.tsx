@@ -72,7 +72,8 @@ export function KeyBar({ target }: { target: KeyBarTarget | null }): JSX.Element
     const bytes = keyBytes(key, target.appMode(), ctrl)
     if (bytes) target.send(bytes)
     setCtrl(false)
-    target.focus()
+    // Paging should preserve focus without bringing up a closed keyboard.
+    if (key !== 'page-up' && key !== 'page-down') target.focus()
   }
 
   return (

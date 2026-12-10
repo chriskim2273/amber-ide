@@ -21,6 +21,7 @@
 }
 
 * { box-sizing: border-box; }
+html { touch-action: pan-x pan-y; }
 
 html, body {
   margin: 0;
@@ -166,6 +167,7 @@ html, body {
                                   in the leftover space (an 80×24 grid fitted to
                                   a phone's width is much shorter than the view) */
   overflow: auto;              /* pan when zoomed past fit-width */
+  touch-action: pan-x;         /* let the terminal handle vertical drags */
   -webkit-overflow-scrolling: touch;
   background: var(--bg);
 }

@@ -418,7 +418,7 @@ export const Pane = memo(function Pane(
     //
     // Capability-gated, not host-gated — a touch laptop gets it too.
     const coarse = window.matchMedia?.('(pointer: coarse)').matches ?? false
-    let touch: { x: number; y: number; last: number; acc: number; axis: 'x' | 'y' | null; t: number; v: number } | null = null
+    let touch: { fingers: number; x: number; y: number; last: number; acc: number; axis: 'x' | 'y' | null; t: number; v: number } | null = null
     let flick = 0
     let flickAcc = 0
     let flickTimer: number | null = null
@@ -434,16 +434,16 @@ export const Pane = memo(function Pane(
       return mode === 'vt200' || mode === 'drag' || mode === 'any'
     }
     // Positive `lines` scrolls DOWN (towards newer output), matching wheel sign.
-    const scrollLines = (lines: number, point?: Touch): void => {
+    const scrollLines = (lines: number, point?: Pick<Touch, 'clientX' | 'clientY'>): void => {
       if (!lines) return
       if (!onAltScreen()) {
         term.scrollLines(lines)
         return
       }
-      if (kindRef.current === 'claude') {
-        // Claude uses arrows for prompt history. Let xterm encode wheel reports
-        // using the negotiated mouse mode. PgUp/PgDn cover mouse-disabled mode.
-        if (!point || !reportsWheel()) return
+      const claude = kindRef.current === 'claude'
+      if (point && (claude || touch?.fingers === 2) && reportsWheel()) {
+        // Fullscreen agents can use wheel reports to scroll their transcripts.
+        // Let xterm encode the reports in the negotiated mouse mode.
         const element = term.element
         const count = Math.min(Math.abs(lines), MAX_ALT_KEYS)
         for (let i = 0; i < count; i++) {
@@ -454,6 +454,8 @@ export const Pane = memo(function Pane(
         }
         return
       }
+      // Claude uses arrows for prompt history. PgUp/PgDn cover mouse-disabled mode.
+      if (claude) return
       const keys = altScrollKeys(lines, term.modes.applicationCursorKeysMode)
       if (keys) port?.postMessage({ data: new TextEncoder().encode(keys) })
     }
@@ -477,25 +479,32 @@ export const Pane = memo(function Pane(
       flick *= FLICK_DECAY
       flickTimer = requestAnimationFrame(runFlick)
     }
+    // Use the midpoint so changes in distance between the fingers don't move
+    // the terminal. Both contacts must have started in this pane.
+    const touchPoint = (touches: TouchList): Pick<Touch, 'clientX' | 'clientY'> | null => {
+      const first = touches[0]
+      if (!first || !host.contains(first.target as Node)) return null
+      if (touches.length === 1) return first
+      const second = touches[1]
+      if (touches.length !== 2 || !second || !host.contains(second.target as Node)) return null
+      return { clientX: (first.clientX + second.clientX) / 2, clientY: (first.clientY + second.clientY) / 2 }
+    }
     const onTouchStart = (ev: TouchEvent): void => {
       stopFlick()
-      if (ev.touches.length !== 1) {
-        touch = null
-        return
+      const point = touchPoint(ev.touches)
+      touch = point && {
+        fingers: ev.touches.length, x: point.clientX, y: point.clientY,
+        last: point.clientY, acc: 0, axis: null, t: Date.now(), v: 0,
       }
-      const t = ev.touches[0]
-      if (!t) return
-      touch = { x: t.clientX, y: t.clientY, last: t.clientY, acc: 0, axis: null, t: Date.now(), v: 0 }
+      if (touch?.fingers === 2 && ev.cancelable) ev.preventDefault()
     }
     const onTouchMove = (ev: TouchEvent): void => {
-      // Two fingers stay the browser's: pinch must keep working.
-      if (!touch || ev.touches.length !== 1) return
-      const t = ev.touches[0]
+      if (!touch || ev.touches.length !== touch.fingers) return
+      const t = touchPoint(ev.touches)
       if (!t) return
       const dx = t.clientX - touch.x
       const dy = t.clientY - touch.y
-      // Lock the axis once: vertical scrolls the terminal, horizontal is left
-      // alone so a zoomed pane can still be panned.
+      // Lock the axis once so a horizontal drag doesn't scroll the terminal.
       if (touch.axis === null && (Math.abs(dx) > AXIS_LOCK_PX || Math.abs(dy) > AXIS_LOCK_PX)) {
         touch.axis = Math.abs(dy) > Math.abs(dx) ? 'y' : 'x'
       }
@@ -516,7 +525,7 @@ export const Pane = memo(function Pane(
       if (whole) scrollLines(whole, t)
     }
     const onTouchEnd = (): void => {
-      if (!claudeFullscreen() && touch && touch.axis === 'y' && Math.abs(touch.v) > FLICK_MIN_LINES) {
+      if (!claudeFullscreen() && touch?.fingers === 1 && touch.axis === 'y' && Math.abs(touch.v) > FLICK_MIN_LINES) {
         flick = touch.v
         flickTimer = requestAnimationFrame(runFlick)
       }
@@ -529,7 +538,7 @@ export const Pane = memo(function Pane(
     if (coarse) {
       term.attachCustomWheelEventHandler(() => !claudeFullscreen() || reportsWheel())
       term.onBinary((s) => port?.postMessage({ data: Uint8Array.from(s, (c) => c.charCodeAt(0)) }))
-      host.addEventListener('touchstart', onTouchStart, { passive: true })
+      host.addEventListener('touchstart', onTouchStart, { passive: false })
       host.addEventListener('touchmove', onTouchMove, { passive: false })
       host.addEventListener('touchend', onTouchEnd, { passive: true })
       host.addEventListener('touchcancel', onTouchCancel, { passive: true })

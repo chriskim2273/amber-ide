@@ -839,7 +839,8 @@ function main() {
     var s = keyBytes(key, appMode, ctrlSticky);
     if (s) sendBytes(ENC.encode(s));
     if (key !== 'ctrl') setCtrl(false);
-    if (term) term.focus();
+    // Paging should preserve focus without bringing up a closed keyboard.
+    if (term && key !== 'page-up' && key !== 'page-down') term.focus();
   });
   // Keep taps on the key bar from stealing focus (which would close the phone
   // keyboard between every keypress).
@@ -850,7 +851,17 @@ function main() {
   // Vertical drags move the normal scrollback or drive the full-screen app.
   // Claude needs mouse wheel reports because arrows recall previous prompts.
   // Horizontal drags are left alone so #screen keeps panning when zoomed in.
-  // Two-finger gestures are left alone too (browser pinch-zoom).
+  // Safari exposes pinch as gesture events and other desktop browsers expose
+  // trackpad pinch as Ctrl+wheel. Keep both out of the terminal.
+  function preventPinch(ev) { ev.preventDefault(); }
+  document.addEventListener('gesturestart', preventPinch, { passive: false });
+  document.addEventListener('gesturechange', preventPinch, { passive: false });
+  document.addEventListener('wheel', function (ev) {
+    if (!ev.ctrlKey) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+  }, { capture: true, passive: false });
+
   var FLICK_DECAY = 0.94;        // per frame; ~1s of glide from a fast flick
   var FLICK_MIN_LINES = 0.15;    // stop when a frame moves less than this
   var touch = null, flick = 0, flickAcc = 0, flickTimer = null;
@@ -880,8 +891,8 @@ function main() {
     if (!term || !lines) return;
     if (!altScreen()) { term.scrollLines(lines); return; }
     var n = Math.min(Math.abs(lines), 24);
-    if (claudeFullscreen()) {
-      if (!point || !reportsWheel()) return; // PgUp/PgDn work without mouse reporting.
+    var claude = claudeFullscreen();
+    if (point && (claude || (touch && touch.fingers === 2)) && reportsWheel()) {
       for (var i = 0; i < n; i++) {
         term.element.dispatchEvent(new WheelEvent('wheel', {
           clientX: point.clientX, clientY: point.clientY,
@@ -890,6 +901,7 @@ function main() {
       }
       return;
     }
+    if (claude) return; // PgUp/PgDn work without mouse reporting.
     var appMode = !!(term.modes && term.modes.applicationCursorKeysMode);
     var seq = arrowSeq(lines > 0 ? 'down' : 'up', appMode, false);
     sendBytes(ENC.encode(seq.repeat(n)));
@@ -914,16 +926,30 @@ function main() {
     flickTimer = requestAnimationFrame(runFlick);
   }
 
+  // Use the midpoint so a change in finger spacing can't scroll the terminal.
+  function touchPoint(touches) {
+    var first = touches[0];
+    if (!first || !screenEl.contains(first.target)) return null;
+    if (touches.length === 1) return first;
+    var second = touches[1];
+    if (touches.length !== 2 || !second || !screenEl.contains(second.target)) return null;
+    return { clientX: (first.clientX + second.clientX) / 2, clientY: (first.clientY + second.clientY) / 2 };
+  }
+
   screenEl.addEventListener('touchstart', function (ev) {
     stopFlick();
-    if (ev.touches.length !== 1) { touch = null; return; }
-    var t = ev.touches[0];
-    touch = { x: t.clientX, y: t.clientY, acc: 0, axis: null, last: t.clientY, t: Date.now(), v: 0 };
-  }, { passive: true });
+    var t = touchPoint(ev.touches);
+    touch = t && {
+      fingers: ev.touches.length, x: t.clientX, y: t.clientY, last: t.clientY,
+      acc: 0, axis: null, t: Date.now(), v: 0
+    };
+    if (touch && touch.fingers === 2 && ev.cancelable) ev.preventDefault();
+  }, { passive: false });
 
   screenEl.addEventListener('touchmove', function (ev) {
-    if (!touch || ev.touches.length !== 1) return;
-    var t = ev.touches[0];
+    if (!touch || ev.touches.length !== touch.fingers) return;
+    var t = touchPoint(ev.touches);
+    if (!t) return;
     var dx = t.clientX - touch.x, dy = t.clientY - touch.y;
     // Lock the axis once, on the first meaningful movement: vertical scrolls the
     // terminal, horizontal stays a native pan of #screen.
@@ -946,7 +972,7 @@ function main() {
   }, { passive: false });
 
   screenEl.addEventListener('touchend', function () {
-    if (!claudeFullscreen() && touch && touch.axis === 'y' && Math.abs(touch.v) > 0.4) {
+    if (!claudeFullscreen() && touch && touch.fingers === 1 && touch.axis === 'y' && Math.abs(touch.v) > 0.4) {
       flick = Math.max(-6, Math.min(6, touch.v));
       flickTimer = requestAnimationFrame(runFlick);
     }

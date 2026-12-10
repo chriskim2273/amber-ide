@@ -1,5 +1,16 @@
 import './desktop-only.css'
 
+// Safari exposes pinch through gesture events. Other desktop browsers expose
+// trackpad pinch as a Ctrl+wheel, which must also stay out of the terminal.
+const preventPinch = (event: Event): void => event.preventDefault()
+document.addEventListener('gesturestart', preventPinch, { passive: false })
+document.addEventListener('gesturechange', preventPinch, { passive: false })
+document.addEventListener('wheel', (event) => {
+  if (!event.ctrlKey) return
+  event.preventDefault()
+  event.stopPropagation()
+}, { capture: true, passive: false })
+
 // Web build entry point.
 //
 // Auth bootstrap (mirrors `crates/amber/assets/app.js`'s `boot()` — the

@@ -40,14 +40,33 @@ def swipe(cdp, bounds, dy, fingers=1):
     cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
 
 
-def check_scroll(browser, origin, path):
+def check_pinch(page, cdp, bounds):
+    x = round(bounds["x"] + bounds["width"] / 2)
+    y = round(bounds["y"] + bounds["height"] / 2)
+    scale = page.evaluate("visualViewport.scale")
+    page.evaluate("""() => {
+        window.pinchScales = [];
+        visualViewport.addEventListener('resize', () => pinchScales.push(visualViewport.scale));
+    }""")
+    for offset in (20, 40, 70, 100):
+        cdp.send("Input.dispatchTouchEvent", {
+            "type": "touchStart" if offset == 20 else "touchMove",
+            "touchPoints": [{"x": x - offset, "y": y, "id": 0}, {"x": x + offset, "y": y, "id": 1}],
+        })
+    cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+    scales = page.evaluate("[...pinchScales, visualViewport.scale]")
+    assert all(value == scale for value in scales), f"{page.url}: pinch changed page scale to {scales}"
+
+
+def check_scroll(browser, origin, path, kind):
+    active_session = {**session, "kind": kind}
     page = browser.new_page(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
-    page.route("**/api/**", lambda route: route.fulfill(json={"sessions": [session]}))
+    page.route("**/api/**", lambda route: route.fulfill(json={"sessions": [active_session]}))
     inputs = []
     terminals = []
 
     def connect(socket):
-        socket.send(json.dumps({"t": "sessions", "sessions": [session]}))
+        socket.send(json.dumps({"t": "sessions", "sessions": [active_session]}))
 
         def on_message(message):
             if isinstance(message, bytes):
@@ -68,34 +87,54 @@ def check_scroll(browser, origin, path):
     bounds = screen.bounding_box()
     cdp = page.context.new_cdp_session(page)
 
-    for dy, button in [(100, 64), (-100, 65)]:
-        inputs.clear()
-        swipe(cdp, bounds, dy)
-        assert inputs, f"{path}: swipe did not reach the PTY"
-        expected = rb"\x1b\[<%d;[1-9]\d*;[1-9]\d*M" % button
-        assert all(re.fullmatch(expected, data) for data in inputs), (path, inputs)
-
     inputs.clear()
-    swipe(cdp, bounds, 100, fingers=2)
+    check_pinch(page, cdp, bounds)
+    assert screen.evaluate("""(el) => !el.dispatchEvent(new WheelEvent('wheel', {
+        bubbles: true, cancelable: true, ctrlKey: true, deltaY: 100
+    }))"""), f"{path}: Ctrl+wheel zoom was not canceled"
+    for event in ("gesturestart", "gesturechange"):
+        assert screen.evaluate(
+            "(el, type) => !el.dispatchEvent(new Event(type, { bubbles: true, cancelable: true }))", event
+        ), f"{path}: {event} zoom was not canceled"
     assert inputs == [], (path, inputs)
 
+    for fingers in ((1, 2) if kind == "claude" else (2,)):
+        for dy, button in [(100, 64), (-100, 65)]:
+            inputs.clear()
+            swipe(cdp, bounds, dy, fingers=fingers)
+            assert inputs, f"{path}: {fingers}-finger swipe did not reach the {kind} PTY"
+            expected = rb"\x1b\[<%d;[1-9]\d*;[1-9]\d*M" % button
+            assert all(re.fullmatch(expected, data) for data in inputs), (path, kind, inputs)
+
+    if kind != "claude":
+        page.close()
+        return
+
+    inputs.clear()
     terminals[-1].send(b"\x1b[?1000l\x1b[?1006l\r\nMouse disabled")
     expect(screen.get_by_text("Mouse disabled", exact=False)).to_be_visible()
     swipe(cdp, bounds, 100)
+    textarea = page.locator(".xterm-helper-textarea:visible")
+    textarea.evaluate("(el) => el.blur()")
     page.get_by_role("button", name="Page Up").tap()
+    expect(textarea).not_to_be_focused()
     page.get_by_role("button", name="Page Down").tap()
+    expect(textarea).not_to_be_focused()
+    textarea.focus()
+    page.get_by_role("button", name="Page Up").tap()
+    expect(textarea).to_be_focused()
     # The websocket route callback runs asynchronously after each tap.
     for _ in range(20):
-        if len(inputs) >= 2:
+        if len(inputs) >= 3:
             break
         page.wait_for_timeout(25)
-    assert inputs == [b"\x1b[5~", b"\x1b[6~"], (path, inputs)
+    assert inputs == [b"\x1b[5~", b"\x1b[6~", b"\x1b[5~"], (path, inputs)
 
     inputs.clear()
     terminals[-1].send(b"\x1b[?1049l" + b"Output line\r\n" * 70 + b"Latest line")
     latest = screen.get_by_text("Latest line", exact=False)
     expect(latest).to_be_visible()
-    swipe(cdp, bounds, 100)
+    swipe(cdp, bounds, 100, fingers=2)
     expect(latest).to_have_count(0)
     assert inputs == [], (path, inputs)
     page.close()
@@ -107,5 +146,6 @@ with ThreadingHTTPServer(("127.0.0.1", 0), partial(Assets, directory=app / "out"
         browser = playwright.chromium.launch(executable_path=os.environ.get("CHROME_BIN"), args=["--disable-webgl"])
         origin = f"http://127.0.0.1:{server.server_port}"
         for path in ("/app", "/"):
-            check_scroll(browser, origin, path)
+            for kind in ("claude", "codex"):
+                check_scroll(browser, origin, path, kind)
         browser.close()
