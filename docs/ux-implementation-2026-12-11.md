@@ -8,6 +8,19 @@ The web build went live at 22:29 EST on December 11. The release archive matches
 
 The session count rose from 42 to 43 before the switch. The daemon and authenticated API agreed on all 43 session identities immediately before and after the restart of `amber-web.service`. An open browser tab reconnected and received telemetry. Its first reload check still expected 42 rows and timed out. Both clients passed the repeat check against 43 sessions, with fresh snapshots, magnification available and no page errors. The session daemon and router kept their original PIDs. The rollback copies and checksums are under `~/recovery/amber-ide/amber-web-ux-20261211.E3ppqe4J/` on the release machine.
 
+## Linux desktop release
+
+The AppImage was installed at 01:23 EST on December 12 from the same `90aec27` source as the web release. The packaged smoke test used an isolated home, a private copy of the installed daemon and four synthetic shells. It checked terminal input and output, session tools, search, help, recovery and unsaved editor changes. Escape preserved the scratch text and explicit discard closed the editor. All 19 packaged application files matched their build outputs. The relaunch test passed in an isolated PID namespace.
+
+The first desktop process passed the initial checks but exited after the relaunch command ended. The installed image was started again in a transient systemd user unit at 01:24 EST. The window was visible and the running application archive and both bundled executables matched the verified candidate. All 44 session identities, the active workspace and tab, and the workspace and tab counts were unchanged. The daemon, web service and router retained their process IDs and executables. No permanent startup setting changed.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Installed AppImage | `7e9e61740a6f12c313d54b46986ef332617434514fc46298a8e40237116ec1ad` |
+| Previous AppImage | `3846b3b7a6f8907776b1d22c03fc263de8e335e1f57425c6b4aab102840ac18f` |
+
+The previous image, checksums and verification logs are in `~/recovery/amber-ide/desktop-ux-20261212.bkR1TaOW/` on the release machine. For an authorized rollback, check the hash of `previous.AppImage`, protect any unsaved work, stage the image beside the installed executable and replace it atomically. Use `scripts/relaunch-app-linux.sh` in the graphical session and confirm the active image and unchanged session inventory after the command exits.
+
 ## What changed
 
 | Audit findings | Behavior and implementation |
