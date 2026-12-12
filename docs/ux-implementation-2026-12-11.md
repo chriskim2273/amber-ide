@@ -1,6 +1,12 @@
 # Amber UI and UX implementation · December 11, 2026
 
-Local changes against `95ba75b` cover Pocket and desktop on `/app`, the fixed-grid client on `/` and the shared Electron renderer. The IDs below match the December 11 audit. This receipt covers implementation and local verification. The installed app, live web service, session daemon and real sessions were left alone.
+The [December 11 audit and implementation plan](superpowers/plans/2026-12-11-amber-ui-ux-audit-and-implementation-plan.md) covers Pocket and desktop on `/app`, the fixed-grid client on `/` and the shared Electron renderer. The findings below use the audit’s IDs. The performance comparison uses `95ba75b` as the baseline.
+
+## Web release
+
+The web build went live at 22:29 EST on December 11. The release archive matches all 600 files of commit `90aec27d9072efa5b1c553930ac48edc0ae4f0c1`. The release verifier matched the running executable and all nine bundle files on loopback and Tailnet HTTPS. The six embedded assets matched on both routes. The host could not resolve its Tailnet name locally, so the checks used the device’s Tailscale address with the original hostname and TLS certificate verification.
+
+The session count rose from 42 to 43 before the switch. The daemon and authenticated API agreed on all 43 session identities immediately before and after the restart of `amber-web.service`. An open browser tab reconnected and received telemetry. Its first reload check still expected 42 rows and timed out. Both clients passed the repeat check against 43 sessions, with fresh snapshots, magnification available and no page errors. The session daemon and router kept their original PIDs. The rollback copies and checksums are under `~/recovery/amber-ide/amber-web-ux-20261211.E3ppqe4J/` on the release machine.
 
 ## What changed
 
@@ -78,8 +84,8 @@ In a separate 30-operation check on 40 records, filtering by slot took 10 ms at 
 
 A separate 100-session Chromium stress check sent 50,000 output lines and 804 activity, memory and pressure messages while rotating eight times. The visible terminal node stayed mounted, all eight scripted inputs arrived, and filtering to slot 100 kept the same four sockets. The fixture has three panes in the active tab and one control connection.
 
-## Decisions and remaining validation
+## Compatibility and remaining validation
 
 - **Compatibility.** On an older web server without a freshness marker, clients retain the earlier error-based fallback. A client that has observed an explicit marker requires valid freshness before enabling writes again. The field describes the daemon snapshot for the current link. Per-terminal attachment and individual command completion remain separate concerns. Pair the updated web executable and bundle for rollout.
 - **Device and human checks.** Exercise physical iPhone Safari, Android Chrome, installed web apps, tablet split view, macOS Safari and Electron, actual software keyboards, dictation, clipboard prompts, VoiceOver, TalkBack and Orca. Confirm return from background, safe areas and hardware keyboard transitions. Run the audit’s task study with developers before treating usability targets as met.
-- **Release.** Packaging, hosted CI, installation and rollout were outside this local change. Before an authorized release, test matched web binary and assets, run the Web terminal continuity job and capture rollback artifacts. Follow the repository’s release verifier and record the deployed revision. Do not restart the session daemon for a web-only change.
+- **Future releases.** Follow the [deployment and rollback plan](local-ux-deployment-2026-12-11.md). Keep the session daemon running through web updates.

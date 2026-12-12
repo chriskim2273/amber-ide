@@ -1,6 +1,6 @@
 # Local Amber rollout plan · Linux · December 11, 2026
 
-**Status — planned only.** The requested zoom, freshness and startup work is in the isolated UX worktree based on `95ba75b`. This plan includes the earlier UX work in that tree. No install, production restart, commit, push or release is authorized by this document.
+**Web deployed on December 11 at 22:29 EST.** The deployed source matches `90aec27`. Both web clients reloaded with all 43 sessions. Only the web service restarted. The [verification report](ux-implementation-2026-12-11.md) covers the checks before deployment. The following plan records the original steps and storage conditions.
 
 ## Deployment decision
 
