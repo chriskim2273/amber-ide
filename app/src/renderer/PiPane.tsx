@@ -33,9 +33,11 @@ function fileKey(file: File): string { return `${file.name}:${file.size}:${file.
 
 function errorText(error: unknown): string { return error instanceof Error ? error.message : String(error) }
 
-export const PiPane = memo(function PiPane({ session, portEpoch }: { session: string; portEpoch: number }): JSX.Element {
+export const PiPane = memo(function PiPane({ session, portEpoch, paused = false }: { session: string; portEpoch: number; paused?: boolean }): JSX.Element {
   const [state, dispatch] = useReducer(reducePiView, initialPiViewState)
   const [draft, setDraft] = useState(() => readPiDraft(session))
+  const pausedRef = useRef(paused)
+  pausedRef.current = paused
   const [delivery, setDelivery] = useState<PiDelivery>('follow_up')
   const [files, setFiles] = useState<File[]>([])
   const [uploading, setUploading] = useState(false)
@@ -232,7 +234,7 @@ export const PiPane = memo(function PiPane({ session, portEpoch }: { session: st
 
   const send = (command: PiCommand): boolean => {
     const port = portRef.current
-    if (!port || !bridgeAvailableRef.current) {
+    if (pausedRef.current || !port || !bridgeAvailableRef.current) {
       setUncertainDelivery('Delivery unknown because the Pi bridge is unavailable; your draft was kept.')
       return false
     }
@@ -247,7 +249,7 @@ export const PiPane = memo(function PiPane({ session, portEpoch }: { session: st
   const sendRequest = (command: PiCommand & { requestId: string }, options: RequestOptions = {}): Promise<PiReceipt> => {
     const port = portRef.current
     const generation = generationRef.current
-    if (!port || !bridgeAvailableRef.current
+    if (pausedRef.current || !port || !bridgeAvailableRef.current
       || (options.generation !== undefined && options.generation !== generation)) return Promise.reject(new Error('Pi bridge is not connected'))
     if (options.signal?.aborted) return Promise.reject(new Error('Pi operation canceled'))
     return new Promise<PiReceipt>((resolve, reject) => {
@@ -465,11 +467,11 @@ export const PiPane = memo(function PiPane({ session, portEpoch }: { session: st
   return <div className="pi-chat" tabIndex={0} aria-label="Pi graphical conversation">
     <div className="pi-chat-status" role="status">
       <span className={`pi-bridge-dot ${!state.statusKnown ? '' : state.available ? state.idle ? 'idle' : 'busy' : 'offline'}`} />
-      <span>{!state.statusKnown ? 'Connecting' : state.available ? state.idle ? 'Ready' : state.pending ? 'Working · follow-up pending' : 'Working' : 'Graphical bridge unavailable'}</span>
+      <span>{paused ? 'Input paused' : !state.statusKnown ? 'Connecting' : state.available ? state.idle ? 'Ready' : state.pending ? 'Working · follow-up pending' : 'Working' : 'Bridge offline · switch to Terminal'}</span>
       <span className="pi-chat-model">{modelName}</span>
       {percent !== null && <span title="context used">{Math.round(percent)}%</span>}
       <label>Thinking
-        <select value={state.thinkingLevel} disabled={!state.available}
+        <select value={state.thinkingLevel} disabled={paused || !state.available}
           onChange={(event) => send({ kind: 'SetThinkingLevel', level: event.currentTarget.value })}>
           {['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map((level) => <option key={level}>{level}</option>)}
         </select>
@@ -490,7 +492,7 @@ export const PiPane = memo(function PiPane({ session, portEpoch }: { session: st
     <PiComposer draft={draft} onDraftChange={(value) => { draftVersionRef.current += 1; setDraft(value) }}
       files={files} onFiles={acceptFiles} onRemoveFile={removeFile}
       onSubmit={submit} onStop={() => send({ kind: 'Abort' })} onCancelUpload={cancelUpload}
-      delivery={delivery} onDeliveryChange={setDelivery} available={state.available} busy={!state.idle} uploading={uploading}
+      delivery={delivery} onDeliveryChange={setDelivery} available={!paused && state.available} busy={!state.idle} uploading={uploading}
       submitting={pendingSubmit !== null} attachmentSupported={state.capabilities.attachments} attachmentError={attachmentError}
       progress={uploadProgress} uncertainDelivery={uncertainDelivery} />
   </div>

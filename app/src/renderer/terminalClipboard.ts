@@ -5,6 +5,7 @@ import type { Terminal } from '@xterm/xterm'
 export const IMAGE_PASTE_MAX_BYTES = 16 * 1024 * 1024
 
 export interface TerminalClipboardOptions {
+  generation?: () => number
   isPi: () => boolean
   /** Whether this terminal can currently receive a pasted file path.
    * False disables image handling (for example, while suspended). */
@@ -97,11 +98,12 @@ export function installTerminalClipboard(term: Terminal, host: HTMLElement, opts
    * accompanying text instead so a failed upload never eats a text paste. */
   const pasteImageFile = (file: File, textFallback: string | null): void => {
     if (!pasteImage) return
+    const generation = opts.generation?.()
     void pasteImage(file).then((path) => {
-      if (!disposed && isImagePasteTarget?.()) paste(path)
+      if (!disposed && opts.generation?.() === generation && isImagePasteTarget?.()) paste(path)
     }).catch((error: unknown) => {
       reportError(error)
-      if (textFallback && isImagePasteTarget?.()) paste(textFallback)
+      if (textFallback && opts.generation?.() === generation && isImagePasteTarget?.()) paste(textFallback)
     })
   }
   const onCopy = (event: ClipboardEvent): void => {
@@ -140,6 +142,7 @@ export function installTerminalClipboard(term: Terminal, host: HTMLElement, opts
   /** Shared app/menu entry point. Native Cmd-V stays a paste event, which
    * carries images without requiring navigator.clipboard.read permission. */
   const pasteClipboard = async (): Promise<void> => {
+    const generation = opts.generation?.()
     try {
       const clipboard = globalThis.navigator?.clipboard
       if (isImagePasteTarget?.() && pasteImage && clipboard?.read) {
@@ -150,15 +153,17 @@ export function installTerminalClipboard(term: Terminal, host: HTMLElement, opts
           const imageType = item.types.find((type) => type.startsWith('image/'))
           if (!imageType) continue
           const blob = await item.getType(imageType)
-          if (!isImagePasteTarget() || disposed) return
+          if (!isImagePasteTarget() || disposed || generation !== opts.generation?.()) return
           if (blob.size < 1 || blob.size > IMAGE_PASTE_MAX_BYTES) throw new Error('image size out of range')
           const path = await pasteImage(new File([blob], 'paste', { type: imageType }))
-          if (isImagePasteTarget() && !disposed) paste(path)
+          if (isImagePasteTarget() && !disposed && generation === opts.generation?.()) paste(path)
           return
         }
       }
       const text = await (opts.readText ? opts.readText() : clipboard?.readText())
+      if (disposed || generation !== opts.generation?.()) return
       if (text) paste(text)
+      else reportError(new Error('No text or image found. Copy something and try again.'))
     } catch (error) {
       reportError(error)
     }
@@ -171,6 +176,7 @@ export function installTerminalClipboard(term: Terminal, host: HTMLElement, opts
     if (event.type !== 'keydown' || !isImagePasteTarget?.() || !pasteImage) return false
     if (!event.ctrlKey || event.shiftKey || event.altKey || event.metaKey) return false
     if (event.key !== 'v' && event.key !== 'V') return false
+    const generation = opts.generation?.()
     void (async (): Promise<void> => {
       try {
         const clipboard = globalThis.navigator?.clipboard as (Clipboard & {
@@ -183,20 +189,20 @@ export function installTerminalClipboard(term: Terminal, host: HTMLElement, opts
           const blob = await item.getType(imageType)
           const file = new File([blob], 'paste', { type: imageType })
           if (file.size < 1 || file.size > IMAGE_PASTE_MAX_BYTES) throw new Error('image size out of range')
-          if (disposed || !isImagePasteTarget()) return
+          if (disposed || !isImagePasteTarget() || generation !== opts.generation?.()) return
           const path = await pasteImage(file)
-          if (!disposed && isImagePasteTarget()) paste(path)
+          if (!disposed && generation === opts.generation?.() && isImagePasteTarget()) paste(path)
           return
         }
         const text = await clipboard.readText().catch(() => '')
-        if (text) {
+        if (text && generation === opts.generation?.()) {
           paste(text)
           return
         }
       } catch (error) {
         reportError(error)
       }
-      if (!disposed && isImagePasteTarget?.()) sendRaw?.('\x16')
+      if (!disposed && generation === opts.generation?.() && isImagePasteTarget?.()) sendRaw?.('\x16')
     })()
     return true
   }

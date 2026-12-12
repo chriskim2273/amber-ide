@@ -72,7 +72,8 @@ const RESIZE_DEBOUNCE_MS = 300
 // ---- wire message shapes (pure parsing) ------------------------------------
 
 export type ServerMsg =
-  | { t: 'sessions'; sessions: unknown }
+  | { t: 'sessions'; sessions: unknown; upstreamFresh?: boolean }
+  | { t: 'upstream'; fresh: false }
   | { t: 'exit'; name: string; code: number }
   | { t: 'error'; msg: string }
   | { t: 'backlog'; name: string }
@@ -137,7 +138,15 @@ export function parseServerMsg(text: string): ServerMsg | null {
   }
   switch (raw['t']) {
     case 'sessions':
-      return { t: 'sessions', sessions: raw['sessions'] ?? [] }
+      if (!Array.isArray(raw['sessions'])) return null
+      return {
+        t: 'sessions', sessions: raw['sessions'],
+        ...('upstreamFresh' in raw ? { upstreamFresh: raw['upstreamFresh'] === true } : {}),
+      }
+    case 'upstream':
+      // Losing the link invalidates its cache immediately. Only a full
+      // sessions message can restore readiness, never a status event.
+      return raw['fresh'] === false ? { t: 'upstream', fresh: false } : null
     case 'exit':
       return { t: 'exit', name: raw['name'] as string, code: raw['code'] as number }
     case 'error':
@@ -286,7 +295,16 @@ function toBytes(data: unknown): Uint8Array {
  * pty `Data`/`backlog` either. */
 export class ControlLink {
   private socket: SocketLike
-  private readonly sendQueue: string[] = []
+  private targets: Set<string> | null = null
+  private displayedSnapshot = false
+
+  get ready(): boolean {
+    return this.targets !== null && this.socket.readyState === SOCKET_OPEN
+  }
+
+  hasTarget(name: string): boolean {
+    return this.ready && !!this.targets?.has(name)
+  }
   /** Names awaiting a `DumpBacklog` payload, FIFO. The hub processes one
    * client's queue strictly in order (`Client.tx` is a single bounded
    * channel), so a `backlogReply` marker and the binary that follows it are
@@ -306,13 +324,23 @@ export class ControlLink {
 
   private wire(): void {
     const s = this.socket
-    s.onopen = (): void => {
-      this.dispatch({ status: 'connected' })
-      for (const m of this.sendQueue.splice(0)) s.send(m)
+    let ended = false
+    // A pre-upgrade host has no marker. Once negotiated on this socket,
+    // missing or malformed markers cannot silently re-enable writes.
+    let requiresFreshness = false
+    const pause = (): void => {
+      this.targets = null
+      this.dumpPending.length = 0
+      this.dispatch({ status: 'upstream-lost' })
     }
     s.onclose = (): void => {
+      if (ended || this.socket !== s) return
+      ended = true
+      this.targets = null
+      this.dumpPending.length = 0
       this.dispatch({ status: 'disconnected' })
       setTimeout(() => {
+        if (this.socket !== s) return
         this.socket = this.connectSocket()
         this.wire()
       }, RECONNECT_MS)
@@ -325,6 +353,7 @@ export class ControlLink {
       }
     }
     s.onmessage = (e: { data: unknown }): void => {
+      if (ended || this.socket !== s) return
       if (typeof e.data !== 'string') {
         const name = this.dumpPending.shift()
         if (name !== undefined) {
@@ -336,6 +365,39 @@ export class ControlLink {
       }
       const msg = parseServerMsg(e.data)
       if (!msg) return
+      if (msg.t === 'upstream') {
+        requiresFreshness = true
+        pause()
+        return
+      }
+      if (msg.t === 'sessions') {
+        requiresFreshness ||= msg.upstreamFresh !== undefined
+        if (!Array.isArray(msg.sessions) || msg.sessions.some(row => typeof row?.name !== 'string')) {
+          pause()
+          return
+        }
+        if (requiresFreshness && msg.upstreamFresh !== true) {
+          pause()
+          // A cold visitor can inspect cached rows. Never replace an already
+          // mounted workspace with a stale (possibly empty) cache.
+          if (!this.displayedSnapshot && msg.sessions.length) {
+            this.displayedSnapshot = true
+            this.dispatch(toDaemonEvent(msg))
+          }
+          return
+        }
+        this.displayedSnapshot = true
+        const recovered = !this.ready
+        this.targets = new Set(msg.sessions.map(row => row.name as string))
+        this.dispatch(toDaemonEvent(msg))
+        if (recovered) this.dispatch({ status: 'connected' })
+        return
+      }
+      // Older web servers signal upstream loss with this exact error.
+      if (msg.t === 'error' && msg.msg === 'daemon unreachable') {
+        pause()
+        return
+      }
       if (msg.t === 'backlogReply') {
         this.dumpPending.push(msg.name)
         return
@@ -352,10 +414,18 @@ export class ControlLink {
     }
   }
 
-  send(msg: unknown): void {
-    const text = JSON.stringify(msg)
-    if (this.socket.readyState === SOCKET_OPEN) this.socket.send(text)
-    else this.sendQueue.push(text)
+  send(msg: { t: string; [key: string]: unknown }): void {
+    // Never store user intent across a socket boundary. In particular a Kill
+    // must not outlive the list and confirmation that authorized it.
+    const target = msg.t === 'move' ? msg.from
+      : msg.t === 'create' || msg.t === 'reopenClosed' ? undefined : msg.name
+    if (!this.ready || (typeof target === 'string' && !this.hasTarget(target))) {
+      if (msg.t !== 'focus') this.dispatch({ notice: this.ready
+        ? 'The session changed. Review the current list before trying again.'
+        : 'Action not sent. Wait for Amber to reconnect.' })
+      return
+    }
+    this.socket.send(JSON.stringify(msg))
   }
 }
 
@@ -368,6 +438,7 @@ export class ControlLink {
 export class PaneLink {
   private socket: SocketLike
   private awaitingBacklog = false
+  private retry: ReturnType<typeof setTimeout> | null = null
   // Debounces the pane's own `{resize:{cols,rows}}` port message (below) —
   // cleared and restarted on every one, so only the size the drag SETTLES on
   // reaches the wire. Mirrors main.tsx's 300 ms "no write mid-drag" layout
@@ -385,12 +456,14 @@ export class PaneLink {
     private readonly connectSocket: () => SocketLike,
     private readonly port: PortLike,
     private readonly onExit: (name: string, code: number) => void,
+    private readonly onReady: (ready: boolean) => void = () => {},
+    private readonly canInput: () => boolean = () => true,
   ) {
     this.socket = connectSocket()
     this.wire()
     this.port.onmessage = (e: { data: unknown }): void => {
       const m = e.data as { data?: Uint8Array; resize?: { cols: number; rows: number } }
-      if (m.data && this.socket.readyState === SOCKET_OPEN) {
+      if (!this.closed && m.data && this.canInput() && this.socket.readyState === SOCKET_OPEN) {
         this.socket.send(m.data instanceof Uint8Array ? m.data : new Uint8Array(m.data))
       }
       // The browser may now resize its own pty (2026-08-01 decision reversing
@@ -403,7 +476,7 @@ export class PaneLink {
         if (this.resizeTimer !== null) clearTimeout(this.resizeTimer)
         this.resizeTimer = setTimeout(() => {
           this.resizeTimer = null
-          if (this.socket.readyState === SOCKET_OPEN) {
+          if (!this.closed && this.canInput() && this.socket.readyState === SOCKET_OPEN) {
             this.socket.send(JSON.stringify({ t: 'resize', name: this.session, cols, rows }))
           }
         }, RESIZE_DEBOUNCE_MS)
@@ -416,15 +489,25 @@ export class PaneLink {
     const s = this.socket
     const session = this.session
     s.onopen = (): void => {
+      if (this.closed || this.socket !== s || this.retry !== null) return
       // Sent on EVERY (re)connect, first one included — there is no separate
       // "queued open at construction time" path competing with it, which is
       // what let the spike's `everConnected` guard exist to fix a double-
       // Attach in the first place. One trigger, one send.
       s.send(JSON.stringify({ t: 'open', name: session }))
+      // Empty shells can be silent. Transport availability does not imply
+      // that a command has completed or that the agent is working.
+      this.onReady(true)
     }
     s.onclose = (): void => {
-      if (this.closed) return
-      setTimeout(() => {
+      if (this.closed || this.socket !== s || this.retry !== null) return
+      this.awaitingBacklog = false
+      if (this.resizeTimer !== null) clearTimeout(this.resizeTimer)
+      this.resizeTimer = null
+      this.onReady(false)
+      this.retry = setTimeout(() => {
+        this.retry = null
+        if (this.closed || this.socket !== s) return
         this.socket = this.connectSocket()
         this.wire()
       }, RECONNECT_MS)
@@ -437,6 +520,7 @@ export class PaneLink {
       }
     }
     s.onmessage = (e: { data: unknown }): void => {
+      if (this.closed || this.socket !== s || this.retry !== null) return
       if (typeof e.data !== 'string') {
         const backlog = this.awaitingBacklog
         this.awaitingBacklog = false
@@ -453,8 +537,15 @@ export class PaneLink {
         this.onExit(msg.name, msg.code)
         return
       }
-      // sessions/error/activity/memory/backlogReply: `ControlLink`'s job, not
-      // this connection's — see the file header.
+      // The server already reports the host grid. A Mosaic tile follows it
+      // locally, without changing the shared PTY or adding a React update.
+      if (msg.t === 'sessions' && Array.isArray(msg.sessions)) {
+        const row = msg.sessions.find(item => item?.name === session)
+        if (row && Number.isInteger(row.cols) && Number.isInteger(row.rows)
+          && row.cols > 1 && row.cols <= 1000 && row.rows > 0 && row.rows <= 500) {
+          this.port.postMessage({ hostGrid: { cols: row.cols, rows: row.rows } })
+        }
+      }
     }
   }
 
@@ -487,6 +578,7 @@ export class PaneLink {
 
   close(): void {
     this.closed = true
+    if (this.retry !== null) clearTimeout(this.retry)
     if (this.resizeTimer !== null) clearTimeout(this.resizeTimer)
     // Ask for the grid back before the socket goes; the server-side release on
     // close is the backstop, not the primary path.
@@ -509,12 +601,13 @@ export class PiPaneLink {
     private readonly session: string,
     private readonly connectSocket: () => SocketLike,
     private readonly port: PortLike,
+    private readonly canSend: () => boolean = () => true,
   ) {
     this.socket = connectSocket()
     this.wire()
     this.port.onmessage = (e: { data: unknown }): void => {
       const command = (e.data as { command?: import('../shared/proto').PiCommand })?.command
-      if (!command || this.socket.readyState !== SOCKET_OPEN) return
+      if (!command || this.closed || this.socket.readyState !== SOCKET_OPEN || !this.canSend()) return
       switch (command.kind) {
         case 'Snapshot':
           this.socket.send(JSON.stringify({ t: 'piOpen', name: this.session }))
@@ -744,6 +837,7 @@ export function createAmber(deps: AmberDeps): WebAmber {
   let lastBrowserContext: unknown
 
   const api: Window['amber'] = {
+    nativeTools: false,
     softwareGl: deps.softwareGl,
     homeDir: deps.home,
     machineName: deps.machineName,
@@ -766,8 +860,11 @@ export function createAmber(deps: AmberDeps): WebAmber {
       // Electron client's `router.ts::attach`.
       panes.get(session)?.close()
       const channel = deps.newChannel()
+      const report = (ready: boolean): void => dispatch({ paneConnection: { name: session, ready } })
+      report(false)
       const link = new PaneLink(session, deps.connectSocket, channel.port1, (name, code) =>
         dispatch({ frame: { type: 'control', msg: { kind: 'Exit', name, code } } }),
+        report, () => control.hasTarget(session),
       )
       panes.set(session, link)
       deps.postPanePort(session, channel.port2, 'terminal')
@@ -775,13 +872,14 @@ export function createAmber(deps: AmberDeps): WebAmber {
     closePane: (session): void => {
       panes.get(session)?.close()
       panes.delete(session)
+      dispatch({ paneConnection: { name: session, ready: true } })
     },
     openPiPane: (session): void => {
       panes.get(session)?.close()
       panes.delete(session)
       piPanes.get(session)?.close()
       const channel = deps.newChannel()
-      const link = new PiPaneLink(session, deps.connectSocket, channel.port1)
+      const link = new PiPaneLink(session, deps.connectSocket, channel.port1, () => control.hasTarget(session))
       piPanes.set(session, link)
       deps.postPanePort(session, channel.port2, 'pi')
     },

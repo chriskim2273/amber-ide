@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from 'react'
 import { piChatAvailable } from './store'
 import { pocketRows } from './commandCenter'
 import type { CommandCenterItem, CommandCenterModel } from './commandCenter'
@@ -13,10 +14,16 @@ export interface PocketWorkspaceOption {
 }
 
 export interface PocketCommandCenterProps {
+  active?: boolean
+  result?: { message: string; item: CommandCenterItem; dismiss: () => void } | undefined
+  onHistory?: () => void
+  onHelp?: () => void
+  offlineSince?: number | undefined
   model: CommandCenterModel
   loading: boolean
   machineName: string
   connected: boolean
+  upstreamLost?: boolean
   workspaceOptions: PocketWorkspaceOption[]
   activeWorkspace: number | null
   workspaceLabels: Record<number, string>
@@ -32,12 +39,6 @@ export interface PocketCommandCenterProps {
   onMosaic: () => void
   onDesktop: () => void
   onNew: () => void
-}
-
-function formatMemory(kib: number): string {
-  if (kib >= 1024 * 1024) return `${(kib / (1024 * 1024)).toFixed(1)} GB`
-  if (kib >= 1024) return `${Math.round(kib / 1024)} MB`
-  return `${Math.max(0, Math.round(kib))} KB`
 }
 
 export function pocketSessionTitle(item: CommandCenterItem, titles: Record<string, string>, home: string): string {
@@ -94,8 +95,9 @@ export function pocketBadgeLabel(item: CommandCenterItem): string {
   return rest.length > 0 ? rest : item.stateLabel
 }
 
-export function PocketNav({ active, onSessions, onMosaic, onDesktop, onNew }: {
+export function PocketNav({ disabled, active, onSessions, onMosaic, onDesktop, onNew }: {
   active: 'sessions' | 'mosaic'
+  disabled?: boolean
   onSessions: () => void
   onMosaic: () => void
   onDesktop: () => void
@@ -118,7 +120,7 @@ export function PocketNav({ active, onSessions, onMosaic, onDesktop, onNew }: {
         <span className="pocket-nav-mark desktop" aria-hidden="true" />
         <span>Desktop</span>
       </button>
-      <button type="button" onClick={onNew}>
+      <button type="button" disabled={disabled} onClick={onNew}>
         <span className="pocket-nav-mark new" aria-hidden="true" />
         <span>New</span>
       </button>
@@ -141,6 +143,7 @@ export function PocketFocusHeader({
   stateLabel,
   piView,
   onBack,
+  backTo = 'Sessions',
   onActions,
   onPiView,
 }: {
@@ -148,19 +151,20 @@ export function PocketFocusHeader({
   machineName: string
   stateLabel: string
   piView?: 'terminal' | 'gui'
+  backTo?: 'Sessions' | 'Mosaic'
   onBack: () => void
   onActions: () => void
   onPiView?: (view: 'terminal' | 'gui') => void
 }): JSX.Element {
   return (
-    <header className="pocket-focus-head">
-      <button type="button" className="pocket-focus-back" aria-label="Back to Sessions" onClick={onBack}>
+    <header role="group" aria-label="Focused session" className="pocket-focus-head">
+      <button type="button" className="pocket-focus-back" aria-label={`Back to ${backTo}`} onClick={onBack}>
         <span className="pocket-back-mark" aria-hidden="true" />
         <span>Back</span>
       </button>
       <span className="pocket-focus-copy">
         <strong>{title}</strong>
-        <span>{machineName} / {stateLabel}</span>
+        <span role="status" title={machineName}>{stateLabel.includes('Input paused') ? stateLabel : machineName + ' / ' + stateLabel}</span>
       </span>
       {piView && onPiView && <div className="pocket-focus-views" role="group" aria-label="Pi view">
         <button type="button" className="pocket-focus-view-toggle"
@@ -177,11 +181,21 @@ export function PocketFocusHeader({
   )
 }
 
+function highlight(text: string, words: string[]): React.ReactNode {
+  const query = words.find(word => text.toLowerCase().includes(word))
+  if (!query) return text
+  const start = text.toLowerCase().indexOf(query)
+  return <>{text.slice(0, start)}<mark>{text.slice(start, start + query.length)}</mark>{text.slice(start + query.length)}</>
+}
+
 export function PocketCommandCenter({
   model,
+  active = true, result,
+  onHistory, onHelp, offlineSince,
   loading,
   machineName,
   connected,
+  upstreamLost,
   workspaceOptions,
   activeWorkspace,
   workspaceLabels,
@@ -197,35 +211,97 @@ export function PocketCommandCenter({
   onDesktop,
   onNew,
 }: PocketCommandCenterProps): JSX.Element {
+  const [query, setQuery] = useState('')
+  const [attentionOnly, setAttention] = useState(false)
+  const scroller = useRef<HTMLDivElement>(null)
+  const anchor = useRef<{ name?: string; offset: number; top: number; index: number } | null>(null)
+  const { rows: all, urgent } = pocketRows(model)
+  const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean)
+  const rows = (attentionOnly ? urgent : all).filter(item => {
+    if (!words.length) return true
+    const { pane, ws, tab } = item
+    const text = [pane.name, pane.title, pocketSessionTitle(item, titles, home), pane.cwd, pane.branch,
+      pane.kind, item.stateLabel, 'workspace ' + ws, 'tab ' + tab, workspaceLabels[ws],
+      tabLabels[ws + ':' + tab], pane.runState, item.group].join(' ').toLowerCase()
+    return words.every(word => /^#\d+$/.test(word) || (words.length === 1 && /^\d+$/.test(word))
+      ? String(pane.slot) === word.replace(/^#/, '') : text.includes(word))
+  })
+  const names = new Map<string, number>()
+  for (const row of all) {
+    const title = pocketSessionTitle(row, titles, home)
+    names.set(title, (names.get(title) ?? 0) + 1)
+  }
+  const remember = (item: CommandCenterItem): void => {
+    const box = scroller.current
+    if (!box?.querySelectorAll) return
+    const index = rows.indexOf(item)
+    const target = box.querySelectorAll<HTMLElement>('.pocket-session-open')[index]
+    if (target) anchor.current = { name: item.pane.name, index, top: box.scrollTop,
+      offset: target.getBoundingClientRect().top - box.getBoundingClientRect().top }
+  }
+  useEffect(() => {
+    const saved = anchor.current
+    const box = scroller.current
+    if (!active || !saved || !box) return
+    anchor.current = null
+    const buttons = Array.from(box.querySelectorAll<HTMLElement>('.pocket-session-open'))
+    const target = buttons.find(el => el.dataset.session === saved.name) ?? buttons[Math.min(saved.index, buttons.length - 1)]
+    if (target) {
+      box.scrollTop += target.getBoundingClientRect().top - box.getBoundingClientRect().top - saved.offset
+      target.focus({ preventScroll: true })
+    } else box.scrollTop = saved.top
+  }, [active])
+  const resetScroll = (): void => { if (scroller.current) scroller.current.scrollTop = 0 }
+  const clear = (): void => { setQuery(''); setAttention(false); onWorkspace(null); resetScroll() }
   return (
-    <main className="pocket-command" aria-label="Amber Pocket sessions">
+    <main hidden={!active} className="pocket-command" aria-label="Amber Pocket sessions">
       <header className="pocket-machine">
-        <span className="pocket-machine-mark" aria-hidden="true">A</span>
+        {onHelp ? <button className="pocket-guide" type="button" onClick={onHelp}
+          aria-label="Terminal help and keyboard shortcuts">?</button> :
+          <span className="pocket-machine-mark" aria-hidden="true">A</span>}
         <span className="pocket-machine-copy">
           <strong>{machineName}</strong>
-          <span className={connected ? 'connected' : 'disconnected'}>
+          <span role="status" className={connected ? 'connected' : 'disconnected'}>
             <span className="pocket-state-dot" aria-hidden="true" />
-            {connected ? 'Connected' : 'Reconnecting'}
+            {connected ? 'Connected' : upstreamLost ? 'Service unavailable · last known' : 'Reconnecting'}
           </span>
         </span>
         {usageLine(usage) !== null && (
           <span className="pocket-machine-usage" aria-label="Agent plan usage">{usageLine(usage)}</span>
         )}
-        <span className="pocket-session-count">{model.count} session{model.count === 1 ? '' : 's'}</span>
+        {!loading && <span role="status" className="pocket-session-count">{rows.length === model.count ? '' : rows.length + ' / '}{model.count} session{model.count === 1 ? '' : 's'}</span>}
+        {onHistory && <button type="button" className="pocket-history" onClick={onHistory} aria-label="Closed panes">Closed</button>}
       </header>
 
+      <div className="pocket-filter">
+        <input type="search" value={query} autoComplete="off" spellCheck={false} autoCapitalize="none"
+          aria-label="Find a session" placeholder="Find by title, branch or #"
+          onChange={event => { setQuery(event.target.value); resetScroll() }} />
+        {(urgent.length > 0 || attentionOnly) && <button type="button" className="pocket-urgent"
+          aria-pressed={attentionOnly} onClick={() => { setAttention(!attentionOnly); resetScroll() }}>
+          {attentionOnly ? 'All states' : urgent.length + (urgent.length === 1 ? ' needs you' : ' need you')}
+        </button>}
+      </div>
       <div className="pocket-workspaces" role="group" aria-label="Workspace filter">
         <button type="button" className={activeWorkspace === null ? 'active' : ''}
-          aria-pressed={activeWorkspace === null} onClick={() => onWorkspace(null)}>All</button>
+          aria-pressed={activeWorkspace === null} onClick={() => { onWorkspace(null); resetScroll() }}>All</button>
         {workspaceOptions.map((workspace) => (
           <button type="button" key={workspace.ws}
             className={activeWorkspace === workspace.ws ? 'active' : ''}
             aria-pressed={activeWorkspace === workspace.ws}
-            onClick={() => onWorkspace(workspace.ws)}>{workspace.label}</button>
+            onClick={() => { onWorkspace(workspace.ws); resetScroll() }}>{workspace.label}</button>
         ))}
       </div>
 
-      <div className="pocket-command-scroll">
+      <div ref={scroller} className="pocket-command-scroll">
+        {!connected && offlineSince && !loading && <div className="pocket-alert">
+          Showing the last list from before {new Date(offlineSince).toLocaleTimeString()}. Input is paused.
+        </div>}
+        {result && <div role="status" className="pocket-result">
+          {result.message}
+          <button type="button" onClick={() => { remember(result.item); onOpen(result.item); result.dismiss() }}>Open</button>
+          <button type="button" onClick={result.dismiss} aria-label="Dismiss confirmation">×</button>
+        </div>}
         {loading && (
           <section className="pocket-loading" role="status" aria-live="polite">
             <span className="pocket-loading-line wide" />
@@ -240,77 +316,65 @@ export function PocketCommandCenter({
           </div>
         ))}
 
-        {!loading && (model.count === 0 ? (
+        {!loading && (rows.length === 0 && (words.length > 0 || attentionOnly) ?
+          <section className="pocket-empty">
+            <h1>No matching sessions</h1>
+            <button type="button" onClick={clear}>Clear filters</button>
+          </section> : model.count === 0 ? (
           <section className="pocket-empty" aria-label="No sessions">
             <h1>No terminal sessions here</h1>
-            <p>Create a session or choose another workspace.</p>
-            <button type="button" onClick={onNew}>Create session</button>
+            <p>{workspaceOptions.length > 0 ? 'Create a session or choose another workspace.'
+              : 'Start a session on ' + machineName + '. It stays available when you leave Amber.'}</p>
+            {activeWorkspace !== null && <button type="button" onClick={clear}>Clear filters</button>}
+            <button type="button" disabled={!connected} onClick={onNew}>Create session</button>
           </section>
-        ) : (() => {
-          // ONE list. A row's position comes from the daemon slot only, so a
-          // state change repaints its badge and never moves it. Actionable
-          // sessions keep their prominence through the pinned strip above.
-          const { rows, urgent } = pocketRows(model)
-          return (
-            <>
-              {urgent.length > 0 && (
-                <button type="button" className="pocket-urgent" onClick={() => onOpen(urgent[0]!)}>
-                  <span className="pocket-alert-mark" aria-hidden="true">!</span>
-                  <span className="pocket-urgent-copy">
-                    <strong>{urgent.length} need{urgent.length === 1 ? 's' : ''} you</strong>
-                    <span>{urgent.map((item) => pocketSessionTitle(item, titles, home)).join(', ')}</span>
-                  </span>
-                  <span className="pocket-open-arrow" aria-hidden="true" />
-                </button>
-              )}
+        ) : (
               <div className="pocket-session-list">
                 {rows.map((item) => {
                   const title = pocketSessionTitle(item, titles, home)
                   const identity = pocketSessionIdentity(item, home)
+                  const label = (names.get(title) ?? 0) > 1
+                    ? title + ' · ' + (item.pane.slot ? '#' + item.pane.slot : item.pane.name) : title
+                  const hint = 'location-' + item.pane.name
                   return (
                     <article key={item.pane.name} className={`pocket-session pocket-session-${item.group}`}>
                       <button type="button" className="pocket-session-open"
-                        aria-label={`Open ${title}`} onClick={() => onOpen(item)}>
-                        <span className={`pocket-kind pocket-kind-${item.pane.kind}`} aria-hidden="true" />
-                        <span className="pocket-session-copy">
+                        data-session={item.pane.name} aria-labelledby={'open-' + hint + ' copy-' + hint}
+                        aria-label={'Open ' + label} onClick={() => { remember(item); onOpen(item) }}>
+                        <span id={'open-' + hint} hidden>Open</span>
+                        <span className="pocket-session-copy" id={'copy-' + hint}>
                           <span className="pocket-session-title">
-                            {item.pane.slot ? <code>#{item.pane.slot}</code> : null}
-                            <strong>{title}</strong>
-                            {/* A quiet session is the default; a badge saying so
-                                is noise that costs the identity line its width. */}
-                            {item.group !== 'quiet' && (
-                              <span className={`pocket-badge pocket-badge-${item.group}`}>{pocketBadgeLabel(item)}</span>
-                            )}
+                            {item.pane.slot ? <code>#{item.pane.slot}</code> : null}{' '}
+                            <strong>{highlight(title, words)}</strong>{' '}
                           </span>
+                          {identity.branch && <bdi className="pocket-branch" title={identity.branch}>{highlight(identity.branch, words)}</bdi>}{' '}
                           <span className="pocket-session-ident">
-                            <span className="pocket-ident-project">{identity.project}</span>
-                            {identity.branch !== undefined && (
-                              <span className="pocket-ident-branch" title={identity.branch}>{identity.branch}</span>
-                            )}
-                            <span className="pocket-ident-kind">{identity.kind}</span>
+                            <span className="pocket-ident-project">{highlight(identity.project, words)}</span>{' '}
+                            <span className="pocket-ident-kind">{identity.kind}</span>{' '}
+                            {item.group !== 'quiet' && <span className={'pocket-badge pocket-badge-' + item.group} title={pocketBadgeLabel(item)}>
+                              {item.group === 'parked' ? (item.stateLabel === 'Frozen by you' ? 'Frozen' : 'Parked') : pocketBadgeLabel(item)}
+                            </span>}
                           </span>
                         </span>
                       </button>
                       {piChatAvailable(item.pane, item.pane.deadCode ?? undefined) &&
                         <button type="button" className="pocket-session-chat"
-                          aria-label={`Open chat for ${title}`} onClick={() => onOpenChat(item)}>
+                          aria-label={'Open chat for ' + label} onClick={() => { remember(item); onOpenChat(item) }}>
                           <span className="pocket-chat-mark" aria-hidden="true" />
                         </button>}
                       <button type="button" className="pocket-session-actions"
-                        aria-label={`Actions for ${title}`} onClick={() => onActions(item)}>
+                        aria-label={'Actions for ' + label} onClick={() => onActions(item)}>
                         <span className="pocket-more-mark" aria-hidden="true" />
                       </button>
                     </article>
                   )
                 })}
               </div>
-            </>
-          )
-        })())}
+        ))}
       </div>
 
-      <PocketNav active="sessions" onSessions={() => {}} onMosaic={onMosaic}
-        onDesktop={onDesktop} onNew={onNew} />
+      {active && <PocketNav disabled={!connected} active="sessions" onSessions={() => {}} onMosaic={onMosaic}
+        onDesktop={onDesktop} onNew={onNew} />}
     </main>
   )
 }

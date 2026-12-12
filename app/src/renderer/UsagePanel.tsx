@@ -33,7 +33,7 @@ export function panelRows(rows: ProviderUsage[], now: number): PanelRow[] {
     const ageLabel = age < 60 ? `${Math.floor(age)}s` : `${Math.floor(age / 60)}m`
     const note = row.provider === 'codex' && row.updated > 0
       ? `${row.state === 'ok' && !quotaStale(row, now) ? (row.detail ?? 'Codex quota') : 'Codex quota'} · last updated ${ageLabel} ago`
-      : undefined
+      : row.updated > 0 ? 'Last updated ' + ageLabel + ' ago' : undefined
     if (row.state !== 'ok' || quotaStale(row, now)) {
       return {
         provider: row.provider,
@@ -77,6 +77,7 @@ export function UsagePanel({
       <div
         className="help-card dialog-card usage-dialog"
         role="dialog"
+        aria-modal="true"
         aria-label="Agent plan usage"
         onClick={(e) => e.stopPropagation()}
       >

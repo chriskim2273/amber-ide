@@ -7,6 +7,12 @@ describe('keyboardOpen', () => {
     expect(keyboardOpen(844, 508)).toBe(true)
   })
 
+  it('does not treat browser magnification as a keyboard', () => {
+    expect(keyboardInset(844, 422, 0, 2)).toBe(0)
+    expect(keyboardOpen(844, 422, 70, 2)).toBe(false)
+    expect(keyboardOpen(844, 508, 0, 1)).toBe(true)
+  })
+
   it('ignores a small overlay like a collapsing URL bar', () => {
     expect(keyboardOpen(844, 844 - (KEYBOARD_MIN_PX - 1))).toBe(false)
   })

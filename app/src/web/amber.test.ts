@@ -392,7 +392,73 @@ describe('PiPaneLink', () => {
 })
 
 describe('ControlLink', () => {
-  it('queues sends until open, then flushes them in order', () => {
+  it('shows a cached snapshot without granting writes and requires a full fresh list to resume', () => {
+    const socket = new FakeSocket()
+    const events: unknown[] = []
+    const link = new ControlLink(() => socket, (ev) => events.push(ev))
+    socket.open()
+    const sessions = [{ name: 's' }]
+    const snapshot = (upstreamFresh: unknown): void =>
+      socket.emit(JSON.stringify({ t: 'sessions', sessions, upstreamFresh }))
+    snapshot(false)
+    expect(link.ready).toBe(false)
+    expect(events).toContainEqual({ status: 'upstream-lost' })
+    expect(events).toContainEqual({ frame: { type: 'control', msg: { kind: 'Sessions', sessions } } })
+    expect(events).not.toContainEqual({ status: 'connected' })
+    link.send({ t: 'create', name: 'offline' })
+    snapshot(true)
+    expect(link.hasTarget('s')).toBe(true)
+    socket.emit('{"t":"upstream","fresh":false}')
+    expect(link.hasTarget('s')).toBe(false)
+    socket.emit('{"t":"upstream","fresh":true}')
+    snapshot('invalid')
+    snapshot(undefined)
+    link.send({ t: 'kill', name: 's' })
+    expect(socket.sent).toEqual([])
+    snapshot(true)
+    link.send({ t: 'kill', name: 's' })
+    expect(socket.sent.map(m => JSON.parse(String(m)))).toEqual([{ t: 'kill', name: 's' }])
+  })
+
+
+  it('rejects vanished targets and stale notifications across socket generations', () => {
+    vi.useFakeTimers()
+    const first = new FakeSocket(), second = new FakeSocket()
+    const sockets = [first, second]
+    const link = new ControlLink(() => sockets.shift()!, () => {})
+    const list = JSON.stringify({ t: 'sessions', sessions: [{ name: 's' }] })
+    first.open()
+    first.emit(list)
+    first.close()
+    link.send({ t: 'create', name: 'dropped' })
+    vi.advanceTimersByTime(2000)
+    second.open()
+    first.emit(list)
+    link.send({ t: 'kill', name: 's' })
+    second.emit(JSON.stringify({ t: 'sessions', sessions: [] }))
+    link.send({ t: 'kill', name: 's' })
+    second.emit(list)
+    second.emit(JSON.stringify({ t: 'error', msg: 'daemon unreachable' }))
+    link.send({ t: 'kill', name: 's' })
+    expect(second.sent).toEqual([])
+    second.emit(list)
+    link.send({ t: 'kill', name: 's' })
+    expect(second.sent).toEqual([JSON.stringify({ t: 'kill', name: 's' })])
+  })
+
+  it('does not reconnect a pane disposed during the retry delay', () => {
+    vi.useFakeTimers()
+    const socket = new FakeSocket()
+    const connect = vi.fn(() => socket)
+    const link = new PaneLink('s', connect, new FakePort(), () => {})
+    socket.open()
+    socket.close()
+    link.close()
+    vi.advanceTimersByTime(2000)
+    expect(connect).toHaveBeenCalledTimes(1)
+  })
+
+  it('rejects offline mutations and sends only explicit actions after the list arrives', () => {
     const socket = new FakeSocket()
     const link = new ControlLink(() => socket, () => {})
     link.send({ t: 'kill', name: 's' })
@@ -400,6 +466,13 @@ describe('ControlLink', () => {
     expect(socket.sent).toEqual([])
 
     socket.open()
+    expect(socket.sent).toEqual([])
+    link.send({ t: 'kill', name: 's' })
+    expect(socket.sent).toEqual([])
+    socket.emit(JSON.stringify({ t: 'sessions', sessions: [{ name: 's' }] }))
+    expect(socket.sent).toEqual([])
+    link.send({ t: 'kill', name: 's' })
+    link.send({ t: 'suspend', name: 's' })
     expect(socket.sent).toEqual([
       JSON.stringify({ t: 'kill', name: 's' }),
       JSON.stringify({ t: 'suspend', name: 's' }),
@@ -435,6 +508,7 @@ describe('ControlLink', () => {
 
     expect(events).toEqual([
       { frame: { type: 'control', msg: { kind: 'Sessions', sessions: [{ name: 's' }] } } },
+      { status: 'connected' },
       { frame: { type: 'control', msg: { kind: 'Error', msg: 'oops' } } },
       { frame: { type: 'control', msg: { kind: 'Activity', name: 's' } } },
       { frame: { type: 'control', msg: { kind: 'MemoryStat', name: 's', rss_kb: 9, growing: true } } },
@@ -461,6 +535,8 @@ describe('ControlLink', () => {
     socket.open()
     events.length = 0
 
+    socket.emit(JSON.stringify({ t: 'sessions', sessions: [{ name: 'a' }, { name: 'b' }] }))
+    events.length = 0
     link.send({ t: 'dumpBacklog', name: 'a' })
     link.send({ t: 'dumpBacklog', name: 'b' })
     socket.emit(JSON.stringify({ t: 'backlogReply', name: 'a' }))
@@ -558,6 +634,7 @@ describe('createAmber', () => {
     const socket = new FakeSocket()
     const amber = createAmber(deps({ connectSocket: () => socket }))
     socket.open()
+    socket.emit(JSON.stringify({ t: 'sessions', sessions: [{ name: 'n' }, { name: 'live' }] }))
     socket.sent.length = 0
     amber.focusSession('live')
     expect(socket.sent).toEqual([JSON.stringify({ t: 'focus', name: 'live' })])
@@ -567,6 +644,7 @@ describe('createAmber', () => {
     const socket = new FakeSocket()
     const amber = createAmber(deps({ connectSocket: () => socket }))
     socket.open()
+    socket.emit(JSON.stringify({ t: 'sessions', sessions: [{ name: 'n' }, { name: 'live' }] }))
     socket.sent.length = 0
 
     amber.createSession('n', '/cwd', 'shell')
@@ -598,6 +676,7 @@ describe('createAmber', () => {
     const socket = new FakeSocket()
     const amber = createAmber(deps({ connectSocket: () => socket }))
     socket.open()
+    socket.emit(JSON.stringify({ t: 'sessions', sessions: [{ name: 'n' }, { name: 'live' }] }))
     socket.sent.length = 0
     amber.listClosedSessions?.()
     amber.reopenClosedSession?.('ab'.repeat(16), 'amber-1-1-0-a')
@@ -616,6 +695,7 @@ describe('createAmber', () => {
     const socket = new FakeSocket()
     const amber = createAmber(deps({ connectSocket: () => socket }))
     socket.open()
+    socket.emit(JSON.stringify({ t: 'sessions', sessions: [{ name: 'n' }, { name: 'live' }] }))
     socket.sent.length = 0
     amber.setSessionTitle('n', 'Build monitor')
     amber.setSessionTitle('n', null)

@@ -124,7 +124,13 @@ export function RemoteAccess({ status, onClose, onRefresh }: Props): JSX.Element
         <p className="dialog-text">
           Runs the browser build of amber on this machine so you can reach these
           sessions from a phone or another computer. The server keeps running when
-          this app is closed.
+          this app is closed. A running service still needs a reachable host and
+          a signed-in browser. Open the login link on the device you want to use.
+        </p>
+        <p className="dialog-text">
+          The root page (/) follows the host grid. Open /app for the full workspace
+          or Amber Pocket. Focusing a pane there can resize the shared terminal.
+          If the browser asks you to sign in again, copy a fresh login link here.
         </p>
 
         <div className="remote-row">

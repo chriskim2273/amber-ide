@@ -1,20 +1,21 @@
-/* Editor panes are desktop-only in the hosted build. Keep the editor leaf in
- * the tree while replacing its unavailable file-IO surface with an explanation. */
-.editor-pane > * {
-  visibility: hidden;
+.bootstrap {
+  color: #e6e6ec;
+  font: 16px/1.5 system-ui, sans-serif;
+  margin: auto;
+  max-width: 32rem;
+  padding: max(12vh, 24px) 24px;
 }
-.editor-pane {
-  position: relative;
+.bootstrap button {
+  background: #6553e6;
+  border: none;
+  color: white;
+  border-radius: 6px;
+  min-height: 44px;
+  padding: 0 20px;
+  font: inherit;
 }
-.editor-pane::after {
-  content: 'This pane type is desktop-only in the web build. Open this workspace in the amber-ide app to use it.';
-  position: absolute;
-  inset: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 2rem;
-  text-align: center;
-  color: var(--muted);
-  background: var(--bg);
+.editor-unavailable {
+  padding: 16px;
+  color: var(--text-dim);
+  overflow: auto;
 }

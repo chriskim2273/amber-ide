@@ -31,6 +31,7 @@ export interface SearchApi {
   insert(text: string): void
   // The current terminal selection (empty string if nothing selected) — for the
   // copy chord.
+  excerpt?(): string
   copySelection(): string
   // Selected text, or a small semantic anchor around the live cursor.
   captureBookmark(): string
@@ -65,6 +66,7 @@ export type FitMode = 'fit' | 'scale'
 export interface InputApi {
   send(data: string): void
   /** Application cursor-key mode: decides SS3 vs CSI arrows. */
+  ownsInput?(element: EventTarget | null): boolean
   appMode(): boolean
   focus(): void
 }
@@ -116,14 +118,37 @@ const XTERM_THEME = {
 // (honors "xterm instances live outside React reconciliation").
 // Focus is tracked by SplitView via `focusin` on the wrapper; nothing here.
 export const Pane = memo(function Pane(
-  { session, kind, runState, epoch, portEpoch, activateSeq, fontSize, cwd, onTitle, onSearchReady, onInputReady, fitMode = 'fit' }:
-    { session: string; kind: string; runState?: string | undefined; epoch: number; portEpoch: number; activateSeq: number; fontSize: number; cwd: string; onTitle?: (title: string) => void; onSearchReady?: (api: SearchApi) => void; onInputReady?: (api: InputApi) => void; fitMode?: FitMode },
+  {
+    session, kind, terminalRegistry, readerMode = false, inputActive = true, focusOnMount = true,
+    terminalLabel, paused = false, runState, epoch, portEpoch, activateSeq, fontSize, cwd,
+    onTitle, onSearchReady, onInputReady, fitMode = 'fit',
+  }: {
+    session: string
+    kind: string
+    terminalRegistry?: Map<string, SearchApi> | undefined
+    terminalLabel?: string
+    readerMode?: boolean
+    inputActive?: boolean
+    focusOnMount?: boolean
+    paused?: boolean
+    runState?: string | undefined
+    epoch: number
+    portEpoch: number
+    activateSeq: number
+    fontSize: number
+    cwd: string
+    onTitle?: (title: string) => void
+    onSearchReady?: (api: SearchApi) => void
+    onInputReady?: (api: InputApi) => void
+    fitMode?: FitMode
+  },
 ): JSX.Element {
   const containerRef = useRef<HTMLDivElement>(null)
   const hostRef = useRef<HTMLDivElement>(null)
   // Floating "Open" button state: shown when the current selection resolves to a
   // real path (main-process stat). `path` is the abs path revealed on click.
   const [openBtn, setOpenBtn] = useState<{ x: number; y: number; path: string } | null>(null)
+  const [reviewing, setReviewing] = useState(false)
   const [clipboardError, setClipboardError] = useState<string | null>(null)
   // Latest pointer position (container-relative) from the selection's mouseup —
   // where the button anchors. cwd (for relative-path resolution) lives in a ref
@@ -132,6 +157,24 @@ export const Pane = memo(function Pane(
   const cwdRef = useRef(cwd)
   cwdRef.current = cwd
   const termRef = useRef<Terminal | null>(null)
+  const inputGeneration = useRef(0)
+  const refit = useRef<() => void>(() => {})
+  const pausedRef = useRef(paused)
+  pausedRef.current = paused
+  useEffect(() => {
+    inputGeneration.current++
+    if (termRef.current) termRef.current.options.disableStdin = paused
+    if (!paused) refit.current()
+  }, [paused, portEpoch])
+  useEffect(() => { inputGeneration.current++ }, [inputActive])
+  useEffect(() => {
+    // The terminal owns its accessibility tree. Only the selected foreground
+    // pane opts in, so background tabs never compete for announcements.
+    const term = termRef.current
+    if (!term) return
+    if (term.options.screenReaderMode !== readerMode) term.options.screenReaderMode = readerMode
+    term.textarea?.setAttribute?.('aria-label', 'Terminal ' + (terminalLabel || session))
+  }, [session, readerMode, terminalLabel])
   const fitRef = useRef<FitAddon | null>(null)
   const portRef = useRef<MessagePort | null>(null)
   // Latest values read inside the once-registered mount effect without making
@@ -146,6 +189,8 @@ export const Pane = memo(function Pane(
   onSearchReadyRef.current = onSearchReady
   const onInputReadyRef = useRef(onInputReady)
   onInputReadyRef.current = onInputReady
+  const hostGrid = useRef<{ cols: number; rows: number }>()
+  const rescale = useRef<() => void>(() => {})
   const fitModeRef = useRef(fitMode)
   fitModeRef.current = fitMode
   const kindRef = useRef(kind)
@@ -157,7 +202,7 @@ export const Pane = memo(function Pane(
   // fallbacks. Never queue input into a suspended supervisor. The server also
   // verifies that the target daemon session is still alive.
   const imagePasteRef = useRef(false)
-  imagePasteRef.current = runState !== 'suspended'
+  imagePasteRef.current = !paused && runState !== 'suspended'
   // The backlog handler reads the current supervision phase after replay.
   const runStateRef = useRef(runState)
   runStateRef.current = runState
@@ -183,11 +228,14 @@ export const Pane = memo(function Pane(
       lineHeight: 1.15,
       theme: XTERM_THEME,
       cursorBlink: true,
+      disableStdin: pausedRef.current,
+      screenReaderMode: readerMode,
       allowProposedApi: true,
     })
     const fit = new FitAddon()
     installTerminalUnicode(term)
     term.open(host)
+    term.textarea?.setAttribute?.('aria-label', 'Terminal ' + (terminalLabel || session))
     // Web-only: `pasteImage` is absent on desktop, where Ctrl-V reaches the
     // agent natively. `sendRaw` is the `^V` fallback when a remote clipboard
     // read fails — same `port` binding every keystroke uses (closure runs
@@ -199,6 +247,7 @@ export const Pane = memo(function Pane(
       ...(uploadImage ? { pasteImage: (file: File) => uploadImage(session, file) } : {}),
       sendRaw: (data) => port?.postMessage({ data: new TextEncoder().encode(data) }),
       readText: () => window.amber.clipboardRead(),
+      generation: () => inputGeneration.current,
       onError: setClipboardError,
     })
     term.loadAddon(fit)
@@ -217,7 +266,7 @@ export const Pane = memo(function Pane(
     term.loadAddon(search)
     let resultsCb: ((r: { resultIndex: number; resultCount: number }) => void) | null = null
     const resultsSub = search.onDidChangeResults((r) => resultsCb?.(r))
-    onSearchReadyRef.current?.({
+    const terminalApi: SearchApi = {
       findNext: (q, opts) => search.findNext(q, { decorations: SEARCH_DECORATIONS, incremental: opts?.incremental ?? false }),
       findPrevious: (q) => search.findPrevious(q, { decorations: SEARCH_DECORATIONS }),
       clear: () => search.clearDecorations(),
@@ -226,6 +275,17 @@ export const Pane = memo(function Pane(
       // term.onData below — so it targets the current pty even after a reconnect.
       insert: (text) => port?.postMessage({ data: new TextEncoder().encode(text) }),
       copySelection: clipboard.copySelection,
+      excerpt: () => {
+        const selected = term.getSelection()
+        if (selected) return selected.slice(0, 16000)
+        const buffer = term.buffer.active
+        const lines: string[] = []
+        const end = Math.min(buffer.viewportY + term.rows, buffer.length)
+        for (let i = Math.max(0, end - 100); i < end; i++) {
+          lines.push(buffer.getLine(i)?.translateToString(true) ?? '')
+        }
+        return lines.join('\n').trimEnd().slice(-16000)
+      },
       captureBookmark: () => {
         const selection = term.getSelection().trim()
         if (selection) return selection.slice(0, 500)
@@ -240,7 +300,9 @@ export const Pane = memo(function Pane(
       },
       paste: clipboard.paste,
       pasteClipboard: clipboard.pasteClipboard,
-    })
+    }
+    onSearchReadyRef.current?.(terminalApi)
+    terminalRegistry?.set(session, terminalApi)
 
     // OSC 52 clipboard writes: a TUI sets the system clipboard by emitting
     // ESC ] 52 ; <sel> ; <base64> BEL. Claude Code's select-to-copy uses this.
@@ -254,7 +316,9 @@ export const Pane = memo(function Pane(
       return true
     })
 
-    fit.fit()
+    // Keep xterm's initial 80 × 24 until the first host geometry arrives.
+    // Fitting a tile on mount wrapped its replay at as few as six columns.
+    if (fitModeRef.current === 'fit') fit.fit()
     termRef.current = term
     fitRef.current = fit
 
@@ -277,6 +341,7 @@ export const Pane = memo(function Pane(
     // kind; a Pi launched later from a shell pane is detected from the live
     // Kitty/modifyOtherKeys negotiation it writes to the terminal.
     term.attachCustomKeyEventHandler((e) => {
+      if (pausedRef.current) return false
       // Checked BEFORE the keydown gate and preventDefault'd: returning false
       // only skips xterm's keydown path, it does not stop the event, so the
       // browser's follow-up keypress would make xterm emit a bare CR right after
@@ -317,13 +382,19 @@ export const Pane = memo(function Pane(
         el.style.width = ''
         return
       }
-      const w = el.scrollWidth
-      const h = el.scrollHeight
+      const grid = hostGrid.current
+      if (grid && (term.cols !== grid.cols || term.rows !== grid.rows)) term.resize(grid.cols, grid.rows)
+      const screen = el.querySelector('.xterm-screen') as HTMLElement | null
+      const w = screen?.offsetWidth || el.scrollWidth
+      const h = screen?.offsetHeight || el.scrollHeight
       if (w === 0 || h === 0 || host.clientWidth === 0 || host.clientHeight === 0) return
+      el.style.width = w + 'px'
       const k = Math.min(host.clientWidth / w, host.clientHeight / h, 1)
       el.style.transformOrigin = 'top left'
       el.style.transform = `scale(${k})`
     }
+
+    rescale.current = applyScale
 
     /**
      * Is the soft keyboard (or any other browser-owned overlay) currently
@@ -339,6 +410,7 @@ export const Pane = memo(function Pane(
         window.innerHeight,
         viewport?.height ?? null,
         viewport?.offsetTop ?? 0,
+        viewport?.scale ?? 1,
       )
     }
 
@@ -376,13 +448,16 @@ export const Pane = memo(function Pane(
       if (fitModeRef.current === 'scale') return
       const viewport = window.visualViewport
       if (!viewport) return
-      const inset = keyboardInset(window.innerHeight, viewport.height, viewport.offsetTop)
+      const inset = keyboardInset(window.innerHeight, viewport.height, viewport.offsetTop, viewport.scale)
       if (inset === 0) {
         host.style.transform = ''
         host.classList.remove('keyboard-lifted')
         return
       }
-      term.scrollToBottom()
+      if (term.buffer.active.viewportY < term.buffer.active.baseY) {
+        host.style.transform = ''
+        return
+      }
       const screen = term.element?.querySelector('.xterm-screen') as HTMLElement | null
       const cellHeight = (screen?.offsetHeight ?? 0) / Math.max(1, term.rows)
       const dockHeight = document.querySelector<HTMLElement>('.key-bar-dock')?.offsetHeight ?? 0
@@ -404,12 +479,15 @@ export const Pane = memo(function Pane(
 
     // Input goes to whatever the CURRENT port is. Registered ONCE — re-running it
     // per (re)acquire would stack handlers and double-send every keystroke.
-    term.onData((s) => port?.postMessage({ data: new TextEncoder().encode(s) }))
+    term.onData((s) => {
+      if (!pausedRef.current) port?.postMessage({ data: new TextEncoder().encode(s) })
+    })
 
     // Key-bar handle: the same `port` every keystroke uses, so a bar press is
     // indistinguishable from a keyboard press downstream.
     onInputReadyRef.current?.({
-      send: (data) => port?.postMessage({ data: new TextEncoder().encode(data) }),
+      ownsInput: (element) => element === term.textarea,
+      send: (data) => { if (!pausedRef.current) port?.postMessage({ data: new TextEncoder().encode(data) }) },
       appMode: () => term.modes.applicationCursorKeysMode,
       focus: () => term.focus(),
     })
@@ -572,8 +650,17 @@ export const Pane = memo(function Pane(
         setOpenBtn(abs ? { x, y, path: abs } : null)
       })
     })
-    term.onScroll(() => setOpenBtn(null)) // anchor would drift off the moved line
+    let awayFromBottom = false
+    term.onScroll(() => {
+      setOpenBtn(null)
+      const buffer = term.buffer.active
+      const away = buffer.type === 'normal' && buffer.viewportY < buffer.baseY
+      if (away !== awayFromBottom) { awayFromBottom = away; setReviewing(away) }
+    })
 
+    // Recompute from current geometry after a link returns. Never replay
+    // stale resize messages accumulated during an outage.
+    refit.current = sendResize
     const onPortMsg = (e: MessageEvent): void => {
       const d = e.data as { amberPanePort?: boolean; session?: string; mode?: string }
       if (!d?.amberPanePort || d.session !== session || (d.mode ?? 'terminal') !== 'terminal' || !e.ports[0]) return
@@ -584,7 +671,12 @@ export const Pane = memo(function Pane(
       port = e.ports[0]
       portRef.current = port
       port.onmessage = (ev) => {
-        const m = ev.data as { data?: Uint8Array; backlog?: boolean }
+        const m = ev.data as { data?: Uint8Array; backlog?: boolean; hostGrid?: { cols: number; rows: number } }
+        if (m.hostGrid) {
+          hostGrid.current = m.hostGrid
+          if (fitModeRef.current === 'scale') applyScale()
+          return
+        }
         if (!m.data) return
         // `backlog` is set by the client (router.ts) on the first Data frame
         // after an Attach — the daemon's one-frame scrollback replay. It is NOT
@@ -627,9 +719,10 @@ export const Pane = memo(function Pane(
           term.write(m.data) // xterm.write accepts Uint8Array (UTF-8)
         }
       }
+      // Port delivery and reattachment can finish in any order. Only the
+      // workspace or a user gesture may transfer focus between live panes.
       port.start()
       sendResize()
-      term.focus()
     }
 
     // (Re)acquire a pane port from main: arm the listener and ask for a port.
@@ -641,7 +734,7 @@ export const Pane = memo(function Pane(
     acquireRef.current = acquire
 
     host.addEventListener('click', focus)
-    term.focus()
+    if (focusOnMount) term.focus()
     acquire()
 
     return () => {
@@ -658,6 +751,7 @@ export const Pane = memo(function Pane(
         host.removeEventListener('touchcancel', onTouchCancel)
       }
       ro.disconnect()
+      if (terminalRegistry?.get(session) === terminalApi) terminalRegistry.delete(session)
       resultsSub.dispose()
       clipboard.dispose()
       port?.close()
@@ -760,16 +854,8 @@ export const Pane = memo(function Pane(
     const el = term?.element
     const host = hostRef.current
     if (!term || !el || !host) return
-    if (fitMode === 'scale') {
-      const w = el.scrollWidth, h = el.scrollHeight
-      if (w > 0 && h > 0 && host.clientWidth > 0 && host.clientHeight > 0) {
-        el.style.transformOrigin = 'top left'
-        el.style.transform = `scale(${Math.min(host.clientWidth / w, host.clientHeight / h, 1)})`
-      }
-      return
-    }
-    el.style.transform = ''
-    el.style.transformOrigin = ''
+    rescale.current()
+    if (fitMode === 'scale') return
     if (host.clientWidth === 0 || host.clientHeight === 0) return
     try { fitRef.current?.fit() } catch { /* mid-layout */ }
     portRef.current?.postMessage({ resize: { cols: term.cols, rows: term.rows } })
@@ -785,17 +871,7 @@ export const Pane = memo(function Pane(
     // effect fires on the phone's 13→14px default flip, and fitting an
     // unzoomed ~180px tile reflowed a live session to a phone grid, exactly
     // what `fitMode` exists to prevent. Rescale instead.
-    if (fitMode === 'scale') {
-      const el = term.element
-      if (el && host && host.clientWidth > 0 && host.clientHeight > 0) {
-        const w = el.scrollWidth, h = el.scrollHeight
-        if (w > 0 && h > 0) {
-          el.style.transformOrigin = 'top left'
-          el.style.transform = `scale(${Math.min(host.clientWidth / w, host.clientHeight / h, 1)})`
-        }
-      }
-      return
-    }
+    if (fitMode === 'scale') { rescale.current(); return }
     try { fitRef.current?.fit() } catch { /* host has zero size mid-layout; ignore */ }
     portRef.current?.postMessage({ resize: { cols: term.cols, rows: term.rows } })
   }, [fontSize, fitMode])
@@ -815,6 +891,10 @@ export const Pane = memo(function Pane(
       {clipboardError && <div role="alert" style={{ position: 'absolute', bottom: 4, left: 4, right: 4, zIndex: 2, background: 'var(--bg)' }}>
         {clipboardError} <button onClick={() => setClipboardError(null)} aria-label="Dismiss paste error">Dismiss</button>
       </div>}
+      {reviewing && <button type="button" className="btn return-latest"
+        onPointerDown={e => e.preventDefault()} onClick={() => termRef.current?.scrollToBottom()}>
+        ↓ Latest
+      </button>}
       {openBtn &&
         <button
           className="open-path-btn"

@@ -98,7 +98,7 @@ body {
   min-height: 40px;
 }
 .toolbar .label {
-  color: var(--text-faint);
+  color: var(--text-dim);
   font-size: 11px;
   text-transform: uppercase;
   letter-spacing: 0.06em;
@@ -207,7 +207,7 @@ select:focus-visible {
 .create-wrap .toolbar-popover { left: 0; right: auto; }
 .popover-label {
   padding: 7px 9px 5px;
-  color: var(--text-faint);
+  color: var(--text-dim);
   font-size: 11px;
   text-transform: uppercase;
   letter-spacing: 0.06em;
@@ -274,7 +274,7 @@ select:focus-visible {
   gap: 12px;
   padding: 8px 9px;
   border-radius: 5px;
-  color: var(--text-faint);
+  color: var(--text-dim);
   background: var(--surface-3);
   font-size: 11.5px;
 }
@@ -308,7 +308,7 @@ select:focus-visible {
   background: transparent;
   border: none;
   border-top: 2px solid transparent;
-  color: var(--text-faint);
+  color: var(--text-dim);
   font-family: inherit;
   font-size: 12px;
   cursor: pointer;
@@ -367,11 +367,26 @@ select:focus-visible {
   animation: pulse 1.6s ease-in-out infinite;
 }
 .tab .count {
-  color: var(--text-faint);
+  color: var(--text-dim);
   font-variant-numeric: tabular-nums;
   font-size: 11px;
 }
-.tab-label { white-space: nowrap; }
+.tab-owner { position: absolute; }
+.tab-select {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  height: 100%;
+  border: none;
+  padding: 0;
+  background: transparent;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+.tab-label { white-space: nowrap; max-width: 28ch; overflow: hidden; text-overflow: ellipsis; }
+.tabbar .tab .tab-close { min-width: 24px; min-height: 24px; }
+.split-handle:focus-visible { outline: 2px solid var(--accent); }
 /* Per-tab close affordance: hidden until the tab is hovered/active or the button
    itself takes keyboard focus. */
 .tab-close {
@@ -383,7 +398,7 @@ select:focus-visible {
   border: none;
   border-radius: 4px;
   background: transparent;
-  color: var(--text-faint);
+  color: var(--text-dim);
   cursor: pointer;
   font-size: 11px;
   line-height: 1;
@@ -502,7 +517,7 @@ select:focus-visible {
   border: none;
   border-radius: 4px;
   background: transparent;
-  color: var(--text-faint);
+  color: var(--text-dim);
   cursor: pointer;
   font-size: 12px;
   line-height: 1;
@@ -897,7 +912,23 @@ select:focus-visible {
   display: flex;
   flex-direction: column;
 }
-.banner-host .banner { pointer-events: auto; }
+.banner-host .banner { pointer-events: none; }
+.banner-primary { display: flex; min-width: 0; }
+.banner-primary > .banner { flex: 1; min-width: 0; }
+.banner-details {
+  background: var(--surface-2); padding: 0 10px;
+  color: var(--text); border: none; font: inherit;
+}
+.banner-host:not(.expanded) .banner-msg { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.banner-host.expanded { max-height: 45dvh; overflow-y: auto; pointer-events: auto; }
+.banner-host.expanded .banner-msg { white-space: normal; overflow-wrap: anywhere; }
+.banner-host.expanded .banner { background: var(--surface-2); }
+.banner-host button { pointer-events: auto; min-width: 32px; min-height: 28px; }
+.app.mobile .banner-host { top: max(56px, calc(env(safe-area-inset-top, 0px) + 54px)); }
+.app.mobile .banner-host .banner { background: var(--surface-2); }
+.app.mobile .banner-host button { min-height: 44px; min-width: 44px; }
+.pane-paused { color: var(--warn); font-size: 12px; white-space: nowrap; }
+.key-bar .key:disabled { color: var(--text-dim); background: var(--surface); cursor: default; }
 
 /* ---------- pane-stage placeholders ---------- */
 /* Quiet "still connecting" state — shown until the daemon's first Sessions
@@ -907,7 +938,7 @@ select:focus-visible {
   top: 50%;
   left: 50%;
   transform: translate(-50%, -50%);
-  color: var(--text-faint);
+  color: var(--text-dim);
   font-size: 13px;
 }
 /* Empty state as a real call-to-action card (clickable = create first pane). */
@@ -935,7 +966,7 @@ select:focus-visible {
 .empty-cta-sub {
   font-family: var(--font-mono);
   font-size: 11.5px;
-  color: var(--text-faint);
+  color: var(--text-dim);
 }
 
 /* ---------- help / cheatsheet ---------- */
@@ -1067,7 +1098,7 @@ select:focus-visible {
   padding: 0 10px;
   border: 0;
   border-radius: 4px;
-  color: var(--text-faint);
+  color: var(--text-dim);
   background: transparent;
   font-family: inherit;
   font-size: 12px;
@@ -1081,7 +1112,7 @@ select:focus-visible {
   padding: 24px 12px;
   border: 1px solid var(--border);
   border-radius: 6px;
-  color: var(--text-faint);
+  color: var(--text-dim);
   text-align: center;
 }
 .session-list {
@@ -1093,6 +1124,13 @@ select:focus-visible {
   display: flex; align-items: center; gap: var(--sp-2);
   padding: 6px var(--sp-2); border-bottom: 1px solid var(--border);
 }
+.activity-row { flex-wrap: wrap; }
+.activity-row .session-main { flex: 1 1 120px; }
+.activity-actions { display: flex; flex-wrap: wrap; gap: 4px; justify-content: flex-end; }
+.selection-bar { position: sticky; bottom: 0; background: var(--surface); flex-wrap: wrap; padding-block: 6px; }
+.selection-bar span { flex-basis: 100%; color: var(--text-dim); font-size: 13px; }
+.mobile-bar .crumb { flex: 0 1 auto; padding: 0 8px; min-width: 44px; font-size: 14px; color: var(--text); text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+.mobile-bar button { flex-shrink: 0; }
 .session-row:last-child { border-bottom: none; }
 .session-row.picked { background: var(--danger-soft); }
 .session-slot {
@@ -1116,7 +1154,7 @@ select:focus-visible {
 .session-sub { font-family: var(--font-mono); font-size: 11.5px; color: var(--text-faint); }
 .session-tag {
   font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em;
-  color: var(--text-faint);
+  color: var(--text-dim);
 }
 .session-tag.dead { color: var(--danger); }
 .session-tag.protected { color: var(--accent); }
@@ -1252,34 +1290,43 @@ select:focus-visible {
    the pointer is genuinely coarse AND the viewport is phone-sized — the same
    pair `isMobileViewport()` tests, kept in sync by hand because CSS cannot
    read the constant. */
-@media (pointer: coarse) and (max-width: 820px) {
-  .btn,
-  .icon-btn,
-  .ws-pill,
-  .cwd-chip {
+  .app.mobile .btn,
+  .app.mobile .icon-btn,
+  .app.mobile .ws-pill,
+  .app.mobile .cwd-chip {
     min-height: 44px;
     font-size: 13px;
   }
-  .tab {
+  .app.mobile .tab {
     min-height: 44px;
     font-size: 13px;
     padding: 0 var(--sp-3);
   }
-  .label {
+  .app.mobile .label {
     font-size: 12px;
   }
   /* The toolbar is the densest row in the app and the first thing to overflow
      a phone; mobile chrome (§6) replaces most of it, this keeps what remains
      legible and reachable. */
-  .toolbar {
+  .app.mobile .toolbar {
     min-height: 52px;
     gap: var(--sp-2);
   }
-}
-
 /* ---- on-screen key bar (spec §5) --------------------------------------- */
 
+.key-bank { display: flex; background: var(--bg); }
+.key-bank-switch {
+  flex: 0 0 44px;
+  padding: 0 0 env(safe-area-inset-bottom, 0px);
+  background: var(--surface-2);
+  color: var(--text);
+  border: none;
+  font-size: 24px;
+}
+.return-latest { position: absolute; right: 8px; bottom: 10px; z-index: 3; background: var(--surface-2); }
+.app.mobile .return-latest { bottom: 62px; min-height: 44px; }
 .key-bar {
+  flex: 1;
   display: flex;
   gap: 6px;
   align-items: center;
@@ -1305,6 +1352,10 @@ select:focus-visible {
   cursor: pointer;
 }
 .key-bar .key.wide { min-width: 60px; }
+@media (max-width: 370px) {
+  .key-bank .key-bar { gap: 2px; padding-inline: 1px; }
+  .key-bank .key-bar .key { min-width: 44px; padding-inline: 2px; }
+}
 /* Sticky Ctrl is a mode, so it has to look latched — a phone user cannot see a
    held modifier any other way. */
 .key-bar .key.armed {
@@ -1345,8 +1396,7 @@ select:focus-visible {
    only: the same menu becomes a bottom sheet with thumb-sized rows instead of
    a 140px popup anchored under a fingertip. Reusing the menu's own state keeps
    dismissal, clamping and pruning shared, exactly as the split picker does. */
-@media (pointer: coarse) and (max-width: 820px) {
-  .ctx-menu {
+  .app.mobile .ctx-menu {
     position: fixed;
     left: 0 !important;
     right: 0;
@@ -1359,20 +1409,18 @@ select:focus-visible {
     padding-bottom: env(safe-area-inset-bottom, 0px);
     box-shadow: 0 -8px 32px rgba(0, 0, 0, 0.5);
   }
-  .ctx-menu button,
-  .ctx-menu .ctx-item {
+  .app.mobile .ctx-menu button,
+  .app.mobile .ctx-menu .ctx-item {
     min-height: 48px;
     font-size: 14px;
   }
   /* A zoomed pane is the phone's full-screen view; its header is the only
      chrome left, so give it room for a thumb. */
-  .pane-header {
+  .app.mobile .pane-header {
     height: 44px;
     min-height: 44px;
   }
-  .pane-body { inset: 44px 0 0; }
-}
-
+  .app.mobile .pane-body { inset: 44px 0 0; }
 /* ---- mobile drawer (spec §6) ------------------------------------------- */
 
 .drawer-sheet {
@@ -1412,6 +1460,8 @@ select:focus-visible {
   text-align: left;
   cursor: pointer;
 }
+.drawer-pane { overflow-wrap: anywhere; text-align: left; }
+.drawer-section p { font-size: 13px; line-height: 1.5; color: var(--text-dim); }
 .drawer-row.active { background: var(--bg-inset, #0d1117); }
 .drawer-row.ghost { color: var(--text-dim, #8b949e); }
 .drawer-check { color: var(--accent, #7c6cff); }
@@ -1451,17 +1501,17 @@ select:focus-visible {
 }
 
 /* On a phone the desktop toolbar and tab row are replaced, not shrunk. */
-@media (pointer: coarse) and (max-width: 820px) {
-  .app.mobile > .toolbar,
-  .app.mobile > .tabbar { display: none; }
-}
+.app.mobile > .toolbar,
+.app.mobile > .tabbar { display: none; }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     scroll-behavior: auto !important;
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
+    /* A nonzero duration on every descendant delays inherited visibility
+       through xterm's nested elements and drops the first key after Focus. */
+    transition-duration: 0s !important;
   }
 }
 
@@ -1490,9 +1540,9 @@ select:focus-visible {
 .productivity-row.static > span { display: flex; align-items: center; gap: 6px; }
 .productivity-row.static > span:first-child { flex-direction: column; align-items: flex-start; flex: 1; }
 .productivity-row.static > button { flex: 1; border: 0; background: transparent; color: inherit; text-align: left; }
-.pane-picker-row { flex-direction: row; align-items: center; gap: 8px; }
-.pane-picker-main { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; border: 0; background: transparent; color: inherit; text-align: left; font: inherit; }
-.pane-picker-rename { flex: none; }
+.productivity-row[role="option"] { flex: none; cursor: pointer; overflow-wrap: anywhere; }
+.productivity-row.selected { box-shadow: inset 3px 0 var(--accent); }
+.pane-picker-rename { flex: none; align-self: flex-start; margin: 6px 12px; max-width: calc(100% - 24px); overflow: hidden; }
 .productivity-row code { display: block; white-space: pre-wrap; color: var(--text-dim); margin-top: 4px; }
 .productivity-empty, .productivity-error { padding: 24px; text-align: center; color: var(--text-dim); }
 .productivity-hint { margin: 0; padding: 0 16px 14px; color: var(--text-dim); font-size: 12px; }
@@ -1650,7 +1700,7 @@ select:focus-visible {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--text-faint);
+  color: var(--text-dim);
 }
 .pi-bridge-dot,
 .pi-tool-dot {
@@ -1690,7 +1740,7 @@ select:focus-visible {
 }
 .pi-message-role {
   padding-top: 2px;
-  color: var(--text-faint);
+  color: var(--text-dim);
   font: 600 10px/1.4 var(--font-ui);
   text-transform: uppercase;
   letter-spacing: 0.06em;
@@ -1778,7 +1828,7 @@ select:focus-visible {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  color: var(--text-faint);
+  color: var(--text-dim);
   text-align: center;
 }
 .pi-chat-empty strong { color: var(--text-dim); font-size: 14px; }
@@ -1794,7 +1844,7 @@ select:focus-visible {
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
-  color: var(--text-faint);
+  color: var(--text-dim);
   font-size: 10px;
 }
 .pi-attach-button { position: relative; overflow: hidden; }
@@ -1825,7 +1875,7 @@ select:focus-visible {
 .pi-attachment-chip button {
   border: 0;
   background: transparent;
-  color: var(--text-faint);
+  color: var(--text-dim);
   cursor: pointer;
   line-height: 1;
 }
@@ -1883,7 +1933,7 @@ select:focus-visible {
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--surface-2);
-  color: var(--text-faint);
+  color: var(--text-dim);
   font: 10px var(--font-ui);
   cursor: pointer;
 }
@@ -1976,3 +2026,51 @@ select:focus-visible {
   .pi-subagent-steer input { min-height: 44px; font-size: 16px; }
   .resource-actions .btn { min-height: 44px; }
 }
+
+/* The switcher owns horizontal overflow. Keep commands reachable. */
+.toolbar { min-width: 0; white-space: nowrap; }
+.workspace-strip {
+  display: flex; gap: 6px; align-items: center; min-width: 88px;
+  overflow-x: auto; overscroll-behavior-inline: contain;
+  scrollbar-width: thin; flex: 1 1 auto; padding: 4px; margin: -4px;
+}
+.workspace-strip > * { flex: none; }
+.toolbar .spacer { flex: 0 1 auto; }
+.toolbar .cwd-chip { max-width: min(15vw, 210px); min-width: 60px; }
+.toolbar-popover { max-height: calc(100dvh - 62px); overflow: auto; white-space: normal; }
+.toolbar-popover > * { flex-shrink: 0; }
+.tools-popover { width: min(324px, 95vw); }
+.compact-actions { display: none; }
+.host-folder { display: grid; gap: 6px; margin: 12px 0; color: var(--text-dim); }
+.host-folder input { background: var(--surface-2); border: 1px solid #77778a; color: var(--text); min-width: 0; padding: 10px; border-radius: 6px; font-size: 16px; }
+.session-preferences { color: var(--text-dim); padding-block: 8px; }
+.session-preferences summary { cursor: pointer; }
+@media (max-width: 1390px) {
+  .toolbar > :is(.web-pill, .enhance-action, [aria-label="Browser recovery"], [aria-label="Open tab browser"]) { display: none; }
+  .compact-actions { display: grid; }
+}
+@media (max-width: 850px) {
+  .toolbar { padding: 5px; gap: 4px; flex-wrap: wrap; }
+  .toolbar > :is(.divider, .help-btn, .spacer), .workspace-strip .label { display: none; }
+  .toolbar-popover, .create-wrap .toolbar-popover { position: fixed; inset: 54px 6px auto auto; max-width: calc(100vw - 12px); min-width: min(260px, 95vw); }
+  .toolbar .attention-pill, .toolbar .continuity-pill { padding-inline: 5px; }
+}
+@media (max-width: 640px) {
+  .toolbar .workspace-strip { flex-basis: 100%; }
+  .toolbar-popover, .create-wrap .toolbar-popover { top: 8px; max-height: calc(100dvh - 16px); }
+}
+
+.app.mobile .icon-btn, .app.mobile .pane-more { min-width: 44px; width: 44px; }
+.app.mobile .pane-actions { opacity: 1; gap: 0; }
+.app.mobile .pane-header { padding: 0 3px; gap: 3px; }
+.app.mobile .pane-header .pane-title { min-width: 0; }
+.app.mobile .pane-header .pane-move { display: none; }
+.app.mobile .pane-header :is(.mem-tag, .pane-state-badge, .pane-presets) { display: none; }
+.app.mobile .pane-header .kind-dot { display: none; }
+.app.mobile .pane-header .pane-view-toggle { min-height: 44px; }
+.app.mobile .pane-header .pane-slot { font: 600 13px var(--font-mono); color: #c9c2ff; }
+.app.mobile .help-card { max-width: calc(100vw - 16px); max-height: calc(100dvh - 24px); }
+.app.mobile .help-head { flex-shrink: 0; }
+.app.mobile .dialog-actions { flex-wrap: wrap; }
+:is(input:not([type=checkbox],[type=radio]), select, textarea):not(.xterm-helper-textarea) { border-color: #77778a; }
+:where(button, [tabindex], a, input, select, summary):focus-visible { outline: var(--focus-ring); outline-offset: -2px; }

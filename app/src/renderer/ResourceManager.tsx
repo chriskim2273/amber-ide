@@ -3,8 +3,9 @@ import { fmtMem } from './SplitView'
 import type { ResourceRow } from './resourceManager'
 import { tabPeerNames } from './resourceManager'
 
-export function ResourceManager({ rows, onClose, onFreeze, onUnfreeze, onProtect, onUnprotect, onKill, onFreezeTab, onUnfreezeTab }: {
+export function ResourceManager({ rows, readOnly, onClose, onFreeze, onUnfreeze, onProtect, onUnprotect, onKill, onFreezeTab, onUnfreezeTab }: {
   rows: ResourceRow[]
+  readOnly?: boolean
   onClose: () => void
   onFreeze: (name: string) => void
   onUnfreeze: (name: string) => void
@@ -31,7 +32,7 @@ export function ResourceManager({ rows, onClose, onFreeze, onUnfreeze, onProtect
           </p>
           <div className="activity-summary" aria-label="resource summary">
             <span><strong>{rows.length}</strong> sessions</span>
-            <span><strong>{fmtMem(rssKb)}</strong> resident</span>
+            <span><strong>{rows.some(row => row.rssKb !== null) ? fmtMem(rssKb) : 'Unmeasured'}</strong> resident</span>
             <span><strong>{frozen}</strong> frozen</span>
           </div>
           {rows.length === 0 && <div className="session-empty">No sessions.</div>}
@@ -62,15 +63,15 @@ export function ResourceManager({ rows, onClose, onFreeze, onUnfreeze, onProtect
                   <span className="resource-mem">{row.rssKb === null ? '—' : fmtMem(row.rssKb)}</span>
                   <span className="resource-actions">
                     {row.alive && (userFrozen
-                      ? <button className="btn btn-ghost" onClick={() => onUnfreeze(row.name)}>Unfreeze</button>
-                      : <button className="btn btn-ghost" onClick={() => onFreeze(row.name)}>Freeze</button>)}
+                      ? <button disabled={readOnly} className="btn btn-ghost" onClick={() => onUnfreeze(row.name)}>Unfreeze</button>
+                      : <button disabled={readOnly} className="btn btn-ghost" onClick={() => onFreeze(row.name)}>Freeze</button>)}
                     {row.alive && onProtect && onUnprotect && (row.protected
-                      ? <button className="btn btn-ghost" title="Allow automatic suspension again" onClick={() => onUnprotect(row.name)}>Unprotect</button>
-                      : <button className="btn btn-ghost" title="Never park this session automatically" onClick={() => onProtect(row.name)}>Protect</button>)}
+                      ? <button disabled={readOnly} className="btn btn-ghost" title="Allow automatic suspension again" onClick={() => onUnprotect(row.name)}>Unprotect</button>
+                      : <button disabled={readOnly} className="btn btn-ghost" title="Never park this session automatically" onClick={() => onProtect(row.name)}>Protect</button>)}
                     {row.ws !== null && peers.length > 0 && (tabFrozen
-                      ? <button className="btn btn-ghost" onClick={() => onUnfreezeTab(peers)}>Unfreeze tab</button>
-                      : <button className="btn btn-ghost" onClick={() => onFreezeTab(peers)}>Freeze tab</button>)}
-                    <button className="btn btn-ghost" onClick={() => onKill([row.name])}>Kill</button>
+                      ? <button disabled={readOnly} className="btn btn-ghost" onClick={() => onUnfreezeTab(peers)}>Unfreeze tab</button>
+                      : <button disabled={readOnly} className="btn btn-ghost" onClick={() => onFreezeTab(peers)}>Freeze tab</button>)}
+                    <button disabled={readOnly} className="btn btn-ghost" onClick={() => onKill([row.name])}>Kill</button>
                   </span>
                 </li>
               )

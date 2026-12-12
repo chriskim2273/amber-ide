@@ -10,6 +10,12 @@ import {
 } from './mobile'
 
 describe('isMobileViewport', () => {
+  it('keeps a phone in Pocket in landscape without treating every touch laptop as a phone', () => {
+    expect(isMobileViewport(844, true, 390)).toBe(true)
+    expect(isMobileViewport(1180, true, 800)).toBe(false)
+    expect(isMobileViewport(844, false, 390)).toBe(false)
+  })
+
   it('is true for a phone: narrow AND coarse', () => {
     expect(isMobileViewport(390, true)).toBe(true)
   })
@@ -60,8 +66,10 @@ describe('applyViewportMode', () => {
 
     expect(applyViewportMode(doc, true)).toBe(true)
     expect(content).toBe(DESKTOP_VIEWPORT_CONTENT)
+    expect(content).not.toContain('user-scalable=no')
     expect(applyViewportMode(doc, false)).toBe(true)
     expect(content).toBe(MOBILE_VIEWPORT_CONTENT)
+    expect(content).not.toContain('user-scalable=no')
   })
 
   it('declines safely when the host page has no viewport metadata', () => {

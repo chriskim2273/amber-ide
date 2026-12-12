@@ -259,6 +259,10 @@ export function installAmber(home: string): void {
     window.addEventListener(ev, () => clipboard.gesture(), { capture: true, passive: true })
   })
 
+  // Auth and host defaults have succeeded. Overlap the first layout read
+  // with opening the control socket and downloading the renderer. Consume
+  // it exactly once so later reads always get a current CAS version.
+  let initialLayout: Promise<LoadLayoutResult> | undefined = layoutGet()
   const amber = createAmber({
     connectSocket,
     newChannel: () => {
@@ -290,7 +294,11 @@ export function installAmber(home: string): void {
     // only the first DNS label so command-center identity stays compact.
     machineName: webMachineName(location.hostname),
     softwareGl: probeSoftwareGl(),
-    layoutGet,
+    layoutGet: () => {
+      const result = initialLayout ?? layoutGet()
+      initialLayout = undefined
+      return result
+    },
     layoutSave,
     routerApi: routerApi(),
     browserApi: browserApi(),

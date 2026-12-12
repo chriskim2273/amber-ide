@@ -21,7 +21,7 @@ export interface DrawerTab {
 }
 
 export function Drawer({
-  workspaces,
+  workspaces, panes, connected,
   tabs,
   onPickWs,
   onPickTab,
@@ -30,6 +30,8 @@ export function Drawer({
   onClose,
 }: {
   workspaces: DrawerWorkspace[]
+  connected?: boolean
+  panes?: { id: string; label: string; open: () => void }[]
   tabs: DrawerTab[]
   onPickWs: (ws: number) => void
   onPickTab: (tab: number) => void
@@ -47,7 +49,14 @@ export function Drawer({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="drawer-grip" aria-hidden="true" />
+        <button className="btn" type="button" data-dismiss onClick={onClose}>Close</button>
 
+        {panes && panes.length > 0 && <section className="drawer-section" aria-label="Panes in this tab">
+          <h2 className="label">Panes in this tab</h2>
+          <p>Choose a pane to focus it. You can also tap its Mosaic header.</p>
+          {panes.map(pane => <button key={pane.id} className="drawer-row drawer-pane"
+            onClick={pane.open}>{pane.label}</button>)}
+        </section>}
         <div className="drawer-section">
           <div className="label">workspaces</div>
           {workspaces.map((w) => (
@@ -63,7 +72,7 @@ export function Drawer({
               {w.active && <span className="drawer-check">✓</span>}
             </button>
           ))}
-          <button className="drawer-row ghost" onClick={() => { onNewWs(); onClose() }}>
+          <button className="drawer-row ghost" disabled={connected === false} onClick={() => { onNewWs(); onClose() }}>
             + new workspace
           </button>
         </div>
@@ -87,7 +96,7 @@ export function Drawer({
               {t.active && <span className="drawer-check">✓</span>}
             </button>
           ))}
-          <button className="drawer-row ghost" onClick={() => { onNewTab(); onClose() }}>
+          <button className="drawer-row ghost" disabled={connected === false} onClick={() => { onNewTab(); onClose() }}>
             + new tab
           </button>
         </div>

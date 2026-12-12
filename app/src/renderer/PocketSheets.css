@@ -10,7 +10,8 @@
 }
 .pocket-sheet {
   width: 100%;
-  max-height: 82dvh;
+  max-height: min(94dvh, 760px);
+  scroll-padding-block: 12px 72px;
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 8px 14px calc(16px + env(safe-area-inset-bottom, 0px));
@@ -164,6 +165,8 @@
   white-space: nowrap;
 }
 .pocket-create {
+  position: sticky;
+  bottom: 0;
   width: 100%;
   min-height: 48px;
   margin-top: 12px;
@@ -178,4 +181,41 @@
 
 @media (prefers-reduced-motion: reduce) {
   .pocket-sheet { animation: none; }
+}
+
+.pocket-destination, .pocket-destination label, .pocket-detail { display: grid; gap: 6px; min-width: 0; }
+.pocket-destination { margin: 12px 0; padding: 0; border: 0; gap: 14px; }
+.pocket-destination select, .pocket-sheet textarea, .pocket-size button {
+  min-height: 44px;
+  min-width: 44px;
+  max-width: 100%;
+  padding: 6px;
+  color: var(--text);
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  font-size: 16px;
+}
+.pocket-sheet-actions { grid-template-columns: minmax(0, 1fr); }
+.pocket-sheet-actions > button span, .pocket-detail {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  color: var(--text-dim);
+  font-size: 13px;
+}
+.pocket-detail { user-select: text; padding: 8px 10px; }
+.pocket-detail code { overflow-wrap: anywhere; }
+.pocket-size { display: flex; align-items: center; gap: 6px; padding: 6px 10px; font-size: 14px; }
+.pocket-size strong { margin-right: auto; }
+.pocket-sheet button:disabled { opacity: .6; cursor: default; }
+.pocket-result { display: flex; gap: 8px; align-items: center; padding: 4px 12px; background: var(--surface-2); }
+.pocket-result button { margin-left: auto; min-height: 44px; padding-inline: 12px; color: var(--accent); background: transparent; border: none; }
+
+@media (max-height: 650px) {
+  .pocket-sheet:has(.pocket-create) { max-height: 100dvh; }
+  .pocket-kind-grid { gap: 4px; margin: 6px 0; }
+  .pocket-kind-detail { margin: 6px 0; }
+  .pocket-destination, .pocket-destination .host-folder { margin-block: 4px; }
+  .pocket-destination { gap: 4px; }
+  .pocket-create { position: static; }
 }

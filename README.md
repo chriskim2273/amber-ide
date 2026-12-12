@@ -143,9 +143,26 @@ single xterm.js emulator.
 - `ctl doctor` / `status` / `install` / `uninstall` / `snapshot-now`.
 
 **Phone access — `amber web`**
-- `amber web` serves a mobile mosaic for live daemon sessions: tap a tile for a
-  full-screen terminal, type into it — including driving a running agent — and
-  switch between workspace/tab layouts.
+- Open `/` for the lightweight client that follows the host grid. When the
+  full web build is installed, `/app` opens Pocket on a phone or the workspace
+  on desktop. If access has expired, open a fresh link from **Remote access**
+  on the desktop. Retry after a temporary connection failure.
+- Pocket starts in **Sessions**. Find a slot such as `#32`, a branch or a folder.
+  Tap a row for **Focus**, or use **Mosaic** to see the current tab. Back leaves
+  the session running. **Kill** ends it. **Closed panes** explains what can be
+  reopened. Forget removes the history entry.
+- **New** takes an absolute folder path on the host and a destination tab.
+  Wait for confirmation. If the connection drops, check Sessions before
+  repeating the request. A list marked **last known** is read-only. Input
+  and session changes resume when the host confirms a fresh session list.
+  Amber discards offline input and commands.
+- Pinch on the session list, toolbar or a sheet to magnify the page. Start a
+  two-finger drag inside a terminal to scroll its output. If a full-screen
+  app ignores swipes, use Page Up or Page Down on the key bar. Ctrl applies
+  to the next key.
+  Focus actions include Find, Review and copy text, Paste and local text size.
+  On `/app`, press Ctrl+Shift+F6 to move between the terminal and workspace
+  controls. Screen reader mode is available in shortcuts and Focus actions.
 - The authenticated browser control surface can open, create, kill, move/rename,
   freeze, unfreeze, and (for the hosted React `/app` build) resize sessions.
   Requests are validated at the server boundary; internal snapshot and

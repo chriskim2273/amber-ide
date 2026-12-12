@@ -1,12 +1,16 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { SplitView, fmtMem, type PaneMeta, type PaneKind } from './SplitView'
+import { SplitView, fmtMem, type PaneKind } from './SplitView'
+import { modalActive, useModalScope } from './modalScope'
+import { FolderDialog } from './HostFolder'
+import type { SearchApi } from './Pane'
+import { PanelBoundary } from './PanelBoundary'
 import { BrowserRail } from './BrowserRail'
 import { Icon } from './Icon'
 import { PANE_KIND_OPTIONS, continuityView, machineWindowTitle, type SnapshotState } from './uiModel'
 import type { EditorApi } from './Editor'
 import { initialState, reduce, groupSessions, mergeBrowserRailTabs, mergeEditors, tabDot, hasActivity, isAgentKind, type DaemonEvent } from './store'
-import { ResourcePressureBanner } from './PressureBanners'
+import { ResourcePressureBanner, StatusBanners } from './PressureBanners'
 import { sameMemoryBanner, sameResourceBanner, usePressureBanner } from './pressureBannerLatch'
 import { ResourceManager } from './ResourceManager'
 import { ClosedHistory } from './ClosedHistory'
@@ -127,6 +131,7 @@ declare global {
       onNotificationActivate?: (cb: (session: string) => void) => void
       saveWorkspaceFile: (json: string, suggestedName: string) => Promise<boolean>
       openWorkspaceFile: () => Promise<string | null>
+      nativeTools?: boolean
       homeDir: string
       /** Human-readable machine identity supplied by the host bridge. */
       machineName: string
@@ -264,6 +269,8 @@ function useExternalBrowserOcclusion(): boolean {
 }
 
 function App(): JSX.Element {
+  useModalScope()
+  const nativeTools = window.amber?.nativeTools !== false
   const bridgeReady = typeof window.amber?.onDaemonEvent === 'function'
   const [state, dispatch] = useReducer(reduce, undefined, initialState)
   const [layout, setLayout] = useState<LayoutFile>(emptyLayout)
@@ -292,6 +299,7 @@ function App(): JSX.Element {
   // Absolute working directory for newly created panes (default $HOME). Sent
   // verbatim so a session restores in the SAME folder — a relative '.' would
   // drift to the daemon's cwd ($HOME under systemd) on restart.
+  const [folderOpen, setFolderOpen] = useState(false)
   const [cwd, setCwd] = useState<string>(() => window.amber?.homeDir ?? '/')
   // Remote access (spec 2026-08-22 §9). The status payload carries NO token —
   // the tokenised url is fetched on demand by the dialog.
@@ -324,8 +332,22 @@ function App(): JSX.Element {
   // tree. Focus remains the existing per-tab zoom state, never a second pane.
   const [pocketView, setPocketView] = useState<'sessions' | 'mosaic'>('sessions')
   const [pocketWorkspace, setPocketWorkspace] = useState<number | null>(null)
-  const [pocketAction, setPocketAction] = useState<CommandCenterItem | null>(null)
+  const [pocketActionName, setPocketActionName] = useState<string | null>(null)
+  const setPocketAction = (item: CommandCenterItem | null): void => setPocketActionName(item?.pane.name ?? null)
+  const terminals = useRef(new Map<string, SearchApi>())
+  const [readerMode, setReaderMode] = useState(false)
+  const [phoneSize, setPhoneSize] = useState<number>()
+  type Pending = { name: string; action: 'Created' | 'Reopened'; destination: string }
+  const [creating, setCreating] = useState<Pending>()
+  const [confirmed, setConfirmed] = useState<Pending>()
+  const submitted = useRef(false)
+  const [uncertain, setUncertain] = useState(false)
+  const [newTarget, setNewTarget] = useState<string>()
   const [pocketNewOpen, setPocketNewOpen] = useState(false)
+  const startPocketCreate = (destination?: string): void => {
+    setNewTarget(destination)
+    setPocketNewOpen(true)
+  }
   const showDesktopView = (): void => {
     setDrawerOpen(false)
     applyViewportMode(document, true)
@@ -360,7 +382,12 @@ function App(): JSX.Element {
   useEffect(() => {
     window.amber?.onConnectHostPrompt?.(() => setConnectOpen(true))
   }, [])
-  const [connected, setConnected] = useState(true)
+  const [connected, setConnected] = useState(nativeTools)
+  const [offlineSince, setOfflineSince] = useState<number>()
+  const [upstreamLost, setUpstreamLost] = useState(false)
+  const [paused, setPaused] = useState<Set<string>>(() => new Set())
+  const connectedRef = useRef(connected)
+  connectedRef.current = connected
   const [showHelp, setShowHelp] = useState(false)
   // Workspace save/load UI. `saveScopeOpen` shows the one-vs-all scope dialog;
   // `loadDoc` (a parsed file) shows the new-vs-replace mode dialog; `notice` is a
@@ -439,7 +466,23 @@ function App(): JSX.Element {
   // A close of a TERMINAL pane, awaiting confirmation. Closing a pane ends
   // the pty. Closed panes can reopen the recorded conversation or a new shell
   // in the same folder; the old process and its scrollback stay closed.
-  const [killAsk, setKillAsk] = useState<string[] | null>(null)
+  const [killAsk, setKillTargets] = useState<string[] | null>(null)
+  const [killing, setKilling] = useState(false)
+  const killPending = useRef<string[] | null>(null)
+  const killIdentity = useRef(new Map<string, string>())
+  const sameTarget = (name: string): boolean => {
+    const current = sessionsRef.current.find(s => s.name === name)
+    return !!current && killIdentity.current.get(name) === current.kind + '/' + current.slot
+  }
+  const setKillAsk = (names: string[] | null): void => {
+    killIdentity.current.clear()
+    if (names) for (const row of sessionsRef.current) {
+      if (names.includes(row.name)) killIdentity.current.set(row.name, row.kind + '/' + row.slot)
+    }
+    killPending.current = names
+    setKillTargets(names)
+    setKilling(false)
+  }
   // Session-cleanup dialog: open flag + the claude conversation labels fetched
   // for it (main reads the transcripts; see claudeNames.ts).
   const [sessionsOpen, setSessionsOpen] = useState(false)
@@ -496,7 +539,7 @@ function App(): JSX.Element {
   // must RE-REQUEST a fresh port from the new child. Both edges look identical
   // from the renderer's connection status, so main signals the restart explicitly.
   const [childEpoch, setChildEpoch] = useState(0)
-  const prevConnected = useRef(true)
+  const prevConnected = useRef(nativeTools)
   // Splits whose session was requested but hasn't materialized yet. Held out of
   // reconcile so it can't prune/re-append them as columns; placed with the
   // requested direction once the daemon confirms the session exists.
@@ -530,7 +573,7 @@ function App(): JSX.Element {
   // reflow correctly, so 46 leaves headroom while giving bigger glyphs than
   // the desktop's 13px. FALLBACK ONLY: an explicit sidecar `fontSize` still
   // wins, so pinch-to-resize and the desktop font chords keep working.
-  const fontSize = clampFont(layout.fontSize ?? (mobile ? MOBILE_FONT_SIZE : DEFAULT_FONT_SIZE))
+  const fontSize = clampFont((mobile ? phoneSize : undefined) ?? layout.fontSize ?? (mobile ? MOBILE_FONT_SIZE : DEFAULT_FONT_SIZE))
   // Parked panes (display-only, keyed by session name). Kept referentially stable
   // when absent so SplitView's memo'd children don't churn.
   const frozen = layout.frozen ?? EMPTY_FROZEN
@@ -632,6 +675,12 @@ function App(): JSX.Element {
   const sessions = state.sessions
   const sessionsRef = useRef(sessions)
   sessionsRef.current = sessions
+  useEffect(() => {
+    if (killAsk && (!connected || killAsk.some(name => !sameTarget(name)))) {
+      setKillAsk(null)
+      setNotice('Session list changed or disconnected. Review the current targets before ending a session.')
+    }
+  }, [killAsk, connected, sessions])
   const locationRef = useRef({ ws: activeWs, tab: activeTab })
   locationRef.current = { ws: activeWs, tab: activeTab }
   const deliverNotification = (kind: 'activity' | 'exit' | 'retry' | 'fallback' | 'pressure', session: string | undefined, title: string, body: string): void => {
@@ -832,9 +881,28 @@ function App(): JSX.Element {
         setClosedLoading(false)
         setClosedError(bf.msg.msg)
       }
+      const { paneConnection, notice } = d as { paneConnection?: { name: string; ready: boolean }; notice?: string }
+      if (notice) setNotice(notice)
+      if (paneConnection) {
+        setPaused((prev) => {
+          if (prev.has(paneConnection.name) !== paneConnection.ready) return prev
+          const next = new Set(prev)
+          if (paneConnection.ready) next.delete(paneConnection.name)
+          else next.add(paneConnection.name)
+          return next
+        })
+        return
+      }
       const st = (d as { status?: string }).status
-      if (st === 'connected') setConnected(true)
-      else if (st === 'disconnected') {
+      if (st === 'connected') {
+        setOfflineSince(undefined)
+        connectedRef.current = true
+        setUpstreamLost(false)
+        setConnected(true)
+      } else if (st === 'disconnected' || st === 'upstream-lost') {
+        setOfflineSince(previous => previous ?? Date.now())
+        connectedRef.current = false
+        setUpstreamLost(st === 'upstream-lost')
         setSnapshotState({ kind: 'error' })
         // A reconnect to an older daemon may never send either pressure event,
         // so stale host and aggregate-memory warnings cannot cross the socket
@@ -890,7 +958,7 @@ function App(): JSX.Element {
 
   // Detect the disconnected -> connected edge and bump the reconnect epoch.
   useEffect(() => {
-    if (connected && !prevConnected.current) {
+    if (connected && !prevConnected.current && nativeTools) {
       setReconnectEpoch((e) => e + 1)
       setSnapshotState({ kind: 'idle' })
     }
@@ -1029,12 +1097,8 @@ function App(): JSX.Element {
   const workspaces = mergeBrowserRailTabs(mergeEditors(groupSessions(state), layout.editors ?? {}, localTitles), layout.workspaces)
   const pocketAll = commandCenterModel({ workspaces, state, frozen: frozenSet })
   const needsAttention = pocketAll.groups.find((group) => group.id === 'needs-you')?.items ?? []
-  const pocketModel = commandCenterModel({
-    workspaces,
-    state,
-    frozen: frozenSet,
-    ...(pocketWorkspace === null ? {} : { workspace: pocketWorkspace }),
-  })
+  const pocketModel = pocketWorkspace === null ? pocketAll
+    : commandCenterModel({ workspaces, state, frozen: frozenSet, workspace: pocketWorkspace })
   const ws = workspaces.find((w) => w.ws === activeWs) ?? workspaces[0]
   const tabs = ws?.tabs ?? []
   const tab = tabs.find((t) => t.tab === activeTab) ?? tabs[0]
@@ -1068,6 +1132,22 @@ function App(): JSX.Element {
     !pocketCommandActive && state.resourcePressure?.level === 'critical' ? state.resourcePressure : null,
     sameResourceBanner,
   )
+  useEffect(() => {
+    const switchFocus = (e: KeyboardEvent): void => {
+      if (e.key !== 'F6' || !e.ctrlKey || !e.shiftKey || e.altKey || e.metaKey || modalActive()) return
+      e.preventDefault()
+      e.stopImmediatePropagation()
+      const fromTerminal = document.activeElement?.closest('.xterm')
+      const selector = pocketCommandActive ? '.pocket-nav button' : fromTerminal
+        ? mobile ? '.pocket-focus-actions, .mobile-bar button' : '.pane-picker-open'
+        : '.pane.focused .xterm textarea, .pane.focused .pi-chat'
+      const target = Array.from(document.querySelectorAll<HTMLElement>(selector))
+        .find(el => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden')
+      target?.focus()
+    }
+    window.addEventListener('keydown', switchFocus, true)
+    return () => window.removeEventListener('keydown', switchFocus, true)
+  }, [mobile, pocketCommandActive])
   const pocketMosaicActive = mobile && pocketView === 'mosaic' && !pocketFocused
   const openPocketItem = (item: CommandCenterItem): void => {
     setActiveWs(item.ws)
@@ -1139,8 +1219,9 @@ function App(): JSX.Element {
     if (zoomedPane !== null && !zoomHistoryRef.current) {
       zoomHistoryRef.current = true
       history.pushState({ amberZoom: true }, '')
-    } else if (zoomedPane === null && zoomHistoryRef.current) {
+    } else if (zoomedPane === null && zoomHistoryRef.current && !history.state?.amberPocketSheet) {
       zoomHistoryRef.current = false
+      if (history.state?.amberZoom) history.back()
     }
   }, [zoomedPane])
   useEffect(() => {
@@ -1162,11 +1243,19 @@ function App(): JSX.Element {
   // sheet first; when a sheet sits over Focus, the tagged zoom entry remains.
   const pocketSheetHistoryRef = useRef(false)
   const pocketSheetAfterRef = useRef<(() => void) | null>(null)
-  const pocketSheetOpen = pocketAction !== null || pocketNewOpen
+  const pocketAction = pocketActionName ? pocketAll.groups.flatMap((group) => group.items)
+    .find(({ pane }) => pane.name === pocketActionName) : undefined
+  // A drawer can turn into New without closing its navigation layer. One
+  // history owner avoids racing a Back from the drawer against the new sheet.
+  const pocketSheetOpen = mobile && !!(pocketActionName || pocketNewOpen || killAsk || folderOpen
+    || drawerOpen || closedOpen || titleEditPane || showHelp || sessionsOpen || resourcesOpen)
   useEffect(() => {
     if (pocketSheetOpen && !pocketSheetHistoryRef.current) {
       pocketSheetHistoryRef.current = true
       history.pushState({ ...(history.state as object | null), amberPocketSheet: true }, '')
+    } else if (!pocketSheetOpen && pocketSheetHistoryRef.current) {
+      pocketSheetHistoryRef.current = false
+      if (history.state?.amberPocketSheet) history.back()
     }
   }, [pocketSheetOpen])
   useEffect(() => {
@@ -1174,6 +1263,8 @@ function App(): JSX.Element {
       if (!pocketSheetHistoryRef.current
         || (event.state as { amberPocketSheet?: boolean } | null)?.amberPocketSheet) return
       pocketSheetHistoryRef.current = false
+      setKillAsk(null); setDrawerOpen(false); setFolderOpen(false); setClosedOpen(false); setTitleEditPane(null)
+      setShowHelp(false); setSessionsOpen(false); setResourcesOpen(false)
       setPocketAction(null)
       setPocketNewOpen(false)
       const after = pocketSheetAfterRef.current
@@ -1193,6 +1284,41 @@ function App(): JSX.Element {
     setPocketNewOpen(false)
     after?.()
   }
+  useEffect(() => {
+    if (pocketActionName && !pocketAction) {
+      setNotice('That session is no longer available.')
+      closePocketSheet()
+    }
+  }, [pocketActionName, pocketAction])
+
+  // Own one additional history step for a confirmation, drawer or nested form.
+  // A session list echoing the exact generated name is the receipt. An
+  // unrelated error or a timeout alone cannot tell us whether it was created.
+  useEffect(() => {
+    if (!creating) return
+    const timer = setTimeout(() => {
+      setUncertain(true)
+      setNotice('Still checking ' + creating.destination + '. Look in Sessions before trying again.')
+    }, 8000)
+    return () => clearTimeout(timer)
+  }, [creating])
+  useEffect(() => {
+    if (!creating || !connected || !sessions.some(row => row.name === creating.name)) return
+    submitted.current = false
+    setCreating(undefined)
+    setUncertain(false)
+    if (creating.action === 'Reopened') setClosedOpen(false)
+    if (mobile) {
+      setConfirmed(creating)
+      if (pocketNewOpen) {
+        setPocketView('sessions')
+        closePocketSheet()
+      }
+    }
+    if (!mobile || (!pocketNewOpen && !pocketCommandActive)) {
+      setNotice(creating.action + ' in ' + creating.destination)
+    }
+  }, [creating, connected, sessions])
   // Structural-change guard: when the visible tab's live pane set changes (a
   // split lands, a pane is closed/reaped — via our gesture OR the daemon), drop
   // that tab's zoom. Moves don't change the set, so those gestures clear zoom
@@ -1302,6 +1428,7 @@ function App(): JSX.Element {
   // freeze and restores the pane already parked. Shell freeze is display-only.
   // An empty note is stored as `{}` (exactOptionalPropertyTypes) to keep it clean.
   const freezePane = useCallback((name: string, note: string): void => {
+    if (!connectedRef.current || !sessionsRef.current.some(s => s.name === name)) return
     flushLayoutSoon.current = true
     resumePendingRef.current.delete(name)
     setLayout((l) => {
@@ -1316,6 +1443,7 @@ function App(): JSX.Element {
     }
   }, [])
   const unfreezePane = useCallback((name: string): void => {
+    if (!connectedRef.current || !sessionsRef.current.some(s => s.name === name)) return
     flushLayoutSoon.current = true
     setLayout((l) => {
       if (!l.frozen || !(name in l.frozen)) return l
@@ -1338,6 +1466,7 @@ function App(): JSX.Element {
   // memory/host-pressure guardians to skip it. No optimistic state: the
   // daemon broadcasts the authoritative SessionInfo via SessionsChanged.
   const setProtected = useCallback((name: string, protect: boolean): void => {
+    if (!connectedRef.current || !sessionsRef.current.some(s => s.name === name)) return
     window.amber.setSessionProtected(name, protect)
   }, [])
   const freezeNamed = useCallback((names: readonly string[], freeze: boolean): void => {
@@ -1350,24 +1479,27 @@ function App(): JSX.Element {
     }
   }, [freezePane, unfreezePane, frozenSet])
 
+  // A web client can display a cached list on a cold start. Keep those
+  // rows read-only until this daemon link confirms its first full snapshot.
+  const confirmedSessions = sawSessions && connected
   // Prune frozen entries whose session no longer exists — against the FULL live
   // set (sessions in other workspaces are still live; only drop truly-gone
   // names). Gated on the first Sessions snapshot so we never prune before the
   // daemon's real list has arrived. An empty list is not authority.
   useEffect(() => {
-    if (!loaded || !sawSessions) return
+    if (!loaded || !confirmedSessions) return
     setLayout((l) => {
       const next = pruneFrozenMap(l.frozen, sessions.map((s) => s.name), sessions.length)
       if (next === l.frozen) return l
       return { ...l, ...(next ? { frozen: next } : { frozen: {} }) }
     })
-  }, [sessions, loaded, sawSessions])
+  }, [sessions, loaded, confirmedSessions])
 
   // After restart, a sidecar freeze whose agent is running is suspended again,
   // and a daemon manual suspend missing from the sidecar is recorded. Pressure
   // parks are not user freezes.
   useEffect(() => {
-    if (!loaded || !sawSessions || sessions.length === 0) return
+    if (!loaded || !confirmedSessions || sessions.length === 0) return
     const plan = planFreezeRepair({
       frozen: layout.frozen ?? {},
       sessions,
@@ -1391,13 +1523,13 @@ function App(): JSX.Element {
       window.amber.suspendSession(name)
       suspendedRef.current.add(name)
     }
-  }, [sessions, loaded, sawSessions, layout.frozen])
+  }, [sessions, loaded, confirmedSessions, layout.frozen])
 
   // Pi view preferences are keyed by daemon session name. Remove dead and
   // non-Pi keys, and omit the map entirely when every pane uses the default
   // terminal view.
   useEffect(() => {
-    if (!loaded || !sawSessions) return
+    if (!loaded || !confirmedSessions) return
     setLayout((l) => {
       if (!l.piViews) return l
       const livePi = new Set(sessions.filter((session) => session.kind === 'pi').map((session) => session.name))
@@ -1409,14 +1541,14 @@ function App(): JSX.Element {
       }
       return { ...l, piViews: next }
     })
-  }, [sessions, loaded, sawSessions])
+  }, [sessions, loaded, confirmedSessions])
 
   useEffect(() => {
     if (!shouldWriteReconciledTree({
-      loaded, sawSessions, sessionCount: sessions.length, tree, storedTree,
+      loaded, sawSessions: confirmedSessions, sessionCount: sessions.length, tree, storedTree,
     })) return
     putTree(tree)
-  }, [tree, storedTree, putTree, loaded, sawSessions, sessions.length])
+  }, [tree, storedTree, putTree, loaded, confirmedSessions, sessions.length])
 
   // Mark the visible tab's panes seen only when that set changes (a tab or
   // workspace switch). Deliberately NOT tied to `state.seq`. Activity while
@@ -1519,6 +1651,7 @@ function App(): JSX.Element {
   const chordRef = useRef<(c: ReturnType<typeof appChord>) => void>(() => {})
   useEffect(() => {
     const h = (e: KeyboardEvent): void => {
+      if (modalActive()) return
       const c = appChord(e)
       // These all need the focused-pane identity — SplitView owns them (and gates
       // them on its tab being active): close, zoom, freeze, skip-perms, copy, paste.
@@ -1539,43 +1672,32 @@ function App(): JSX.Element {
     return () => window.removeEventListener('keydown', h)
   }, [showHelp])
 
-  // Esc dismisses every renderer-owned overlay, including the pane picker even
-  // when focus is on a result row rather than its search input.
-  useEffect(() => {
-    if (!saveScopeOpen && !loadDoc && !closeAsk && !killAsk && !sessionsOpen && !resourcesOpen && !closedOpen && !budgetOpen
-      && productivityOverlay === null && titleEditPane === null && !pocketAction && !pocketNewOpen) return
-    const h = (e: KeyboardEvent): void => {
-      if (e.key !== 'Escape') return
-      setSaveScopeOpen(false); setLoadDoc(null); setCloseAsk(null)
-      setKillAsk(null); setSessionsOpen(false); setResourcesOpen(false); setClosedOpen(false); setBudgetOpen(false); setProductivityOverlay(null); setTitleEditPane(null)
-      if (pocketAction || pocketNewOpen) closePocketSheet()
-    }
-    window.addEventListener('keydown', h)
-    return () => window.removeEventListener('keydown', h)
-  }, [saveScopeOpen, loadDoc, closeAsk, killAsk, sessionsOpen, resourcesOpen, closedOpen, budgetOpen, productivityOverlay, titleEditPane, pocketAction, pocketNewOpen])
-
   // Opening the budget dialog fetches the daemon's live truth; the reply (and
   // every later one) lands here and refreshes the dialog in place.
   useEffect(() => {
-    if (budgetOpen) window.amber.getMemoryBudget()
-  }, [budgetOpen])
+    if (budgetOpen && nativeTools) window.amber.getMemoryBudget()
+  }, [budgetOpen, nativeTools])
 
   // Conversation labels for the cleanup dialog. Fetched when it opens (and on
   // the session list changing while it is open) rather than kept live: it is a
   // disk read per claude session, worth nothing until the dialog is on screen.
   useEffect(() => {
-    if (!sessionsOpen) return
+    if (!sessionsOpen || !nativeTools) return
     const wanted = sessions.flatMap((s) => (s.claude_id ? [{ id: s.claude_id, cwd: s.cwd }] : []))
     if (!wanted.length) { setClaudeNames({}); return }
     let live = true
     void window.amber.claudeNames(wanted).then((n) => { if (live) setClaudeNames(n) })
     return () => { live = false }
-  }, [sessionsOpen, sessions])
+  }, [sessionsOpen, sessions, nativeTools])
 
   if (!bridgeReady) return <p style={{ color: 'crimson', padding: 16 }}>preload bridge missing.</p>
 
   // Desktop-only suite capabilities are intentionally absent from the web bridge.
   const productivityAvailable = window.amber.loadProductivity !== undefined
+  const chooseFolder = (): void => {
+    if (!nativeTools) { setFolderOpen(true); return }
+    void window.amber.pickFolder().then((p) => { if (p) setCwd(p) }).catch(() => setNotice('Could not open the folder picker.'))
+  }
   const nextOrd = (tab?.panes.reduce((m, p) => Math.max(m, p.ord), -1) ?? -1) + 1
   const nextTab = (tabs.reduce((m, t) => Math.max(m, t.tab), 0)) + 1
   // The workspace/tab actually on screen — NOT the raw activeWs/activeTab state,
@@ -1603,7 +1725,8 @@ function App(): JSX.Element {
     return name
   }
   const newPane = (tabId: number, ord: number, paneKind: PaneKind = kind): void => {
-    if (paneKind === 'editor') { newEditor(tabId, ord); return }
+    if (!connectedRef.current) return
+    if (paneKind === 'editor') { if (nativeTools) newEditor(tabId, ord); return }
     window.amber.createSession(formatName({ ws: currentWs, tab: tabId, ord, id: makeId() }), cwd, paneKind)
   }
   // Same shape for editor panes: the sidecar entry IS the pane (path + per-pane
@@ -1638,7 +1761,7 @@ function App(): JSX.Element {
       delete next[paneId]
       return { ...l, titles: next }
     })
-    window.amber.editorDraftClear(paneId)
+    if (nativeTools) window.amber.editorDraftClear(paneId)
     setDirtyEditors((d) => { if (!(paneId in d)) return d; const c = { ...d }; delete c[paneId]; return c })
     setLayout((l) => {
       if (!l.editors?.[paneId]) return l
@@ -1673,6 +1796,7 @@ function App(): JSX.Element {
   const closePane = (paneId: string): void => {
     // Unsaved editor buffer: ask first. This covers ✕, the tab close button,
     // and workspace-replace, because they all route through closePane.
+    if (isEditorName(paneId) && !nativeTools) { setNotice('Open the desktop app to close an editor.'); return }
     if (isEditorName(paneId) && editorApis.current.get(paneId)?.isDirty()) {
       setCloseAsk(paneId)
       return
@@ -1727,6 +1851,7 @@ function App(): JSX.Element {
     const destPanes = destTabs.find((t) => t.tab === destTab)?.panes ?? []
     if (destPanes.some((p) => p.name === paneId)) return // already there — no-op
     const ord = destPanes.reduce((m, p) => Math.max(m, p.ord), -1) + 1
+    if (!isEditorName(paneId) && (!connectedRef.current || !sessionsRef.current.some(s => s.name === paneId))) return
     if (isEditorName(paneId)) {
       // Sidecar edit, id KEPT — the pane's unsaved draft is keyed by paneId, so
       // reminting the id here would strand a dirty buffer's draft file.
@@ -1760,14 +1885,42 @@ function App(): JSX.Element {
     if (tab) newPane(tab.tab, nextOrd, paneKind)
     else { newPane(1, 0, paneKind); setActiveTab(1) }
   }
-  const createPocketPane = (selected: PocketSessionKind): void => {
-    const tabId = tab?.tab ?? 1
-    const ord = tab ? nextOrd : 0
+  const destinations = workspaces.flatMap(workspace => workspace.tabs.map(t => ({
+    value: workspace.ws + ':' + t.tab,
+    ws: workspace.ws,
+    tab: t.tab,
+    ord: t.panes.reduce((m, pane) => Math.max(m, pane.ord), -1) + 1,
+    label: (layout.workspaces[String(workspace.ws)]?.label ?? 'Workspace ' + workspace.ws)
+      + ' / ' + (layout.workspaces[String(workspace.ws)]?.tabs[String(t.tab)]?.label ?? 'Tab ' + t.tab),
+  })))
+  const defaultTab = currentWs + ':' + currentTab
+  if (!destinations.length) destinations.push({ value: defaultTab, ws: currentWs, tab: currentTab,
+    ord: 0, label: 'Workspace ' + currentWs + ' / Tab ' + currentTab })
+  else {
+    destinations.push({ value: currentWs + ':' + nextTab, ws: currentWs, tab: nextTab,
+      ord: 0, label: 'New tab ' + nextTab + ' in workspace ' + currentWs })
+    destinations.push({ value: nextWs + ':1', ws: nextWs, tab: 1, ord: 0, label: 'New workspace ' + nextWs })
+  }
+  const trackRequest = (pending: Pending): void => {
+    submitted.current = true
+    setConfirmed(undefined)
+    setCreating(pending)
+    setUncertain(false)
+  }
+  const createPocketPane = (selected: PocketSessionKind, path: string, destination: string): void => {
+    if (!connectedRef.current || submitted.current) return
+    const target = destinations.find(option => option.value === destination)
+    if (!target) return
+    const name = formatName({ ws: target.ws, tab: target.tab, ord: target.ord, id: makeId() })
+    trackRequest({ name, action: 'Created', destination: target.label })
     setKind(selected)
-    window.amber.createSession(formatName({ ws: currentWs, tab: tabId, ord, id: makeId() }), cwd, selected)
-    setActiveTab(tabId)
-    setPocketNewOpen(false)
-    setPocketView('sessions')
+    setCwd(path)
+    window.amber.createSession(name, path, selected)
+  }
+  const stopChecking = (): void => {
+    submitted.current = false
+    setCreating(undefined)
+    setUncertain(false)
   }
   // Keyboard nav follows the VISUAL order (orderedTabs), so prev/next and the
   // 1–9 jump match what the user sees after a reorder.
@@ -1960,6 +2113,7 @@ function App(): JSX.Element {
     refreshClosed()
   }
   const reopenClosedSession = (id: string): void => {
+    if (!connectedRef.current || submitted.current) return
     if (!window.amber.reopenClosedSession) {
       setClosedError(CLOSED_NEEDS_RESTART)
       return
@@ -1968,6 +2122,7 @@ function App(): JSX.Element {
     closedAwaiting.current = true
     setClosedLoading(true)
     setClosedError(null)
+    trackRequest({ name, action: 'Reopened', destination: 'Workspace ' + currentWs + ' / Tab ' + currentTab })
     window.amber.reopenClosedSession(id, name)
     armClosedTimeout()
   }
@@ -1983,6 +2138,7 @@ function App(): JSX.Element {
     armClosedTimeout()
   }
   const reopenClosedEditor = (id: string): void => {
+    if (!nativeTools) return
     const row = (layout.closedEditors ?? []).find((entry) => entry.id === id)
     if (!row) return
     const name = newEditor(currentTab, nextOrd)
@@ -2055,15 +2211,16 @@ function App(): JSX.Element {
     const doc: WorkspaceDoc = { version: 1, scope: 'one', workspaces: [profileWorkspace] }
     setProductivityOverlay(null); applyDocument(doc, 'new')
   }
-  const paletteEntries: PaletteEntry[] = [
+  // Building labels for every pane is unnecessary on the normal session list.
+  const paletteEntries: PaletteEntry[] = productivityOverlay !== 'palette' && productivityOverlay !== 'pane-picker' ? [] : [
     ...workspaces.flatMap((workspace) => workspace.tabs.flatMap((paneTab) => paneTab.panes.map((pane) => {
       const workspaceLabel = layout.workspaces[String(workspace.ws)]?.label ?? `Workspace ${workspace.ws}`
       const tabLabel = layout.workspaces[String(workspace.ws)]?.tabs[String(paneTab.tab)]?.label ?? `Tab ${paneTab.tab}`
       return {
         id: `pane:${pane.name}`,
         label: paneDisplayLabel(pane, titles[pane.name], window.amber.homeDir),
-        detail: panePickerDetail(workspaceLabel, tabLabel, pane.kind, pane.cwd, pane.name),
-        keywords: pane.name,
+        detail: [pane.slot ? '#' + pane.slot : '', pane.branch, panePickerDetail(workspaceLabel, tabLabel, pane.kind, pane.cwd, pane.name)].filter(Boolean).join(' · '),
+        keywords: [pane.name, pane.branch, pane.slot ? '#' + pane.slot : '', pane.runState].join(' '),
         run: () => navigateTo(pane.name),
         rename: () => openPaneTitleEditor(pane.name),
       }
@@ -2078,7 +2235,7 @@ function App(): JSX.Element {
     })),
     ...(productivityAvailable ? [
       { id: 'action:search', label: 'Search all scrollback', detail: chordLabel('global-search'), keywords: 'find global', run: () => openProductivity('search') },
-      { id: 'action:recovery', label: 'Recovery center', detail: 'Daemon lifecycle and restore history', keywords: 'errors crashes', run: () => openProductivity('recovery') },
+      { id: 'action:recovery', label: 'Session recovery', detail: 'Daemon lifecycle and restore history', keywords: 'errors crashes recovery center', run: () => openProductivity('recovery') },
       { id: 'action:templates', label: 'Workspace templates', detail: 'Capture or instantiate a layout recipe', keywords: 'recipe project', run: () => openProductivity('templates') },
       { id: 'action:checkpoints', label: 'Restore points', detail: 'Named structure and scrollback snapshots', keywords: 'checkpoint rollback', run: () => openProductivity('checkpoints') },
       { id: 'action:bookmark-current', label: 'Bookmark active pane position', detail: 'Capture selected text or nearby cursor lines', keywords: 'terminal anchor', run: () => setPaneActionRequest({ action: 'bookmark', seq: ++navigationSeq.current }) },
@@ -2090,10 +2247,12 @@ function App(): JSX.Element {
     { id: 'action:sessions', label: 'Activity overview', detail: 'Sessions, memory, state, and cleanup', keywords: 'monitor sessions memory', run: () => setSessionsOpen(true) },
     { id: 'action:resources', label: 'Resource manager', detail: 'Freeze, unfreeze, or kill sessions', keywords: 'task manager memory cpu freeze kill', run: () => setResourcesOpen(true) },
     { id: 'action:closed', label: 'Closed panes', detail: 'Reopen a session or editor you closed', keywords: 'history undo restore closed', run: () => openClosedHistory() },
+    ...(nativeTools ? [
     { id: 'action:save', label: 'Save workspace…', detail: 'Structure and retained scrollback', keywords: 'export amberws', run: () => setSaveScopeOpen(true) },
     { id: 'action:load', label: 'Load workspace…', detail: 'Create or replace from .amberws', keywords: 'import restore', run: () => { void doLoad() } },
+    ] : []),
     { id: 'action:help', label: 'Keyboard shortcuts', detail: chordLabel('help'), keywords: 'help keys', run: () => setShowHelp(true) },
-    { id: 'action:enhance', label: 'Enhance prompt…', detail: 'Rewrite a prompt through the model router', keywords: 'rewrite improve prompt router ai', run: () => setEnhancerOpen(true) },
+    ...(nativeTools ? [{ id: 'action:enhance', label: 'Enhance prompt…', detail: 'Rewrite a prompt through the model router', keywords: 'rewrite improve prompt router ai', run: () => setEnhancerOpen(true) }] : []),
     { id: 'action:pane-picker', label: 'Pane picker', detail: chordLabel('pane-picker'), keywords: 'switch focus sessions', run: () => openProductivity('pane-picker') },
     { id: 'action:new-pane', label: 'New pane', detail: chordLabel('new-pane'), keywords: 'create terminal', run: () => startPane() },
     { id: 'action:new-tab', label: 'New tab', detail: chordLabel('new-tab'), keywords: 'create', run: openTab },
@@ -2250,6 +2409,8 @@ function App(): JSX.Element {
     pocketTabLabels[`${workspace.ws}:${workspaceTab.tab}`] =
       layout.workspaces[String(workspace.ws)]?.tabs[String(workspaceTab.tab)]?.label ?? `Tab ${workspaceTab.tab}`
   }
+  const createdItem = confirmed && pocketAll.groups.flatMap(group => group.items)
+    .find(item => item.pane.name === confirmed.name)
   const focusedPocketItem = zoomedPane === null
     ? null
     : pocketAll.groups.flatMap((group) => group.items).find((item) => item.pane.name === zoomedPane) ?? null
@@ -2263,7 +2424,7 @@ function App(): JSX.Element {
   const desktopReturnSize = desktopControlSize(desktopScale)
 
   return (
-    <div className={mobile
+    <div role={pocketCommandActive ? undefined : 'main'} aria-label={pocketCommandActive ? undefined : 'Amber workspace'} className={mobile
       ? `app mobile ${pocketFocused ? 'pocket-focus' : pocketView === 'sessions' ? 'pocket-sessions' : 'pocket-mosaic'}`
       : 'app'}>
       {desktopView && (
@@ -2285,30 +2446,41 @@ function App(): JSX.Element {
           ? (piViews[focusedPocketItem.pane.name] === 'gui' ? 'gui' : 'terminal')
           : undefined
         return <PocketFocusHeader
-          title={focusTitle}
+          title={(focusedPocketItem.pane.slot ? `#${focusedPocketItem.pane.slot} · ` : '') + focusTitle}
           machineName={window.amber.machineName}
-          stateLabel={focusedPocketItem.stateLabel}
+          stateLabel={upstreamLost ? 'Input paused · session service unavailable' : !connected ? 'Reconnecting · Input paused'
+            : paused.has(focusedPocketItem.pane.name) ? 'Input paused · reconnecting' : focusedPocketItem.stateLabel}
+          backTo={pocketView === 'mosaic' ? 'Mosaic' : 'Sessions'}
           {...(focusPiView === undefined ? {} : { piView: focusPiView })}
-          onBack={clearZoom}
+          onBack={() => { if (history.state?.amberZoom) history.back(); else clearZoom() }}
           onActions={() => setPocketAction(focusedPocketItem)}
           {...(focusedPocketItem.pane.kind === 'pi' ? { onPiView: (view: 'terminal' | 'gui') => setPiView(focusedPocketItem.pane.name, view) } : {})}
         />
       })()}
       {mobile && !pocketCommandActive && (!pocketFocused || !focusedPocketItem) && (
         <div className="mobile-bar">
-          <span className="crumb">
+          <button className="crumb" aria-label="Panes in this tab" onClick={() => setDrawerOpen(true)}>
             {layout.workspaces[wsKey]?.label ?? `ws ${ws?.ws ?? 1}`}
             <span className="sep">·</span>
             {layout.workspaces[wsKey]?.tabs[tabKey]?.label ?? `tab ${tab?.tab ?? 1}`}
-          </span>
+          </button>
           <span className="spacer" />
-          <button aria-label="new pane" title="new pane" onClick={() => setPocketNewOpen(true)}><Icon name="add" /></button>
+          <button aria-label="new pane" title="new pane" disabled={!connected} onClick={() => startPocketCreate()}><Icon name="add" /></button>
           <button aria-label="workspaces and tabs" title="workspaces and tabs"
             onClick={() => setDrawerOpen(true)}><Icon name="more" /></button>
         </div>
       )}
       {mobile && drawerOpen && (
-        <Drawer
+        <Drawer connected={connected}
+          panes={pocketAll.groups.flatMap(group => group.items)
+            .filter(item => item.ws === currentWs && item.tab === currentTab)
+            .sort((a, b) => a.pane.ord - b.pane.ord)
+            .map(item => ({
+              id: item.pane.name,
+              label: [item.pane.slot ? '#' + item.pane.slot : '', pocketSessionTitle(item, titles, home),
+                item.pane.branch, item.stateLabel].filter(Boolean).join(' · '),
+              open: () => closePocketSheet(() => openPocketItem(item)),
+            }))}
           workspaces={workspaces.map((w) => ({
             ws: w.ws,
             label: layout.workspaces[String(w.ws)]?.label ?? `workspace ${w.ws}`,
@@ -2322,13 +2494,13 @@ function App(): JSX.Element {
           }))}
           onPickWs={setActiveWs}
           onPickTab={setActiveTab}
-          onNewWs={() => { setActiveWs(nextWs); setActiveTab(1) }}
-          onNewTab={() => setActiveTab(nextTab)}
+          onNewWs={() => startPocketCreate(nextWs + ':1')}
+          onNewTab={() => startPocketCreate(currentWs + ':' + nextTab)}
           onClose={() => setDrawerOpen(false)}
         />
       )}
-      <div className="banner-host">
-        {!connected && !pocketCommandActive && <div className="banner" role="status" aria-live="polite"><span className="dot" />daemon disconnected — reconnecting…</div>}
+      <StatusBanners>
+        {!connected && !pocketCommandActive && !pocketFocused && <div className="banner" role="status" aria-live="polite"><span className="dot" />{upstreamLost ? 'Session service unavailable. Showing last known sessions.' : 'daemon disconnected — reconnecting…'}</div>}
         {state.error && (
           <div className="banner error-banner" role="alert">
             <span className="dot" />
@@ -2356,22 +2528,34 @@ function App(): JSX.Element {
             <button className="banner-close" aria-label="dismiss notice" title="dismiss" onClick={() => setNotice(null)}><Icon name="close" /></button>
           </div>
         )}
-      </div>
-      {pocketCommandActive && (
+      </StatusBanners>
+      {mobile && (
         <PocketCommandCenter
+          active={pocketCommandActive}
+          result={confirmed && createdItem ? {
+            item: createdItem,
+            message: confirmed.action + ' in ' + confirmed.destination,
+            dismiss: () => setConfirmed(undefined),
+          } : undefined}
+          onHistory={openClosedHistory}
+          onHelp={() => setShowHelp(true)}
           model={pocketModel}
           loading={!(loaded && sawSessions)}
           machineName={window.amber.machineName}
           connected={connected}
+          upstreamLost={upstreamLost} offlineSince={offlineSince}
           workspaceOptions={pocketWorkspaceOptions}
           activeWorkspace={pocketWorkspace}
           workspaceLabels={pocketWorkspaceLabels}
           tabLabels={pocketTabLabels}
           titles={titles}
           home={home}
-          usage={usage}
+          usage={connected ? usage : []}
           onWorkspace={choosePocketWorkspace}
-          onOpen={openPocketItem}
+          onOpen={(item) => {
+            if (item.pane.kind === 'pi') setPiView(item.pane.name, 'terminal')
+            openPocketItem(item)
+          }}
           onOpenChat={(item) => {
             if (item.pane.kind !== 'pi' || !item.pane.alive || item.pane.deadCode !== null) return
             setPiView(item.pane.name, 'gui')
@@ -2380,10 +2564,11 @@ function App(): JSX.Element {
           onActions={setPocketAction}
           onMosaic={() => setPocketView('mosaic')}
           onDesktop={showDesktopView}
-          onNew={() => setPocketNewOpen(true)}
+          onNew={() => startPocketCreate()}
         />
       )}
       <div className="toolbar">
+        <div className="workspace-strip" role="group" aria-label="Workspaces">
         <span className="label">workspace</span>
         {workspaces.map((w) => {
           const wsLabel = layout.workspaces[String(w.ws)]?.label
@@ -2400,25 +2585,27 @@ function App(): JSX.Element {
               onDoubleClick={() => setEditing({ kind: 'ws', id: w.ws })}>{wsLabel ?? w.ws}</button>
           )
         })}
-        <button className="btn btn-ghost btn-with-icon" data-drop-ws={nextWs}
+        <button className="btn btn-ghost btn-with-icon" disabled={!connected} data-drop-ws={nextWs}
           title="new workspace · drop a pane here to move it to a new workspace"
           onClick={() => {
             setActiveWs(nextWs)
             // Editors mint a sidecar entry; daemon kinds create a session.
             if (kind === 'editor') {
+              if (!nativeTools) return
               const name = formatEditorName({ ws: nextWs, tab: 1, ord: 0, id: makeId() })
               setLayout((l) => ({ ...l, editors: { ...(l.editors ?? {}), [name]: { ws: nextWs, tab: 1, ord: 0, path: null } } }))
             } else window.amber.createSession(formatName({ ws: nextWs, tab: 1, ord: 0, id: makeId() }), cwd, kind)
             setActiveTab(1)
           }}><Icon name="add" size={14} /> ws</button>
+        </div>
         <div className="divider" />
         <button className="btn cwd-chip btn-with-icon" title={`${cwd} — choose folder`}
-          onClick={() => void window.amber.pickFolder().then((p) => { if (p) setCwd(p) })}>
+          onClick={chooseFolder}>
           <Icon name="folder" size={14} />
           <span>{shortCwd(cwd, window.amber.homeDir)}</span>
         </button>
         <div className="toolbar-popover-wrap create-wrap">
-          <button className="btn btn-accent btn-with-icon pane-create" aria-haspopup="menu"
+          <button className="btn btn-accent btn-with-icon pane-create" disabled={!connected} aria-haspopup="menu"
             aria-expanded={toolbarMenu === 'pane-kind'}
             onClick={() => setToolbarMenu((open) => open === 'pane-kind' ? null : 'pane-kind')}>
             <Icon name="add" size={15} /> Pane
@@ -2426,7 +2613,7 @@ function App(): JSX.Element {
           {toolbarMenu === 'pane-kind' && (
             <div className="toolbar-popover kind-popover" role="menu" aria-label="Create pane">
               <div className="popover-label">Create pane</div>
-              {PANE_KIND_OPTIONS.map((option) => (
+              {PANE_KIND_OPTIONS.filter((option) => nativeTools || option.kind !== 'editor').map((option) => (
                 <button key={option.kind} className="popover-item kind-option" role="menuitem"
                   onClick={() => {
                     setKind(option.kind)
@@ -2441,7 +2628,7 @@ function App(): JSX.Element {
             </div>
           )}
         </div>
-        <button className="btn btn-ghost btn-with-icon pane-picker-open" aria-label="pane picker"
+        <button className="btn btn-ghost btn-with-icon pane-picker-open" aria-label="Panes · pane picker"
           title={`Pane picker · ${chordLabel('pane-picker')}`} onClick={() => openProductivity('pane-picker')}>
           <Icon name="sessions" size={14} /> Panes
         </button>
@@ -2449,7 +2636,7 @@ function App(): JSX.Element {
           <button className="btn btn-with-icon" onClick={() => void openTabBrowser()} aria-label="Open tab browser">Browser</button>
         )}
         {!mobile && remoteHost.length === 0 && (
-          <button className="btn" onClick={() => void refreshBrowserRecovery()} aria-label="Browser recovery">Recovery</button>
+          <button className="btn" onClick={() => void refreshBrowserRecovery()} aria-label="Browser recovery">Browser recovery</button>
         )}
         <div className="spacer" />
         {remoteHost.length > 0 && (
@@ -2462,7 +2649,7 @@ function App(): JSX.Element {
           <div className="toolbar-popover-wrap">
             <button className="btn attention-pill" aria-haspopup="dialog"
               aria-expanded={toolbarMenu === 'attention'}
-              aria-label={`${needsAttention.length} session${needsAttention.length === 1 ? '' : 's'} ${needsAttention.length === 1 ? 'needs' : 'need'} attention`}
+              aria-label={`${needsAttention.length} need${needsAttention.length === 1 ? 's' : ''} you · sessions requiring attention`}
               onClick={() => setToolbarMenu((open) => open === 'attention' ? null : 'attention')}>
               <span className="attention-pulse" aria-hidden="true" />
               <span className="attention-label">{needsAttention.length} need{needsAttention.length === 1 ? 's' : ''} you</span>
@@ -2500,7 +2687,7 @@ function App(): JSX.Element {
                   onClick={requestSnapshot}>{snapshotState.kind === 'pending' ? 'Saving…' : 'Snapshot now'}</button>
               </div>
               {productivityAvailable && <div className="snapshot-row">
-                <button className="btn btn-ghost" onClick={() => openProductivity('recovery')}>Recovery center</button>
+                <button className="btn btn-ghost" onClick={() => openProductivity('recovery')}>Session recovery</button>
                 <button className="btn btn-ghost" onClick={() => openProductivity('checkpoints')}>Restore points</button>
               </div>}
             </div>
@@ -2529,32 +2716,44 @@ function App(): JSX.Element {
           onClick={() => setRouterOpen(true)}>
           <span className="web-dot" /> router
         </button>}
-        <button
-          className="btn"
+        {nativeTools && <button
+          className="btn enhance-action"
           title="Enhance prompt: rewrite a rough prompt through the model router"
           aria-label="Enhance prompt"
           onClick={() => setEnhancerOpen(true)}>
           <Icon name="edit" /> enhance
-        </button>
+        </button>}
         <div className="toolbar-popover-wrap">
           <button className="icon-btn toolbar-icon" aria-label="workspace tools" title="Workspace tools"
             aria-haspopup="menu" aria-expanded={toolbarMenu === 'tools'}
             onClick={() => setToolbarMenu((open) => open === 'tools' ? null : 'tools')}><Icon name="more" /></button>
           {toolbarMenu === 'tools' && (
             <div className="toolbar-popover tools-popover" role="menu" aria-label="Workspace tools">
+              <div className="compact-actions" role="group" aria-label="Workspace commands" onClick={() => setToolbarMenu(null)}>
+                {!remoteHost && !tabBrowser && <button className="popover-item" role="menuitem" onClick={() => void openTabBrowser()}>Open tab browser</button>}
+                {!remoteHost && <button className="popover-item" role="menuitem" onClick={() => void refreshBrowserRecovery()}>Browser recovery</button>}
+                {webManaged && <button className="popover-item" role="menuitem" onClick={() => setRemoteOpen(true)}>Remote access</button>}
+                {usage.length > 0 && <button className="popover-item" role="menuitem" onClick={() => setUsageOpen(true)}>Usage</button>}
+                {routerManaged && <button className="popover-item" role="menuitem" onClick={() => setRouterOpen(true)}>Router</button>}
+                {nativeTools && <button className="popover-item" role="menuitem" onClick={() => setEnhancerOpen(true)}>Enhance prompt</button>}
+                <button className="popover-item" role="menuitem" onClick={() => setShowHelp(true)}>Keyboard shortcuts</button>
+                <button className="popover-item" role="menuitem" onClick={() => openProductivity('palette')}>Command palette</button>
+              </div>
+              {nativeTools && <>
               <button className="popover-item" role="menuitem" onClick={() => { setToolbarMenu(null); setSaveScopeOpen(true) }}>
                 <Icon name="save" /><span><strong>Save workspace…</strong><small>Export structure and scrollback</small></span>
               </button>
               <button className="popover-item" role="menuitem" onClick={() => { setToolbarMenu(null); void doLoad() }}>
                 <Icon name="load" /><span><strong>Load workspace…</strong><small>Open a portable .amberws file</small></span>
               </button>
+              </>}
               {productivityAvailable && <>
                 <div className="ctx-sep" />
                 <button className="popover-item" role="menuitem" onClick={() => openProductivity('search')}>
                   <Icon name="sessions" /><span><strong>Search all scrollback</strong><small>Find retained text across sessions</small></span>
                 </button>
                 <button className="popover-item" role="menuitem" onClick={() => openProductivity('recovery')}>
-                  <Icon name="preserve" /><span><strong>Recovery center</strong><small>Restore and lifecycle history</small></span>
+                  <Icon name="preserve" /><span><strong>Session recovery</strong><small>Restore and lifecycle history</small></span>
                 </button>
                 <button className="popover-item" role="menuitem" onClick={() => openProductivity('templates')}>
                   <Icon name="save" /><span><strong>Templates</strong><small>Reusable workspace recipes</small></span>
@@ -2582,9 +2781,11 @@ function App(): JSX.Element {
               <button className="popover-item" role="menuitem" onClick={openClosedHistory}>
                 <Icon name="sessions" /><span><strong>Closed panes</strong><small>Reopen a session or editor you closed</small></span>
               </button>
+              {nativeTools && <>
               <button className="popover-item" role="menuitem" onClick={() => { setToolbarMenu(null); setBudgetError(null); setBudgetOpen(true) }}>
                 <Icon name="memory" /><span><strong>Memory</strong><small>View and set the aggregate budget</small></span>
               </button>
+              </>}
             </div>
           )}
         </div>
@@ -2593,7 +2794,12 @@ function App(): JSX.Element {
         <button className="icon-btn help-btn" aria-label="keyboard shortcuts"
           title={`Keyboard shortcuts (${chordLabel('help')})`} onClick={() => setShowHelp(true)}><Icon name="help" /></button>
       </div>
-      <div className="tabbar" role="tablist" ref={tabBarRef}>
+      <div className="tabbar" ref={tabBarRef}>
+        {/* The tab list owns only the selectors. Freeze, close and add are
+            separate actions with their own accessible names. */}
+        {orderedTabs.length > 0 && <div role="tablist" className="tab-owner" aria-label="Workspace tabs"
+          aria-owns={orderedTabs.filter(t => !(editing?.kind === 'tab' && editing.id === t.tab))
+            .map(t => 'select-tab-' + t.tab).join(' ')} />}
         {orderedTabs.map((t) => {
           const dot = tabDot(t.panes)
           const isActive = t.tab === (tab?.tab ?? -1)
@@ -2605,12 +2811,11 @@ function App(): JSX.Element {
           // tab vanishes when the daemon's removal events empty it. No local removal.
           const closeTab = (): void => closeTabPanes(t.panes)
           return (
-            <div key={t.tab} role="tab" aria-selected={isActive} tabIndex={0}
+            <div key={t.tab}
               data-drop-tab={t.tab}
               className={'tab' + (isActive ? ' active' : '')}
               draggable={!isEditing}
               onClick={() => setActiveTab(t.tab)}
-              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setActiveTab(t.tab) } }}
               onDoubleClick={() => setEditing({ kind: 'tab', id: t.tab })}
               onMouseDown={(e) => { if (e.button === 1) e.preventDefault() }}
               onAuxClick={(e) => { if (e.button === 1) { e.preventDefault(); closeTab() } }}
@@ -2625,17 +2830,33 @@ function App(): JSX.Element {
                     onCommit={(v) => { setTabLabel(t.tab, v); setEditing(null) }}
                     onCancel={() => setEditing(null)} />
                 : <>
+                    <button type="button" role="tab" id={'select-tab-' + t.tab} className="tab-select"
+                      aria-selected={isActive} tabIndex={isActive ? 0 : -1}
+                      aria-controls={'tab-panel-' + t.tab}
+                      onKeyDown={(e) => {
+                        const buttons = [...(tabBarRef.current?.querySelectorAll<HTMLButtonElement>('[role="tab"]') ?? [])]
+                        const index = buttons.indexOf(e.currentTarget)
+                        const next = e.key === 'ArrowRight' ? (index + 1) % buttons.length
+                          : e.key === 'ArrowLeft' ? (index + buttons.length - 1) % buttons.length
+                          : e.key === 'Home' ? 0 : e.key === 'End' ? buttons.length - 1 : -1
+                        if (next >= 0) {
+                          e.preventDefault()
+                          e.stopPropagation()
+                          buttons[next]?.focus()
+                        }
+                      }}>
                     <span className="tab-label">{tabLabel ?? `tab ${t.tab}`}</span>
                     <span className="count">{t.panes.length}</span>
+                    </button>
                     {(() => {
                       const names = tabSessionNames(t.panes)
                       const allFrozen = names.length > 0 && names.every((name) =>
                         frozenSet.has(name) || sessions.find((session) => session.name === name)?.run_state === 'suspended')
                       return (
                         <button className="tab-close tab-freeze" type="button"
-                          aria-label={allFrozen ? 'unfreeze tab' : 'freeze tab'}
+                          aria-label={(allFrozen ? 'Unfreeze ' : 'Freeze ') + (tabLabel ?? 'tab ' + t.tab)}
                           title={allFrozen ? 'unfreeze tab' : 'freeze tab'}
-                          disabled={names.length === 0}
+                          disabled={!connected || names.length === 0}
                           onMouseDown={(e) => e.stopPropagation()}
                           onDoubleClick={(e) => e.stopPropagation()}
                           onClick={(e) => { e.stopPropagation(); if (names.length > 0) freezeNamed(names, !allFrozen) }}>
@@ -2643,13 +2864,13 @@ function App(): JSX.Element {
                         </button>
                       )
                     })()}
-                    <button className="tab-close" aria-label="close tab" title="close tab"
+                    <button className="tab-close" aria-label={'Close ' + (tabLabel ?? 'tab ' + t.tab)} title="close tab"
                       onClick={(e) => { e.stopPropagation(); closeTab() }}><Icon name="close" /></button>
                   </>}
             </div>
           )
         })}
-        <button className="btn btn-ghost tab-add" data-drop-tab={nextTab}
+        <button className="btn btn-ghost tab-add" disabled={!connected} data-drop-tab={nextTab}
           title="new tab · drop a pane here to move it to a new tab" onClick={openTab}>+ Tab</button>
       </div>
       <div className={`tab-browser-workarea${pocketCommandActive ? ' pocket-stage-hidden' : ''}`}>
@@ -2681,10 +2902,12 @@ function App(): JSX.Element {
                 // display:none + chord-gated), and putTree writes the active slot.
                 const layerTree = d.tree
                 return (
-                  <div key={`${wsKey}:${t.tab}`} className="pane-layer"
+                  <div key={`${wsKey}:${t.tab}`} className="pane-layer" id={'tab-panel-' + t.tab} role="tabpanel"
+                  aria-label={pocketTabLabels[currentWs + ':' + t.tab] ?? 'Tab ' + t.tab}
                     style={{ position: 'absolute', inset: 0, display: isActive ? undefined : 'none' }}>
                     {layerTree
                       ? <SplitView tree={layerTree} active={isActive} deadCodes={d.deadCodes} meta={d.paneMeta}
+                          connected={connected} paused={paused}
                           epoch={reconnectEpoch} portEpoch={childEpoch} mobile={mobile}
                           fontSize={fontSize} onPaneTitle={onPaneTitle} onSetTitle={openPaneTitleEditor} onPaneFocus={onPaneFocus}
                           focusRequest={isActive ? focusRequest : null}
@@ -2701,7 +2924,7 @@ function App(): JSX.Element {
                             onPresetInputs: choosePresetForPane, hasPresetInputs: productivity.inputSlots.length > 0, insertPresetRequest,
                             onPresetInserted: (seq: number) => setInsertPresetRequest((request) => request?.seq === seq ? undefined : request),
                           } : {})}
-                          findRequest={findRequest}
+                          readerMode={readerMode && !pocketCommandActive} terminalRegistry={terminals.current} findRequest={findRequest}
                           onToggleZoom={toggleZoom}
                           onSetRatio={(path, r) => putTree(setRatio(layerTree, path, r))}
                           editors={editorEntries}
@@ -2713,6 +2936,7 @@ function App(): JSX.Element {
                             // Editor splits have no daemon round-trip, so place the leaf now.
                             const k = overrideKind ?? kind
                             if (k === 'editor') {
+                              if (!nativeTools) return
                               const name = newEditor(currentTab, nextOrd)
                               putTree(splitLeaf(layerTree, paneId, dir, name))
                               clearZoom()
@@ -2725,6 +2949,15 @@ function App(): JSX.Element {
                           }}
                           onMove={(s, tgt, z) => { putTree(moveLeaf(layerTree, s, tgt, z)); clearZoom() }}
                           onMoveTo={moveTo}
+                          moveOptions={[
+                            ...orderedTabs.filter(dest => dest.tab !== t.tab).map(dest => ({
+                              label: pocketTabLabels[currentWs + ':' + dest.tab] ?? 'Tab ' + dest.tab, target: { tab: dest.tab },
+                            })),
+                            { label: 'New tab', target: { tab: nextTab } },
+                            ...pocketWorkspaceOptions.filter(dest => dest.ws !== currentWs).map(dest => ({
+                              label: dest.label + ' / first tab', target: { ws: dest.ws },
+                            })),
+                          ]}
                           onClose={(paneId) => { closePane(paneId); clearZoom() }} />
                       : isActive
                         ? <button className="empty-cta" onClick={() => startPane()}>
@@ -2761,13 +2994,21 @@ function App(): JSX.Element {
       </div>
       {pocketMosaicActive && (
         <PocketNav
-          active="mosaic"
+          active="mosaic" disabled={!connected}
           onSessions={() => setPocketView('sessions')}
           onMosaic={() => {}}
           onDesktop={showDesktopView}
-          onNew={() => setPocketNewOpen(true)}
+          onNew={() => startPocketCreate()}
         />
       )}
+      <PanelBoundary onDismiss={() => {
+        setShowHelp(false); setEnhancerOpen(false); setRouterOpen(false); setRemoteOpen(false)
+        setUsageOpen(false); setBudgetOpen(false); setSessionsOpen(false); setClosedOpen(false)
+        setResourcesOpen(false); setProductivityOverlay(null); setTitleEditPane(null)
+        setSaveScopeOpen(false); setLoadDoc(null); setKillAsk(null); setCloseAsk(null)
+        setBrowserRecoveryOpen(false); setFolderOpen(false)
+        if (pocketSheetOpen) closePocketSheet()
+      }}>
       {mobile && pocketAction && (() => {
         const item = pocketAction
         const title = pocketSessionTitle(item, titles, home)
@@ -2775,12 +3016,39 @@ function App(): JSX.Element {
           || item.pane.runState === 'suspended'
           || item.pane.runState === 'memory-suspended'
           || item.pane.runState === 'resource-suspended'
+        const name = item.pane.name
+        const isProtected = sessions.find(s => s.name === name)?.protected === true
+        const terminal = terminals.current.get(name)
         return <PocketSessionSheet
           item={item}
           title={title}
           parked={parked}
+          readOnly={!connected}
           onDismiss={() => closePocketSheet()}
-          onOpen={() => closePocketSheet(() => openPocketItem(item))}
+          onOpen={() => closePocketSheet(() => {
+            if (item.pane.kind === 'pi') setPiView(name, 'terminal')
+            openPocketItem(item)
+          })}
+          isProtected={isProtected}
+          onProtect={() => closePocketSheet(() => setProtected(name, !isProtected))}
+          onEdit={() => closePocketSheet(() => openPaneTitleEditor(name))}
+          {...(terminal && pocketFocused && name === zoomedPane && piViews[name] !== 'gui' ? {
+            focus: {
+              paused: paused.has(name),
+              readerMode,
+              toggleReader: () => setReaderMode(value => !value),
+              size: fontSize,
+              changeSize: (delta: number) => setPhoneSize(delta === 0 ? undefined : clampFont(fontSize + delta)),
+              onFind: () => closePocketSheet(() =>
+                setFindRequest({ paneId: name, query: '', seq: ++navigationSeq.current })),
+              onReview: () => terminal.excerpt?.() ?? '',
+              onPaste: () => {
+                // Clipboard access must start in the user gesture.
+                if (connectedRef.current && terminals.current.get(name) === terminal) void terminal.pasteClipboard?.()
+                closePocketSheet()
+              },
+            },
+          } : {})}
           onTogglePark={() => closePocketSheet(() => {
             if (parked) {
               unfreezePane(item.pane.name)
@@ -2801,9 +3069,15 @@ function App(): JSX.Element {
         <PocketNewSessionSheet
           defaultKind={isAgentKind(kind) ? kind as PocketSessionKind : 'shell'}
           cwd={cwd}
-          destination={`${pocketWorkspaceLabels[currentWs] ?? `Workspace ${currentWs}`} / ${pocketTabLabels[`${currentWs}:${currentTab}`] ?? `Tab ${currentTab}`}`}
-          onChooseCwd={() => void window.amber.pickFolder().then((path) => { if (path) setCwd(path) })}
-          onCreate={(selected) => closePocketSheet(() => createPocketPane(selected))}
+          destination={newTarget ?? defaultTab}
+          destinations={destinations}
+          {...(!nativeTools ? { folders: sessions.map(session => session.cwd) } : {})}
+          pending={!!creating}
+          uncertain={uncertain}
+          readOnly={!connected}
+          onChooseCwd={chooseFolder}
+          onCreate={createPocketPane}
+          onStopChecking={stopChecking}
           onDismiss={() => closePocketSheet()}
         />
       )}
@@ -2843,7 +3117,7 @@ function App(): JSX.Element {
                     })()
                   }}>Save and close</button>
                   <button className="btn danger-btn" onClick={() => finish(true)}>Discard</button>
-                  <button className="btn btn-ghost" onClick={() => setCloseAsk(null)}>Cancel</button>
+                  <button className="btn btn-ghost" data-initial-focus data-dismiss onClick={() => setCloseAsk(null)}>Cancel</button>
                 </div>
               </div>
             </div>
@@ -2860,6 +3134,8 @@ function App(): JSX.Element {
         // no pane shows.
         const names = new Set(killAsk)
         const rows = sessionRows(sessions.filter((s) => names.has(s.name)), claudeNames)
+        const needsCheckpoint = names.size > 1 && !window.amber.writeCheckpoint
+        const valid = connected && !needsCheckpoint && names.size === rows.length && names.size > 0
         return (
           <div className="help-overlay" onClick={() => setKillAsk(null)}>
             <div className="help-card dialog-card" role="dialog" aria-modal="true" aria-label="Kill session"
@@ -2875,6 +3151,8 @@ function App(): JSX.Element {
                   Ends the pty and everything running inside
                   {killAsk.length > 1 ? ' each session' : ' it'}. Closed panes can reopen the recorded conversation or a new shell in the same folder. The old process and its scrollback stay closed.
                 </p>
+                <p className="dialog-text">Machine · {window.amber.machineName}</p>
+                {needsCheckpoint && <p role="alert">Ending multiple sessions requires a desktop restore point. Open Amber on your computer or review each session individually.</p>}
                 <ul className="session-list">
                   {rows.map((p) => (
                     <li key={p.name} className="session-row">
@@ -2882,21 +3160,27 @@ function App(): JSX.Element {
                       <span className={'kind-dot ' + (isAgentKind(p.kind) ? p.kind : 'shell')} title={p.kind} />
                       <span className="session-main">
                         <span className="session-name">{p.title || p.claudeName || p.cwd}</span>
-                        <span className="session-sub">{p.name}</span>
+                        <span className="session-sub">{p.cwd} · {p.name}</span>
                       </span>
                     </li>
                   ))}
                 </ul>
                 <div className="dialog-actions">
-                  <button className="btn danger-btn" autoFocus onClick={() => {
-                    const names = [...killAsk]
+                  <button className="btn btn-ghost" autoFocus data-initial-focus data-dismiss onClick={() => setKillAsk(null)}>Cancel</button>
+                  <button className="btn danger-btn" disabled={!valid || killing} onClick={() => {
+                    if (!valid || killing || killPending.current !== killAsk) return
+                    setKilling(true)
                     void (async () => {
-                      if (names.length > 1 && !(await createCheckpoint('Before bulk kill', true, 'all'))) return
-                      for (const n of names) window.amber.killSession(n)
+                      if (killAsk.length > 1 && !(await createCheckpoint('Before bulk kill', true, 'all'))) {
+                        setKilling(false)
+                        return
+                      }
+                      if (killPending.current !== killAsk || !connectedRef.current
+                        || killAsk.some(name => !sameTarget(name))) return
+                      for (const name of killAsk) window.amber.killSession(name)
                       setKillAsk(null); clearZoom()
                     })()
                   }}>Kill</button>
-                  <button className="btn btn-ghost" onClick={() => setKillAsk(null)}>Cancel</button>
                 </div>
               </div>
             </div>
@@ -2905,7 +3189,7 @@ function App(): JSX.Element {
       })()}
       {resourcesOpen && (
         <ResourceManager
-          rows={resourceRows(sessions, state.mem, frozenSet, titles)}
+          readOnly={!connected} rows={resourceRows(sessions, state.mem, frozenSet, titles)}
           onClose={() => setResourcesOpen(false)}
           onFreeze={(name) => freezePane(name, '')}
           onUnfreeze={unfreezePane}
@@ -2919,14 +3203,17 @@ function App(): JSX.Element {
       {closedOpen && (
         <ClosedHistory
           sessions={closedSessions}
-          editors={layout.closedEditors ?? []}
-          loading={closedLoading}
+          editors={nativeTools ? layout.closedEditors ?? [] : []}
+          destination={'Workspace ' + currentWs + ' / Tab ' + currentTab}
+          readOnly={!connected}
+          onStopChecking={uncertain ? stopChecking : undefined}
+          loading={closedLoading || !!creating}
           error={closedError}
           onClose={() => setClosedOpen(false)}
           onReopenSession={reopenClosedSession}
-          onForgetSession={forgetClosedSession}
+          onForgetSession={(id) => { if (window.confirm('Forget this entry? You will no longer be able to reopen it from Closed panes.')) forgetClosedSession(id) }}
           onReopenEditor={reopenClosedEditor}
-          onForgetEditor={forgetClosedEditor}
+          onForgetEditor={(id) => { if (window.confirm('Forget this entry? The file stays on disk.')) forgetClosedEditor(id) }}
         />
       )}
       {sessionsOpen && (() => {
@@ -2942,8 +3229,13 @@ function App(): JSX.Element {
         const itemsByName = new Map(pocketAll.groups.flatMap((group) => group.items).map((item) => [item.pane.name, item]))
         const needle = activityQuery.trim().toLowerCase()
         const rows = baseRows.filter((row) => {
-          if (needle !== '' && !`${row.name} ${row.cwd} ${row.kind} ${row.title ?? ''} ${row.claudeName} ${titles[row.name] ?? ''}`.toLowerCase().includes(needle)) return false
           const live = sessions.find((session) => session.name === row.name)
+          const pane = itemsByName.get(row.name)
+          const text = [row.name, row.cwd, row.kind, row.title, row.claudeName, titles[row.name],
+            pane?.pane.branch, pane?.stateLabel, row.ws && pocketWorkspaceLabels[row.ws],
+            row.ws && pocketTabLabels[row.ws + ':' + row.tab]].join(' ').toLowerCase()
+          if (!needle.split(/\s+/).every(token => /^#\d+$/.test(token)
+            ? String(row.slot) === token.slice(1) : text.includes(token))) return false
           if (activityState === 'live') return row.alive
           if (activityState === 'exited') return !row.alive
           if (activityState === 'agents') return isAgentKind(row.kind)
@@ -2958,6 +3250,8 @@ function App(): JSX.Element {
           return (a.slot || Number.MAX_SAFE_INTEGER) - (b.slot || Number.MAX_SAFE_INTEGER)
         })
         const summary = activitySummary(sessions, state)
+        const hiddenSelections = picked.size - rows.filter(row => picked.has(row.name)).length
+        const singleOnly = !window.amber.writeCheckpoint
         const toggle = (n: string): void =>
           setPicked((p) => { const c = new Set(p); if (!c.delete(n)) c.add(n); return c })
         // Adopt a session no pane can show (`amber create foo`, or a name from
@@ -2994,34 +3288,37 @@ function App(): JSX.Element {
                     : <>Every retained Amber session. They outlive the app on purpose. Killing one ends its pty and everything running in it. A tagged <em>no pane</em> session can be adopted into the current tab.</>}
                 </p>
                 <div className="productivity-controls" style={{ paddingInline: 0 }}>
-                  <input className="productivity-search" placeholder="Filter sessions" value={activityQuery} onChange={(event) => setActivityQuery(event.target.value)} />
-                  <select value={activityState} onChange={(event) => setActivityState(event.target.value as typeof activityState)}>
+                  <input className="productivity-search" aria-label="Filter sessions" placeholder="Filter sessions" value={activityQuery} onChange={(event) => setActivityQuery(event.target.value)} />
+                  <select aria-label="Session state" value={activityState} onChange={(event) => setActivityState(event.target.value as typeof activityState)}>
                     <option value="all">all states</option><option value="live">live</option><option value="exited">exited</option><option value="agents">agents</option><option value="retrying">retrying</option><option value="fallback">fallback</option><option value="suspended">suspended</option>
                   </select>
-                  <select value={activitySort} onChange={(event) => setActivitySort(event.target.value as typeof activitySort)}>
+                  <select aria-label="Sort sessions" value={activitySort} onChange={(event) => setActivitySort(event.target.value as typeof activitySort)}>
                     <option value="slot">slot</option><option value="activity">activity</option><option value="memory">memory</option><option value="name">name</option>
                   </select>
                 </div>
+                <details className="session-preferences"><summary>Activity summary{productivityAvailable && !remoteHost ? ' and notifications' : ''}</summary>
                 <div className="activity-summary" aria-label="session activity summary">
                   <span><strong>{summary.total}</strong> total</span><span><strong>{summary.alive}</strong> live</span><span><strong>{summary.exited}</strong> exited</span>
                   <span><strong>{Math.max(0, summary.agents - summary.retrying - summary.fallback - summary.suspended)}</strong> agents running</span>
                   <span><strong>{summary.retrying}</strong> retrying</span><span><strong>{summary.fallback}</strong> fallback</span><span><strong>{summary.suspended}</strong> parked</span>
-                  <span><strong>{summary.unseen}</strong> unseen</span><span><strong>{fmtMem(summary.rssKb)}</strong> resident</span>
+                  <span><strong>{summary.unseen}</strong> unseen</span><span><strong>{summary.rssKb > 0 ? fmtMem(summary.rssKb) : 'Unmeasured'}</strong> resident</span>
                 </div>
-                <div className="notification-prefs" aria-label="desktop notification preferences">
+                {productivityAvailable && !remoteHost && <div className="notification-prefs" aria-label="desktop notification preferences">
                   {(['activity', 'exit', 'retry', 'fallback', 'pressure'] as const).map((pref) => <label key={pref}><input type="checkbox"
                     checked={productivity.notifications[pref]} onChange={(event) => updateProductivity((file) => ({ ...file, notifications: { ...file.notifications, [pref]: event.target.checked } }))} /> {pref}</label>)}
                   <label><input type="checkbox" checked={productivity.notifications.mutedWorkspaces.includes(currentWs)}
                     onChange={(event) => updateProductivity((file) => ({ ...file, notifications: { ...file.notifications, mutedWorkspaces: event.target.checked
                       ? [...file.notifications.mutedWorkspaces, currentWs] : file.notifications.mutedWorkspaces.filter((ws) => ws !== currentWs) } }))} /> mute ws {currentWs}</label>
-                </div>
+                </div>}
+                </details>
                 {rows.length === 0 && <div className="session-empty">
                   {sessionView === 'attention' && needle === '' && activityState === 'all' ? 'Nothing needs you.' : 'No sessions match these filters.'}
                 </div>}
                 <ul className="session-list">
                   {rows.map((r) => (
-                    <li key={r.name} className={'session-row' + (picked.has(r.name) ? ' picked' : '')}>
-                      <input type="checkbox" checked={picked.has(r.name)}
+                    <li key={r.name} className={'session-row activity-row' + (picked.has(r.name) ? ' picked' : '')}>
+                      <input type="checkbox" disabled={!connected || (singleOnly && picked.size > 0 && !picked.has(r.name))}
+                        checked={picked.has(r.name)}
                         aria-label={`select ${r.name}`} onChange={() => toggle(r.name)} />
                       <span className="session-slot">{r.slot ? `#${r.slot}` : '—'}</span>
                       <span className={'kind-dot ' + (isAgentKind(r.kind) ? r.kind : 'shell')}
@@ -3034,16 +3331,18 @@ function App(): JSX.Element {
                         </span>
                         <span className="session-sub">
                           {r.name}{r.ws !== null ? ` · ws ${r.ws} · tab ${r.tab}` : ''}
-                          {r.claudeName ? ` · ${r.cwd}` : ''}
+                          {itemsByName.has(r.name) ? ' · ' + itemsByName.get(r.name)?.stateLabel : ''}
+                          {itemsByName.get(r.name)?.pane.branch ? ' · ' + itemsByName.get(r.name)?.pane.branch : ''}
                         </span>
                       </span>
+                      <span className="activity-actions">
                       {r.inPane && itemsByName.has(r.name) && (
                         <button className="btn btn-ghost session-show"
                           aria-label={`show ${r.name}`}
                           onClick={() => showDesktopItem(itemsByName.get(r.name)!)}>Show</button>
                       )}
                       {!r.inPane && r.alive && (
-                        <button className="btn btn-ghost session-adopt"
+                        <button className="btn btn-ghost session-adopt" disabled={!connected}
                           aria-label={`adopt ${r.name}`}
                           title={`open as a pane in ws ${currentWs} · tab ${currentTab} (renames the session)`}
                           onClick={() => adopt(r.name)}>Adopt</button>
@@ -3052,7 +3351,7 @@ function App(): JSX.Element {
                       {isAgentKind(r.kind) && r.alive && (() => {
                         const live = sessions.find((session) => session.name === r.name)
                         const userFrozen = frozenSet.has(r.name) || live?.run_state === 'suspended'
-                        return <button className="btn btn-ghost session-adopt" onClick={() => {
+                        return <button className="btn btn-ghost session-adopt" disabled={!connected} onClick={() => {
                           if (userFrozen) unfreezePane(r.name)
                           else freezePane(r.name, '')
                         }}>{userFrozen ? 'Unfreeze' : 'Freeze'}</button>
@@ -3060,17 +3359,23 @@ function App(): JSX.Element {
                       {isAgentKind(r.kind) && r.alive && (() => {
                         const live = sessions.find((session) => session.name === r.name)
                         const isProtected = live?.protected === true
-                        return <button className="btn btn-ghost session-adopt"
+                        return <button className="btn btn-ghost session-adopt" disabled={!connected}
                           title={isProtected ? 'Allow automatic suspension again' : 'Never park this session automatically'}
                           onClick={() => setProtected(r.name, !isProtected)}>{isProtected ? 'Unprotect' : 'Protect'}</button>
                       })()}
-                      <button className="btn btn-ghost session-adopt" onClick={() => { setSessionsOpen(false); openProductivity('bookmarks') }}>Bookmarks</button>
-                      <button className="btn btn-ghost session-adopt" onClick={() => exportHandoff(r.name)}>Export</button>
+                      {productivityAvailable && <>
+                        <button className="btn btn-ghost session-adopt" onClick={() => { setSessionsOpen(false); openProductivity('bookmarks') }}>Bookmarks</button>
+                        <button className="btn btn-ghost session-adopt" onClick={() => exportHandoff(r.name)}>Export</button>
+                      </>}
+                      </span>
                     </li>
                   ))}
                 </ul>
-                <div className="dialog-actions">
-                  <button className="btn danger-btn" disabled={picked.size === 0}
+                <div className="dialog-actions selection-bar">
+                  {singleOnly && <span>End one session at a time. Bulk close requires desktop checkpoints.</span>}
+                  {hiddenSelections > 0 && <span role="status">{hiddenSelections} selected outside this filter</span>}
+                  {picked.size > 0 && <button className="btn" onClick={() => setPicked(new Set())}>Clear selection</button>}
+                  <button className="btn danger-btn" disabled={!connected || picked.size === 0 || hiddenSelections > 0}
                     onClick={() => { setSessionsOpen(false); setKillAsk([...picked]); setPicked(new Set()) }}>
                     Kill selected ({picked.size})
                   </button>
@@ -3266,7 +3571,7 @@ function App(): JSX.Element {
       )}
       {productivityOverlay === 'palette' && <CommandPalette entries={paletteEntries} onClose={() => setProductivityOverlay(null)} />}
       {productivityOverlay === 'pane-picker' && <PanePickerDialog entries={paletteEntries.filter((entry) => entry.id.startsWith('pane:'))} onClose={() => setProductivityOverlay(null)} />}
-      {titleEditPane !== null && <PaneTitleDialog current={paneMeta[titleEditPane]?.friendlyTitle ?? ''}
+      {titleEditPane !== null && <PaneTitleDialog current={sessions.find(s => s.name === titleEditPane)?.title ?? paneMeta[titleEditPane]?.friendlyTitle ?? ''}
         onSave={(value) => { onSetPaneTitle(titleEditPane, value); setTitleEditPane(null) }} onClose={() => setTitleEditPane(null)} />}
       {productivityOverlay === 'search' && <GlobalSearchDialog results={searchResults} loading={searchLoading} error={searchError}
         onClose={() => setProductivityOverlay(null)} onSearch={runGlobalSearch}
@@ -3329,7 +3634,14 @@ function App(): JSX.Element {
                 onClick={() => setShowHelp(false)}><Icon name="close" /></button>
             </div>
             <ul className="help-list">
-              {CHORD_TABLE.map((c) => (
+              <li><span className="help-desc">Move between the terminal and workspace controls</span>
+                <kbd className="help-keys">Ctrl + Shift + F6</kbd></li>
+              <li><label><input type="checkbox" checked={readerMode}
+                onChange={e => setReaderMode(e.target.checked)} /> Screen reader mode for the focused terminal</label></li>
+              <li>Use the pane menu to move or split. Focus a divider and press Enter for equal sizes, or use arrow keys.</li>
+              <li>On the web, / follows the host grid. /app opens the full workspace or Pocket. Focus may resize the terminal.
+                Swipe with two fingers to scroll. Use Page Up or Page Down when an app ignores swipes.</li>
+              {CHORD_TABLE.filter((c) => productivityAvailable || c.action !== 'global-search').map((c) => (
                 <li key={c.action}>
                   <span className="help-desc">{c.desc}</span>
                   <kbd className="help-keys">{chordLabel(c.action)}</kbd>
@@ -3343,6 +3655,9 @@ function App(): JSX.Element {
           </div>
         </div>
       )}
+      {folderOpen && <FolderDialog current={cwd} folders={sessions.map((s) => s.cwd)}
+        onSave={setCwd} onClose={() => setFolderOpen(false)} />}
+      </PanelBoundary>
     </div>
   )
 }

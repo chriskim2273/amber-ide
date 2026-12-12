@@ -143,7 +143,6 @@ export function PiComposer({
       }} />
     <div className="pi-composer-actions">
       <span className="pi-composer-help">Enter to send · Shift+Enter for a new line</span>
-      {!available && <span className="pi-composer-offline">Bridge offline</span>}
       {uploading && <button type="button" className="btn btn-ghost" onClick={() => onCancelUpload?.()}>Cancel upload</button>}
       {!uploading && !confirmStop && <>
         {!available ? null : <select value={delivery} onChange={(event) => onDeliveryChange(event.currentTarget.value as PiDelivery)} aria-label="Delivery mode">

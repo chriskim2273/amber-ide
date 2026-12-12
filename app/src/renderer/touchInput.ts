@@ -89,6 +89,8 @@ export function keyBytes(key: string, appMode: boolean, ctrl: boolean): string {
       // A single printable character with sticky Ctrl held becomes its control
       // code (Ctrl-A … Ctrl-_), matching a real keyboard.
       if (ctrl && key.length === 1) {
+        if (key === ' ') return '\x00'
+        if (key === '?') return '\x7f'
         const c = key.toUpperCase().charCodeAt(0)
         if (c >= 64 && c <= 95) return String.fromCharCode(c & 0x1f)
       }

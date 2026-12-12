@@ -13,6 +13,8 @@ function score(entry: PaletteEntry, raw: string): number | null {
   if (query === '') return 0
   const label = entry.label.toLowerCase()
   const haystack = `${label} ${entry.detail} ${entry.keywords}`.toLowerCase()
+  // A slot is an identifier. #2 must never pick #20, even via fuzzy matching.
+  if (/^#\d+$/.test(query)) return haystack.split(/\s+/).includes(query) ? 0 : null
   if (label === query) return 0
   if (label.startsWith(query)) return 1
   const direct = haystack.indexOf(query)

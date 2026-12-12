@@ -36,6 +36,8 @@ describe('keyBytes', () => {
   it('turns a letter into its control code under sticky ctrl', () => {
     expect(keyBytes('c', false, true)).toBe('\x03')
     expect(keyBytes('d', false, true)).toBe('\x04')
+    expect(keyBytes(' ', false, true)).toBe('\x00')
+    expect(keyBytes('?', false, true)).toBe('\x7f')
     expect(keyBytes('c', false, false)).toBe('c')
   })
 

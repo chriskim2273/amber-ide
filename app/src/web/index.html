@@ -1,11 +1,11 @@
 <!doctype html>
-<html>
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <title>amber-ide</title>
-    <!-- Reserve two-finger gestures for terminal scrolling. -->
+    <!-- Only the terminal reserves two-finger gestures for scrolling. -->
     <meta name="viewport"
-      content="width=device-width, initial-scale=1, user-scalable=no, viewport-fit=cover" />
+      content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <!-- Standalone launch from the home screen on iOS; Android reads the
          manifest's display field instead. -->
     <meta name="apple-mobile-web-app-capable" content="yes" />
@@ -16,7 +16,6 @@
     <link rel="apple-touch-icon" href="/icon.png" />
     <style>
       html, body, #root { margin: 0; height: 100%; background: #000; }
-      html { touch-action: pan-x pan-y; }
       .terminal-host { touch-action: pan-x; }
     </style>
   </head>

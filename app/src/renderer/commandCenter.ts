@@ -90,7 +90,7 @@ function classify(
   // honest working signal Amber has is output not yet seen by the user; no wall
   // clock or TUI scraping is invented here.
   if (isAgentKind(pane.kind)) {
-    return { group: 'working', stateLabel: `${kindLabel(pane.kind)} working`, urgency: 0 }
+    return { group: 'working', stateLabel: `${kindLabel(pane.kind)} running`, urgency: 0 }
   }
   if (unseenActivity) return { group: 'working', stateLabel: 'Recent output', urgency: 0 }
   return { group: 'quiet', stateLabel: `Quiet ${pane.kind || 'session'}`, urgency: 0 }

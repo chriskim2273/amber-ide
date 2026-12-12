@@ -13,10 +13,10 @@ export const MOBILE_MAX_WIDTH = 820
 // Pocket normally uses the physical device width. The explicit desktop option
 // asks the mobile browser for a conventional laptop-sized layout viewport so
 // the unchanged desktop chrome can fit and be scaled down as one whole surface,
-// just like a browser's “Request desktop site” mode. Both views reserve
-// two-finger gestures for the terminal.
-export const MOBILE_VIEWPORT_CONTENT = 'width=device-width, initial-scale=1, user-scalable=no, viewport-fit=cover'
-export const DESKTOP_VIEWPORT_CONTENT = 'width=1180, user-scalable=no, viewport-fit=cover'
+// just like a browser's “Request desktop site” mode. Leave page zoom enabled
+// in both modes. Only terminal surfaces reserve the two-finger gesture.
+export const MOBILE_VIEWPORT_CONTENT = 'width=device-width, initial-scale=1, viewport-fit=cover'
+export const DESKTOP_VIEWPORT_CONTENT = 'width=1180, viewport-fit=cover'
 
 interface ViewportDocument {
   querySelector(selector: string): { setAttribute(name: string, value: string): void } | null
@@ -31,8 +31,9 @@ export function applyViewportMode(doc: ViewportDocument, desktop: boolean): bool
 
 const COARSE_QUERY = '(pointer: coarse)'
 
-export function isMobileViewport(width: number, coarsePointer: boolean): boolean {
-  return coarsePointer && width <= MOBILE_MAX_WIDTH
+export function isMobileViewport(width: number, coarsePointer: boolean, height = Infinity): boolean {
+  // The layout viewport, not visualViewport, stays stable over a soft keyboard.
+  return coarsePointer && (width <= MOBILE_MAX_WIDTH || (height <= 540 && width <= 1024))
 }
 
 export type MobileViewMode = 'auto' | 'pocket' | 'desktop'
@@ -57,7 +58,7 @@ export function useMobile(): boolean {
   const read = (): boolean => {
     if (typeof window === 'undefined') return false
     const coarse = window.matchMedia?.(COARSE_QUERY).matches ?? false
-    return isMobileViewport(window.innerWidth, coarse)
+    return isMobileViewport(window.innerWidth, coarse, window.innerHeight)
   }
   const [mobile, setMobile] = useState(read)
   useEffect(() => {

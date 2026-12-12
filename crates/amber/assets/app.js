@@ -75,6 +75,8 @@ function keyBytes(key, appMode, ctrl) {
   switch (key) {
     case 'esc': return '\x1b';
     case 'tab': return '\t';
+    case 'shift-tab': return '\x1b[Z';
+    case 'enter': return '\r';
     case 'ctrl-c': return '\x03';
     case 'page-up': return ctrl ? '\x1b[5;5~' : '\x1b[5~';
     case 'page-down': return ctrl ? '\x1b[6;5~' : '\x1b[6~';
@@ -117,6 +119,21 @@ function main() {
   var freshBacklog = false; // next binary frame is the replayed scrollback
   var term = null;
   var ctrlSticky = false;
+  var ready = false;
+  var generation = 0;
+  var needsOpen = false;
+  var lastTrigger = null;
+  function setReady(next) {
+    if (!next) {
+      generation++;
+      setCtrl(false);
+    }
+    ready = next;
+    var row = open && sessionByName(open);
+    var paused = !ready || !row || row.alive === false || row.run_state === 'suspended';
+    $('keybar').querySelectorAll('button').forEach(function (button) { button.disabled = paused; });
+    if (term) term.options.disableStdin = !!paused;
+  }
   var zoom = +(localStorage.getItem('amber.zoom') || 1) || 1;
   // Geometry: the server reports each session's live pty cols/rows, and xterm is
   // sized to MATCH them (a full-screen TUI only renders correctly then). This
@@ -198,6 +215,7 @@ function main() {
     b.type = 'button';
     b.className = 'pill' + (on ? ' on' : '');
     b.textContent = text;
+    b.setAttribute('aria-pressed', String(on));
     b.addEventListener('click', click);
     return b;
   }
@@ -223,7 +241,10 @@ function main() {
       var kind = window.prompt('kind: shell, claude, grok, codex, opencode, hermes or pi', 'shell');
       if (!kind) return;
       var s = sessionByName(firstPaneOf(ws, cur)) || sessions[0];
-      newPane(kind.trim(), (s && s.cwd) || '/');
+      var folder = window.prompt('Working directory on the host', (s && s.cwd) || '');
+      if (folder === null) return;
+      if (!folder.startsWith('/') || /[\r\n\0]/.test(folder)) { banner('Enter a host folder starting with /.', 'warn'); return; }
+      newPane(kind.trim(), folder);
     });
     add.classList.add('pill-add');
     tabBarEl.appendChild(add);
@@ -268,7 +289,17 @@ function main() {
   function matchesFilter(s) {
     var q = filterQuery.trim().toLowerCase();
     if (!q) return true;
-    return [s.title, s.cwd, s.name, s.kind].filter(Boolean).join(' ').toLowerCase().indexOf(q) >= 0;
+    var text = [s.title, s.cwd, s.name, s.kind, s.branch, stateLabel(s)].filter(Boolean).join(' ').toLowerCase();
+    return q.split(/\s+/).every(function (token) {
+      return /^#?\d+$/.test(token) ? String(s.slot) === token.replace(/^#/, '') : text.indexOf(token) >= 0;
+    });
+  }
+
+  function stateLabel(s) {
+    if (!s.alive) return 'Exited';
+    return ({ 'suspended': 'Frozen', 'memory-suspended': 'Parked', 'resource-suspended': 'Parked',
+      'claude-retrying': 'Retrying', 'shell-fallback': 'In shell', 'suspend-failed': 'Freeze failed'
+    })[s.run_state] || sessionKindLabel(s.kind);
   }
 
   // Lowest ord not taken by a live session in this ws/tab. Needs the live
@@ -324,12 +355,11 @@ function main() {
 
     var tag = document.createElement('span');
     tag.className = 'tile-tag';
-    tag.textContent = !s.alive ? 'exited'
-      : (s.run_state && s.run_state !== 'claude') ? s.run_state
-      : (s.kind || 'shell');
-
-    var menu = document.createElement('span');
+    tag.textContent = stateLabel(s);
+    var menu = document.createElement('button');
+    menu.type = 'button';
     menu.className = 'tile-menu';
+    menu.setAttribute('aria-label', 'Actions for ' + sessionTitle(s) + (s.slot ? ' #' + s.slot : ''));
     menu.textContent = '⋯';
     menu.addEventListener('click', function (e) {
       e.stopPropagation();          // don't open the terminal
@@ -341,7 +371,9 @@ function main() {
       if (pick === 'title') {
         var nextTitle = window.prompt('friendly title (blank clears)', s.title || '');
         if (nextTitle !== null) requestTitle(paneId, nextTitle);
-      } else if (pick === 'close') killPane(paneId);
+      } else if (pick === 'close') {
+        if (window.confirm('Kill ' + sessionTitle(s) + ' in ' + s.cwd + '? This stops the process.')) killPane(paneId);
+      }
       else if (pick === 'freeze') setFrozen(paneId, true);
       else if (pick === 'unfreeze') setFrozen(paneId, false);
       else if (pick && pick.indexOf('move') === 0) {
@@ -352,13 +384,22 @@ function main() {
         movePane(paneId, curWs, tabNum);
       }
     });
-    head.appendChild(menu);
+    var wrap = document.createElement('div');
+    wrap.className = 'tile-wrap';
+    wrap.appendChild(el);
+    wrap.appendChild(menu);
 
     el.appendChild(head);
     el.appendChild(title);
     el.appendChild(tag);
-    el.addEventListener('click', function () { openSession(paneId); });
-    return el;
+    if (s.branch) {
+      var branch = document.createElement('bdi');
+      branch.className = 'branch';
+      branch.textContent = s.branch;
+      el.appendChild(branch);
+    }
+    el.addEventListener('click', function () { openSession(paneId, el); });
+    return wrap;
   }
 
   function renderFlatList() {
@@ -412,17 +453,18 @@ function main() {
     t.textContent = normalizeTitle(s.title) || sessionKindLabel(s.kind) + (p ? ' · pane ' + p.ord : ' · ' + s.name);
     var sub = document.createElement('span');
     sub.className = 'row-sub';
-    sub.textContent = shortCwd(s.cwd);
+    if (s.slot) t.textContent = '#' + s.slot + ' · ' + t.textContent;
+    sub.textContent = shortCwd(s.cwd) + (s.branch ? ' · ' + s.branch : '');
     mid.appendChild(t);
     mid.appendChild(sub);
     b.appendChild(mid);
 
     var tag = document.createElement('span');
     tag.className = 'tag';
-    tag.textContent = !s.alive ? 'exited' : (s.run_state && s.run_state !== 'claude' ? s.run_state : '');
+    tag.textContent = stateLabel(s);
     b.appendChild(tag);
 
-    b.addEventListener('click', function () { openSession(s.name); });
+    b.addEventListener('click', function () { openSession(s.name, b); });
     return b;
   }
 
@@ -526,11 +568,18 @@ function main() {
     ctrlBtn.classList.toggle('on', on);
   }
 
-  function openSession(name) {
+  function openSession(name, trigger) {
+    if (!ready || !sessionByName(name)) { banner('Reconnect to open this session.', 'warn'); return; }
+    lastTrigger = trigger;
+    history.pushState({ amberFixedGrid: true }, '');
+    generation++;
     open = name;
+    needsOpen = false;
     freshBacklog = true;
     ensureTerm();
     term.reset();
+    setReady(ready);
+    term.textarea.setAttribute('aria-label', 'Terminal ' + sessionTitle(sessionByName(name)));
     titleEl.textContent = sessionTitle(sessionByName(name)) || name;
     viewList.hidden = true;
     viewTerm.hidden = false;
@@ -541,11 +590,15 @@ function main() {
   }
 
   function leave() {
+    generation++;
+    needsOpen = false;
     if (open) send({ t: 'close', name: open });
     open = null;
     setCtrl(false);
     viewTerm.hidden = true;
     viewList.hidden = false;
+    if (lastTrigger && lastTrigger.isConnected) lastTrigger.focus({ preventScroll: true });
+    else filterEl.focus({ preventScroll: true });
   }
 
   /* ---------- socket ---------- */
@@ -554,7 +607,7 @@ function main() {
     if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
   }
   function sendBytes(bytes) {
-    if (open && ws && ws.readyState === 1) ws.send(bytes);
+    if (open && ready && term && !term.options.disableStdin && ws && ws.readyState === 1) ws.send(bytes);
   }
 
   // Image paste targets mirror the server (all-terminal image paste): any live
@@ -584,6 +637,10 @@ function main() {
   // prompt's input still accepts a native long-press paste.
   function doPaste() {
     if (!open || !term) { banner('open a session first', 'warn'); return; }
+    var request = generation;
+    var target = open;
+    function current() { return ready && generation === request && open === target && !term.options.disableStdin; }
+    if (!current()) return;
     var nav = (typeof navigator !== 'undefined') ? navigator : null;
     var clip = nav && nav.clipboard ? nav.clipboard : null;
     if (!clip) {
@@ -597,6 +654,7 @@ function main() {
         if (isImagePasteTarget(open) && typeof clip.read === 'function') {
           var items;
           try { items = await clip.read(); } catch (e) { items = null; }
+          if (!current()) return;
           if (items) {
             for (var i = 0; i < items.length; i++) {
               var item = items[i];
@@ -606,12 +664,14 @@ function main() {
               }
               if (!imageType) continue;
               var blob = await item.getType(imageType);
-              var r = await fetch('/api/clipboard-image?name=' + encodeURIComponent(open), {
+              if (!current()) return;
+              var r = await fetch('/api/clipboard-image?name=' + encodeURIComponent(target), {
                 method: 'POST', credentials: 'same-origin',
                 headers: { 'content-type': blob.type || 'application/octet-stream' },
                 body: blob,
               });
               var body = await r.json().catch(function () { return null; });
+              if (!current()) return;
               if (r.ok && body && body.ok === true && typeof body.path === 'string') {
                 pasteText(body.path);
               } else {
@@ -625,9 +685,11 @@ function main() {
       } catch (e) { /* fall through to the text path below */ }
       try {
         var text = await clip.readText();
+        if (!current()) return;
         if (text) pasteText(text);
         else banner('clipboard is empty', 'warn');
       } catch (e) {
+        if (!current()) return;
         var fallback = window.prompt('Paste text to send:');
         if (fallback) pasteText(fallback);
       }
@@ -642,7 +704,12 @@ function main() {
   // winsize is shared with the desktop app's panes.
 
   function control(obj) {
-    if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj));
+    var name = obj.t === 'create' ? null : obj.name || obj.from;
+    if (!ready || !ws || ws.readyState !== 1 || (name && !sessionByName(name))) {
+      banner('Action not sent. Check the connection and session.', 'warn');
+      return;
+    }
+    send(obj);
   }
 
   // Keep the embedded client aligned with Rust/TS: Unicode White_Space edges
@@ -701,6 +768,7 @@ function main() {
   var CREATE_KINDS = { shell: 1, claude: 1, grok: 1, codex: 1, opencode: 1, hermes: 1, pi: 1 };
 
   function newPane(kind, cwd, title) {
+    if (!ready) { banner('Reconnect before creating a session.', 'warn'); return; }
     // Mirrors the server's CREATE_KINDS check (web.rs) so a bad kind banners
     // instead of silently no-opping.
     if (!CREATE_KINDS[kind]) { banner('kind must be shell, claude, grok, codex, opencode, hermes or pi', 'warn'); return; }
@@ -711,7 +779,11 @@ function main() {
     if (title !== undefined) create.title = title;
     control(create);
     renderList();
-    setTimeout(function () { delete pending[name]; renderList(); }, 3000);
+    setTimeout(function () {
+      if (pending[name] && !sessionByName(name)) banner('Creation unconfirmed. Check Sessions before trying again.', 'warn');
+      delete pending[name];
+      renderList();
+    }, 8000);
   }
 
   function killPane(name) { control({ t: 'kill', name: name }); }
@@ -734,19 +806,21 @@ function main() {
     clearTimeout(reconnectTimer);
     var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     ws = new WebSocket(proto + '//' + location.host + '/ws');
+    var link = ws;
+    var requiresFreshness = false;
+    function pauseUpstream() {
+      setReady(false);
+      banner('Session service unavailable. Input paused.', 'warn');
+    }
     ws.binaryType = 'arraybuffer';
-
-    ws.onopen = function () {
-      attempt = 0;
-      banner(null);
-      if (open) { freshBacklog = true; if (term) term.reset(); send({ t: 'open', name: open }); }
-    };
-
     ws.onmessage = function (ev) {
+      if (link !== ws) return;
       if (typeof ev.data !== 'string') {
-        if (!term) return;
+        if (!term || !open) return;
         if (freshBacklog) {
           freshBacklog = false;
+          if (!ev.data.byteLength) return;
+          term.reset();
           var replayTerm = term;
           var replayName = open;
           // Buffer state is accurate only after xterm finishes parsing replay.
@@ -773,15 +847,44 @@ function main() {
       }
       var msg;
       try { msg = JSON.parse(ev.data); } catch (e) { return; }
-      if (msg.t === 'created') {
+      if (msg.t === 'backlog' && msg.name === open) {
+        freshBacklog = true;
+      }
+      else if (msg.t === 'created') {
         titleCreated(msg.name);
       }
       else if (msg.t === 'titleSet') {
         titleSet(msg.name, msg.title);
       }
+      else if (msg.t === 'upstream' && msg.fresh === false) {
+        requiresFreshness = true;
+        pauseUpstream();
+      }
       else if (msg.t === 'sessions') {
-        sessions = msg.sessions || []; layout = msg.layout || null;
-        if (open) titleEl.textContent = sessionTitle(sessionByName(open)) || open;
+        if ('upstreamFresh' in msg) requiresFreshness = true;
+        if (!Array.isArray(msg.sessions) || (requiresFreshness && msg.upstreamFresh !== true)) {
+          pauseUpstream();
+          if (!sessions.length && Array.isArray(msg.sessions) && msg.sessions.length) {
+            sessions = msg.sessions;
+            layout = msg.layout || null;
+            renderList();
+          }
+          return;
+        }
+        sessions = msg.sessions; layout = msg.layout || null;
+        attempt = 0;
+        if (!ready) banner(null);
+        setReady(true);
+        if (open && !sessionByName(open)) {
+          banner('This session is no longer available. Return to Sessions.', 'warn');
+        } else if (open) {
+          titleEl.textContent = sessionTitle(sessionByName(open)) || open;
+          if (needsOpen) {
+            needsOpen = false;
+            freshBacklog = true;
+            send({ t: 'open', name: open });
+          }
+        }
         renderList(); syncGeom();
       }
       else if (msg.t === 'exit') {
@@ -790,17 +893,24 @@ function main() {
         // `Hub::error_msg` (web.rs) broadcasts to EVERY connected client with
         // no correlation id — with two phones/tabs open, a gesture rejected
         // for one shows this toast on both. Accepted, out of scope here.
+        if (msg.msg === 'daemon unreachable') {
+          pauseUpstream();
+          return;
+        }
         banner(msg.msg || 'error', 'warn');
-        setTimeout(function () { banner(''); }, 6000);
+        setTimeout(function () { if (ready && ws === link && bannerEl.textContent === msg.msg) banner(''); }, 6000);
       }
     };
 
     ws.onclose = function () {
+      if (link !== ws) return;
+      setReady(false);
+      needsOpen = !!open;
       var d = backoffMs(attempt++);
       banner('Disconnected — reconnecting…', 'warn');
       reconnectTimer = setTimeout(connect, d);
     };
-    ws.onerror = function () { try { ws.close(); } catch (e) {} };
+    ws.onerror = function () { try { link.close(); } catch (e) {} };
   }
 
   /* ---------- wiring ---------- */
@@ -815,7 +925,14 @@ function main() {
       renderList();
     }
   });
-  $('back').addEventListener('click', leave);
+  $('back').addEventListener('click', function () {
+    if (history.state && history.state.amberFixedGrid) history.back();
+    else leave();
+  });
+  window.addEventListener('popstate', function () { if (open) leave(); });
+  $('guide').addEventListener('click', function () {
+    window.alert('This view keeps the host grid. Open /app for Amber Pocket, where Focus can resize it. Search by # or branch. Swipe with two fingers to scroll. Use Page Up and Page Down in full-screen apps. Ctrl applies to the next key. Back leaves the process running.');
+  });
   $('zoom-in').addEventListener('click', function () { setZoom(zoom * 1.25); });
   $('zoom-out').addEventListener('click', function () { setZoom(zoom / 1.25); });
 
@@ -833,7 +950,7 @@ function main() {
     var btn = ev.target.closest ? ev.target.closest('.key') : null;
     if (!btn) return;
     var key = btn.getAttribute('data-key');
-    if (key === 'ctrl') { setCtrl(!ctrlSticky); return; }
+    if (key === 'ctrl') { setCtrl(!ctrlSticky); if (term) term.focus(); return; }
     if (key === 'paste') { setCtrl(false); doPaste(); return; }
     var appMode = !!(term && term.modes && term.modes.applicationCursorKeysMode);
     var s = keyBytes(key, appMode, ctrlSticky);
@@ -854,9 +971,9 @@ function main() {
   // Safari exposes pinch as gesture events and other desktop browsers expose
   // trackpad pinch as Ctrl+wheel. Keep both out of the terminal.
   function preventPinch(ev) { ev.preventDefault(); }
-  document.addEventListener('gesturestart', preventPinch, { passive: false });
-  document.addEventListener('gesturechange', preventPinch, { passive: false });
-  document.addEventListener('wheel', function (ev) {
+  screenEl.addEventListener('gesturestart', preventPinch, { passive: false });
+  screenEl.addEventListener('gesturechange', preventPinch, { passive: false });
+  screenEl.addEventListener('wheel', function (ev) {
     if (!ev.ctrlKey) return;
     ev.preventDefault();
     ev.stopPropagation();
@@ -999,7 +1116,14 @@ function main() {
 
   /* ---------- boot: fragment token -> cookie ---------- */
 
-  (async function boot() {
+  var retries = 0;
+  function retryBoot() {
+    if (retries++ < 3) {
+      banner('Server unreachable. Retrying…', 'warn');
+      setTimeout(boot, 2000);
+    } else banner('Cannot reach Amber. Check the host, then reload.', 'warn');
+  }
+  async function boot() {
     var m = /[#&]t=([^&]+)/.exec(location.hash || '');
     if (m) {
       try {
@@ -1014,24 +1138,26 @@ function main() {
     try {
       r = await fetch('/api/sessions', { credentials: 'same-origin' });
     } catch (e) {
-      banner('Server unreachable — retrying…', 'warn');
-      setTimeout(boot, 2000);
+      retryBoot();
       return;
     }
     if (r.status === 401 || r.status === 403) {
-      banner('Not signed in — open the link from the QR code.', 'error');
+      banner('Open Remote access on the host and scan a fresh link in this browser.', 'error');
       return;
     }
-    if (r.ok) {
-      try {
-        var d = await r.json();
-        sessions = (d && d.sessions) || [];
-        layout = (d && d.layout) || null;
-      } catch (e) {}
-    }
+    if (r.status === 429) { banner('Too many attempts. Wait, then reload.', 'warn'); return; }
+    if (!r.ok) { retryBoot(); return; }
+    try {
+      var d = await r.json();
+      if (!d || !Array.isArray(d.sessions)) { retryBoot(); return; }
+      sessions = d.sessions;
+      layout = d.layout || null;
+      if (d.upstreamFresh === false) banner('Showing last known sessions. Input paused.', 'warn');
+    } catch (e) { retryBoot(); return; }
     renderList();
     connect();
-  })();
+  }
+  boot();
 }
 
 if (typeof document !== 'undefined') {

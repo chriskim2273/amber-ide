@@ -18,6 +18,7 @@ export interface KeyBarTarget {
   appMode: () => boolean
   /** Return focus to the terminal so the soft keyboard stays up. */
   focus: () => void
+  ownsInput?: (element: EventTarget | null) => boolean
 }
 
 /**
@@ -38,6 +39,7 @@ export function KeyboardDock({ target }: { target: KeyBarTarget | null }): JSX.E
         window.innerHeight,
         viewport?.height ?? null,
         viewport?.offsetTop ?? 0,
+        viewport?.scale ?? 1,
       )
       el.style.transform = inset > 0 ? `translate3d(0, -${inset}px, 0)` : ''
       el.classList.toggle('keyboard-open', inset > 0)
@@ -63,12 +65,75 @@ export function KeyBar({ target }: { target: KeyBarTarget | null }): JSX.Element
   // Sticky Ctrl: a phone cannot hold a modifier, so it latches for one key.
   const [ctrl, setCtrl] = useState(false)
 
+  const row = useRef<HTMLDivElement>(null)
+  const [atEnd, setAtEnd] = useState(false)
+  const [overflow, setOverflow] = useState(false)
+  useEffect(() => {
+    const el = row.current
+    if (!el) return
+    const update = (): void => {
+      setAtEnd(el.scrollLeft + el.clientWidth >= el.scrollWidth - 2)
+      setOverflow(el.scrollWidth > el.clientWidth + 2)
+    }
+    update()
+    el.addEventListener('scroll', update)
+    window.addEventListener('resize', update)
+    return () => {
+      el.removeEventListener('scroll', update)
+      window.removeEventListener('resize', update)
+    }
+  }, [])
+  useEffect(() => { setCtrl(false) }, [target])
+  useEffect(() => {
+    if (!ctrl || !target) return
+    const clear = (): void => setCtrl(false)
+    const consume = (event: KeyboardEvent | InputEvent, text: string): void => {
+      if (!target.ownsInput?.(event.target)) return
+      clear()
+      if (event.isComposing || !event.cancelable) return
+      // Leave non-control keys with xterm, including Enter and Escape.
+      // Physical arrows and paging match the on-screen button sequences.
+      const navigation: Record<string, string> = {
+        ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right',
+        PageUp: 'page-up', PageDown: 'page-down',
+      }
+      const key = /^[A-Za-z? @-\x5f]$/.test(text) ? text : navigation[text]
+      if (!key) return
+      event.preventDefault()
+      event.stopImmediatePropagation()
+      target.send(keyBytes(key, target.appMode(), true))
+    }
+    const typed = (event: KeyboardEvent): void => {
+      if (event.metaKey || event.altKey || event.ctrlKey) { clear(); return }
+      // A soft keyboard can issue an unidentified keydown before beforeinput.
+      if (['Shift', 'Unidentified', 'Process', 'Dead'].includes(event.key)) return
+      consume(event, event.key)
+    }
+    const inserted = (event: InputEvent): void => {
+      if (event.inputType === 'insertText' && event.data?.length === 1) consume(event, event.data)
+      else clear()
+    }
+    window.addEventListener('keydown', typed, true)
+    window.addEventListener('beforeinput', inserted, true)
+    window.addEventListener('blur', clear, true)
+    window.addEventListener('compositionstart', clear, true)
+    window.addEventListener('paste', clear, true)
+    return () => {
+      window.removeEventListener('keydown', typed, true)
+      window.removeEventListener('beforeinput', inserted, true)
+      window.removeEventListener('blur', clear, true)
+      window.removeEventListener('compositionstart', clear, true)
+      window.removeEventListener('paste', clear, true)
+    }
+  }, [ctrl, target])
+
   const press = (key: string): void => {
+    if (!target) return
     if (key === 'ctrl') {
+      target.focus()
       setCtrl((c) => !c)
       return
     }
-    if (!target) return
     const bytes = keyBytes(key, target.appMode(), ctrl)
     if (bytes) target.send(bytes)
     setCtrl(false)
@@ -77,27 +142,37 @@ export function KeyBar({ target }: { target: KeyBarTarget | null }): JSX.Element
   }
 
   return (
-    <div
-      className="key-bar"
-      role="toolbar"
-      aria-label="Terminal keys"
-      // A tap must never blur xterm's hidden textarea: that closes the phone
-      // keyboard between every keypress. Same guard the hand-written phone UI
-      // uses (assets/app.js:626).
-      onPointerDown={(e) => e.preventDefault()}
-    >
-      {KEY_BAR.map((k) => (
-        <button
-          key={k.key}
-          className={`key${k.wide === true ? ' wide' : ''}${k.key === 'ctrl' && ctrl ? ' armed' : ''}`}
-          data-key={k.key}
-          aria-label={k.key === 'page-up' ? 'Page Up' : k.key === 'page-down' ? 'Page Down' : k.key}
-          aria-pressed={k.key === 'ctrl' ? ctrl : undefined}
-          onClick={() => press(k.key)}
-        >
-          {k.label}
-        </button>
-      ))}
+    <div className="key-bank">
+      <div ref={row}
+        className="key-bar"
+        role="toolbar"
+        aria-label="Terminal keys"
+        // A tap must never blur xterm's hidden textarea: that closes the phone
+        // keyboard between every keypress. Same guard the hand-written phone UI
+        // uses (assets/app.js:626).
+        onPointerDown={(e) => e.preventDefault()}
+      >
+        {KEY_BAR.map((k) => (
+          <button
+            key={k.key}
+            disabled={!target}
+            className={`key${k.wide === true ? ' wide' : ''}${k.key === 'ctrl' && ctrl ? ' armed' : ''}`}
+            data-key={k.key}
+            aria-label={k.key === 'page-up' ? 'Page Up' : k.key === 'page-down' ? 'Page Down' : k.key}
+            aria-pressed={k.key === 'ctrl' ? ctrl : undefined}
+            onClick={() => press(k.key)}
+          >
+            {k.label}
+          </button>
+        ))}
+      </div>
+      {overflow && <button type="button" className="key-bank-switch"
+        aria-label={atEnd ? 'Show primary keys' : 'Show arrows and paging'}
+        onPointerDown={e => e.preventDefault()}
+        onClick={() => {
+          const el = row.current
+          if (el) el.scrollLeft = atEnd ? 0 : el.scrollWidth
+        }}>{atEnd ? '‹' : '›'}</button>}
     </div>
   )
 }

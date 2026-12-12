@@ -181,6 +181,7 @@ export function RouterPanel({ status, onClose, onRefresh }: Props): JSX.Element 
       <div
         className="help-card dialog-card router-dialog"
         role="dialog"
+        aria-modal="true"
         aria-label="Model router"
         onClick={(e) => e.stopPropagation()}
       >

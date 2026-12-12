@@ -1,64 +1,67 @@
 import './desktop-only.css'
+import { installAmber } from './install'
 
 // Safari exposes pinch through gesture events. Other desktop browsers expose
 // trackpad pinch as a Ctrl+wheel, which must also stay out of the terminal.
-const preventPinch = (event: Event): void => event.preventDefault()
+const inTerminal = (event: Event): boolean =>
+  event.target instanceof Element && !!event.target.closest('.terminal-host')
+const preventPinch = (event: Event): void => {
+  if (inTerminal(event)) event.preventDefault()
+}
 document.addEventListener('gesturestart', preventPinch, { passive: false })
 document.addEventListener('gesturechange', preventPinch, { passive: false })
 document.addEventListener('wheel', (event) => {
-  if (!event.ctrlKey) return
+  if (!event.ctrlKey || !inTerminal(event)) return
   event.preventDefault()
   event.stopPropagation()
 }, { capture: true, passive: false })
 
-// Web build entry point.
-//
-// Auth bootstrap (mirrors `crates/amber/assets/app.js`'s `boot()` — the
-// hand-written mobile UI already solved this, so it's copied rather than
-// reinvented): the URL fragment carries the one-time token (never sent to the
-// server automatically — that's the point of using the fragment), so this
-// POSTs it to `/api/auth` to trade it for the `HttpOnly; SameSite=Strict`
-// cookie, then scrubs it from the URL bar/history before rendering anything.
-async function bootstrapAuth(): Promise<void> {
-  const m = /[#&]t=([^&]+)/.exec(location.hash || '')
-  if (m) {
-    const token = m[1] ?? ''
-    try {
-      await fetch('/api/auth', { method: 'POST', body: decodeURIComponent(token), credentials: 'same-origin' })
-    } catch {
-      // fall through — the shim's WS will show 'disconnected' either way
-    }
-    history.replaceState(null, '', location.pathname + location.search)
+// Auth and host defaults must both succeed before a renderer may create panes.
+async function start(): Promise<void> {
+  const root = document.getElementById('root')!
+  const status = document.createElement('p')
+  status.role = 'status'
+  status.textContent = 'Connecting to Amber…'
+  const panel = document.createElement('main')
+  panel.className = 'bootstrap'
+  panel.append(status)
+  root.replaceChildren(panel)
+  const fail = (code: number): void => {
+    status.textContent = code === 401 || code === 403
+      ? 'Access required. Open a fresh link from Remote access in the Amber desktop app.'
+      : code === 429 ? 'Too many attempts. Wait a minute before trying again.'
+        : 'Cannot reach Amber. Check the host and your connection, then try again.'
+    const retry = document.createElement('button')
+    retry.textContent = 'Retry'
+    retry.onclick = () => { void start() }
+    panel.append(retry)
   }
-}
-
-// `homeDir` (spec §3 "Env" row) must be a real value BEFORE `window.amber` is
-// installed: `main.tsx` reads it via `useState(() => window.amber?.homeDir ??
-// '/')`, a lazy initializer that runs exactly ONCE — patching it in after the
-// fact would permanently stick every pane's default cwd at whatever
-// placeholder was there first, and `map_browser_msg`'s `Path::new(cwd)
-// .is_dir()` check would then happily create sessions rooted at it.
-async function fetchBootstrap(): Promise<{ home: string }> {
+  const token = /[#&]t=([^&]+)/.exec(location.hash)?.[1]
+  if (token) history.replaceState(null, '', location.pathname + location.search)
   try {
-    const r = await fetch('/api/bootstrap', { credentials: 'same-origin' })
-    if (!r.ok) return { home: '/' }
-    const body = (await r.json()) as { home?: string }
-    // `main.tsx`'s own `?? '/'` fallback does not rescue an empty string
-    // (only null/undefined) — defend here too, the same way preload's
-    // `homeArg || '/'` already does, so a server that ever slipped and served
-    // `""` still can't turn every `+ Pane` into a silent no-op.
-    return { home: body.home || '/' }
-  } catch {
-    return { home: '/' }
-  }
+    if (token) {
+      const auth = await fetch('/api/auth', { method: 'POST', body: decodeURIComponent(token),
+        credentials: 'same-origin', signal: AbortSignal.timeout(10000) })
+      if (!auth.ok) return fail(auth.status)
+    }
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const response = await fetch('/api/bootstrap', { credentials: 'same-origin',
+          cache: 'no-store', signal: AbortSignal.timeout(8000) })
+        if (response.status >= 500) throw new Error()
+        if (!response.ok) return fail(response.status)
+        const { home } = await response.json() as { home?: unknown }
+        if (typeof home !== 'string' || !home.startsWith('/')) return fail(0)
+        installAmber(home)
+        break
+      } catch {
+        if (attempt > 0) return fail(0)
+        status.textContent = 'Still connecting. Check that Amber is running on your computer.'
+        await new Promise((resolve) => setTimeout(resolve, 1200))
+      }
+    }
+  } catch { return fail(0) }
+  await import('../renderer/main')
 }
 
-void (async (): Promise<void> => {
-  await bootstrapAuth()
-  const boot = await fetchBootstrap()
-  // Install the shim BEFORE the renderer runs (main.tsx reads `window.amber`
-  // synchronously — bridgeReady check, homeDir initializer).
-  const { installAmber } = await import('./install')
-  installAmber(boot.home)
-  await import('../renderer/main')
-})()
+void start()

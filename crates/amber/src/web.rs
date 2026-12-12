@@ -1202,6 +1202,9 @@ struct Client {
 struct HubInner {
     /// Write half of the single daemon connection; `None` while unreachable.
     daemon: Option<LocalWriter>,
+    /// Only a complete Sessions frame on THIS daemon link validates the cache.
+    /// Deltas, layout changes and a connected writer alone cannot do that.
+    snapshot_received: bool,
     sessions: Vec<SessionInfo>,
     file: mosaic::LayoutFile,
     layout: String,
@@ -1297,6 +1300,7 @@ impl Hub {
             root,
             inner: Mutex::new(HubInner {
                 daemon: None,
+                snapshot_received: false,
                 sessions: Vec::new(),
                 file: mosaic::LayoutFile::default(),
                 layout: String::new(),
@@ -1359,10 +1363,10 @@ impl Hub {
         .to_string()
     }
 
-    /// JSON body for `GET /api/sessions`: `{"sessions":[…],"layout":{…}}`.
+    /// The HTTP list and the first WebSocket push share the same freshness bit.
     fn sessions_json(&self) -> String {
         let inner = self.inner.lock().unwrap();
-        Self::payload(&inner.sessions, &inner.layout)
+        Self::session_snapshot(&inner).to_string()
     }
 
     /// Whether `name` is a live daemon terminal that can receive a file path.
@@ -1380,21 +1384,21 @@ impl Hub {
             .any(|s| s.name == name && s.alive)
     }
 
-    fn payload(sessions: &[SessionInfo], layout: &str) -> String {
-        let list: Vec<_> = sessions.iter().map(session_json).collect();
+    fn session_snapshot(inner: &HubInner) -> serde_json::Value {
+        let sessions: Vec<_> = inner.sessions.iter().map(session_json).collect();
         let layout: serde_json::Value =
-            serde_json::from_str(layout).unwrap_or(serde_json::Value::Null);
-        serde_json::to_string(&serde_json::json!({ "sessions": list, "layout": layout }))
-            .unwrap_or_else(|_| r#"{"sessions":[],"layout":null}"#.into())
+            serde_json::from_str(&inner.layout).unwrap_or(serde_json::Value::Null);
+        serde_json::json!({
+            "sessions": sessions,
+            "layout": layout,
+            "upstreamFresh": inner.daemon.is_some() && inner.snapshot_received,
+        })
     }
 
-    fn sessions_msg(sessions: &[SessionInfo], layout: &str) -> Out {
-        let list: Vec<_> = sessions.iter().map(session_json).collect();
-        let layout: serde_json::Value =
-            serde_json::from_str(layout).unwrap_or(serde_json::Value::Null);
-        Out::Text(Arc::new(
-            serde_json::json!({ "t": "sessions", "sessions": list, "layout": layout }).to_string(),
-        ))
+    fn sessions_msg(inner: &HubInner) -> Out {
+        let mut payload = Self::session_snapshot(inner);
+        payload["t"] = serde_json::json!("sessions");
+        Out::Text(Arc::new(payload.to_string()))
     }
 
     fn render_layout(file: &mosaic::LayoutFile, sessions: &[SessionInfo]) -> String {
@@ -1412,7 +1416,7 @@ impl Hub {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = sync_channel(CLIENT_QUEUE_DEPTH);
         let mut inner = self.inner.lock().unwrap();
-        let _ = tx.try_send(Self::sessions_msg(&inner.sessions, &inner.layout));
+        let _ = tx.try_send(Self::sessions_msg(&inner));
         if inner.daemon.is_none() {
             let _ = tx.try_send(Self::error_msg("daemon unreachable"));
         }
@@ -1716,6 +1720,24 @@ impl Hub {
             Self::queue(&mut inner, |client| client.id == id, err);
             return;
         }
+        // During a reconnect old clients may still send a mutation based on
+        // cached rows. Keep subscriptions and grid handback available, but
+        // never forward such a command to an unverified replacement link.
+        if inner.daemon.is_some()
+            && !inner.snapshot_received
+            && !matches!(
+                msg,
+                BrowserMsg::Open { .. }
+                    | BrowserMsg::Close { .. }
+                    | BrowserMsg::PiOpen { .. }
+                    | BrowserMsg::PiClose { .. }
+                    | BrowserMsg::Release
+            )
+        {
+            let err = Self::error_msg("daemon unreachable");
+            Self::queue(&mut inner, |c| c.id == id, err);
+            return;
+        }
         let controls = map_browser_msg(&msg, previous.as_deref(), &inner.sessions);
         if controls.is_empty() {
             // `Release` legitimately maps to no control message — it acts on
@@ -1809,6 +1831,9 @@ impl Hub {
     /// Ignored when nothing is open.
     fn input(&self, id: u64, bytes: Vec<u8>) {
         let mut inner = self.inner.lock().unwrap();
+        if !inner.snapshot_received {
+            return;
+        }
         let Some(session) = inner
             .clients
             .iter()
@@ -1873,13 +1898,14 @@ impl Hub {
                 // churn every browser with an identical push, UNLESS the
                 // sidecar changed underneath us (layout_dirty), since the
                 // mosaic depends on the session set even when it's identical.
-                if inner.sessions == sessions && !inner.layout_dirty {
+                if inner.snapshot_received && inner.sessions == sessions && !inner.layout_dirty {
                     return;
                 }
+                inner.snapshot_received = true;
                 inner.layout_dirty = false;
                 inner.sessions = sessions;
                 inner.layout = Self::render_layout(&inner.file, &inner.sessions);
-                let msg = Self::sessions_msg(&inner.sessions, &inner.layout);
+                let msg = Self::sessions_msg(&inner);
                 Self::queue(&mut inner, |_| true, msg);
             }
             Frame::Control(ControlMsg::SessionsChanged { added, removed }) => {
@@ -1888,7 +1914,7 @@ impl Hub {
                 });
                 inner.sessions.extend(added);
                 inner.layout = Self::render_layout(&inner.file, &inner.sessions);
-                let msg = Self::sessions_msg(&inner.sessions, &inner.layout);
+                let msg = Self::sessions_msg(&inner);
                 Self::queue(&mut inner, |_| true, msg);
             }
             // Cached for the authenticated HTTP route, never pushed at a
@@ -2054,6 +2080,8 @@ fn run_daemon_link(hub: Arc<Hub>) {
                 {
                     let mut inner = hub.inner.lock().unwrap();
                     inner.daemon = Some(writer);
+                    // The next full snapshot must be published even if unchanged.
+                    inner.snapshot_received = false;
                     if watch_sessions {
                         Hub::write_daemon(&mut inner, &Frame::Control(ControlMsg::WatchSessions));
                     }
@@ -2113,6 +2141,13 @@ fn run_daemon_link(hub: Arc<Hub>) {
                 }
                 let mut inner = hub.inner.lock().unwrap();
                 inner.daemon = None;
+                // Invalidate immediately, including a quick reconnect that
+                // succeeds before the first failed connection attempt. Retain
+                // the displayed rows and leave old clients' list shape intact.
+                if std::mem::take(&mut inner.snapshot_received) {
+                    let lost = Out::Text(Arc::new(r#"{"t":"upstream","fresh":false}"#.into()));
+                    Hub::queue(&mut inner, |_| true, lost);
+                }
                 // Bounded hygiene: an Attach/DumpBacklog that never got its
                 // reply because the daemon died mid-flight would otherwise
                 // leak its entry forever. Reattaching on the next reconnect
@@ -4550,7 +4585,11 @@ mod tests {
         }
         let (_id, rx) = hub.add_client();
         match recv_out(&rx) {
-            Out::Text(text) => assert!(text.contains("amber-1-1-0-a"), "{text}"),
+            Out::Text(text) => {
+                assert!(text.contains("amber-1-1-0-a"), "{text}");
+                let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(value["upstreamFresh"], true);
+            }
             other => panic!("expected the initial sessions push, got {other:?}"),
         }
         drop(reader);
@@ -4571,6 +4610,42 @@ mod tests {
         }
         assert!(saw_watch && saw_pressure, "one quick drop must still watch sessions");
         drop(reader2);
+        let Out::Text(lost) = recv_out(&rx) else { panic!("expected stale signal") };
+        let status: serde_json::Value = serde_json::from_str(&lost).unwrap();
+        assert_eq!(status, serde_json::json!({ "t": "upstream", "fresh": false }));
+
+        // The replacement writer is connected, but hasn't sent a full list.
+        let (joining, joining_rx) = hub.add_client();
+        let Out::Text(cached) = recv_out(&joining_rx) else { panic!("expected cached sessions") };
+        let cached: serde_json::Value = serde_json::from_str(&cached).unwrap();
+        assert_eq!(cached["upstreamFresh"], false);
+        assert_eq!(cached["sessions"][0]["name"], "amber-1-1-0-a");
+        let http: serde_json::Value = serde_json::from_str(&hub.sessions_json()).unwrap();
+        assert_eq!(http["upstreamFresh"], false);
+        hub.handle_browser(joining, r#"{"t":"kill","name":"amber-1-1-0-a"}"#);
+        let Out::Text(rejected) = recv_out(&joining_rx) else { panic!("expected write rejection") };
+        assert!(rejected.contains("daemon unreachable"));
+        // The list doubles as recovery confirmation after a reported outage.
+        // Even unchanged sessions must reach clients on the new connection.
+        conn_write(
+            &mut conn2_write,
+            &Frame::Control(ControlMsg::Sessions {
+                sessions: vec![s("amber-1-1-0-a", "shell")],
+            }),
+        );
+        match recv_out(&rx) {
+            Out::Text(text) => {
+                assert!(text.contains("amber-1-1-0-a"), "{text}");
+                let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(value["upstreamFresh"], true);
+            }
+            other => panic!("expected the recovered sessions push, got {other:?}"),
+        }
+        let Out::Text(fresh) = recv_out(&joining_rx) else { panic!("expected fresh sessions") };
+        let fresh: serde_json::Value = serde_json::from_str(&fresh).unwrap();
+        assert_eq!(fresh["upstreamFresh"], true);
+        let http: serde_json::Value = serde_json::from_str(&hub.sessions_json()).unwrap();
+        assert_eq!(http["upstreamFresh"], true);
         conn2_write.shutdown().unwrap();
 
         let conn3 = listener.accept().unwrap();

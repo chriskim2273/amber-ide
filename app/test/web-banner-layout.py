@@ -21,7 +21,7 @@ with ThreadingHTTPServer(("127.0.0.1", 0), partial(Assets, directory=root)) as s
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=os.environ.get("CHROME_BIN"))
         page = browser.new_page(viewport={"width": 1280, "height": 800})
-        page.route("**/api/**", lambda route: route.fulfill(json={}))
+        page.route("**/api/**", lambda route: route.fulfill(json={"home": "/home/dev"}))
         sockets = []
 
         def connect(socket):

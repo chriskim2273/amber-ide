@@ -39,58 +39,52 @@ export function PaneTitleDialog(props: { current: string; onSave: (title: string
   </Shell>
 }
 
-export function PanePickerDialog({ entries, onClose }: { entries: PaletteEntry[]; onClose: () => void }): JSX.Element {
-  const [query, setQuery] = useState('')
-  const [selected, setSelected] = useState(0)
-  const matches = useMemo(() => filterPalette(entries, query), [entries, query])
-  useEffect(() => setSelected(0), [query])
-  const run = (entry: PaletteEntry | undefined): void => { if (entry) { onClose(); entry.run() } }
-  return <Shell title="Pane picker" label="Pane picker" onClose={onClose}>
-    <input autoFocus className="productivity-search" placeholder="Search panes by title, folder, or id" value={query}
-      aria-label="search panes" onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => {
-        e.stopPropagation()
-        if (e.key === 'Escape') onClose()
-        else if (e.key === 'ArrowDown') { e.preventDefault(); setSelected((n) => Math.min(Math.max(0, matches.length - 1), n + 1)) }
-        else if (e.key === 'ArrowUp') { e.preventDefault(); setSelected((n) => Math.max(0, n - 1)) }
-        else if (e.key === 'Enter') { e.preventDefault(); run(matches[selected]) }
-      }} />
-    <div className="productivity-list" role="listbox">
-      {matches.map((entry, index) => <div key={entry.id} className={'productivity-row pane-picker-row' + (index === selected ? ' selected' : '')}
-        role="option" aria-selected={index === selected} onMouseEnter={() => setSelected(index)}>
-        <button className="pane-picker-main" onClick={() => run(entry)}>
-          <strong>{entry.label}</strong><small>{entry.detail}</small>
-        </button>
-        {entry.rename && <button className="btn btn-ghost pane-picker-rename" onClick={(event) => {
-          event.stopPropagation(); renamePanePickerEntry(entry, onClose)
-        }}>Rename</button>}
-      </div>)}
-      {matches.length === 0 && <div className="productivity-empty">No matching pane</div>}
-    </div>
-  </Shell>
+type PickerProps = { entries: PaletteEntry[]; onClose: () => void }
+
+export function PanePickerDialog(props: PickerProps): JSX.Element {
+  return <Picker {...props} panes />
 }
 
-export function CommandPalette({ entries, onClose }: { entries: PaletteEntry[]; onClose: () => void }): JSX.Element {
+export function CommandPalette(props: PickerProps): JSX.Element {
+  return <Picker {...props} panes={false} />
+}
+
+function Picker({ entries, onClose, panes }: PickerProps & { panes: boolean }): JSX.Element {
+  const title = panes ? 'Pane picker' : 'Command palette'
+  const id = panes ? 'pane-results' : 'command-results'
   const [query, setQuery] = useState('')
-  const [selected, setSelected] = useState(0)
+  const [index, setIndex] = useState(0)
   const matches = useMemo(() => filterPalette(entries, query), [entries, query])
-  useEffect(() => setSelected(0), [query])
+  const selected = Math.min(index, Math.max(0, matches.length - 1))
+  const current = matches[selected]
+  const active = useRef<HTMLDivElement>(null)
+  useEffect(() => { active.current?.scrollIntoView({ block: 'nearest' }) }, [current?.id, selected])
   const run = (entry: PaletteEntry | undefined): void => { if (entry) { onClose(); entry.run() } }
-  return <Shell title="Command palette" label="Command palette" onClose={onClose}>
-    <input autoFocus className="productivity-search" placeholder="Jump to a pane or run a command" value={query}
-      onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => {
+  return <Shell title={title} label={title} onClose={onClose}>
+    <input autoFocus className="productivity-search" role="combobox" aria-expanded="true" aria-controls={id}
+      aria-autocomplete="list" aria-activedescendant={current ? id + '-' + selected : undefined}
+      placeholder={panes ? 'Find by title, branch, folder or #' : 'Jump to a pane or run a command'} value={query}
+      aria-label={panes ? 'search panes' : 'search commands'}
+      onChange={(e) => { setQuery(e.target.value); setIndex(0) }}
+      onKeyDown={(e) => {
         e.stopPropagation()
+        if (e.nativeEvent.isComposing) return
         if (e.key === 'Escape') onClose()
-        else if (e.key === 'ArrowDown') { e.preventDefault(); setSelected((n) => Math.min(matches.length - 1, n + 1)) }
-        else if (e.key === 'ArrowUp') { e.preventDefault(); setSelected((n) => Math.max(0, n - 1)) }
-        else if (e.key === 'Enter') { e.preventDefault(); run(matches[selected]) }
+        else if (e.key === 'ArrowDown') { e.preventDefault(); setIndex(Math.max(0, Math.min(matches.length - 1, selected + 1))) }
+        else if (e.key === 'ArrowUp') { e.preventDefault(); setIndex(Math.max(0, selected - 1)) }
+        else if (e.key === 'Enter') { e.preventDefault(); run(current) }
       }} />
-    <div className="productivity-list" role="listbox">
-      {matches.map((entry, index) => <button key={entry.id} className={'productivity-row' + (index === selected ? ' selected' : '')}
-        role="option" aria-selected={index === selected} onMouseEnter={() => setSelected(index)} onClick={() => run(entry)}>
+    <div id={id} className="productivity-list" role="listbox" aria-label={title + ' results'}>
+      {matches.map((entry, i) => <div key={entry.id} id={id + '-' + i}
+        className={'productivity-row' + (i === selected ? ' selected' : '')}
+        role="option" aria-selected={i === selected} ref={i === selected ? active : null}
+        onClick={() => run(entry)}>
         <strong>{entry.label}</strong><small>{entry.detail}</small>
-      </button>)}
-      {matches.length === 0 && <div className="productivity-empty">No matching command</div>}
+      </div>)}
     </div>
+    {!current && <div role="status" className="productivity-empty">{panes ? 'No matching pane' : 'No matching command'}</div>}
+    {panes && current?.rename && <button className="btn btn-ghost pane-picker-rename"
+      onClick={() => renamePanePickerEntry(current, onClose)}>Rename {current.label}</button>}
   </Shell>
 }
 
@@ -109,7 +103,7 @@ export function GlobalSearchDialog(props: {
   }, [query, scope])
   return <Shell title="Search all scrollback" label="Global scrollback search" onClose={props.onClose}>
     <div className="productivity-controls">
-      <input autoFocus className="productivity-search" placeholder="Search retained terminal output" value={query}
+      <input autoFocus className="productivity-search" aria-label="Search retained terminal output" placeholder="Search retained terminal output" value={query}
         onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => { e.stopPropagation(); if (e.key === 'Escape') props.onClose() }} />
       <select aria-label="search scope" value={scope} onChange={(e) => setScope(e.target.value as SearchScope)}>
         <option value="all">all sessions</option><option value="workspace">this workspace</option><option value="tab">this tab</option>
@@ -133,10 +127,10 @@ export function RecoveryCenter(props: {
   const [filter, setFilter] = useState<RecoveryFilter>('all')
   const [query, setQuery] = useState('')
   const events = filterRecovery(props.events, filter, query)
-  return <Shell title="Recovery center" label="Recovery center" onClose={props.onClose}>
+  return <Shell title="Session recovery" label="Session recovery" onClose={props.onClose}>
     <div className="productivity-controls">
-      <input className="productivity-search" placeholder="Filter history" value={query} onChange={(e) => setQuery(e.target.value)} />
-      <select value={filter} onChange={(e) => setFilter(e.target.value as RecoveryFilter)}>
+      <input className="productivity-search" aria-label="Filter history" placeholder="Filter history" value={query} onChange={(e) => setQuery(e.target.value)} />
+      <select aria-label="Event type" value={filter} onChange={(e) => setFilter(e.target.value as RecoveryFilter)}>
         <option value="all">all</option><option value="errors">errors</option><option value="lifecycle">sessions</option><option value="snapshots">snapshots</option>
       </select>
       <button className="btn btn-ghost" onClick={props.onRefresh}>Refresh</button>
@@ -164,7 +158,7 @@ export function TemplatesDialog(props: {
 }): JSX.Element {
   const [name, setName] = useState('')
   return <Shell title="Workspace templates" label="Workspace templates" onClose={props.onClose}>
-    <div className="productivity-controls"><input className="productivity-search" placeholder="Template name" value={name} onChange={(e) => setName(e.target.value)} />
+    <div className="productivity-controls"><input className="productivity-search" aria-label="Template name" placeholder="Template name" value={name} onChange={(e) => setName(e.target.value)} />
       <button className="btn btn-accent" disabled={!name.trim()} onClick={() => { props.onCapture(name.trim()); setName('') }}>Save current workspace</button></div>
     <div className="productivity-list">
       {props.templates.length === 0 && <div className="productivity-empty">No templates yet</div>}
@@ -236,7 +230,7 @@ export function CheckpointsDialog(props: { checkpoints: CheckpointSummary[]; onC
   const [name, setName] = useState('')
   const [scope, setScope] = useState<'one' | 'all'>('one')
   return <Shell title="Restore points" label="Named restore points" onClose={props.onClose}>
-    <div className="productivity-controls"><input className="productivity-search" placeholder="Restore point name" value={name} onChange={(e) => setName(e.target.value)} /><select value={scope} onChange={(event) => setScope(event.target.value as 'one' | 'all')}><option value="one">current workspace</option><option value="all">all workspaces</option></select><button className="btn btn-accent" disabled={!name.trim()} onClick={() => { props.onCreate(name.trim(), scope); setName('') }}>Create</button></div>
+    <div className="productivity-controls"><input className="productivity-search" aria-label="Restore point name" placeholder="Restore point name" value={name} onChange={(e) => setName(e.target.value)} /><select aria-label="Checkpoint scope" value={scope} onChange={(event) => setScope(event.target.value as 'one' | 'all')}><option value="one">current workspace</option><option value="all">all workspaces</option></select><button className="btn btn-accent" disabled={!name.trim()} onClick={() => { props.onCreate(name.trim(), scope); setName('') }}>Create</button></div>
     <p className="dialog-text">Restores structure and retained scrollback into fresh sessions. It is not a process-memory checkpoint.</p>
     <div className="productivity-list">{props.checkpoints.length === 0 && <div className="productivity-empty">No restore points</div>}
       {props.checkpoints.map((point) => <div className="productivity-row static" key={point.id}><span><strong>{point.name}{point.automatic ? ' · automatic' : ''}</strong><small>{new Date(point.createdAt).toLocaleString()} · {(point.bytes / 1024 / 1024).toFixed(1)} MiB</small></span><span><button className="btn btn-accent" onClick={() => props.onRestore(point.id, false)}>Restore as new</button><button className="btn" onClick={() => props.onRestore(point.id, true)}>Replace current</button><button className="btn btn-ghost" onClick={() => props.onDelete(point.id)}>Delete</button></span></div>)}

@@ -1,6 +1,7 @@
 import { useRef, useState, useEffect, lazy, Suspense } from 'react'
 import { Pane, type SearchApi, type InputApi } from './Pane'
 import { PiPane } from './PiPane'
+import { modalActive } from './modalScope'
 import { KeyboardDock } from './KeyBar'
 import type { EditorApi } from './Editor'
 import { paneRects, handles, nextPaneInDirection, focusCandidates, ratioAt, leaves, type Node, type Rect, type Zone, type FocusDir } from './layout'
@@ -22,6 +23,7 @@ const Editor = lazy(() => import('./Editor').then((m) => ({ default: m.Editor })
 const LONG_PRESS_MS = 400
 
 export interface PaneMeta {
+  slot?: number | undefined
   kind: string
   title: string
   cwd: string
@@ -197,6 +199,8 @@ export function SplitView(props: {
   // display:none by the parent. When false, this view ignores window keyboard
   // chords (its focusedRef is stale) so a chord only ever acts on the visible tab.
   active: boolean
+  connected?: boolean
+  paused?: ReadonlySet<string>
   epoch: number
   portEpoch: number
   fontSize: number
@@ -211,6 +215,7 @@ export function SplitView(props: {
   // Cross-group move: the pane was dropped on a tab header (`{ tab }`) or a
   // workspace pill (`{ ws }`). Grouping is name-encoded, so App turns this into a
   // daemon Rename (or a sidecar edit for editor panes) — never a local tree move.
+  moveOptions?: { label: string; target: { tab: number } | { ws: number } }[]
   onMoveTo: (sourceId: string, target: { ws: number } | { tab: number }) => void
   onClose: (paneId: string) => void
   // App-local editor panes (kind==='editor'): the sidecar entry IS the pane.
@@ -241,6 +246,8 @@ export function SplitView(props: {
   onUnprotect?: (paneId: string) => void
   onBookmark?: (paneId: string, excerpt: string) => void
   onExportHandoff?: (paneId: string) => void
+  readerMode?: boolean
+  terminalRegistry?: Map<string, SearchApi>
   findRequest?: { paneId: string; query: string; seq: number } | undefined
   paneActionRequest?: { action: 'bookmark' | 'handoff'; seq: number } | undefined
   onPresetInputs?: (paneId: string) => void
@@ -284,7 +291,7 @@ export function SplitView(props: {
   // clamped on render). Bound to the pane HEADER only — xterm owns body events.
   // With `split` set it renders the pane-kind picker for
   // that direction) — same state so dismissal/clamping/pruning are shared.
-  const [menu, setMenu] = useState<{ paneId: string; x: number; y: number; split?: 'h' | 'v' } | null>(null)
+  const [menu, setMenu] = useState<{ paneId: string; x: number; y: number; split?: 'h' | 'v'; move?: boolean } | null>(null)
   // Which pane (if any) has the inline freeze-note prompt open (context-menu
   // "Freeze pane…" path). Only that pane renders the input.
   const [notePane, setNotePane] = useState<string | null>(null)
@@ -527,10 +534,23 @@ export function SplitView(props: {
   // stops mousedown propagation, so clicks inside it don't reach this listener.
   useEffect(() => {
     if (!menu) return
+    const popup = ref.current?.querySelector<HTMLElement>('.ctx-menu')
+    const items = [...(popup?.querySelectorAll<HTMLButtonElement>('button:enabled') ?? [])]
+    items[0]?.focus({ preventScroll: true })
     const onDown = (e: PointerEvent): void => {
       if (shouldDismissContextMenu(e.target)) setMenu(null)
     }
-    const onKey = (e: KeyboardEvent): void => { if (e.key === 'Escape') setMenu(null) }
+    const onKey = (e: KeyboardEvent): void => {
+      if (modalActive()) return
+      if (e.key === 'Escape' || e.key === 'Tab') {
+        if (e.key === 'Escape') ref.current?.querySelector<HTMLButtonElement>('.pane-more[aria-expanded="true"]')?.focus()
+        setMenu(null)
+      } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+        e.preventDefault()
+        const index = items.indexOf(document.activeElement as HTMLButtonElement)
+        items[(items.length + index + (e.key === 'ArrowDown' ? 1 : -1)) % items.length]?.focus()
+      }
+    }
     window.addEventListener('pointerdown', onDown)
     window.addEventListener('keydown', onKey)
     return () => { window.removeEventListener('pointerdown', onDown); window.removeEventListener('keydown', onKey) }
@@ -567,7 +587,7 @@ export function SplitView(props: {
       // Keep-alive: background (hidden) tabs stay mounted and each registers this
       // window listener. Only the visible tab may act on a chord — otherwise a
       // close/zoom would fire against a hidden tab's stale focusedRef too.
-      if (!activeRef.current) return
+      if (!activeRef.current || modalActive()) return
       // A trusted Tab may move focus from chrome into xterm. Arm one active
       // focus event; mount-time term.focus() has no preceding user key.
       if (e.key === 'Tab' && e.isTrusted) {
@@ -790,16 +810,20 @@ export function SplitView(props: {
 
   // The key bar is mounted only on a coarse-pointer, phone-width viewport —
   // that is the whole of its host-awareness (spec §0.1: capability, not host).
+  // A new workspace is measured after the reveal request. Keep the selected
+  // pane through that delay so sibling mounts cannot redirect the first key.
+  const initialPane = props.focusRequest?.paneId ?? focused ?? panes[0]?.paneId
   const focusedIsPiGui = focused !== null
     && props.meta[focused]?.kind === 'pi'
     && props.piViews[focused] === 'gui'
-  const keyBarTarget = mobile && props.active && focused !== null && !focusedIsPiGui
+  const inputPaused = (name: string): boolean => props.connected === false || props.paused?.has(name) === true
+  const keyBarTarget = mobile && zoomActive && focused === props.zoomedPane && props.active && focused !== null && !focusedIsPiGui
     ? (inputApis.current.get(focused) ?? null)
     : null
 
   return (
     <div ref={ref} style={{ position: 'absolute', inset: 0 }}>
-      {mobile && keyBarTarget !== null && <KeyboardDock target={keyBarTarget} />}
+      {mobile && keyBarTarget !== null && <KeyboardDock key={focused} target={focused && !inputPaused(focused) ? keyBarTarget : null} />}
       {panes.map(({ paneId, rect }) => {
         const meta = props.meta[paneId]
         const dead = props.deadCodes[paneId]
@@ -887,7 +911,9 @@ export function SplitView(props: {
                 setMenu({ paneId, x: e.clientX - b.left, y: e.clientY - b.top })
               }}>
               <span className={'kind-dot ' + dot.cls} role="img" aria-label={dot.label} title={dot.label} />
-              <span className="pane-title">{meta?.title ?? paneId}</span>
+              {inputPaused(paneId) && !isEditor && <span role="status" className="pane-paused">Input paused</span>}
+              {mobile && meta?.slot && <span className="pane-slot">#{meta.slot}</span>}
+              <span className="pane-title">{mobile && meta?.slot ? meta.title.replace(/^#\d+ /, '') : meta?.title ?? paneId}</span>
               {header.showMemory && meta?.rssKb !== undefined &&
                 <span className={'mem-tag' + (meta.growing ? ' growing' : '')}
                   title={meta.growing ? 'memory climbing (possible leak)' : 'child process memory'}>
@@ -906,7 +932,7 @@ export function SplitView(props: {
                 </span>
               )}
               <div className="pane-actions">
-                {piChatAvailable(meta, dead) &&
+                {(!mobile || isZoomedPane) && piChatAvailable(meta, dead) &&
                   <button className="pane-view-toggle" aria-label={isPiGui ? 'Show Pi terminal' : 'Show Pi chat'}
                     title={isPiGui ? 'Switch to Terminal' : 'Switch to graphical Chat'}
                     onClick={() => props.onPiView(paneId, isPiGui ? 'terminal' : 'gui')}>
@@ -918,15 +944,18 @@ export function SplitView(props: {
                 <button className="icon-btn pane-move" aria-label="move pane" title="Drag to move pane"
                   onPointerDown={startPaneDrag(paneId)} style={{ cursor: 'grab', touchAction: 'none' }}><Icon name="move" /></button>
                 <button className="icon-btn pane-more" aria-label="pane actions" title="Pane actions"
-                  aria-haspopup="menu" aria-expanded={menu?.paneId === paneId && menu.split === undefined}
+                  aria-haspopup="menu" aria-expanded={menu?.paneId === paneId}
                   onClick={(e) => openPaneMenu(paneId, e.currentTarget)}><Icon name="more" /></button>
               </div>
             </div>
             <div className="pane-body" ref={(el) => { if (el) bodyEls.current.set(paneId, el); else bodyEls.current.delete(paneId) }}>
               {isPiGui
-                ? <PiPane session={paneId} portEpoch={props.portEpoch} />
+                ? <PiPane session={paneId} portEpoch={props.portEpoch} paused={props.connected === false} />
                 : isEditor
                 ? (() => {
+                    if (window.amber?.nativeTools === false) return <div className="editor-unavailable" role="note">
+                      Open the Amber desktop app to view or edit this file. The pane stays in your layout.
+                    </div>
                     const e = props.editors[paneId] ?? { path: null }
                     return <Suspense fallback={<div className="editor-loading">loading editor…</div>}>
                       <Editor paneId={paneId} path={e.path}
@@ -942,7 +971,11 @@ export function SplitView(props: {
                   })()
                 : <Pane key={`${paneId}:${rebuild[paneId] ?? 0}`} session={paneId} kind={meta?.kind ?? 'shell'} epoch={props.epoch} portEpoch={props.portEpoch} activateSeq={activateSeq}
                     fontSize={props.fontSize} cwd={meta?.cwd ?? ''} onTitle={titleCbFor(paneId)} onSearchReady={searchReadyFor(paneId)}
-                    onInputReady={inputReadyFor(paneId)} runState={meta?.runState}
+                    readerMode={props.readerMode === true && props.active && focused === paneId && !hidden}
+                    inputActive={props.active && !hidden && (!mobile || isZoomedPane)}
+                    focusOnMount={props.active && !hidden && !isFrozen && initialPane === paneId && (!mobile || isZoomedPane)}
+                    terminalLabel={[meta?.title || paneId, meta?.cwd].filter(Boolean).join(' · ')}
+                    terminalRegistry={props.terminalRegistry} paused={inputPaused(paneId)} onInputReady={inputReadyFor(paneId)} runState={meta?.runState}
                     // A phone tile SCALES; only a zoomed pane reflows the
                     // shared pty (spec §2.4). Desktop always fits.
                     fitMode={mobile && props.zoomedPane !== paneId ? 'scale' : 'fit'} />}
@@ -1019,6 +1052,21 @@ export function SplitView(props: {
       {/* No dividers or drop targets while a pane is zoomed — the others are hidden. */}
       {!zoomActive && hs.map((h, i) => (
         <div key={i} onPointerDown={startDrag(h.path, h.dir)}
+          role="separator" tabIndex={0} aria-label="Resize panes"
+          title="Resize with arrow keys. Enter equalizes. Home or End gives one side two thirds."
+          aria-orientation={h.dir === 'h' ? 'vertical' : 'horizontal'}
+          aria-valuemin={5} aria-valuemax={95}
+          aria-valuenow={Math.round(100 * (ratioAt(props.tree, h.path) ?? .5))}
+          onKeyDown={(e) => {
+            const ratio = ratioAt(props.tree, h.path) ?? .5
+            const next = e.key === 'Enter' ? .5 : e.key === 'Home' ? 1 / 3 : e.key === 'End' ? 2 / 3
+              : e.key === (h.dir === 'h' ? 'ArrowLeft' : 'ArrowUp') ? ratio - .05
+              : e.key === (h.dir === 'h' ? 'ArrowRight' : 'ArrowDown') ? ratio + .05 : null
+            if (next === null) return
+            e.preventDefault()
+            e.stopPropagation()
+            props.onSetRatio(h.path, next)
+          }}
           className={'split-handle ' + h.dir}
           style={{ left: h.rect.x, top: h.rect.y, width: h.rect.w, height: h.rect.h }} />
       ))}
@@ -1044,13 +1092,21 @@ export function SplitView(props: {
         const reload = menuMeta && isAgentKind(menuMeta.kind)
           ? reloadAgentVisibility(agentOf(menuMeta.kind), menuMeta.claudeId ?? null)
           : null
+        if (menu.move) return (
+          <div className="ctx-menu" role="menu" aria-label="Move to" style={{ left: x, top: y }}>
+            {props.moveOptions?.map(({ label, target }, i) => (
+              <button key={i} className="ctx-item" role="menuitem" disabled={props.connected === false}
+                onClick={run(() => props.onMoveTo(paneId, target))}>{label}</button>
+            ))}
+          </div>
+        )
         // Kind picker variant: every pane kind, for the requested direction.
         if (menu.split) {
           const dir = menu.split
           return (
             <div className="ctx-menu" role="menu" aria-label={dir === 'h' ? 'split right as' : 'split down as'}
               style={{ left: x, top: y }} onMouseDown={(e) => e.stopPropagation()}>
-              {PANE_KIND_OPTIONS.map((option) => (
+              {PANE_KIND_OPTIONS.filter((option) => window.amber?.nativeTools !== false || option.kind !== 'editor').map((option) => (
                 <button key={option.kind} className="ctx-item ctx-kind" role="menuitem"
                   onClick={run(() => props.onSplit(paneId, dir, option.kind))}>
                   <span className={`kind-dot ${option.kind}`} />{option.label}
@@ -1076,6 +1132,11 @@ export function SplitView(props: {
             <button className="ctx-item" role="menuitem" onClick={run(() => props.onSetTitle(paneId))}>
               <Icon name="edit" /><span>{menuMeta?.friendlyTitle ? 'Edit friendly title…' : 'Set friendly title…'}</span>
             </button>
+            {props.moveOptions && (menuKind !== 'editor' || window.amber.nativeTools !== false) &&
+              <button className="ctx-item" role="menuitem" disabled={props.connected === false}
+                onClick={() => setMenu({ ...menu, move: true })}>
+                <Icon name="move" /><span>Move to…</span>
+              </button>}
             {menuHasTerm && <div className="ctx-sep" />}
             <button className="ctx-item" role="menuitem"
               onClick={() => setMenu({ paneId, x: menu.x, y: menu.y, split: 'h' })}>

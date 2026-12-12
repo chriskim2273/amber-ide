@@ -2,8 +2,8 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<!-- Reserve two-finger gestures for terminal scrolling. -->
-<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no, viewport-fit=cover">
+<!-- Only the terminal reserves two-finger gestures for scrolling. -->
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark">
 <meta name="mobile-web-app-capable" content="yes">
 <title>amber</title>
@@ -13,15 +13,16 @@
 </head>
 <body>
 
-<div id="banner" class="banner" hidden></div>
+<div id="banner" class="banner" role="status" hidden></div>
 
 <!-- ---------- session list ---------- -->
-<section id="view-list" class="view">
+<section id="view-list" class="view" aria-label="Fixed-grid sessions">
   <header class="bar">
     <span class="brand">amber</span>
     <input id="session-filter" class="session-filter" type="search" placeholder="Find panes…" aria-label="Find panes">
     <span class="spacer"></span>
     <span id="list-count" class="dim"></span>
+    <button id="guide" class="btn" aria-label="Terminal help">?</button>
   </header>
   <div id="ws-bar" class="ws-bar" hidden></div>
   <div id="tab-bar" class="tab-bar" hidden></div>
@@ -30,7 +31,7 @@
 </section>
 
 <!-- ---------- terminal ---------- -->
-<section id="view-term" class="view" hidden>
+<section id="view-term" class="view" aria-label="Fixed-grid terminal" hidden>
   <header class="bar">
     <button id="back" class="btn" aria-label="Back to session list">‹ Sessions</button>
     <span id="term-title" class="title"></span>
@@ -43,12 +44,14 @@
   <div id="keybar" class="keybar" role="toolbar" aria-label="Terminal keys">
     <button class="key" data-key="esc">Esc</button>
     <button class="key" data-key="tab">Tab</button>
+    <button class="key" data-key="shift-tab" aria-label="Shift Tab">⇧Tab</button>
     <button class="key" data-key="ctrl" id="k-ctrl" aria-pressed="false">Ctrl</button>
+    <button class="key" data-key="ctrl-c" aria-label="Control C">^C</button>
+    <button class="key" data-key="enter">Enter</button>
     <button class="key" data-key="left" aria-label="Left">&#8592;</button>
     <button class="key" data-key="down" aria-label="Down">&#8595;</button>
     <button class="key" data-key="up" aria-label="Up">&#8593;</button>
     <button class="key" data-key="right" aria-label="Right">&#8594;</button>
-    <button class="key" data-key="ctrl-c">^C</button>
     <button class="key" data-key="paste" aria-label="Paste">Paste</button>
     <button class="key" data-key="page-up" aria-label="Page Up">PgUp</button>
     <button class="key" data-key="page-down" aria-label="Page Down">PgDn</button>

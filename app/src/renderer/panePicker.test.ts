@@ -7,6 +7,10 @@ import { clearZoomForDestination } from './navigation'
 import { filterPalette, type PaletteEntry } from './commandPalette'
 
 describe('panePickerDetail', () => {
+  it('matches an exact slot without suggesting a longer numeric prefix', () => {
+    const entries = ['#2', '#20', '#21'].map(id => ({ id, label: 'Build', keywords: id, detail: '', run: vi.fn() }))
+    expect(filterPalette(entries, '#2').map(entry => entry.id)).toEqual(['#2'])
+  })
   it('puts workspace and tab labels in the displayed/searchable breadcrumb', () => {
     const detail = panePickerDetail('Platform', 'Release', 'shell', '/tmp/project', 'amber-1-2-0-a')
     expect(detail).toBe('Platform / Release · shell · /tmp/project · amber-1-2-0-a')

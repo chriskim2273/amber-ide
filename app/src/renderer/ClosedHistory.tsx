@@ -30,11 +30,14 @@ function whenClosed(ms: number): string {
 }
 
 export function ClosedHistory({
-  sessions, editors, loading, error, onClose, onReopenSession, onForgetSession, onReopenEditor, onForgetEditor,
+  sessions, editors, loading, error, destination, readOnly, onStopChecking, onClose, onReopenSession, onForgetSession, onReopenEditor, onForgetEditor,
 }: {
   sessions: ClosedHistorySession[]
   editors: ClosedEditor[]
   loading: boolean
+  destination?: string
+  readOnly?: boolean
+  onStopChecking?: (() => void) | undefined
   error: string | null
   onClose: () => void
   onReopenSession: (id: string) => void
@@ -53,10 +56,13 @@ export function ClosedHistory({
         </div>
         <div className="dialog-body">
           <p className="dialog-text">
-            Reopen a session you closed, or an editor whose file is still on disk.
+            Reopen a session you closed{destination ? ' in ' + destination : ''}.
+            {editors.length > 0 && ' Editors reopen from disk.'}
             Browser tabs keep their own address recovery.
           </p>
           {loading && <p className="dialog-text">Loading closed panes…</p>}
+          {readOnly && <p role="status">Reconnect to change closed sessions.</p>}
+          {onStopChecking && <button className="btn" onClick={onStopChecking}>Outcome unknown. Stop checking</button>}
           {error && <p className="dialog-text">{error}</p>}
           {empty && !loading && <div className="session-empty">No closed panes.</div>}
           {sessions.length > 0 && (
@@ -71,8 +77,8 @@ export function ClosedHistory({
                     <span className="session-sub">{sessionOutcome(row.kind, row.resumable)}</span>
                   </span>
                   <span className="resource-actions">
-                    <button className="btn btn-ghost" onClick={() => onReopenSession(row.id)}>Reopen</button>
-                    <button className="btn btn-ghost" onClick={() => onForgetSession(row.id)}>Forget</button>
+                    <button className="btn btn-ghost" disabled={readOnly || loading} onClick={() => onReopenSession(row.id)}>Reopen</button>
+                    <button className="btn btn-ghost" disabled={readOnly || loading} onClick={() => onForgetSession(row.id)}>Forget</button>
                   </span>
                 </li>
               ))}

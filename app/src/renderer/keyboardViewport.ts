@@ -19,8 +19,11 @@ export function keyboardInset(
   innerHeight: number,
   visualHeight: number | null,
   offsetTop = 0,
+  scale = 1,
 ): number {
-  if (visualHeight === null) return 0
+  // A page pinch shrinks both visible dimensions. Do not lift the terminal
+  // or its key bar when the user pans a magnified view.
+  if (visualHeight === null || scale > 1) return 0
   const covered = Math.max(0, innerHeight - (visualHeight + offsetTop))
   return covered > KEYBOARD_MIN_PX ? covered : 0
 }
@@ -37,8 +40,9 @@ export function keyboardOpen(
   innerHeight: number,
   visualHeight: number | null,
   offsetTop = 0,
+  scale = 1,
 ): boolean {
-  return keyboardInset(innerHeight, visualHeight, offsetTop) > 0
+  return keyboardInset(innerHeight, visualHeight, offsetTop, scale) > 0
 }
 
 export interface TerminalLiftInput {
