@@ -76,6 +76,44 @@ export interface LayoutFile {
   readOnly?: true
 }
 
+/**
+ * Drop sidecar tab entries (label, tree, tab browser) for tabs that no longer
+ * exist, and workspace entries with no live tab left. Tab/workspace numbers
+ * are reused (`max + 1`), so a closed tab's leftover label would otherwise be
+ * adopted by the next tab created with the same number. `keep` names the
+ * active workspace/tab, which may have no live pane yet (a create in flight).
+ * Returns the same object when nothing is stale.
+ */
+export function pruneClosedTabLayouts(
+  layout: LayoutFile,
+  liveTabs: ReadonlyMap<number, ReadonlySet<number>>,
+  keep: { ws: number; tab: number },
+): LayoutFile {
+  let changed = false
+  const workspaces: Record<string, WsLayout> = {}
+  for (const [wsKey, ws] of Object.entries(layout.workspaces)) {
+    const wsId = Number(wsKey)
+    const live = liveTabs.get(wsId)
+    const isKeepWs = wsId === keep.ws
+    if (!isKeepWs && (!live || live.size === 0)) { changed = true; continue }
+    const tabs: Record<string, TabLayout> = {}
+    for (const [tabKey, tabLayout] of Object.entries(ws.tabs)) {
+      const tabId = Number(tabKey)
+      if (live?.has(tabId) || (isKeepWs && tabId === keep.tab)) tabs[tabKey] = tabLayout
+      else changed = true
+    }
+    const tabOrder = ws.tabOrder?.filter((tabId) => live?.has(tabId) || (isKeepWs && tabId === keep.tab))
+    if (tabOrder && tabOrder.length !== (ws.tabOrder?.length ?? 0)) changed = true
+    workspaces[wsKey] = tabOrder && tabOrder.length > 0 ? { ...ws, tabs, tabOrder } : { ...ws, tabs }
+    if (tabOrder && tabOrder.length === 0) {
+      const { tabOrder: _drop, ...rest } = workspaces[wsKey]!
+      workspaces[wsKey] = rest
+    }
+  }
+  if (!changed) return layout
+  return { ...layout, workspaces }
+}
+
 /** Drop sidecar title metadata whose app-local pane no longer exists. */
 export function pruneLocalTitles(layout: LayoutFile): LayoutFile {
   if (!layout.titles) return layout

@@ -662,6 +662,51 @@ fn snapshot_control_flushes_scrollback_and_acks() {
 }
 
 #[test]
+fn agent_hook_captures_one_session_and_acks_only_after_it_lands() {
+    let (socket_path, dir) = start_daemon();
+    let mut stream = connect_with_retry(&socket_path);
+    let mut decoder = Decoder::new();
+
+    send(
+        &mut stream,
+        &Frame::Control(ControlMsg::Create {
+            name: "hooked".into(),
+            cwd: "/tmp".into(),
+            kind: "shell".into(),
+            title: None,
+        }),
+    );
+    read_frame_until(
+        &mut stream,
+        &mut decoder,
+        |f| matches!(f, Frame::Control(ControlMsg::Created { .. })),
+        Duration::from_secs(5),
+    );
+
+    // No periodic snapshot exists in this test: the hook alone must capture
+    // the session and write the health proof before it acks.
+    send(&mut stream, &Frame::Control(ControlMsg::AgentHook { name: "hooked".into() }));
+    read_frame_until(
+        &mut stream,
+        &mut decoder,
+        |f| matches!(f, Frame::Control(ControlMsg::SnapshotOk)),
+        Duration::from_secs(5),
+    );
+    let health = std::fs::read_to_string(dir.path().join("state/snapshot-health.json"))
+        .expect("agent hook must write snapshot health");
+    assert!(health.contains("\"hooked\""), "health must name the session: {health}");
+
+    // An unknown session is an explicit error, never a false ack.
+    send(&mut stream, &Frame::Control(ControlMsg::AgentHook { name: "nope".into() }));
+    read_frame_until(
+        &mut stream,
+        &mut decoder,
+        |f| matches!(f, Frame::Control(ControlMsg::Error { .. })),
+        Duration::from_secs(5),
+    );
+}
+
+#[test]
 fn attached_client_receives_exit_when_child_dies() {
     let (socket_path, _dir) = start_daemon();
     let mut stream = connect_with_retry(&socket_path);

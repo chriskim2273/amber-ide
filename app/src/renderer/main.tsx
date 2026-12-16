@@ -47,7 +47,7 @@ import { formatName, makeId, parseName, retargetPane } from '../shared/names'
 import { formatEditorName, isEditorName, parseEditorName } from '../shared/editorName'
 import { splitLeaf, setRatio, reconcile, leaves, moveLeaf, shouldWriteReconciledTree, type Node } from './layout'
 import {
-  emptyLayout, normalizeFriendlyTitle, parseLayout, pruneLocalTitles, serializeLayout, trimFriendlyTitle, orderTabs, moveTab, mergeLayout, rememberClosedEditor,
+  emptyLayout, normalizeFriendlyTitle, parseLayout, pruneClosedTabLayouts, pruneLocalTitles, serializeLayout, trimFriendlyTitle, orderTabs, moveTab, mergeLayout, rememberClosedEditor,
   type LayoutFile, type TabLayout, type LoadLayoutResult, type SaveLayoutResult,
 } from '../shared/layoutFile'
 import {
@@ -1542,6 +1542,19 @@ function App(): JSX.Element {
       return { ...l, piViews: next }
     })
   }, [sessions, loaded, confirmedSessions])
+
+  // Closed tabs leave their sidecar entry (label/tree) behind, and tab
+  // numbers are reused (max + 1) — without pruning, a new tab adopts the
+  // closed tab's name. Drop entries for tabs/workspaces with no live pane
+  // once the daemon's list is confirmed; the active tab is kept because its
+  // first pane may still be in flight.
+  const liveTabsKey = workspaces.map((w) => `${w.ws}:${w.tabs.map((t) => t.tab).join(',')}`).join('|')
+  useEffect(() => {
+    if (!loaded || !confirmedSessions) return
+    const liveTabs = new Map(workspaces.map((w) => [w.ws, new Set(w.tabs.map((t) => t.tab))]))
+    setLayout((l) => pruneClosedTabLayouts(l, liveTabs, { ws: activeWs, tab: activeTab }))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [liveTabsKey, loaded, confirmedSessions, activeWs, activeTab])
 
   useEffect(() => {
     if (!shouldWriteReconciledTree({

@@ -270,6 +270,12 @@ pub struct SessionManager {
     /// cloned AND 36 MiB written every 10 s, almost all of it identical bytes.
     /// Pruned alongside `claude_absent` so a removed session leaves nothing.
     persisted_scrollback: Mutex<HashMap<String, u64>>,
+    /// Per-session unix time of the last SUCCESSFUL persist (full or
+    /// per-session snapshot). Written out to `snapshot-health.json` so a
+    /// stale on-disk record is visible instead of assumed fresh.
+    last_snapshot: Mutex<HashMap<String, u64>>,
+    /// Per-session persist failures since daemon start (see `SnapshotHealth`).
+    snapshot_failures: Mutex<u64>,
     cgroups: CgroupManager,
     #[cfg(test)]
     test_shell: Option<OsString>,
@@ -362,6 +368,36 @@ fn decide_resume(current: bool, detected: bool, streak: u32, threshold: u32) -> 
             (true, next)
         }
     }
+}
+
+/// Update one `resume_as_*` flag from the pane's nearest live agent. A
+/// DIFFERENT primary agent is a real switch (the user quit one agent and
+/// started another), so the old flag clears immediately — hysteresis only
+/// covers a transient absence, never a replacement. Pure apart from the
+/// streak map.
+fn update_resume_flag(
+    streaks: &Mutex<HashMap<String, u32>>,
+    name: &str,
+    current: bool,
+    primary: Option<&str>,
+    agent: &str,
+) -> bool {
+    if let Some(found) = primary {
+        if found != agent {
+            streaks.lock().unwrap().remove(name);
+            return false;
+        }
+    }
+    let detected = primary == Some(agent);
+    let mut streaks = streaks.lock().unwrap();
+    let streak = streaks.get(name).copied().unwrap_or(0);
+    let (flag, next) = decide_resume(current, detected, streak, CLAUDE_ABSENT_THRESHOLD);
+    if next == 0 {
+        streaks.remove(name);
+    } else {
+        streaks.insert(name.to_string(), next);
+    }
+    flag
 }
 
 /// The lowest-free session slot: the smallest integer `>= 1` not in `used`
@@ -462,6 +498,8 @@ impl SessionManager {
             muse_absent: Mutex::new(HashMap::new()),
             codex_absent: Mutex::new(HashMap::new()),
             persisted_scrollback: Mutex::new(HashMap::new()),
+            last_snapshot: Mutex::new(HashMap::new()),
+            snapshot_failures: Mutex::new(0),
             cgroups,
             #[cfg(test)]
             test_shell: None,
@@ -1072,6 +1110,10 @@ impl SessionManager {
                 .lock()
                 .unwrap()
                 .retain(|k, _| sessions.contains_key(k));
+            self.last_snapshot
+                .lock()
+                .unwrap()
+                .retain(|k, _| sessions.contains_key(k));
             sessions
                 .iter()
                 .map(|(n, s)| (n.clone(), Arc::clone(s)))
@@ -1087,12 +1129,103 @@ impl SessionManager {
             crate::procinfo::process_table_lite()
         };
 
+        // One pane's write failure must not starve the rest: log it, count
+        // it, keep going, and only then report the aggregate. A reboot after
+        // a partial snapshot restores every pane that did persist.
+        let mut failures: Vec<String> = Vec::new();
         for (name, sess) in &handles {
-            self.persist_scrollback_if_changed(name, sess)?;
-            self.persist_live_cwd(name, sess, is_final, &table);
-            self.persist_muse_recording(name, sess, is_final, &table);
+            match self.persist_one(name, sess, is_final, &table) {
+                Ok(()) => {
+                    self.last_snapshot
+                        .lock()
+                        .unwrap()
+                        .insert(name.clone(), Self::now());
+                }
+                Err(error) => {
+                    *self.snapshot_failures.lock().unwrap() += 1;
+                    eprintln!("amber daemon: snapshot failed for {name}: {error}");
+                    failures.push(name.clone());
+                }
+            }
         }
+        self.write_snapshot_health();
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!(
+                "snapshot failed for {} session(s): {}",
+                failures.len(),
+                failures.join(", ")
+            ))
+        }
+    }
+
+    /// Persist one session: scrollback, live cwd/agent recapture, and any
+    /// Muse recording. The unit shared by the periodic snapshot, the final
+    /// snapshot, and the event-driven [`Self::snapshot_session`].
+    fn persist_one(
+        &self,
+        name: &str,
+        sess: &PtySession,
+        is_final: bool,
+        table: &[crate::procinfo::ProcEntry],
+    ) -> anyhow::Result<()> {
+        self.persist_scrollback_if_changed(name, sess)?;
+        self.try_persist_live_cwd(name, sess, is_final, table)?;
+        self.persist_muse_recording(name, sess, is_final, table);
         Ok(())
+    }
+
+    /// Capture ONE session right now, without waiting for the periodic
+    /// timer. Called on the events that change what a reboot must restore:
+    /// an agent SessionStart hook (`AgentHook`), a supervisor transition to
+    /// `shell-fallback` or back to a running agent (`ReportRunState`), and a
+    /// validated Pi hook. Re-detects against a fresh process table, so it is
+    /// only meaningful on a healthy daemon — never a final snapshot.
+    pub fn snapshot_session(&self, name: &str) -> anyhow::Result<()> {
+        let _maint = self.maintenance.lock().unwrap();
+        self.finish_pending_rename()?;
+        let sess = self
+            .session(name)
+            .ok_or_else(|| anyhow::anyhow!("no such session: {name}"))?;
+        let table = if sess.pid().is_some() {
+            crate::procinfo::process_table_lite()
+        } else {
+            Vec::new()
+        };
+        match self.persist_one(name, &sess, false, &table) {
+            Ok(()) => {
+                self.last_snapshot
+                    .lock()
+                    .unwrap()
+                    .insert(name.to_string(), Self::now());
+                self.write_snapshot_health();
+                Ok(())
+            }
+            Err(error) => {
+                *self.snapshot_failures.lock().unwrap() += 1;
+                self.write_snapshot_health();
+                Err(error)
+            }
+        }
+    }
+
+    /// Current snapshot health (per-session last successful persist plus the
+    /// failure count), for `snapshot-health.json` and status reporting.
+    pub fn snapshot_health(&self) -> amber_core::state::SnapshotHealth {
+        amber_core::state::SnapshotHealth {
+            updated: Self::now(),
+            failures: *self.snapshot_failures.lock().unwrap(),
+            sessions: self.last_snapshot.lock().unwrap().clone(),
+        }
+    }
+
+    /// Best-effort health write: the health file is advisory proof, so its
+    /// own failure is logged, never a snapshot failure.
+    fn write_snapshot_health(&self) {
+        if let Err(error) = self.store.write_snapshot_health(&self.snapshot_health()) {
+            eprintln!("amber daemon: could not write snapshot health: {error}");
+        }
     }
 
     /// Write `name`'s scrollback — unless nothing has been pushed into its ring
@@ -1120,12 +1253,18 @@ impl SessionManager {
         Ok(())
     }
 
-    /// Persist a Shell session's live working directory so an in-shell `cd`
-    /// survives restart (the shell respawns where the user left it, not its
-    /// original cwd). Read from the child's `/proc/<pid>/cwd`. Claude sessions
-    /// are left alone — their cwd is the authoritative, pre-trusted folder the
-    /// pane was created in, which `amber run` never `cd`s out of. `is_final`
-    /// preserves `resume_as_claude` (see `snapshot_final`).
+    /// Persist a shell's live working directory so an in-shell `cd` survives
+    /// restart (the shell respawns where the user left it, not its original
+    /// cwd). Read from the child's `/proc/<pid>/cwd`. Supervised agent
+    /// sessions are left alone while their agent runs — their cwd is the
+    /// authoritative folder the pane was created in — but an agent pane in
+    /// `shell-fallback` IS a plain shell (the user quit the agent and the
+    /// supervisor exec'd a shell), so an agent started by hand there must be
+    /// recaptured exactly like one in a shell pane; otherwise a reboot
+    /// resurrects the quit agent's old recording. `is_final` preserves the
+    /// stored flags (see `snapshot_final`).
+    /// Test-facing wrapper: the fallible body is `try_persist_live_cwd`.
+    #[cfg(test)]
     fn persist_live_cwd(
         &self,
         name: &str,
@@ -1133,82 +1272,53 @@ impl SessionManager {
         is_final: bool,
         table: &[crate::procinfo::ProcEntry],
     ) {
+        let _ = self.try_persist_live_cwd(name, sess, is_final, table);
+    }
+
+    fn try_persist_live_cwd(
+        &self,
+        name: &str,
+        sess: &PtySession,
+        is_final: bool,
+        table: &[crate::procinfo::ProcEntry],
+    ) -> anyhow::Result<()> {
         let Ok(Some(meta)) = self.store.read_session(name) else {
-            return;
+            return Ok(());
         };
-        if meta.kind != SessionKind::Shell {
-            return;
+        let in_fallback = meta.kind.is_agent()
+            && sess.run_state().as_deref() == Some("shell-fallback");
+        if meta.kind != SessionKind::Shell && !in_fallback {
+            return Ok(());
         }
         let new_cwd = sess
             .live_cwd()
             .filter(|d| d.is_dir())
             .unwrap_or_else(|| meta.cwd.clone());
-        // Was the user running claude by hand in this shell? If so, restore it as
-        // a resumable claude instead of a bare shell. Final snapshots preserve the
-        // stored flag (detection is unreliable mid-shutdown); periodic snapshots
-        // re-detect with hysteresis so one transient miss can't downgrade.
+        // Which agent, if any, is the user running by hand in this shell? The
+        // nearest-agent lookup is shared, and `update_resume_flag` clears a
+        // flag at once when a different agent has replaced it. Final snapshots
+        // preserve the stored flags (detection is unreliable mid-shutdown);
+        // periodic snapshots re-detect with hysteresis so one transient miss
+        // can't downgrade.
+        let primary = if is_final {
+            None
+        } else {
+            sess.primary_agent_in(table)
+        };
         let new_resume = if is_final {
             meta.resume_as_claude
         } else {
-            let detected = sess.is_running_claude_in(table);
-            let mut streaks = self.claude_absent.lock().unwrap();
-            let streak = streaks.get(name).copied().unwrap_or(0);
-            let (flag, next) = decide_resume(
-                meta.resume_as_claude,
-                detected,
-                streak,
-                CLAUDE_ABSENT_THRESHOLD,
-            );
-            if next == 0 {
-                streaks.remove(name);
-            } else {
-                streaks.insert(name.to_string(), next);
-            }
-            flag
+            update_resume_flag(&self.claude_absent, name, meta.resume_as_claude, primary, "claude")
         };
-        // Same question for a hand-started `muse` (restored as a supervised
-        // muse pane). Independent flag and streak counter — see `muse_absent`.
         let new_resume_muse = if is_final {
             meta.resume_as_muse
         } else {
-            let detected = sess.is_running_muse_in(table);
-            let mut streaks = self.muse_absent.lock().unwrap();
-            let streak = streaks.get(name).copied().unwrap_or(0);
-            let (flag, next) = decide_resume(
-                meta.resume_as_muse,
-                detected,
-                streak,
-                CLAUDE_ABSENT_THRESHOLD,
-            );
-            if next == 0 {
-                streaks.remove(name);
-            } else {
-                streaks.insert(name.to_string(), next);
-            }
-            flag
+            update_resume_flag(&self.muse_absent, name, meta.resume_as_muse, primary, "muse")
         };
-        // Hand-started Codex uses the same nearest-agent detection, but must
-        // restore as Codex, never Claude. Do not re-detect during shutdown.
         let new_resume_codex = if is_final {
             meta.resume_as_codex
         } else {
-            let primary = sess.primary_agent_in(table);
-            let detected = primary == Some("codex");
-            let mut streaks = self.codex_absent.lock().unwrap();
-            let streak = streaks.get(name).copied().unwrap_or(0);
-            let (flag, next) = if primary.is_some() && !detected {
-                // A different primary agent is a real switch, not a transient
-                // absence. Its recording must never be resumed through Codex.
-                (false, 0)
-            } else {
-                decide_resume(meta.resume_as_codex, detected, streak, CLAUDE_ABSENT_THRESHOLD)
-            };
-            if next == 0 {
-                streaks.remove(name);
-            } else {
-                streaks.insert(name.to_string(), next);
-            }
-            flag
+            update_resume_flag(&self.codex_absent, name, meta.resume_as_codex, primary, "codex")
         };
         if new_cwd != meta.cwd
             || new_resume != meta.resume_as_claude
@@ -1223,8 +1333,9 @@ impl SessionManager {
                 updated: Self::now(),
                 ..meta
             };
-            let _ = self.store.write_session(&updated);
+            self.store.write_session(&updated)?;
         }
+        Ok(())
     }
 
     /// Record the Muse conversation id for a pane running `muse`, so a later
@@ -1252,10 +1363,12 @@ impl SessionManager {
         let Ok(Some(meta)) = self.store.read_session(name) else {
             return;
         };
-        if !matches!(meta.kind, SessionKind::Shell | SessionKind::Muse) {
+        let in_fallback = meta.kind.is_agent()
+            && sess.run_state().as_deref() == Some("shell-fallback");
+        if !matches!(meta.kind, SessionKind::Shell | SessionKind::Muse) && !in_fallback {
             return;
         }
-        if meta.kind == SessionKind::Shell && !sess.is_running_muse_in(table) {
+        if meta.kind != SessionKind::Muse && !sess.is_running_muse_in(table) {
             return;
         }
         if let Ok(Some(recording)) = self.store.read_claude(name) {
@@ -1515,21 +1628,31 @@ impl SessionManager {
                 }
             }
         }
-        if meta.resume_as_codex {
-            if meta.kind == SessionKind::Shell {
-                meta.kind = SessionKind::Codex;
+        // A `resume_as_*` flag names the agent the snapshot last saw running
+        // BY HAND in this pane's shell — in a shell pane, or in an agent pane
+        // the supervisor dropped to `shell-fallback`. That agent wins over
+        // the stored kind: keeping the old kind would resume the quit agent's
+        // recording instead of the replacement the user actually started.
+        // Priority matches the historical order (codex, claude, muse) for a
+        // store that somehow carries more than one flag.
+        let promote_codex = meta.resume_as_codex;
+        let promote_claude = meta.resume_as_claude;
+        let promote_muse = meta.resume_as_muse;
+        if promote_codex {
+            if meta.kind != SessionKind::Codex {
                 // `codex -C <dir>` can differ from the parent shell's cwd.
                 if let Some(recording) = self.store.read_claude(&meta.name)? {
                     meta.cwd = recording.cwd;
                 }
+                meta.kind = SessionKind::Codex;
                 kind_changed = true;
             }
             meta.resume_as_codex = false;
             changed = true;
         }
-        if meta.resume_as_claude {
+        if promote_claude {
             kind_changed = true;
-            if meta.kind == SessionKind::Shell {
+            if meta.kind != SessionKind::Claude && !promote_codex {
                 meta.kind = SessionKind::Claude;
             }
             meta.resume_as_claude = false;
@@ -1540,9 +1663,9 @@ impl SessionManager {
         // the id the snapshot recorded (or Fresh when the daemon died before
         // the first periodic snapshot could record it — same fallback the
         // claude path has when its hook never fired).
-        if meta.resume_as_muse {
+        if promote_muse {
             kind_changed = true;
-            if meta.kind == SessionKind::Shell {
+            if meta.kind != SessionKind::Muse && !promote_codex && !promote_claude {
                 meta.kind = SessionKind::Muse;
             }
             meta.resume_as_muse = false;
@@ -4729,6 +4852,103 @@ mod tests {
         mgr.persist_live_cwd("manual-codex", &sess, false, &nested);
         assert_eq!(flag(), Some(false), "a nested Codex worker must not own the pane");
         mgr.remove("manual-codex").unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn shell_fallback_recaptures_a_manually_started_replacement_agent() {
+        use crate::procinfo::ProcEntry;
+        let dir = tempdir().unwrap();
+        let mgr = SessionManager::new(dir.path()).unwrap();
+        // A supervised Claude pane (fake_agent stores kind=Claude).
+        let sess = fake_agent(&mgr, "agent");
+        let root = sess.pid().unwrap();
+        let table = vec![
+            ProcEntry { pid: root, ppid: 1, comm: "bash".into(), rss_kb: 0 },
+            ProcEntry { pid: u32::MAX - 1, ppid: root, comm: "codex".into(), rss_kb: 0 },
+        ];
+        // While the supervised agent runs, a snapshot must NOT recapture:
+        // the nearest agent is the supervisor's own child, not a manual start.
+        sess.set_run_state(Some("claude".into()));
+        mgr.persist_live_cwd("agent", &sess, false, &table);
+        let meta = mgr.store.read_session("agent").unwrap().unwrap();
+        assert!(!meta.resume_as_codex, "a running supervised pane is not recaptured");
+
+        // Ctrl-C quit: the supervisor dropped this pane to a shell, and the
+        // user started Codex by hand in it. The snapshot must flag Codex, and
+        // restore must switch the kind — not resume the old Claude recording.
+        sess.set_run_state(Some("shell-fallback".into()));
+        mgr.persist_live_cwd("agent", &sess, false, &table);
+        let meta = mgr.store.read_session("agent").unwrap().unwrap();
+        assert!(meta.resume_as_codex, "manual Codex in a fallback shell must be flagged");
+        assert!(!meta.resume_as_claude);
+        assert_eq!(meta.kind, SessionKind::Claude, "the live kind does not change mid-session");
+        let restored = mgr.normalize_restored_meta(meta, true).unwrap();
+        assert_eq!(restored.kind, SessionKind::Codex);
+        assert!(!restored.resume_as_codex && !restored.resume_as_claude);
+        sess.kill().unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn switching_agents_in_a_shell_clears_the_old_flag_immediately() {
+        use crate::procinfo::ProcEntry;
+        let dir = tempdir().unwrap();
+        let mgr = SessionManager::new(dir.path()).unwrap();
+        let sess = mgr.create("switcher", dir.path(), SessionKind::Shell).unwrap();
+        let mut meta = mgr.store.read_session("switcher").unwrap().unwrap();
+        meta.resume_as_claude = true;
+        mgr.store.write_session(&meta).unwrap();
+        let root = sess.pid().unwrap();
+        // The user quit Claude and started Codex: one snapshot with Codex as
+        // the primary agent must clear the Claude flag at once, not after
+        // the absence hysteresis — otherwise a quick reboot restores Claude.
+        let table = vec![
+            ProcEntry { pid: root, ppid: 1, comm: "bash".into(), rss_kb: 0 },
+            ProcEntry { pid: u32::MAX - 1, ppid: root, comm: "codex".into(), rss_kb: 0 },
+        ];
+        mgr.persist_live_cwd("switcher", &sess, false, &table);
+        let meta = mgr.store.read_session("switcher").unwrap().unwrap();
+        assert!(!meta.resume_as_claude, "a replacement agent clears the old flag at once");
+        assert!(meta.resume_as_codex);
+        let restored = mgr.normalize_restored_meta(meta, true).unwrap();
+        assert_eq!(restored.kind, SessionKind::Codex);
+        mgr.remove("switcher").unwrap();
+    }
+
+    #[test]
+    fn snapshot_session_captures_one_session_and_records_health() {
+        let dir = tempdir().unwrap();
+        let mgr = SessionManager::new(dir.path()).unwrap();
+        mgr.create("solo", dir.path(), SessionKind::Shell).unwrap();
+        // The event-driven path: no periodic snapshot has run, yet this one
+        // session is persisted and the health file proves it.
+        mgr.snapshot_session("solo").unwrap();
+        let health = mgr.store.read_snapshot_health().expect("health must be written");
+        assert!(health.sessions.contains_key("solo"));
+        assert_eq!(health.failures, 0);
+        assert!(mgr.snapshot_session("nope").is_err());
+        mgr.remove("solo").unwrap();
+    }
+
+    #[test]
+    fn a_failing_session_does_not_block_the_rest_of_a_snapshot() {
+        let dir = tempdir().unwrap();
+        let mgr = SessionManager::new(dir.path()).unwrap();
+        mgr.create("good", dir.path(), SessionKind::Shell).unwrap();
+        mgr.create("bad", dir.path(), SessionKind::Shell).unwrap();
+        // Make bad's scrollback target a directory: the atomic rename over
+        // it must fail, while good's persist must still land.
+        std::fs::create_dir_all(dir.path().join("scrollback/bad.bin")).unwrap();
+        let error = mgr.snapshot().unwrap_err().to_string();
+        assert!(error.contains("bad"), "aggregate error must name the failure: {error}");
+        let health = mgr.store.read_snapshot_health().expect("health must be written");
+        assert!(health.sessions.contains_key("good"), "good pane must persist despite bad");
+        assert!(!health.sessions.contains_key("bad"));
+        assert!(health.failures >= 1, "the failure must be counted");
+        mgr.remove("good").unwrap();
+        std::fs::remove_dir_all(dir.path().join("scrollback/bad.bin")).unwrap();
+        mgr.remove("bad").unwrap();
     }
 
     #[test]

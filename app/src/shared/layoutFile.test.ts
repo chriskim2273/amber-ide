@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { emptyLayout, normalizeFriendlyTitle, parseLayout, pruneLocalTitles, serializeLayout, orderTabs, moveTab, pushRecent, rememberClosedEditor, mergeLayout, LAYOUT_FILE_MAX_BYTES, LAYOUT_MAX_MAP_ENTRIES, LAYOUT_MAX_TREE_DEPTH, LAYOUT_VERSION, type LayoutFile } from './layoutFile'
+import { emptyLayout, normalizeFriendlyTitle, parseLayout, pruneClosedTabLayouts, pruneLocalTitles, serializeLayout, orderTabs, moveTab, pushRecent, rememberClosedEditor, mergeLayout, LAYOUT_FILE_MAX_BYTES, LAYOUT_MAX_MAP_ENTRIES, LAYOUT_MAX_TREE_DEPTH, LAYOUT_VERSION, type LayoutFile } from './layoutFile'
 
 describe('layout v2 tab browser compatibility', () => {
   it('reads tab browser metadata without reintroducing browser leaves', () => {
@@ -194,6 +194,29 @@ describe('layout friendly titles', () => {
     expect(normalizeFriendlyTitle('x'.repeat(121))).toBeUndefined()
     expect(normalizeFriendlyTitle('é'.repeat(60))).toBe('é'.repeat(60))
     expect(normalizeFriendlyTitle('é'.repeat(61))).toBeUndefined()
+  })
+
+  it('prunes closed tab labels so a reused tab number does not adopt the old name', () => {
+    const layout: LayoutFile = {
+      version: 1, activeWorkspace: 1,
+      workspaces: {
+        '1': { activeTab: 1, tabOrder: [1, 2], tabs: {
+          '1': { tree: null, label: 'Live' },
+          '2': { tree: null, label: 'Closed tab' },
+        } },
+        '2': { activeTab: 1, label: 'Closed ws', tabs: { '1': { tree: null, label: 'Gone' } } },
+      },
+    }
+    const pruned = pruneClosedTabLayouts(layout, new Map([[1, new Set([1])]]), { ws: 1, tab: 1 })
+    expect(pruned.workspaces['1']!.tabs).toEqual({ '1': { tree: null, label: 'Live' } })
+    expect(pruned.workspaces['1']!.tabOrder).toEqual([1])
+    expect(pruned.workspaces['2']).toBeUndefined()
+    // Nothing stale → same object, and the kept active tab survives with no live pane yet.
+    const kept: LayoutFile = {
+      version: 1, activeWorkspace: 1,
+      workspaces: { '1': { activeTab: 3, tabs: { '3': { tree: null, label: 'New tab' } } } },
+    }
+    expect(pruneClosedTabLayouts(kept, new Map(), { ws: 1, tab: 3 })).toBe(kept)
   })
 
   it('prunes title entries for closed or unknown app-local panes', () => {

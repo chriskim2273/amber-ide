@@ -160,6 +160,39 @@ pub struct ClaudeMeta {
     pub agent_kind: Option<SessionKind>,
 }
 
+/// Daemon-written proof of snapshot health: when each session's record was
+/// last successfully persisted, and how many per-session writes have failed
+/// since the daemon started. Written to `snapshot-health.json` on every
+/// snapshot so offline tools (`amber ctl doctor`) and `amber ctl status` can
+/// flag a live session whose on-disk record is stale instead of trusting
+/// that the timer must have run.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SnapshotHealth {
+    /// Unix seconds of the last snapshot (full or per-session) that ran.
+    pub updated: u64,
+    /// Total per-session persist failures since daemon start.
+    #[serde(default)]
+    pub failures: u64,
+    /// Per-session unix seconds of the last successful persist.
+    #[serde(default)]
+    pub sessions: std::collections::HashMap<String, u64>,
+}
+
+impl SnapshotHealth {
+    /// Sessions in `names` with no successful persist within
+    /// `max_age_secs` of `now` (or ever). Pure.
+    pub fn stale_sessions(&self, names: &[String], now: u64, max_age_secs: u64) -> Vec<String> {
+        names
+            .iter()
+            .filter(|name| match self.sessions.get(name.as_str()) {
+                Some(at) => now.saturating_sub(*at) > max_age_secs,
+                None => true,
+            })
+            .cloned()
+            .collect()
+    }
+}
+
 /// One closed pane, kept so it can be reopened. Scrollback is deliberately
 /// absent: the live ring is deleted with the session, and this file must stay
 /// a small journal rather than a second copy of every killed pane.
@@ -1281,6 +1314,17 @@ impl StateStore {
         Self::remove_if_exists(&self.claude_path(name))
     }
 
+    pub fn write_snapshot_health(&self, health: &SnapshotHealth) -> anyhow::Result<()> {
+        Self::write_json(&self.root.join("snapshot-health.json"), health)
+    }
+
+    /// Last written snapshot health, if any. A corrupt file reads as absent:
+    /// health is advisory proof, never a reason to fail a doctor/status run.
+    pub fn read_snapshot_health(&self) -> Option<SnapshotHealth> {
+        let text = fs::read_to_string(self.root.join("snapshot-health.json")).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
     pub fn load_config(&self) -> anyhow::Result<Config> {
         match fs::read_to_string(self.config_path()) {
             Ok(s) => Ok(toml::from_str(&s)?),
@@ -1532,6 +1576,29 @@ mod tests {
         assert!(!meta.resume_as_claude);
         assert!(!meta.resume_as_codex);
         assert_eq!(meta.kind, SessionKind::Claude);
+    }
+
+    #[test]
+    fn snapshot_health_roundtrips_and_flags_stale_sessions() {
+        let dir = tempdir().unwrap();
+        let store = StateStore::new(dir.path());
+        assert!(store.read_snapshot_health().is_none());
+        let mut health = SnapshotHealth {
+            updated: 1_000,
+            failures: 2,
+            sessions: HashMap::from([
+                ("fresh".to_string(), 990),
+                ("old".to_string(), 100),
+            ]),
+        };
+        store.write_snapshot_health(&health).unwrap();
+        assert_eq!(store.read_snapshot_health(), Some(health.clone()));
+        health.sessions.insert("fresh".into(), 990);
+        let names = vec!["fresh".to_string(), "old".to_string(), "never".to_string()];
+        assert_eq!(
+            health.stale_sessions(&names, 1_000, 30),
+            vec!["old".to_string(), "never".to_string()]
+        );
     }
 
     #[test]

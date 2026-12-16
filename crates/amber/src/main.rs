@@ -529,6 +529,8 @@ fn run_doctor(root: Option<PathBuf>) -> anyhow::Result<()> {
         println!("pi:     not found via your login shell (pi panes will fall back to a shell)");
     }
 
+    print_snapshot_health(&store, None);
+
     match claude::resolve_claude() {
         Some(path) => {
             let mut cfg = store.load_config()?;
@@ -581,6 +583,47 @@ fn run_install_pi_extension() -> anyhow::Result<()> {
     let path = amber::pi::install_global_pi_extension()?;
     println!("installed {}", path.display());
     Ok(())
+}
+
+/// Report snapshot health from `snapshot-health.json`: a live session whose
+/// record was not persisted within three snapshot intervals is stale, and
+/// any counted write failure is shown. Advisory only — never fails the
+/// caller. `live` names come from the daemon when available (status);
+/// doctor falls back to the stored session list.
+fn print_snapshot_health(store: &StateStore, live: Option<&[String]>) {
+    let Some(health) = store.read_snapshot_health() else {
+        println!("snapshot: no snapshot has completed yet");
+        return;
+    };
+    let interval = store
+        .load_config()
+        .map(|cfg| cfg.snapshot_interval_secs)
+        .unwrap_or(10);
+    let names: Vec<String> = match live {
+        Some(names) => names.to_vec(),
+        None => store
+            .list_sessions()
+            .map(|metas| metas.into_iter().map(|meta| meta.name).collect())
+            .unwrap_or_default(),
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if health.failures > 0 {
+        println!(
+            "snapshot: ⚠ {} session write failure(s) since daemon start",
+            health.failures
+        );
+    }
+    let stale = health.stale_sessions(&names, now, interval.saturating_mul(3).saturating_add(5));
+    if stale.is_empty() {
+        if health.failures == 0 {
+            println!("snapshot: all {} session record(s) fresh", names.len());
+        }
+    } else {
+        println!("snapshot: ⚠ stale record(s) for: {}", stale.join(", "));
+    }
 }
 
 /// Print (and consume) `last-crash-report.json` if the last boot found the
@@ -741,6 +784,9 @@ fn run_status(socket: &Path) -> anyhow::Result<()> {
                     decoder.next_frame()?
                 {
                     println!("daemon: up ({}) — {} session(s)", socket.display(), names.len());
+                    if let Ok(root) = amber::platform::state_root() {
+                        print_snapshot_health(&StateStore::new(&root), Some(&names));
+                    }
                     print_crash_report();
                     return Ok(());
                 }
@@ -1171,15 +1217,62 @@ fn run_hook() -> anyhow::Result<()> {
         }
     }
     let root = supervisor_root()?;
-    let store = StateStore::new(root);
+    let store = StateStore::new(root.clone());
     if store.read_claude(&name)?.is_some_and(|recording| recording.agent_kind == Some(amber_core::state::SessionKind::Pi)) {
         eprintln!("amber hook: legacy hook cannot replace a validated Pi recording");
         return Ok(());
     }
-    if let Err(e) = claude::record_session(&store, &name, &input) {
-        eprintln!("amber hook: failed to record session: {e}");
+    match claude::record_session(&store, &name, &input) {
+        Ok(()) => {
+            // The recording is on disk, but which agent a reboot restores is
+            // the daemon's flag, set by its snapshot. Ask it to capture this
+            // session NOW and wait for the ack, so a reboot seconds after
+            // this hook cannot resurrect the previous agent. Best-effort: a
+            // hook must never fail the agent, and an older daemon simply
+            // never acks (the periodic snapshot remains its backstop).
+            if let Err(e) = report_agent_hook(&root, &name) {
+                eprintln!("amber hook: event snapshot not confirmed for {name}: {e}");
+            }
+        }
+        Err(e) => eprintln!("amber hook: failed to record session: {e}"),
     }
     Ok(())
+}
+
+/// Send `AgentHook` for `name` and wait until the daemon confirms the
+/// per-session snapshot landed (`SnapshotOk`). Bounded: a hook that hangs
+/// would hang the agent's startup.
+fn report_agent_hook(root: &Path, name: &str) -> anyhow::Result<()> {
+    let socket = supervisor_socket(root)?;
+    let mut stream = transport::connect(&socket)?;
+    stream.set_write_timeout(Some(Duration::from_secs(1)))?;
+    let frame = proto::encode(&Frame::Control(ControlMsg::AgentHook { name: name.to_string() }));
+    stream.write_all(&frame)?;
+    stream.flush()?;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut decoder = Decoder::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        while let Some(decoded) = decoder.next_decoded()? {
+            match decoded {
+                Decoded::Frame(Frame::Control(ControlMsg::SnapshotOk)) => return Ok(()),
+                Decoded::Frame(Frame::Control(ControlMsg::Error { msg })) => {
+                    anyhow::bail!("daemon rejected agent hook: {msg}")
+                }
+                Decoded::Frame(_) | Decoded::UndecodableControl(_) => {}
+            }
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            anyhow::bail!("timed out waiting for agent hook acknowledgement");
+        }
+        let n = stream.read_with_timeout(&mut buf, remaining)?;
+        if n == 0 {
+            anyhow::bail!("daemon closed agent hook connection");
+        }
+        decoder.feed(&buf[..n]);
+    }
 }
 
 /// Send one Pi hook to the daemon and retry only while the just-created

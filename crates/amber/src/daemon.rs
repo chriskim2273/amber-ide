@@ -609,6 +609,17 @@ fn handle_control(
                         writer,
                         &Frame::Control(ControlMsg::PiHookAck { name: name.clone() }),
                     );
+                    // A validated Pi start/shutdown changes the restore
+                    // record; capture the session now (off this read thread).
+                    {
+                        let manager = Arc::clone(manager);
+                        let name = name.clone();
+                        thread::spawn(move || {
+                            if let Err(e) = manager.snapshot_session(&name) {
+                                eprintln!("amber daemon: event snapshot failed for {name}: {e}");
+                            }
+                        });
+                    }
                     if let Ok(infos) = manager.session_infos() {
                         if let Some(info) = infos.into_iter().find(|info| info.name == name) {
                             watchers.broadcast(&ControlMsg::SessionsChanged {
@@ -647,8 +658,21 @@ fn handle_control(
                     // must stop once this sequence is known not to be newer.
                     let _ = write_frame(
                         writer,
-                        &Frame::Control(ControlMsg::RunStateAck { name, seq }),
+                        &Frame::Control(ControlMsg::RunStateAck { name: name.clone(), seq }),
                     );
+                    // An agent (re)start or a drop to shell-fallback changes
+                    // what a reboot must restore. Capture this session now —
+                    // off this read thread, since a persist can write a full
+                    // scrollback ring and must never delay control frames.
+                    if applied && (state == "shell-fallback" || state == "claude") {
+                        let manager = Arc::clone(manager);
+                        let name = name.clone();
+                        thread::spawn(move || {
+                            if let Err(e) = manager.snapshot_session(&name) {
+                                eprintln!("amber daemon: event snapshot failed for {name}: {e}");
+                            }
+                        });
+                    }
                 }
                 Err(e) => {
                     let _ = write_frame(
@@ -823,6 +847,17 @@ fn handle_control(
                     let _ = write_frame(&writer, &Frame::Control(reply));
                 }
             });
+        }
+        ControlMsg::AgentHook { name } => {
+            // A SessionStart hook just recorded a conversation for this
+            // session. Capture it on this hook's own connection (blocking
+            // nobody else) and ack only once the record is on disk, so the
+            // hook's completion is the reliability guarantee.
+            let reply = match manager.snapshot_session(&name) {
+                Ok(()) => ControlMsg::SnapshotOk,
+                Err(e) => ControlMsg::Error { msg: e.to_string() },
+            };
+            let _ = write_frame(writer, &Frame::Control(reply));
         }
         ControlMsg::Snapshot => {
             let reply = match manager.snapshot() {

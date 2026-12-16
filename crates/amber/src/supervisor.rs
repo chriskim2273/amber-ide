@@ -1121,7 +1121,7 @@ pub fn run_session(
     // shell ignore interrupts too.
     #[cfg(unix)]
     drop(terminal_interrupts);
-    shell_fallback(&cwd)
+    shell_fallback(&cwd, name)
 }
 
 /// Restores SIGINT and SIGQUIT when dropped. Installed only in the dedicated
@@ -1252,19 +1252,29 @@ fn apply_supervisor_control_frame(control: &SupervisorControl, expected_name: &s
 
 /// `exec $SHELL -l` in `cwd`, replacing this process so the pane never dies.
 /// Only returns on error (exec never returns on success).
+///
+/// The fallback shell carries `AMBER_SESSION`: it is a real amber pane shell,
+/// so an agent the user starts by hand in it must have its `SessionStart`
+/// hook recorded against THIS pane (the daemon snapshot then recaptures it
+/// as the pane's agent). Without it the hook is a no-op and a reboot would
+/// resume the quit agent's stale recording.
 #[cfg(unix)]
-fn shell_fallback(cwd: &Path) -> anyhow::Result<()> {
+fn shell_fallback(cwd: &Path, name: &str) -> anyhow::Result<()> {
     use std::os::unix::process::CommandExt;
 
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-    let err = Command::new(&shell).arg("-l").current_dir(cwd).exec();
+    let err = Command::new(&shell)
+        .arg("-l")
+        .current_dir(cwd)
+        .env("AMBER_SESSION", name)
+        .exec();
     Err(anyhow::anyhow!("failed to exec shell fallback {shell}: {err}"))
 }
 
 #[cfg(not(unix))]
-fn shell_fallback(cwd: &Path) -> anyhow::Result<()> {
+fn shell_fallback(cwd: &Path, name: &str) -> anyhow::Result<()> {
     let shell = crate::platform::default_shell();
-    let status = Command::new(&shell).current_dir(cwd).status()?;
+    let status = Command::new(&shell).current_dir(cwd).env("AMBER_SESSION", name).status()?;
     if status.success() { Ok(()) } else { anyhow::bail!("shell fallback {} exited with {status}", shell.to_string_lossy()) }
 }
 

@@ -610,6 +610,13 @@ pub enum ControlMsg {
     },
     /// Daemon reply to a validated [`ControlMsg::PiHook`].
     PiHookAck { name: String },
+    /// Client -> daemon: an agent `SessionStart` hook (`amber hook`) just
+    /// recorded a conversation for this session; capture the session NOW
+    /// (re-detect its primary agent + persist) instead of waiting for the
+    /// periodic snapshot, so a reboot seconds later still restores the agent
+    /// the user actually started. Replied with `SnapshotOk`/`Error` on the
+    /// hook's own connection — never broadcast to app clients.
+    AgentHook { name: String },
     /// Supervisor-only registration for the daemon's private control link.
     SupervisorHello { name: String },
     /// Daemon -> registered supervisor only; ignored if a client sends it.
@@ -868,6 +875,7 @@ fn known_control_variant(name: &str) -> bool {
             | "SetProtected"
             | "Snapshot"
             | "SnapshotOk"
+            | "AgentHook"
             | "DumpBacklog"
             | "SearchScrollback"
             | "SearchResults"
