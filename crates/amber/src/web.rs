@@ -3512,6 +3512,15 @@ mod tests {
     }
 
     #[test]
+    fn embedded_mobile_client_has_sticky_shift() {
+        let js = include_str!("../assets/app.js");
+        let html = include_str!("../assets/index.html");
+        assert!(html.contains(r#"data-key="shift""#), "key bar needs a Shift button");
+        assert!(js.contains("if (key === 'shift')"), "key bar must latch shift");
+        assert!(js.contains("function keyBytes(key, appMode, ctrl, shift)"));
+    }
+
+    #[test]
     fn mobile_flat_list_uses_the_actual_session_kind_for_every_agent() {
         let source = include_str!("../assets/app.js");
         assert!(source.contains("function sessionKindLabel"));

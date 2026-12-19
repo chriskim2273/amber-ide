@@ -43,13 +43,28 @@ describe('keyBytes', () => {
 
   it('sends nothing for the modifier itself', () => {
     expect(keyBytes('ctrl', false, false)).toBe('')
+    expect(keyBytes('shift', false, false)).toBe('')
+    expect(keyBytes('paste', false, false)).toBe('')
+  })
+
+  it('applies sticky shift to tab, arrows, paging and slash', () => {
+    expect(keyBytes('tab', false, false, true)).toBe('\x1b[Z')
+    expect(keyBytes('tab', false, false, false)).toBe('\t')
+    expect(keyBytes('up', true, false, true)).toBe('\x1b[1;2A')
+    expect(keyBytes('down', false, true, true)).toBe('\x1b[1;6B')
+    expect(keyBytes('page-up', false, false, true)).toBe('\x1b[5;2~')
+    expect(keyBytes('page-down', false, true, false)).toBe('\x1b[6;5~')
+    expect(keyBytes('slash', false, false, true)).toBe('?')
+    expect(keyBytes('a', false, false, true)).toBe('A')
+    // Ctrl still wins for letters (control code), shift does not double-apply.
+    expect(keyBytes('c', false, true, true)).toBe('\x03')
   })
 })
 
 describe('KEY_BAR', () => {
   it('carries every key a TUI session needs from a thumb', () => {
     const keys = KEY_BAR.map((k) => k.key)
-    for (const need of ['esc', 'tab', 'shift-tab', 'ctrl', 'up', 'down', 'left', 'right', 'enter', 'slash', 'ctrl-c']) {
+    for (const need of ['esc', 'tab', 'shift-tab', 'ctrl', 'shift', 'paste', 'up', 'down', 'left', 'right', 'enter', 'slash', 'ctrl-c']) {
       expect(keys).toContain(need)
     }
   })

@@ -289,6 +289,36 @@ describe('remote image paste', () => {
     expect(sent).toEqual(['\x1b[200~/tmp/amber-clip-menu.png\x1b[201~'])
   })
 
+  it('menu paste falls back to the prompt when the clipboard read is denied (mobile)', async () => {
+    vi.stubGlobal('navigator', { clipboard: { readText: async () => { throw new Error('denied') } } })
+    const onError = vi.fn()
+    const { clipboard, sent } = await fixture({
+      isImagePasteTarget: () => false, promptForText: () => 'pasted by hand', onError,
+    })
+    await clipboard.pasteClipboard()
+    expect(sent).toEqual(['\x1b[200~pasted by hand\x1b[201~'])
+    expect(onError).not.toHaveBeenCalled()
+  })
+
+  it('menu paste does not prompt after an image upload failure', async () => {
+    const blob = new Blob([new Uint8Array(50)], { type: 'image/png' })
+    vi.stubGlobal('navigator', { clipboard: {
+      read: async () => [{ types: ['image/png'], getType: async () => blob }],
+      readText: async () => '',
+    } })
+    const onError = vi.fn()
+    const promptForText = vi.fn(() => 'should not be used')
+    const { clipboard, sent } = await fixture({
+      isImagePasteTarget: () => true,
+      pasteImage: async () => { throw new Error('HTTP 413') },
+      promptForText, onError,
+    })
+    await clipboard.pasteClipboard()
+    expect(promptForText).not.toHaveBeenCalled()
+    expect(onError).toHaveBeenCalledWith(expect.stringContaining('HTTP 413'))
+    expect(sent).toEqual([])
+  })
+
   it('menu paste falls back to text when image-read permission is denied', async () => {
     vi.stubGlobal('navigator', { clipboard: { read: async () => { throw new Error('denied') } } })
     const { clipboard, sent } = await fixture({

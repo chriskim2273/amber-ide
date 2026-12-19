@@ -69,6 +69,10 @@ export interface InputApi {
   ownsInput?(element: EventTarget | null): boolean
   appMode(): boolean
   focus(): void
+  /** Paste the remote clipboard (image or text) into this pane. */
+  paste?: () => void
+  /** Bytes for Shift+Enter in this pane's negotiated keyboard encoding. */
+  shiftEnter?: () => string
 }
 
 // Search decoration colors. Like XTERM_THEME, the addon can't read CSS vars, so
@@ -245,6 +249,9 @@ export const Pane = memo(function Pane(
       isPi: () => piClipboardRef.current,
       isImagePasteTarget: () => imagePasteRef.current,
       ...(uploadImage ? { pasteImage: (file: File) => uploadImage(session, file) } : {}),
+      // Web only: mobile browsers often deny the async clipboard read; the
+      // prompt accepts a native long-press paste instead (legacy phone UI).
+      ...(uploadImage ? { promptForText: () => window.prompt('Paste text to send:') } : {}),
       sendRaw: (data) => port?.postMessage({ data: new TextEncoder().encode(data) }),
       readText: () => window.amber.clipboardRead(),
       generation: () => inputGeneration.current,
@@ -490,6 +497,8 @@ export const Pane = memo(function Pane(
       send: (data) => { if (!pausedRef.current) port?.postMessage({ data: new TextEncoder().encode(data) }) },
       appMode: () => term.modes.applicationCursorKeysMode,
       focus: () => term.focus(),
+      paste: () => { void clipboard.pasteClipboard() },
+      shiftEnter: () => shiftEnterSequence(kindRef.current, keyboardMode.current),
     })
 
     // ---- touch scrolling (spec §5) --------------------------------------

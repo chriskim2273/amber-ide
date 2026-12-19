@@ -19,6 +19,11 @@ export interface KeyBarTarget {
   /** Return focus to the terminal so the soft keyboard stays up. */
   focus: () => void
   ownsInput?: (element: EventTarget | null) => boolean
+  /** Paste the (remote) clipboard into this pane. Invoked synchronously from
+   * the tap so the clipboard read stays inside the user gesture. */
+  paste?: () => void
+  /** Bytes for Shift+Enter in this pane's negotiated keyboard encoding. */
+  shiftEnter?: () => string
 }
 
 /**
@@ -62,8 +67,9 @@ export function KeyboardDock({ target }: { target: KeyBarTarget | null }): JSX.E
 }
 
 export function KeyBar({ target }: { target: KeyBarTarget | null }): JSX.Element {
-  // Sticky Ctrl: a phone cannot hold a modifier, so it latches for one key.
+  // Sticky Ctrl/Shift: a phone cannot hold a modifier, so each latches for one key.
   const [ctrl, setCtrl] = useState(false)
+  const [shift, setShift] = useState(false)
 
   const row = useRef<HTMLDivElement>(null)
   const [atEnd, setAtEnd] = useState(false)
@@ -83,12 +89,15 @@ export function KeyBar({ target }: { target: KeyBarTarget | null }): JSX.Element
       window.removeEventListener('resize', update)
     }
   }, [])
-  useEffect(() => { setCtrl(false) }, [target])
+  useEffect(() => { setCtrl(false); setShift(false) }, [target])
   useEffect(() => {
-    if (!ctrl || !target) return
-    const clear = (): void => setCtrl(false)
+    if ((!ctrl && !shift) || !target) return
+    const clear = (): void => { setCtrl(false); setShift(false) }
     const consume = (event: KeyboardEvent | InputEvent, text: string): void => {
       if (!target.ownsInput?.(event.target)) return
+      // Shift alone needs no transform: the keyboard already delivers the
+      // shifted character. Just drop the latch and leave the key with xterm.
+      if (!ctrl) { clear(); return }
       clear()
       if (event.isComposing || !event.cancelable) return
       // Leave non-control keys with xterm, including Enter and Escape.
@@ -101,7 +110,7 @@ export function KeyBar({ target }: { target: KeyBarTarget | null }): JSX.Element
       if (!key) return
       event.preventDefault()
       event.stopImmediatePropagation()
-      target.send(keyBytes(key, target.appMode(), true))
+      target.send(keyBytes(key, target.appMode(), true, shift))
     }
     const typed = (event: KeyboardEvent): void => {
       if (event.metaKey || event.altKey || event.ctrlKey) { clear(); return }
@@ -125,7 +134,7 @@ export function KeyBar({ target }: { target: KeyBarTarget | null }): JSX.Element
       window.removeEventListener('compositionstart', clear, true)
       window.removeEventListener('paste', clear, true)
     }
-  }, [ctrl, target])
+  }, [ctrl, shift, target])
 
   const press = (key: string): void => {
     if (!target) return
@@ -134,9 +143,27 @@ export function KeyBar({ target }: { target: KeyBarTarget | null }): JSX.Element
       setCtrl((c) => !c)
       return
     }
-    const bytes = keyBytes(key, target.appMode(), ctrl)
+    if (key === 'shift') {
+      target.focus()
+      setShift((s) => !s)
+      return
+    }
+    if (key === 'paste') {
+      setCtrl(false); setShift(false)
+      // No focus() first: the clipboard read must start in this tap's gesture.
+      target.paste?.()
+      target.focus()
+      return
+    }
+    if (key === 'enter' && shift && !ctrl) {
+      target.send(target.shiftEnter?.() ?? '\x1b\r')
+      setShift(false)
+      target.focus()
+      return
+    }
+    const bytes = keyBytes(key, target.appMode(), ctrl, shift)
     if (bytes) target.send(bytes)
-    setCtrl(false)
+    setCtrl(false); setShift(false)
     // Paging should preserve focus without bringing up a closed keyboard.
     if (key !== 'page-up' && key !== 'page-down') target.focus()
   }
@@ -156,10 +183,10 @@ export function KeyBar({ target }: { target: KeyBarTarget | null }): JSX.Element
           <button
             key={k.key}
             disabled={!target}
-            className={`key${k.wide === true ? ' wide' : ''}${k.key === 'ctrl' && ctrl ? ' armed' : ''}`}
+            className={`key${k.wide === true ? ' wide' : ''}${(k.key === 'ctrl' && ctrl) || (k.key === 'shift' && shift) ? ' armed' : ''}`}
             data-key={k.key}
             aria-label={k.key === 'page-up' ? 'Page Up' : k.key === 'page-down' ? 'Page Down' : k.key}
-            aria-pressed={k.key === 'ctrl' ? ctrl : undefined}
+            aria-pressed={k.key === 'ctrl' ? ctrl : k.key === 'shift' ? shift : undefined}
             onClick={() => press(k.key)}
           >
             {k.label}

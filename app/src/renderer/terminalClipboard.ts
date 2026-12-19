@@ -19,6 +19,10 @@ export interface TerminalClipboardOptions {
   /** Desktop text bridge; web uses navigator.clipboard for images and text. */
   readText?: () => Promise<string>
   onError?: (message: string) => void
+  /** Fallback when the async clipboard API is unavailable or denied (common
+   * on mobile Safari): a prompt whose input accepts a native long-press
+   * paste, as the legacy phone UI does. Return null/'' when cancelled. */
+  promptForText?: () => string | null
 }
 
 // Array-likes, not FileList/DataTransferItemList: the real DataTransfer
@@ -143,6 +147,9 @@ export function installTerminalClipboard(term: Terminal, host: HTMLElement, opts
    * carries images without requiring navigator.clipboard.read permission. */
   const pasteClipboard = async (): Promise<void> => {
     const generation = opts.generation?.()
+    // An upload failure must stay visible; only a clipboard READ failure may
+    // fall back to the manual prompt.
+    let uploading = false
     try {
       const clipboard = globalThis.navigator?.clipboard
       if (isImagePasteTarget?.() && pasteImage && clipboard?.read) {
@@ -155,16 +162,25 @@ export function installTerminalClipboard(term: Terminal, host: HTMLElement, opts
           const blob = await item.getType(imageType)
           if (!isImagePasteTarget() || disposed || generation !== opts.generation?.()) return
           if (blob.size < 1 || blob.size > IMAGE_PASTE_MAX_BYTES) throw new Error('image size out of range')
+          uploading = true
           const path = await pasteImage(new File([blob], 'paste', { type: imageType }))
           if (isImagePasteTarget() && !disposed && generation === opts.generation?.()) paste(path)
           return
         }
       }
+      if (!opts.readText && !clipboard?.readText) throw new Error('clipboard read unavailable')
       const text = await (opts.readText ? opts.readText() : clipboard?.readText())
       if (disposed || generation !== opts.generation?.()) return
       if (text) paste(text)
       else reportError(new Error('No text or image found. Copy something and try again.'))
     } catch (error) {
+      if (!uploading && !disposed && generation === opts.generation?.() && opts.promptForText) {
+        try {
+          const manual = opts.promptForText()
+          if (manual) paste(manual)
+          return // the prompt was the user's paste surface; cancel is not an error
+        } catch { /* prompt unavailable — fall through to the real error */ }
+      }
       reportError(error)
     }
   }

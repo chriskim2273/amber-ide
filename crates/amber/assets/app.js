@@ -55,10 +55,11 @@ function ctrlByte(ch) {
 // Arrows must follow the terminal's cursor-key mode: SS3 (\x1bO_) in
 // application mode (claude, vim, readline in some modes), CSI (\x1b[_) in
 // normal mode. Sending the wrong one breaks arrows in exactly those apps.
-function arrowSeq(dir, appMode, ctrl) {
+function arrowSeq(dir, appMode, ctrl, shift) {
   var f = { up: 'A', down: 'B', right: 'C', left: 'D' }[dir];
   if (!f) return '';
-  if (ctrl) return '\x1b[1;5' + f; // Ctrl+arrow is always the CSI modifier form
+  // Modified arrows are always the CSI modifier form (Shift=2, Ctrl=5, both=6).
+  if (ctrl || shift) return '\x1b[1;' + ((shift ? 1 : 0) + (ctrl ? 4 : 0) + 1) + f;
   return (appMode ? '\x1bO' : '\x1b[') + f;
 }
 
@@ -71,16 +72,16 @@ function bracketWrap(text) {
 }
 
 // Key-bar key -> string to send (arrows need the mode, hence the flags).
-function keyBytes(key, appMode, ctrl) {
+function keyBytes(key, appMode, ctrl, shift) {
   switch (key) {
     case 'esc': return '\x1b';
-    case 'tab': return '\t';
+    case 'tab': return shift ? '\x1b[Z' : '\t';
     case 'shift-tab': return '\x1b[Z';
-    case 'enter': return '\r';
+    case 'enter': return shift && !ctrl ? '\x1b\r' : '\r';
     case 'ctrl-c': return '\x03';
-    case 'page-up': return ctrl ? '\x1b[5;5~' : '\x1b[5~';
-    case 'page-down': return ctrl ? '\x1b[6;5~' : '\x1b[6~';
-    case 'up': case 'down': case 'left': case 'right': return arrowSeq(key, appMode, ctrl);
+    case 'page-up': return (ctrl || shift) ? '\x1b[5;' + ((shift ? 1 : 0) + (ctrl ? 4 : 0) + 1) + '~' : '\x1b[5~';
+    case 'page-down': return (ctrl || shift) ? '\x1b[6;' + ((shift ? 1 : 0) + (ctrl ? 4 : 0) + 1) + '~' : '\x1b[6~';
+    case 'up': case 'down': case 'left': case 'right': return arrowSeq(key, appMode, ctrl, shift);
     default: return '';
   }
 }
@@ -98,7 +99,7 @@ function main() {
   var filterEl = $('session-filter');
   var wsBarEl = $('ws-bar'), tabBarEl = $('tab-bar'), mosaicEl = $('mosaic');
   var screenEl = $('screen'), sizerEl = $('sizer'), stageEl = $('stage'), hostEl = $('host');
-  var titleEl = $('term-title'), ctrlBtn = $('k-ctrl');
+  var titleEl = $('term-title'), ctrlBtn = $('k-ctrl'), shiftBtn = $('k-shift');
 
   var ws = null;
   var attempt = 0;
@@ -119,6 +120,7 @@ function main() {
   var freshBacklog = false; // next binary frame is the replayed scrollback
   var term = null;
   var ctrlSticky = false;
+  var shiftSticky = false;
   var ready = false;
   var generation = 0;
   var needsOpen = false;
@@ -126,7 +128,7 @@ function main() {
   function setReady(next) {
     if (!next) {
       generation++;
-      setCtrl(false);
+      setCtrl(false); setShift(false);
     }
     ready = next;
     var row = open && sessionByName(open);
@@ -511,6 +513,8 @@ function main() {
     // Input path: raw bytes, BINARY frame. Sticky Ctrl applies here too, so the
     // phone keyboard's next letter gets modified after tapping Ctrl.
     term.onData(function (d) {
+      // The soft keyboard already shifts typed characters; just drop the latch.
+      if (shiftSticky) setShift(false);
       if (ctrlSticky) {
         setCtrl(false);
         var b = ctrlByte(d);
@@ -568,6 +572,14 @@ function main() {
     ctrlBtn.classList.toggle('on', on);
   }
 
+  function setShift(on) {
+    shiftSticky = on;
+    if (shiftBtn) {
+      shiftBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+      shiftBtn.classList.toggle('on', on);
+    }
+  }
+
   function openSession(name, trigger) {
     if (!ready || !sessionByName(name)) { banner('Reconnect to open this session.', 'warn'); return; }
     lastTrigger = trigger;
@@ -594,7 +606,7 @@ function main() {
     needsOpen = false;
     if (open) send({ t: 'close', name: open });
     open = null;
-    setCtrl(false);
+    setCtrl(false); setShift(false);
     viewTerm.hidden = true;
     viewList.hidden = false;
     if (lastTrigger && lastTrigger.isConnected) lastTrigger.focus({ preventScroll: true });
@@ -951,11 +963,13 @@ function main() {
     if (!btn) return;
     var key = btn.getAttribute('data-key');
     if (key === 'ctrl') { setCtrl(!ctrlSticky); if (term) term.focus(); return; }
-    if (key === 'paste') { setCtrl(false); doPaste(); return; }
+    if (key === 'shift') { setShift(!shiftSticky); if (term) term.focus(); return; }
+    if (key === 'paste') { setCtrl(false); setShift(false); doPaste(); return; }
     var appMode = !!(term && term.modes && term.modes.applicationCursorKeysMode);
-    var s = keyBytes(key, appMode, ctrlSticky);
+    var s = keyBytes(key, appMode, ctrlSticky, shiftSticky);
     if (s) sendBytes(ENC.encode(s));
     if (key !== 'ctrl') setCtrl(false);
+    setShift(false);
     // Paging should preserve focus without bringing up a closed keyboard.
     if (term && key !== 'page-up' && key !== 'page-down') term.focus();
   });

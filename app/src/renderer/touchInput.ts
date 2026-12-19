@@ -16,11 +16,16 @@ const ARROW_FINAL: Record<ArrowDir, string> = { up: 'A', down: 'B', right: 'C', 
  * normal mode. Sending the wrong one breaks arrows in exactly those apps —
  * which on a phone is every app the user cares about.
  */
-export function arrowSeq(dir: ArrowDir, appMode: boolean, ctrl = false): string {
+/** xterm modifier parameter: shift=1, ctrl=4, plus 1 (so Shift=2, Ctrl=5, both=6). */
+export function modifierParam(ctrl: boolean, shift: boolean): number {
+  return (shift ? 1 : 0) + (ctrl ? 4 : 0) + 1
+}
+
+export function arrowSeq(dir: ArrowDir, appMode: boolean, ctrl = false, shift = false): string {
   const f = ARROW_FINAL[dir]
   if (!f) return ''
-  // Ctrl+arrow is always the CSI modifier form, in either mode.
-  if (ctrl) return `\x1b[1;5${f}`
+  // Modified arrows are always the CSI modifier form, in either mode.
+  if (ctrl || shift) return `\x1b[1;${modifierParam(ctrl, shift)}${f}`
   return `${appMode ? '\x1bO' : '\x1b['}${f}`
 }
 
@@ -41,11 +46,13 @@ export const KEY_BAR: KeyBarKey[] = [
   { key: 'tab', label: 'tab' },
   { key: 'shift-tab', label: '⇧tab', wide: true },
   { key: 'ctrl', label: 'ctrl' },
+  { key: 'shift', label: 'shift', wide: true },
   // Keep the emergency interrupt and submit keys in the first thumb-width.
   // Arrows remain one horizontal swipe away instead of pushing ^C offscreen.
   { key: 'ctrl-c', label: '^C' },
   { key: 'enter', label: '⏎' },
   { key: 'slash', label: '/' },
+  { key: 'paste', label: 'paste', wide: true },
   { key: 'left', label: '←' },
   { key: 'down', label: '↓' },
   { key: 'up', label: '↑' },
@@ -58,32 +65,36 @@ export const KEY_BAR: KeyBarKey[] = [
  * Key-bar key → the string to send. `appMode` selects the arrow form; `ctrl` is
  * the sticky modifier, which turns a letter into its control code.
  */
-export function keyBytes(key: string, appMode: boolean, ctrl: boolean): string {
+export function keyBytes(key: string, appMode: boolean, ctrl: boolean, shift = false): string {
   switch (key) {
     case 'esc':
       return '\x1b'
     case 'tab':
-      return '\t'
-    // CSI Z — the standard back-tab. claude cycles its permission mode on this.
+      // CSI Z — the standard back-tab. claude cycles its permission mode on this.
+      return shift ? '\x1b[Z' : '\t'
     case 'shift-tab':
       return '\x1b[Z'
     case 'enter':
+      // Shift+Enter needs the pane's negotiated encoding; KeyBar handles it
+      // via its shiftEnter hook and never reaches here with shift armed.
       return '\r'
     case 'slash':
-      return '/'
+      return shift && !ctrl ? '?' : '/'
     case 'ctrl-c':
       return '\x03'
     case 'page-up':
-      return ctrl ? '\x1b[5;5~' : '\x1b[5~'
+      return ctrl || shift ? `\x1b[5;${modifierParam(ctrl, shift)}~` : '\x1b[5~'
     case 'page-down':
-      return ctrl ? '\x1b[6;5~' : '\x1b[6~'
+      return ctrl || shift ? `\x1b[6;${modifierParam(ctrl, shift)}~` : '\x1b[6~'
     case 'up':
     case 'down':
     case 'left':
     case 'right':
-      return arrowSeq(key, appMode, ctrl)
-    // The sticky modifier itself sends nothing; the caller toggles state.
+      return arrowSeq(key, appMode, ctrl, shift)
+    // The sticky modifiers and paste themselves send nothing; the caller acts.
     case 'ctrl':
+    case 'shift':
+    case 'paste':
       return ''
     default:
       // A single printable character with sticky Ctrl held becomes its control
@@ -94,6 +105,7 @@ export function keyBytes(key: string, appMode: boolean, ctrl: boolean): string {
         const c = key.toUpperCase().charCodeAt(0)
         if (c >= 64 && c <= 95) return String.fromCharCode(c & 0x1f)
       }
+      if (shift && key.length === 1) return key.toUpperCase()
       return key.length === 1 ? key : ''
   }
 }
