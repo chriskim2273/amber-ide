@@ -1,4 +1,5 @@
 import { app, BrowserWindow, utilityProcess, MessageChannelMain, Menu, shell, Notification, Tray, nativeImage } from 'electron'
+import { PRODUCTION_CSP } from './contentSecurityPolicy'
 import type { MenuItemConstructorOptions } from 'electron'
 import { ipcMain, dialog, clipboard } from 'electron'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -1097,7 +1098,7 @@ async function openWindow(target: WindowTarget, options: { show?: boolean } = {}
   win.webContents.session.webRequest.onHeadersReceived((details, cb) => {
     const csp = isDev
       ? "default-src 'self' 'unsafe-inline' 'unsafe-eval' ws: wss: data: blob: http://localhost:*"
-      : "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; worker-src 'self' blob:"
+      : PRODUCTION_CSP
     cb({ responseHeaders: { ...details.responseHeaders, 'Content-Security-Policy': [csp] } })
   })
   // Surface renderer console in the terminal for DEV diagnosis only — never in

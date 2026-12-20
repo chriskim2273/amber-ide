@@ -12,6 +12,7 @@ import { decodeOsc52Payload } from './osc'
 import { KeyboardInputModeTracker, shiftEnterSequence } from './terminalKeys'
 import { installTerminalUnicode } from './terminalUnicode'
 import { loadOptionalWebgl } from './terminalRenderer'
+import { installTerminalImages, trimLeadingPartialGraphics } from './terminalImages'
 import { installTerminalClipboard } from './terminalClipboard'
 import { isLiveTuiRunState, settleReplayedModes } from '../shared/terminalModes'
 import { settleReplayForRunState } from './terminalModes'
@@ -265,6 +266,8 @@ export const Pane = memo(function Pane(
     const fit = new FitAddon()
     installTerminalUnicode(term)
     term.open(host)
+    // Inline images (Kitty graphics): what Codex's image preview draws with.
+    const images = installTerminalImages(term)
     term.textarea?.setAttribute?.('aria-label', 'Terminal ' + (terminalLabel || session))
     // Web-only: `pasteImage` is absent on desktop, where Ctrl-V reaches the
     // agent natively. `sendRaw` is the `^V` fallback when a remote clipboard
@@ -820,6 +823,7 @@ export const Pane = memo(function Pane(
         // the history that load exists to restore.
         if (isBacklog && attachedOnceRef.current) {
           term.reset()
+          images?.reset()
           keyboardMode.reset()
         }
         keyboardMode.feed(m.data)
@@ -827,7 +831,7 @@ export const Pane = memo(function Pane(
           attachedOnceRef.current = true
           // xterm parses writes asynchronously. Settle only once the replay
           // has been parsed, and retain modes while a live agent owns them.
-          term.write(m.data, () => settleReplayForRunState(term, runStateRef.current))
+          term.write(trimLeadingPartialGraphics(m.data), () => settleReplayForRunState(term, runStateRef.current))
         } else {
           term.write(m.data) // xterm.write accepts Uint8Array (UTF-8)
         }

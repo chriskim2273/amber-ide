@@ -143,6 +143,24 @@ fn capture_login_path() -> Option<String> {
     None
 }
 
+/// What every pane's environment says about the terminal it is attached to.
+///
+/// `KITTY_WINDOW_ID` advertises Kitty graphics, which the app's terminal
+/// draws: Codex (and most image-capable CLIs) choose an image protocol from
+/// the environment alone, never by probing. `TERM_PROGRAM` names amber so
+/// those programs do not also treat the pane as real Kitty for keyboard and
+/// clipboard behaviour, and so a terminal identity inherited from wherever the
+/// daemon was started never leaks into a pane. `TERM` stays an entry terminfo
+/// actually has.
+fn terminal_env(slot: u32) -> [(&'static str, String); 4] {
+    [
+        ("TERM", "xterm-256color".to_string()),
+        ("COLORTERM", "truecolor".to_string()),
+        ("TERM_PROGRAM", "amber".to_string()),
+        ("KITTY_WINDOW_ID", slot.to_string()),
+    ]
+}
+
 /// Graphical-session env for spawned panes, read FRESH from the systemd user
 /// manager on every spawn (Linux only).
 ///
@@ -758,8 +776,9 @@ impl SessionManager {
         // The daemon may run under systemd, which has no TERM — without a
         // color-capable terminal, claude (and any colored program) renders
         // monochrome. Force one on the pty regardless of the daemon's own env.
-        cmd.env("TERM", "xterm-256color");
-        cmd.env("COLORTERM", "truecolor");
+        for (k, v) in terminal_env(slot) {
+            cmd.env(k, v);
+        }
         // Give panes the user's login PATH so their tools + claude's hooks
         // (node) resolve, not just the daemon's minimal systemd PATH.
         if let Some(path) = login_path() {
@@ -3361,6 +3380,20 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
+    }
+
+    /// Codex (and other image-capable CLIs) decide from the environment alone
+    /// whether to draw images: `KITTY_WINDOW_ID` turns Kitty graphics on, and a
+    /// `TERM_PROGRAM` naming amber stops them treating the pane as real Kitty
+    /// for everything else. `TERM` must stay a terminfo entry that exists.
+    #[test]
+    fn terminal_env_advertises_kitty_graphics_without_claiming_to_be_kitty() {
+        let env = terminal_env(7);
+        let get = |k: &str| env.iter().find(|(key, _)| *key == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("TERM"), Some("xterm-256color"));
+        assert_eq!(get("COLORTERM"), Some("truecolor"));
+        assert_eq!(get("TERM_PROGRAM"), Some("amber"));
+        assert_eq!(get("KITTY_WINDOW_ID"), Some("7"));
     }
 
     /// The display allowlist: takes only the wanted keys, unquotes a systemd
