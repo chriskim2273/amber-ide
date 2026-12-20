@@ -12,6 +12,7 @@ import { existsSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { resolveSocketPath } from '../shared/socketPath'
 import { HANDOFF_FILE_MAX, parseHandoff } from '../shared/handoff'
 import { pathCandidates } from '../shared/pathSel'
+import { externalHttpUrl } from '../shared/externalLink'
 import { ensureDaemon, isSocketAbsent, probeSocket, type EnsureDeps } from './daemonBoot'
 import {
   resolveAmberBinary,
@@ -1025,9 +1026,19 @@ async function openWindow(target: WindowTarget, options: { show?: boolean } = {}
     },
   })
 
+  // A link click (terminal OSC 8 hyperlink, `target="_blank"` anchor) must open
+  // in the OS default browser. Without this handler Electron answers
+  // `window.open` with a new BrowserWindow that INHERITS this window's preload,
+  // i.e. an arbitrary website loaded with the amber bridge exposed. Always deny.
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    const external = externalHttpUrl(url)
+    if (external) void shell.openExternal(external)
+    return { action: 'deny' }
+  })
+
   // The AppImage runtime exports $APPIMAGE (path to the image) — its presence
   // implies packaged Linux, the only place desktop install applies.
-  const canInstallDesktop = process.platform === 'linux' && !!process.env['APPIMAGE']
+  const canInstallDesktop =process.platform === 'linux' && !!process.env['APPIMAGE']
   // The application menu is GLOBAL, and its items act on THIS machine's daemon
   // (restart/quit) and this machine's install. Building it from a remote window
   // would rebind those to a window that mirrors someone else's daemon, so only

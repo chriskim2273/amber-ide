@@ -15,6 +15,7 @@ import { loadOptionalWebgl } from './terminalRenderer'
 import { installTerminalImages, trimLeadingPartialGraphics } from './terminalImages'
 import { installTerminalClipboard } from './terminalClipboard'
 import { isLiveTuiRunState, settleReplayedModes } from '../shared/terminalModes'
+import { externalHttpUrl } from '../shared/externalLink'
 import { settleReplayForRunState } from './terminalModes'
 
 // Imperative scrollback-search handle handed to the chrome (the find bar in
@@ -262,6 +263,19 @@ export const Pane = memo(function Pane(
       disableStdin: pausedRef.current,
       screenReaderMode: readerMode,
       allowProposedApi: true,
+      // xterm's default OSC 8 handler opens a BLANK window and navigates it
+      // afterwards, so the host never sees the url at open time. Open with the
+      // url instead: Electron's main process routes it to the default browser,
+      // a real browser opens a tab. Same confirm prompt as xterm's default (a
+      // hyperlink's text can hide its target).
+      linkHandler: {
+        activate: (_event, uri) => {
+          const url = externalHttpUrl(uri)
+          if (!url) return
+          if (!confirm(`Do you want to navigate to ${url}?\n\nWARNING: This link could potentially be dangerous`)) return
+          window.open(url, '_blank', 'noopener,noreferrer')
+        },
+      },
     })
     const fit = new FitAddon()
     installTerminalUnicode(term)
