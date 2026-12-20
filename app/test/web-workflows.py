@@ -363,6 +363,47 @@ class WebWorkflows(unittest.TestCase):
             p.wait_for_timeout(25)
         self.assertEqual(self.inputs, [b"\r", b"\x1b[1;5A", b"\x18", b"\x00", b"\x1b", b"a"])
 
+    def test_tap_reopens_terminal_input(self):
+        self.rows = [session(1)]
+        p = self.launch()
+        p.locator(".pocket-session-open").first.tap()
+        screen = p.locator(".xterm-screen:visible")
+        field = p.locator(".xterm textarea:visible")
+        expect(screen.get_by_text("Ready", exact=False)).to_be_visible()
+        # Model a browser that omits compatibility mouse events after a tap.
+        field.evaluate("""field => {
+            field.blur()
+            window.focusEvents = []
+            field.addEventListener('focus', () => focusEvents.push('focus'))
+            field.addEventListener('blur', () => focusEvents.push('blur'))
+            window.addEventListener('touchend', e => e.preventDefault(), {passive: false})
+        }""")
+        screen.tap()
+        expect(field).to_be_focused(timeout=1000)
+        self.assertEqual(p.evaluate("focusEvents"), ["focus"])
+
+        # Dismissing the keyboard can leave the same textarea focused. A second
+        # tap needs a new focus event even if the terminal tracks focus changes.
+        self.panes[self.rows[0]["name"]].send(b"\x1b[?1004h Tracking")
+        expect(screen.get_by_text("Tracking", exact=False)).to_be_visible()
+        self.inputs.clear()
+        screen.tap()
+        self.assertEqual(p.evaluate("focusEvents"), ["focus", "blur", "focus"])
+        p.keyboard.insert_text("k")
+        for _ in range(20):
+            if self.inputs:
+                break
+            p.wait_for_timeout(25)
+        self.assertEqual(self.inputs, [b"k"])
+
+        # Never interrupt a live IME or bounce focus while typing.
+        field.dispatch_event("compositionstart")
+        screen.tap()
+        field.dispatch_event("compositionend")
+        p.evaluate("Object.defineProperty(visualViewport, 'height', {value: innerHeight - 300})")
+        screen.tap()
+        self.assertEqual(p.evaluate("focusEvents"), ["focus", "blur", "focus"])
+
     def test_software_input_and_composition(self):
         p = self.launch()
         p.locator(".pocket-session-open").first.tap()

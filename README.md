@@ -145,8 +145,9 @@ single xterm.js emulator.
 **Phone access — `amber web`**
 - Open `/` for the lightweight client that follows the host grid. When the
   full web build is installed, `/app` opens Pocket on a phone or the workspace
-  on desktop. If access has expired, open a fresh link from **Remote access**
-  on the desktop. Retry after a temporary connection failure.
+  on desktop. With a configured sign-in gateway, bookmark the HTTPS address
+  ending in `/app`. When prompted, sign in again at that address. A fresh link
+  from **Remote access** is only needed for link-based access.
 - Pocket starts in **Sessions**. Find a slot such as `#32`, a branch or a folder.
   Tap a row for **Focus**, or use **Mosaic** to see the current tab. Back leaves
   the session running. **Kill** ends it. **Closed panes** explains what can be
@@ -170,6 +171,19 @@ single xterm.js emulator.
   follows the daemon's current grid and does not send resize messages.
 - It is an ordinary daemon **client**; the daemon itself never touches the
   network. The server binds `127.0.0.1` only.
+- An optional trusted sign-in gateway can bind one verified account to the
+  whole workspace. Each independent user needs their own daemon and state root.
+  To opt in, place `web-gateway.json` in the web state root (owner-only, mode
+  `0600`) before starting the web service. Its JSON fields are `host` (exact
+  public hostname, including a nonstandard port), `user` (exact identity from
+  the sign-in service), and `key` (a separate random 32-byte value encoded as
+  64 hex characters). Keep the key private to the local gateway and web service.
+  The gateway must strip client identity and gateway headers, require MFA for
+  the owner on every route including WebSocket upgrades, then forward the verified
+  `Remote-User`, `Host` and `X-Forwarded-Host` set to the public host,
+  `X-Forwarded-Proto` set to `https`, and `X-Amber-Gateway-Key` on the loopback
+  hop. Drop browser cookies on that hop. The gateway decides when to prompt
+  for sign-in again. The normal local and Tailscale flows remain available.
 - Reach it from your phone over Tailscale:
   ```sh
   amber web --print-url          # prints http://127.0.0.1:7717/#t=<token>

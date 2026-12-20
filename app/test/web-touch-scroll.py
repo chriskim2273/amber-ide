@@ -98,6 +98,96 @@ def check_chrome_zoom(browser, origin, path, actions=False):
     page.close()
 
 
+def check_long_press(browser, origin, tablet):
+    viewport = {"width": 1180, "height": 820} if tablet else {"width": 390, "height": 844}
+    page = browser.new_page(viewport=viewport, is_mobile=True, has_touch=True)
+    rows = [session]
+    if tablet:
+        rows.append({**session, "name": "amber-1-1-1-other", "kind": "shell", "run_state": None})
+    page.route("**/api/**", lambda route: route.fulfill(json={"home": "/home/dev", "sessions": rows}))
+    inputs = []
+
+    def connect(socket):
+        socket.send(json.dumps({"t": "sessions", "sessions": rows}))
+        target = None
+
+        def receive(message):
+            nonlocal target
+            if isinstance(message, bytes):
+                inputs.append((target, message))
+            elif json.loads(message)["t"] == "open":
+                target = json.loads(message)["name"]
+                socket.send(json.dumps({"t": "backlog", "name": target}))
+                socket.send(b"\x1b[?2004h\x1b[?1000h\x1b[?1006hReady")
+
+        socket.on_message(receive)
+
+    page.route_web_socket("**/ws", connect)
+    page.goto(origin + "/app")
+    if not tablet:
+        page.get_by_role("button", name="Open Scroll fixture").tap()
+    screens = page.locator(".xterm-screen:visible")
+    expect(screens).to_have_count(len(rows))
+    screen = screens.last
+    expect(screen.get_by_text("Ready", exact=False)).to_be_visible()
+    page.evaluate("""() => {
+        window.reads = 0;
+        Object.defineProperty(navigator, 'clipboard', {
+            value: {readText: async () => { window.reads++; return 'mobile paste'; }}
+        });
+    }""")
+    bounds = screen.bounding_box()
+    x = round(bounds["x"] + bounds["width"] - 12)
+    y = round(bounds["y"] + bounds["height"] / 2)
+    cdp = page.context.new_cdp_session(page)
+    paste = page.get_by_role("button", name="Paste", exact=True)
+
+    def hold(fingers=1, move=0, cancel=False):
+        points = [{"x": x - n * 30, "y": y, "id": n} for n in range(fingers)]
+        cdp.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": points})
+        if move:
+            cdp.send("Input.dispatchTouchEvent", {"type": "touchMove", "touchPoints": [{"x": x - move, "y": y, "id": 0}]})
+        if cancel:
+            cdp.send("Input.dispatchTouchEvent", {"type": "touchCancel", "touchPoints": []})
+        page.wait_for_timeout(650)
+        if not cancel:
+            cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+
+    field = page.locator(".xterm-helper-textarea:visible").last
+    field.evaluate("el => el.blur()")
+    hold(move=40)
+    expect(field).not_to_be_focused()
+    expect(paste).to_be_hidden()
+    hold(fingers=2)
+    expect(field).not_to_be_focused()
+    expect(paste).to_be_hidden()
+    hold(cancel=True)
+    expect(field).not_to_be_focused()
+    expect(paste).to_be_hidden()
+    inputs.clear()
+    hold()
+    expect(paste).to_be_visible(timeout=1200)
+    expect(field).not_to_be_focused()
+    assert page.evaluate("reads") == 0 and not inputs, inputs
+    page.keyboard.press("Escape")
+    expect(paste).to_be_hidden()
+    if tablet:
+        screens.first.tap()
+        page.wait_for_timeout(600)
+        expect(paste).to_be_hidden()
+    inputs.clear()
+    hold()
+    paste.tap(timeout=1500)
+    expect(paste).to_be_hidden()
+    for _ in range(20):
+        if inputs:
+            break
+        page.wait_for_timeout(25)
+    assert page.evaluate("reads") == 1
+    assert inputs == [(rows[-1]["name"], b"\x1b[200~mobile paste\x1b[201~")], inputs
+    page.close()
+
+
 def check_scroll(browser, origin, path, kind):
     active_session = {**session, "kind": kind}
     page = browser.new_page(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
@@ -260,6 +350,8 @@ with ThreadingHTTPServer(("127.0.0.1", 0), partial(Assets, directory=app / "out"
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=os.environ.get("CHROME_BIN"), args=["--disable-webgl"])
         origin = f"http://127.0.0.1:{server.server_port}"
+        for tablet in (False, True):
+            check_long_press(browser, origin, tablet)
         for path in ("/app", "/"):
             check_chrome_zoom(browser, origin, path)
             for kind in ("claude", "codex"):

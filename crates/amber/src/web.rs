@@ -1032,7 +1032,73 @@ pub fn read_secret(root: &Path, file: &str) -> Option<String> {
     }
 }
 
+/// Optional one-to-one binding between an authenticated gateway identity
+/// and this daemon's entire workspace. Never infer access from an email domain
+/// or from a forwarded username alone.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Gateway {
+    host: String,
+    user: String,
+    key: String,
+}
+
+impl Gateway {
+    fn load(root: &Path) -> anyhow::Result<Option<Self>> {
+        let path = root.join("web-gateway.json");
+        #[cfg(unix)]
+        let bytes = {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            let mut file = match std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&path)
+            {
+                Ok(file) => file,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(err.into()),
+            };
+            let meta = file.metadata()?;
+            // SAFETY: geteuid has no preconditions.
+            let uid = unsafe { libc::geteuid() };
+            anyhow::ensure!(
+                meta.is_file() && meta.uid() == uid && meta.mode() & 0o777 == 0o600,
+                "web-gateway.json must be a private regular file"
+            );
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            bytes
+        };
+        #[cfg(windows)]
+        let Some(bytes) = crate::platform::read_user_private(&path)? else { return Ok(None) };
+        let gateway: Self = serde_json::from_slice(&bytes)
+            .map_err(|_| anyhow::anyhow!("invalid web-gateway.json"))?;
+        anyhow::ensure!(
+            !gateway.host.is_empty() && gateway.host.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b))
+                && !gateway.user.trim().is_empty() && gateway.user.trim() == gateway.user
+                && gateway.key.len() == 64 && gateway.key.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid gateway host, user or key"
+        );
+        Ok(Some(gateway))
+    }
+
+    fn accepts(&self, peer: IpAddr, req: &Request) -> bool {
+        let unique = |name: &str| {
+            let mut values = req.headers.iter().filter(|(k, _)| k == name);
+            let value = values.next()?.1.as_str();
+            values.next().is_none().then_some(value)
+        };
+        peer.is_loopback()
+            && unique("host") == Some(self.host.as_str())
+            && unique("x-forwarded-host") == Some(self.host.as_str())
+            && unique("x-forwarded-proto") == Some("https")
+            && unique("remote-user") == Some(self.user.as_str())
+            && unique("x-amber-gateway-key").is_some_and(|key| ct_eq(key.as_bytes(), self.key.as_bytes()))
+    }
+}
+
 struct Auth {
+    gateway: Option<Gateway>,
     token: String,
     /// Live cookie session ids (in memory only — restarting `amber web`
     /// invalidates every browser session, which is the desired blast radius).
@@ -1042,7 +1108,7 @@ struct Auth {
 
 impl Auth {
     fn new(token: String) -> Self {
-        Auth { token, sessions: Mutex::new(Vec::new()), fails: Mutex::new(HashMap::new()) }
+        Auth { gateway: None, token, sessions: Mutex::new(Vec::new()), fails: Mutex::new(HashMap::new()) }
     }
 
     /// Whether this peer has burned through its failure budget (spec §3.6).
@@ -1096,11 +1162,22 @@ impl Auth {
             .fold(false, |ok, s| ct_eq(s.as_bytes(), value.as_bytes()) | ok)
     }
 
-    /// Cookie session *or* a real `tailscale serve` hop. Funnel, LAN, and
-    /// tagged-node Serve traffic have no identity header and still need the
-    /// fragment token.
+    /// A gateway request must stand on its own, even if an old browser
+    /// cookie is still present. Other requests keep their existing login.
+    fn gateway_access(&self, peer: IpAddr, req: &Request) -> Option<bool> {
+        let gateway = self.gateway.as_ref()?;
+        if req.header("x-amber-gateway-key").is_some()
+            || req.header("host") == Some(gateway.host.as_str())
+            || req.header("x-forwarded-host") == Some(gateway.host.as_str())
+        {
+            return Some(gateway.accepts(peer, req));
+        }
+        None
+    }
+
     fn authorized(&self, peer: IpAddr, req: &Request) -> bool {
-        self.valid_cookie(req) || serve_identity_ok(peer, req)
+        self.gateway_access(peer, req)
+            .unwrap_or_else(|| self.valid_cookie(req) || serve_identity_ok(peer, req))
     }
 }
 
@@ -2188,6 +2265,7 @@ pub fn serve(
     root: PathBuf,
     token: String,
 ) -> anyhow::Result<()> {
+    let auth = Arc::new(Auth { gateway: Gateway::load(&root)?, ..Auth::new(token) });
     let hub = Hub::new(daemon_socket, root);
     {
         let hub = Arc::clone(&hub);
@@ -2237,7 +2315,6 @@ pub fn serve(
             thread::sleep(USAGE_POLL);
         });
     }
-    let auth = Arc::new(Auth::new(token));
     // The honest port is the one actually bound — the tests bind port 0, and a
     // caller-supplied argument would report a lie.
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
@@ -2442,6 +2519,12 @@ fn handle_conn(
     let (path, query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
     match (req.method.as_str(), path) {
         ("POST", "/api/auth") => {
+            // Old bookmarked fragments are redundant here. Never exchange
+            // one for a second, independent browser session on this route.
+            if let Some(allowed) = auth.gateway_access(peer, &req) {
+                let status = if allowed { "204 No Content" } else { "401 Unauthorized" };
+                return Ok(respond(&mut stream, status, "", &[], b"")?);
+            }
             if auth.throttled(peer) {
                 return Ok(respond(&mut stream, "429 Too Many Requests", "", &[], b"")?);
             }
@@ -3021,6 +3104,26 @@ mod tests {
         );
         assert!(rx_pane.try_recv().is_err(), "pane socket took chrome telemetry");
         assert!(rx_pi.try_recv().is_err(), "pi socket took chrome telemetry");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gateway_requires_private_and_valid_configuration() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = root.join("web-gateway.json");
+        assert!(Gateway::load(root).unwrap().is_none());
+        for (user, key) in [("", "a".repeat(64)), ("owner", String::new())] {
+            let config = serde_json::json!({"host":"amber.example.test", "user":user, "key":key});
+            crate::platform::write_user_private(&path, config.to_string().as_bytes()).unwrap();
+            assert!(Gateway::load(root).is_err());
+        }
+        let config = serde_json::json!({"host":"amber.example.test", "user":"owner", "key":"a".repeat(64)});
+        crate::platform::write_user_private(&path, config.to_string().as_bytes()).unwrap();
+        assert!(Gateway::load(root).unwrap().is_some());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(Gateway::load(root).is_err());
     }
 
     #[test]

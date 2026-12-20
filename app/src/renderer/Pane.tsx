@@ -153,6 +153,32 @@ export const Pane = memo(function Pane(
   // real path (main-process stat). `path` is the abs path revealed on click.
   const [openBtn, setOpenBtn] = useState<{ x: number; y: number; path: string } | null>(null)
   const [reviewing, setReviewing] = useState(false)
+  const [touchPaste, setTouchPaste] = useState<{ left: number; top: number; paste: () => Promise<void> } | null>(null)
+  const pasteButton = useRef<HTMLButtonElement>(null)
+  useEffect(() => {
+    if (!touchPaste) return
+    const dismiss = (): void => setTouchPaste(null)
+    const outside = (e: PointerEvent): void => {
+      if (e.target !== pasteButton.current) dismiss()
+    }
+    const escape = (e: KeyboardEvent): void => {
+      if (e.key !== 'Escape') return
+      e.preventDefault()
+      e.stopPropagation()
+      dismiss()
+    }
+    window.addEventListener('pointerdown', outside, true)
+    window.addEventListener('keydown', escape, true)
+    window.addEventListener('blur', dismiss)
+    window.addEventListener('resize', dismiss)
+    return () => {
+      window.removeEventListener('pointerdown', outside, true)
+      window.removeEventListener('keydown', escape, true)
+      window.removeEventListener('blur', dismiss)
+      window.removeEventListener('resize', dismiss)
+    }
+  }, [touchPaste])
+  useEffect(() => setTouchPaste(null), [session, paused, portEpoch, inputActive, runState])
   const [clipboardError, setClipboardError] = useState<string | null>(null)
   // Latest pointer position (container-relative) from the selection's mouseup —
   // where the button anchors. cwd (for relative-path resolution) lives in a ref
@@ -486,7 +512,10 @@ export const Pane = memo(function Pane(
 
     // Input goes to whatever the CURRENT port is. Registered ONCE — re-running it
     // per (re)acquire would stack handlers and double-send every keystroke.
+    let refreshingKeyboard = false
     term.onData((s) => {
+      // A local keyboard refresh isn't a change of terminal focus for the TUI.
+      if (refreshingKeyboard && (s === '\x1b[O' || s === '\x1b[I')) return
       if (!pausedRef.current) port?.postMessage({ data: new TextEncoder().encode(s) })
     })
 
@@ -576,7 +605,45 @@ export const Pane = memo(function Pane(
       if (touches.length !== 2 || !second || !host.contains(second.target as Node)) return null
       return { clientX: (first.clientX + second.clientX) / 2, clientY: (first.clientY + second.clientY) / 2 }
     }
+    // iOS does not reliably fire contextmenu on terminal output. A hold
+    // offers Paste, but only a separate tap can read the device clipboard.
+    const webTouch = window.amber.nativeTools === false && (coarse || navigator.maxTouchPoints > 0)
+    let composing = false
+    const onComposition = (ev: CompositionEvent): void => { composing = ev.type === 'compositionstart' }
+    const focusFromTap = (): void => {
+      const field = term.textarea
+      if (!field || field.readOnly || composing || !imagePasteRef.current) return
+      if (document.activeElement !== field) {
+        term.focus()
+      } else if (!isKeyboardOpen()) {
+        // Dismissing the software keyboard can leave xterm's textarea focused.
+        // Renew focus synchronously while the tap is still a user gesture.
+        refreshingKeyboard = true
+        try {
+          field.blur()
+          term.focus()
+        } finally {
+          refreshingKeyboard = false
+        }
+      }
+    }
+    let holdTimer: number | undefined
+    let tapGeneration = 0
+    let held = false
+    const cancelHold = (): void => {
+      if (holdTimer === undefined) return
+      window.clearTimeout(holdTimer)
+      holdTimer = undefined
+      window.removeEventListener('touchstart', cancelHold, true)
+    }
+    const onContextMenu = (ev: MouseEvent): void => {
+      if (holdTimer !== undefined || held) {
+        ev.preventDefault()
+        ev.stopPropagation()
+      }
+    }
     const onTouchStart = (ev: TouchEvent): void => {
+      held = false
       stopFlick()
       const point = touchPoint(ev.touches)
       touch = point && {
@@ -584,6 +651,25 @@ export const Pane = memo(function Pane(
         last: point.clientY, acc: 0, axis: null, t: Date.now(), v: 0,
       }
       if (touch?.fingers === 2 && ev.cancelable) ev.preventDefault()
+      if (webTouch && touch?.fingers === 1 && imagePasteRef.current) {
+        tapGeneration = inputGeneration.current
+        // A second contact can start outside this pane.
+        window.addEventListener('touchstart', cancelHold, true)
+        holdTimer = window.setTimeout(() => {
+          cancelHold()
+          if (!touch || touch.axis || tapGeneration !== inputGeneration.current || !imagePasteRef.current) return
+          const rect = containerRef.current?.getBoundingClientRect()
+          if (!rect?.width || !rect.height) return
+          held = true
+          const x = touch.x - rect.left
+          const y = touch.y - rect.top
+          setTouchPaste({
+            left: Math.max(4, Math.min(x - 44, rect.width - 92)),
+            top: Math.max(4, Math.min(y >= 64 ? y - 60 : y + 12, rect.height - 52)),
+            paste: clipboard.pasteClipboard,
+          })
+        }, 500)
+      }
     }
     const onTouchMove = (ev: TouchEvent): void => {
       if (!touch || ev.touches.length !== touch.fingers) return
@@ -593,6 +679,8 @@ export const Pane = memo(function Pane(
       const dy = t.clientY - touch.y
       // Lock the axis once so a horizontal drag doesn't scroll the terminal.
       if (touch.axis === null && (Math.abs(dx) > AXIS_LOCK_PX || Math.abs(dy) > AXIS_LOCK_PX)) {
+        cancelHold()
+        if (held) setTouchPaste(null)
         touch.axis = Math.abs(dy) > Math.abs(dx) ? 'y' : 'x'
       }
       if (touch.axis !== 'y') return
@@ -611,7 +699,15 @@ export const Pane = memo(function Pane(
       touch.acc = rest
       if (whole) scrollLines(whole, t)
     }
-    const onTouchEnd = (): void => {
+    const onTouchEnd = (ev: TouchEvent): void => {
+      // Only a short, stationary, single-finger tap still has a pending hold.
+      // Some browsers omit the later mouse events. Keep them for TUI clicks.
+      const tap = holdTimer !== undefined && ev.touches.length === 0 && tapGeneration === inputGeneration.current
+      cancelHold()
+      if (tap) focusFromTap()
+      // Suppress the compatibility mouse click (including TUI mouse input).
+      if (held && ev.cancelable) ev.preventDefault()
+      held = false
       if (!claudeFullscreen() && touch?.fingers === 1 && touch.axis === 'y' && Math.abs(touch.v) > FLICK_MIN_LINES) {
         flick = touch.v
         flickTimer = requestAnimationFrame(runFlick)
@@ -619,15 +715,23 @@ export const Pane = memo(function Pane(
       touch = null
     }
     const onTouchCancel = (): void => {
+      cancelHold()
+      if (held) setTouchPaste(null)
+      held = false
       touch = null
       stopFlick()
     }
-    if (coarse) {
-      term.attachCustomWheelEventHandler(() => !claudeFullscreen() || reportsWheel())
+    if (coarse || webTouch) {
+      if (webTouch) {
+        host.addEventListener('contextmenu', onContextMenu, true)
+        host.addEventListener('compositionstart', onComposition, true)
+        host.addEventListener('compositionend', onComposition, true)
+      }
+      if (coarse) term.attachCustomWheelEventHandler(() => !claudeFullscreen() || reportsWheel())
       term.onBinary((s) => port?.postMessage({ data: Uint8Array.from(s, (c) => c.charCodeAt(0)) }))
       host.addEventListener('touchstart', onTouchStart, { passive: false })
       host.addEventListener('touchmove', onTouchMove, { passive: false })
-      host.addEventListener('touchend', onTouchEnd, { passive: true })
+      host.addEventListener('touchend', onTouchEnd, { passive: false })
       host.addEventListener('touchcancel', onTouchCancel, { passive: true })
     }
 
@@ -752,7 +856,11 @@ export const Pane = memo(function Pane(
       host.removeEventListener('mouseup', onMouseUp)
       window.visualViewport?.removeEventListener('resize', onViewport)
       window.visualViewport?.removeEventListener('scroll', onViewport)
-      if (coarse) {
+      if (coarse || webTouch) {
+        cancelHold()
+        host.removeEventListener('contextmenu', onContextMenu, true)
+        host.removeEventListener('compositionstart', onComposition, true)
+        host.removeEventListener('compositionend', onComposition, true)
         stopFlick()
         host.removeEventListener('touchstart', onTouchStart)
         host.removeEventListener('touchmove', onTouchMove)
@@ -896,7 +1004,14 @@ export const Pane = memo(function Pane(
     : undefined
   return (
     <div ref={containerRef} style={{ position: 'relative', width: '100%', height: '100%', background: 'var(--bg)' }}>
-      <div ref={hostRef} className="terminal-host" style={{ width: '100%', height: '100%' }} />
+      <div ref={hostRef} className="terminal-host" style={{ width: '100%', height: '100%',
+        WebkitTouchCallout: window.amber.nativeTools === false ? 'none' : undefined }} />
+      {touchPaste && <button type="button" className="btn" ref={pasteButton}
+        style={{ position: 'absolute', zIndex: 1, left: touchPaste.left, top: touchPaste.top,
+          width: 88, height: 48, fontSize: 15, color: 'var(--text)', boxShadow: 'var(--shadow-2)' }}
+        // Canceling pointerdown suppresses the subsequent tap in WebKit.
+        onMouseDown={e => e.preventDefault()}
+        onClick={() => { setTouchPaste(null); void touchPaste.paste() }}>Paste</button>}
       {clipboardError && <div role="alert" style={{ position: 'absolute', bottom: 4, left: 4, right: 4, zIndex: 2, background: 'var(--bg)' }}>
         {clipboardError} <button onClick={() => setClipboardError(null)} aria-label="Dismiss paste error">Dismiss</button>
       </div>}

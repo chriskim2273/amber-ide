@@ -38,7 +38,20 @@ fn quota_refresh_is_authenticated_same_origin_and_nonblocking() {
 
 /// Boot a private daemon + an `amber web` bound to an ephemeral port.
 fn fixture() -> Fixture {
+    fixture_with_gateway(false)
+}
+
+fn fixture_with_gateway(enabled: bool) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
+    if enabled {
+        let config = serde_json::json!({
+            "host": "amber.example.test", "user": "owner", "key": "a".repeat(64),
+        });
+        amber::platform::write_user_private(
+            &dir.path().join("web-gateway.json"),
+            config.to_string().as_bytes(),
+        ).unwrap();
+    }
     let sock = dir.path().join("amberd.sock");
     let manager = Arc::new(SessionManager::new(dir.path()).unwrap());
     let watchers = Arc::new(Watchers::new());
@@ -262,6 +275,51 @@ fn unauthenticated_data_routes_and_ws_are_refused() {
         f.addr
     ));
     assert!(status.contains("401"), "unauthenticated upgrade accepted: {status}");
+}
+
+#[test]
+fn gateway_sign_in_is_owner_bound_and_needs_no_browser_link() {
+    let headers = format!(
+        "Host: amber.example.test\r\nX-Forwarded-Host: amber.example.test\r\n\
+         X-Forwarded-Proto: https\r\nRemote-User: owner\r\nX-Amber-Gateway-Key: {}\r\n",
+        "a".repeat(64)
+    );
+    let get = |f: &Fixture, path: &str, fields: &str| {
+        f.request(&format!("GET {path} HTTP/1.1\r\n{fields}Connection: close\r\n\r\n")).0
+    };
+    assert!(get(&fixture(), "/api/bootstrap", &headers).contains("401"));
+    let f = fixture_with_gateway(true);
+    for path in ["/api/bootstrap", "/api/sessions"] {
+        assert!(get(&f, path, &headers).contains("200"));
+    }
+    let upgrade = format!(
+        "{headers}Origin: https://amber.example.test\r\nUpgrade: websocket\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+    );
+    assert!(get(&f, "/ws", &upgrade).contains("101"));
+    assert!(get(&f, "/ws", &upgrade.replace("https://amber", "https://other")).contains("403"));
+    let cookie = f.login();
+    for invalid in [
+        headers.replace("owner", "other"),
+        headers.replace("Remote-User: owner\r\n", ""),
+        headers.replace("https", "http"),
+        headers.replace("amber.example.test", "other.example.test"),
+        headers.replace(&"a".repeat(64), &"b".repeat(64)),
+        headers.replace(&format!("X-Amber-Gateway-Key: {}\r\n", "a".repeat(64)), ""),
+        format!("{headers}Remote-User: other\r\n"),
+    ] {
+        // Old browser state cannot grant a different account access.
+        let fields = format!("{invalid}Cookie: {cookie}\r\n");
+        assert!(get(&f, "/api/sessions", &fields).contains("401"));
+        assert!(get(&f, "/ws", &fields).contains("401"));
+    }
+    let (status, response, _) = f.request(&format!(
+        "POST /api/auth HTTP/1.1\r\n{headers}Content-Length: 3\r\n\r\nold"
+    ));
+    assert!(status.contains("204"));
+    assert!(!response.iter().any(|h| h.starts_with("Set-Cookie:")));
+    assert!(f.get_ex("/api/sessions", None, SERVE_HOP).0.contains("200"));
+    assert!(f.get("/api/sessions", None).0.contains("401"));
 }
 
 const SERVE_HOP: &str = "X-Forwarded-Proto: https\r\n\
