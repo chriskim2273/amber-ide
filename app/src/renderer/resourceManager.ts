@@ -120,11 +120,14 @@ export interface ResourceSummary {
 export interface ResourceIndex {
   byName: ReadonlyMap<string, ResourceRow>
   /** Tab peers per row name, in row order; `[name]` when the name encodes
-   *  no workspace/tab. Arrays are shared between tab-mates — copy before
-   *  handing one to a caller that might mutate it. */
+   *  no workspace/tab. Grouped tabs list live peers only — an exited row
+   *  still maps to its live peers, or `[]` when none live. Arrays are
+   *  shared between tab-mates — copy before handing one to a caller that
+   *  might mutate it. */
   peersByName: ReadonlyMap<string, readonly string[]>
   userFrozenByName: ReadonlyMap<string, boolean>
-  /** True when every peer (including the row itself) is user-frozen. */
+  /** True when at least one live peer exists and every live peer is
+   *  user-frozen. */
   tabFrozenByName: ReadonlyMap<string, boolean>
   summary: ResourceSummary
   /** Workspace/tab groups in stable workspace-then-tab order (the
@@ -209,7 +212,7 @@ export function indexResourceRows(rows: readonly ResourceRow[]): ResourceIndex {
     }
     if (isUserFrozenRow(row)) frozenCount++
     const groupKey = row.ws !== null && row.tab !== null ? `${row.ws}\0${row.tab}` : UNASSIGNED_GROUP_KEY
-    if (row.ws !== null && row.tab !== null) {
+    if (row.ws !== null && row.tab !== null && row.alive) {
       const group = tabGroups.get(groupKey)
       if (group) group.push(row.name)
       else tabGroups.set(groupKey, [row.name])
@@ -258,10 +261,10 @@ export function indexResourceRows(rows: readonly ResourceRow[]): ResourceIndex {
   for (const row of rows) {
     if (peersByName.has(row.name)) continue
     const peers = row.ws !== null && row.tab !== null
-      ? tabGroups.get(`${row.ws}\0${row.tab}`)!
+      ? tabGroups.get(`${row.ws}\0${row.tab}`) ?? []
       : [row.name]
     peersByName.set(row.name, peers)
-    tabFrozenByName.set(row.name, peers.every((name) => userFrozenByName.get(name) ?? false))
+    tabFrozenByName.set(row.name, peers.length > 0 && peers.every((name) => userFrozenByName.get(name) ?? false))
   }
   const groups: ResourceGroup[] = [...displayGroups.entries()].map(([key, group]) => ({
     key,

@@ -121,6 +121,60 @@ describe('indexResourceRows', () => {
       unknownCount: 0,
     })
   })
+
+  it('excludes exited peers from a grouped tab', () => {
+    const rows = resourceRows(
+      [
+        { name: 'amber-1-1-0-a', cwd: '/a', kind: 'shell', alive: true, slot: 1 },
+        { name: 'amber-1-1-1-b', cwd: '/b', kind: 'pi', alive: false, slot: 2 },
+        { name: 'amber-1-2-0-c', cwd: '/c', kind: 'pi', alive: true, slot: 3 },
+      ],
+      {},
+      new Set(),
+      {},
+    )
+    expect(tabPeerNames(rows, 'amber-1-1-0-a')).toEqual(['amber-1-1-0-a'])
+    expect(tabPeerNames(rows, 'amber-1-1-1-b')).toEqual(['amber-1-1-0-a'])
+  })
+
+  it('returns no peers for a grouped tab where every session has exited', () => {
+    const rows = resourceRows(
+      [
+        { name: 'amber-1-1-0-a', cwd: '/a', kind: 'shell', alive: false, slot: 1 },
+        { name: 'amber-1-1-1-b', cwd: '/b', kind: 'pi', alive: false, slot: 2 },
+      ],
+      {},
+      new Set(),
+      {},
+    )
+    expect(tabPeerNames(rows, 'amber-1-1-0-a')).toEqual([])
+  })
+
+  it('indexes live-only peers and tab-frozen state for a mixed live, frozen and exited tab', () => {
+    const rows = resourceRows(
+      [
+        { name: 'amber-1-1-0-a', cwd: '/a', kind: 'shell', alive: true, slot: 1 },
+        { name: 'amber-1-1-1-b', cwd: '/b', kind: 'pi', alive: false, slot: 2 },
+        { name: 'amber-1-2-0-c', cwd: '/c', kind: 'pi', alive: true, slot: 3 },
+        { name: 'amber-1-2-1-d', cwd: '/d', kind: 'shell', alive: false, slot: 4 },
+      ],
+      {},
+      new Set(['amber-1-1-0-a', 'amber-1-2-1-d']),
+      {},
+    )
+    const index = indexResourceRows(rows)
+    // Tab 1: only a is live (and frozen); exited b is not a peer, so the
+    // live tab counts as frozen.
+    expect(index.peersByName.get('amber-1-1-0-a')).toEqual(['amber-1-1-0-a'])
+    expect(index.peersByName.get('amber-1-1-1-b')).toEqual(['amber-1-1-0-a'])
+    expect(index.tabFrozenByName.get('amber-1-1-0-a')).toBe(true)
+    expect(index.tabFrozenByName.get('amber-1-1-1-b')).toBe(true)
+    // Tab 2: only c is live and it is not frozen; exited frozen d does
+    // not make the live tab frozen.
+    expect(index.peersByName.get('amber-1-2-0-c')).toEqual(['amber-1-2-0-c'])
+    expect(index.tabFrozenByName.get('amber-1-2-0-c')).toBe(false)
+    expect(index.tabFrozenByName.get('amber-1-2-1-d')).toBe(false)
+  })
 })
 
 describe('ResourceManager', () => {
