@@ -466,6 +466,93 @@ class WebWorkflows(unittest.TestCase):
         expect(p.get_by_role("dialog", name="Kill session")).to_have_count(0)
         self.assertFalse(any(m["t"] == "kill" for m in self.sent))
 
+    def test_freeze_tab_confirmation(self):
+        p = self.launch(1280, 800, False)
+        dialog = p.get_by_role("dialog", name="Freeze tab")
+        tab2 = [r["name"] for r in self.rows if r["name"].startswith("amber-1-2-")]
+        tab3 = [r["name"] for r in self.rows if r["name"].startswith("amber-1-3-")]
+
+        def sent(kind):
+            return [m["name"] for m in self.sent if m["t"] == kind]
+
+        def assert_sent(kind, expected, start=0):
+            for _ in range(80):
+                if len(sent(kind)[start:]) >= len(expected):
+                    break
+                p.wait_for_timeout(25)
+            self.assertCountEqual(sent(kind)[start:], expected)
+
+        def open_modal(button, label):
+            p.get_by_role("button", name=button, exact=True).click()
+            expect(dialog).to_be_visible()
+            expect(dialog).to_contain_text(label)
+            expect(dialog).to_contain_text(f"{len(tab2) if label == 'tab 2' else len(tab3)} panes")
+            expect(dialog.get_by_role("button", name="Cancel", exact=True)).to_be_focused()
+            expect(dialog.get_by_role("button", name="Freeze tab", exact=True)).to_be_visible()
+
+        def confirm_modal():
+            dialog.get_by_role("button", name="Freeze tab", exact=True).click()
+            expect(dialog).to_have_count(0)
+
+        # Cancel and Escape dismiss without suspending.
+        open_modal("Freeze tab 2", "tab 2")
+        expect(p.locator('.tabbar [role="tab"]').nth(1)).to_have_attribute("aria-selected", "false")
+        dialog.get_by_role("button", name="Cancel", exact=True).click()
+        expect(dialog).to_have_count(0)
+        self.assertEqual(sent("suspend") + sent("resume"), [])
+        open_modal("Freeze tab 2", "tab 2")
+        p.keyboard.press("Escape")
+        expect(dialog).to_have_count(0)
+        self.assertEqual(sent("suspend") + sent("resume"), [])
+        # Confirm freezes only the clicked background tab's agents.
+        open_modal("Freeze tab 2", "tab 2")
+        confirm_modal()
+        assert_sent("suspend", tab2)
+        self.assertEqual(sent("resume"), [])
+        expect(p.get_by_role("button", name="Unfreeze tab 2", exact=True)).to_be_visible()
+        # Unfreeze applies immediately, with no confirmation.
+        p.get_by_role("button", name="Unfreeze tab 2", exact=True).click()
+        assert_sent("resume", tab2)
+        expect(dialog).to_have_count(0)
+        expect(p.get_by_role("button", name="Freeze tab 2", exact=True)).to_be_visible()
+        # The Resource manager Freeze tab action uses the same modal.
+        p.locator('[aria-label="workspace tools"]').click()
+        expect(p.locator(".tools-popover")).to_be_visible()
+        p.locator(".tools-popover").get_by_text("Resources", exact=True).click()
+        manager = p.get_by_role("dialog", name="Resource manager")
+        expect(manager).to_be_visible()
+        before = len(sent("suspend"))
+        row = manager.locator(".resource-row").filter(has=p.get_by_text("#4", exact=True))
+        expect(row).to_have_count(1)
+        row.get_by_role("button", name="Freeze tab", exact=True).click()
+        expect(dialog).to_be_visible()
+        expect(dialog).to_contain_text("tab 2")
+        expect(dialog).to_contain_text("3 panes")
+        expect(dialog.get_by_role("button", name="Cancel", exact=True)).to_be_focused()
+        self.assertEqual(len(sent("suspend")), before)
+        confirm_modal()
+        assert_sent("suspend", tab2, start=before)
+        expect(manager).to_be_visible()
+        expect(row.get_by_role("button", name="Unfreeze tab", exact=True)).to_be_focused()
+        manager.get_by_role("button", name="close", exact=True).click()
+        expect(manager).to_have_count(0)
+        # A changed target dismisses the stale modal instead of freezing.
+        before = len(sent("suspend"))
+        open_modal("Freeze tab 3", "tab 3")
+        self.rows[6].update(slot=101)
+        self.send_list()
+        expect(dialog).to_have_count(0)
+        self.assertEqual(len(sent("suspend")), before)
+        self.rows[6].update(slot=7)
+        self.send_list()
+        # A disconnect likewise dismisses it.
+        open_modal("Freeze tab 3", "tab 3")
+        self.offline = True
+        self.sockets[0].close(code=1000, reason="lost control")
+        expect(p.get_by_text("daemon disconnected", exact=False)).to_be_visible()
+        expect(dialog).to_have_count(0)
+        self.assertEqual([n for n in sent("suspend") if n in tab3], [])
+
     def test_empty_and_reopen(self):
         self.rows = []
         p = self.launch()

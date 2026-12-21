@@ -483,6 +483,14 @@ function App(): JSX.Element {
     setKillTargets(names)
     setKilling(false)
   }
+  // Freeze-tab confirmation: a snapshot of the tab's targets captured when
+  // the user clicks Freeze tab (tab bar or Resource Manager). Nothing
+  // freezes until the modal's confirm button is pressed.
+  const [freezeTabAsk, setFreezeTabAsk] = useState<{
+    tabLabel: string
+    workspaceLabel: string
+    targets: Array<{ name: string; slot: number | undefined; kind: string }>
+  } | null>(null)
   // Session-cleanup dialog: open flag + the claude conversation labels fetched
   // for it (main reads the transcripts; see claudeNames.ts).
   const [sessionsOpen, setSessionsOpen] = useState(false)
@@ -1248,7 +1256,7 @@ function App(): JSX.Element {
   // A drawer can turn into New without closing its navigation layer. One
   // history owner avoids racing a Back from the drawer against the new sheet.
   const pocketSheetOpen = mobile && !!(pocketActionName || pocketNewOpen || killAsk || folderOpen
-    || drawerOpen || closedOpen || titleEditPane || showHelp || sessionsOpen || resourcesOpen)
+    || drawerOpen || closedOpen || titleEditPane || showHelp || sessionsOpen || resourcesOpen || freezeTabAsk)
   useEffect(() => {
     if (pocketSheetOpen && !pocketSheetHistoryRef.current) {
       pocketSheetHistoryRef.current = true
@@ -1264,7 +1272,7 @@ function App(): JSX.Element {
         || (event.state as { amberPocketSheet?: boolean } | null)?.amberPocketSheet) return
       pocketSheetHistoryRef.current = false
       setKillAsk(null); setDrawerOpen(false); setFolderOpen(false); setClosedOpen(false); setTitleEditPane(null)
-      setShowHelp(false); setSessionsOpen(false); setResourcesOpen(false)
+      setShowHelp(false); setSessionsOpen(false); setResourcesOpen(false); setFreezeTabAsk(null)
       setPocketAction(null)
       setPocketNewOpen(false)
       const after = pocketSheetAfterRef.current
@@ -1478,6 +1486,55 @@ function App(): JSX.Element {
       }
     }
   }, [freezePane, unfreezePane, frozenSet])
+  // Freeze-tab confirmation snapshot: the tab's live, not-yet-frozen daemon
+  // sessions at click time. Panes added later are not frozen by a confirm on
+  // this snapshot.
+  const openFreezeTab = (names: readonly string[]): void => {
+    const parsed = names.map((name) => parseName(name)).find((p) => p !== null)
+    if (!parsed) return
+    const targets = [...new Set(names)].flatMap((name) => {
+      const session = sessionsRef.current.find((s) => s.name === name)
+      if (!session || !session.alive) return []
+      if (frozenSet.has(name) || session.run_state === 'suspended') return []
+      return [{ name: session.name, slot: session.slot, kind: session.kind }]
+    })
+    if (targets.length === 0) return
+    setFreezeTabAsk({
+      targets,
+      tabLabel: layout.workspaces[String(parsed.ws)]?.tabs[String(parsed.tab)]?.label ?? `tab ${parsed.tab}`,
+      workspaceLabel: layout.workspaces[String(parsed.ws)]?.label ?? `Workspace ${parsed.ws}`,
+    })
+  }
+  // All-or-nothing identity/eligibility guard, mirroring killAsk's
+  // sameTarget: every snapshot target must still be the same live, unfrozen
+  // daemon pane (same slot/kind under the name). Any removal, replacement,
+  // death, freeze elsewhere, or disconnect invalidates the whole ask — a
+  // confirm must never freeze a surviving subset.
+  const freezeTabStillValid = (ask: NonNullable<typeof freezeTabAsk>): boolean =>
+    connectedRef.current && ask.targets.every((target) => {
+      const session = sessionsRef.current.find((s) => s.name === target.name)
+      return !!session && session.alive && session.slot === target.slot && session.kind === target.kind
+        && !frozenSet.has(target.name) && session.run_state !== 'suspended'
+    })
+  const dismissFreezeTab = (): void => {
+    setFreezeTabAsk(null)
+    setNotice('Session list changed or disconnected. Review the tab again before freezing.')
+  }
+  const confirmFreezeTab = (): void => {
+    if (!freezeTabAsk) return
+    // Re-check at click time: if anything in the snapshot went stale, dismiss
+    // the whole confirmation and freeze nothing.
+    if (!freezeTabStillValid(freezeTabAsk)) { dismissFreezeTab(); return }
+    const names = freezeTabAsk.targets.map((target) => target.name)
+    setFreezeTabAsk(null)
+    freezeNamed(names, true)
+  }
+  // Dismiss the pending confirmation as soon as any target goes stale or the
+  // link drops (disconnect/upstream-lost), so it cannot revive on reconnect
+  // against a changed session list.
+  useEffect(() => {
+    if (freezeTabAsk && (!connected || upstreamLost || !freezeTabStillValid(freezeTabAsk))) dismissFreezeTab()
+  }, [freezeTabAsk, connected, upstreamLost, sessions, frozen])
 
   // A web client can display a cached list on a cold start. Keep those
   // rows read-only until this daemon link confirms its first full snapshot.
@@ -2862,7 +2919,7 @@ function App(): JSX.Element {
                     <span className="count">{t.panes.length}</span>
                     </button>
                     {(() => {
-                      const names = tabSessionNames(t.panes)
+                      const names = tabSessionNames(t.panes.filter((p) => p.alive))
                       const allFrozen = names.length > 0 && names.every((name) =>
                         frozenSet.has(name) || sessions.find((session) => session.name === name)?.run_state === 'suspended')
                       return (
@@ -2872,7 +2929,12 @@ function App(): JSX.Element {
                           disabled={!connected || names.length === 0}
                           onMouseDown={(e) => e.stopPropagation()}
                           onDoubleClick={(e) => e.stopPropagation()}
-                          onClick={(e) => { e.stopPropagation(); if (names.length > 0) freezeNamed(names, !allFrozen) }}>
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            if (names.length === 0) return
+                            if (allFrozen) freezeNamed(names, false)
+                            else openFreezeTab(names)
+                          }}>
                           <Icon name={allFrozen ? 'play' : 'snowflake'} size={14} />
                         </button>
                       )
@@ -3018,7 +3080,7 @@ function App(): JSX.Element {
         setShowHelp(false); setEnhancerOpen(false); setRouterOpen(false); setRemoteOpen(false)
         setUsageOpen(false); setBudgetOpen(false); setSessionsOpen(false); setClosedOpen(false)
         setResourcesOpen(false); setProductivityOverlay(null); setTitleEditPane(null)
-        setSaveScopeOpen(false); setLoadDoc(null); setKillAsk(null); setCloseAsk(null)
+        setSaveScopeOpen(false); setLoadDoc(null); setKillAsk(null); setCloseAsk(null); setFreezeTabAsk(null)
         setBrowserRecoveryOpen(false); setFolderOpen(false)
         if (pocketSheetOpen) closePocketSheet()
       }}>
@@ -3209,9 +3271,36 @@ function App(): JSX.Element {
           onProtect={(name) => setProtected(name, true)}
           onUnprotect={(name) => setProtected(name, false)}
           onKill={(names) => { setResourcesOpen(false); setKillAsk(names) }}
-          onFreezeTab={(names) => freezeNamed(names, true)}
+          onFreezeTab={(names) => openFreezeTab(names)}
           onUnfreezeTab={(names) => freezeNamed(names, false)}
         />
+      )}
+      {freezeTabAsk && (
+        <div className="help-overlay" onClick={() => setFreezeTabAsk(null)}>
+          <div className="help-card dialog-card" role="dialog" aria-modal="true" aria-label="Freeze tab"
+            aria-describedby="freeze-tab-summary freeze-tab-detail"
+            onClick={(e) => e.stopPropagation()}>
+            <div className="help-head">
+              <span className="help-title">Freeze tab?</span>
+              <button className="icon-btn" aria-label="close" title="close" onClick={() => setFreezeTabAsk(null)}><Icon name="close" /></button>
+            </div>
+            <div className="dialog-body">
+              <p className="dialog-text" id="freeze-tab-summary" style={{ overflowWrap: 'anywhere' }}>
+                Freeze {freezeTabAsk.targets.length} {freezeTabAsk.targets.length === 1 ? 'pane' : 'panes'} in
+                {' '}&ldquo;{freezeTabAsk.tabLabel}&rdquo; ({freezeTabAsk.workspaceLabel})?
+              </p>
+              <p className="dialog-text" id="freeze-tab-detail" style={{ overflowWrap: 'anywhere' }}>
+                {freezeTabAsk.targets.some((target) => isAgentKind(target.kind))
+                  ? 'Freezing stops agents and may interrupt work. Shells keep running with input locked. Unfreeze the tab to resume.'
+                  : 'Shells keep running with input locked. Unfreeze the tab to resume.'}
+              </p>
+              <div className="dialog-actions">
+                <button className="btn btn-ghost" data-initial-focus data-dismiss onClick={() => setFreezeTabAsk(null)}>Cancel</button>
+                <button className="btn btn-accent" disabled={!freezeTabStillValid(freezeTabAsk)} onClick={confirmFreezeTab}>Freeze tab</button>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
       {closedOpen && (
         <ClosedHistory

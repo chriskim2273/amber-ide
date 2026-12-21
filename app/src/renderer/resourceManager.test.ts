@@ -43,6 +43,34 @@ describe('resourceRows', () => {
     )
     expect(tabPeerNames(rows, 'amber-1-1-0-a')).toEqual(['amber-1-1-0-a', 'amber-1-1-1-b'])
   })
+
+  it('excludes exited peers from a grouped tab', () => {
+    const rows = resourceRows(
+      [
+        { name: 'amber-1-1-0-a', cwd: '/a', kind: 'shell', alive: true, slot: 1 },
+        { name: 'amber-1-1-1-b', cwd: '/b', kind: 'pi', alive: false, slot: 2 },
+        { name: 'amber-1-2-0-c', cwd: '/c', kind: 'pi', alive: true, slot: 3 },
+      ],
+      {},
+      new Set(),
+      {},
+    )
+    expect(tabPeerNames(rows, 'amber-1-1-0-a')).toEqual(['amber-1-1-0-a'])
+    expect(tabPeerNames(rows, 'amber-1-1-1-b')).toEqual(['amber-1-1-0-a'])
+  })
+
+  it('returns no peers for a grouped tab where every session has exited', () => {
+    const rows = resourceRows(
+      [
+        { name: 'amber-1-1-0-a', cwd: '/a', kind: 'shell', alive: false, slot: 1 },
+        { name: 'amber-1-1-1-b', cwd: '/b', kind: 'pi', alive: false, slot: 2 },
+      ],
+      {},
+      new Set(),
+      {},
+    )
+    expect(tabPeerNames(rows, 'amber-1-1-0-a')).toEqual([])
+  })
 })
 
 describe('ResourceManager', () => {

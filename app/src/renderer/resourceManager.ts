@@ -90,5 +90,5 @@ export function resourceRows(
 export function tabPeerNames(rows: readonly ResourceRow[], name: string): string[] {
   const row = rows.find((item) => item.name === name)
   if (!row || row.ws === null || row.tab === null) return [name]
-  return rows.filter((item) => item.ws === row.ws && item.tab === row.tab).map((item) => item.name)
+  return rows.filter((item) => item.alive && item.ws === row.ws && item.tab === row.tab).map((item) => item.name)
 }
