@@ -1,20 +1,20 @@
 # Amber optimization implementation record
 
-This record covers local branch `perf/amber-optimization`, based on `248401b`.
-The branch is local only, uncommitted, and uninstalled.
-No live service changed for this record.
-No tool profile was enabled. No installed setting was altered.
-Do not treat automatic parking as deploy-approved in this record.
+This record covers local branch `perf/amber-optimization`, based on `248401b`, as integrated into local main for the confirmed 2026-12-21 Linux rollout.
+The optimization commit `cae7626` was merged into previous main `d192e1f`, which includes Freeze Tab confirmation, to form build `f87a568`.
+The follow-up `febdb0c` changed web tests only.
+The original isolated measurements below are historical fixture evidence from the branch worktree.
+No tool profile was enabled. No automatic parking change was made. No safety change was made.
 The governing plans are the [optimization plan](superpowers/plans/2026-12-20-amber-optimization.md) and the [memory plan](superpowers/plans/2026-12-20-amber-memory.md).
 
 Labels used in the item map have these meanings.
-Implemented means code plus focused tests are in this branch.
+Implemented means code plus focused tests are in the merged release.
 Partial means code is present. One or more plan gates remain open.
 Gated means the item was deliberately not built here.
 
 ## Item map
 
-| Item | State | Basis in this branch |
+| Item | State | Basis |
 |---|---|---|
 | B0 | Implemented | Private bench harness (echo, paste, search, attach, restore, hooks, snapshot). Refusal/cleanup unit tests |
 | B1 | Partial | Solicited capability negotiation for capabilities, memory-details only. Missing replies keep legacy behavior |
@@ -52,13 +52,14 @@ Gated means the item was deliberately not built here.
 | M10 | Pending | Threshold decisions open. Fixture numbers below do not establish adoption thresholds |
 | X1 | Gated | No portable-archive module present. 16 MiB decoded portable limit remains |
 | X2 | Gated | No history-journal module present. Unchanged-capture skips are the only write reduction |
-| V1 | Partial (local only) | Local Linux gates passed. See Verified gates. macOS, hardware, physical-device evidence remains open |
-| V2 | Gated | No rollout performed or authorized in this record |
+| V1 | Partial | Post-merge Linux gates passed. See Verified gates. macOS, hardware, and physical-device evidence remains open |
+| V2 | Partial | Linux rollout from local main `febdb0c` with web service restart, desktop relaunch, and daemon install. See Release decision for the independent activation log. |
 
 ## Verified gates (local Linux)
 
-All results below are from this isolated worktree on Linux.
-They support the local-only status in the item map. They are not a release approval.
+All results in the first list below are historical results from the isolated branch worktree on Linux.
+They predate the merge into local main and do not by themselves prove the rollout.
+Post-merge rollout results follow in their own subsection.
 
 - Rust workspace ran `cargo test --workspace` with 1243 passed and 4 ignored.
   A separate manual flood benchmark also passed byte-exact with 1 reader, and with 4 readers.
@@ -77,9 +78,24 @@ They support the local-only status in the item map. They are not a release appro
 - Private 45-pane live dump proof showed the full-history dump was rejected at request 10, with 2 sockets maximum.
   Recent history was captured, serialized, reparsed, rebuilt byte-exact with 11.25 MiB total.
 
+### Post-merge Linux rollout verification
+
+- Rust workspace tests passed with 1243 passed and 4 ignored. A manual PTY flood benchmark passed separately. Delegated cgroup tests and live quota checks were not run.
+- Clippy passed clean.
+- App tests passed with 1597 Vitest tests, and one gated private daemon test passed separately. TypeScript typecheck, web build, and desktop build passed.
+- Browser verification passed with 27 Chromium workflows and a private packaged Freeze Tab smoke. A test of 100 restarts with eight synthetic panes each passed.
+- Two web replay timeouts under load appeared during verification. Test handshake fixes were made in test code only. Three repeats passed. The full suite then passed.
+- Lint showed 86 existing ESLint errors with none new.
+- Web service was restarted with the candidate binary and bundle. `scripts/verify-web-release.sh` passed on loopback and on Tailnet HTTPS using local Tailnet IP resolution with certificate verification. Six legacy assets matched.
+- Desktop was relaunched. Mounted ASAR and bundled binaries were verified. Router restart health was OK.
+- 43 pane identities and the same active workspace/tab were verified before the daemon restart.
+- The daemon executable is installed. An independent systemd preflight verified 43 session records, 34 frozen panes and six protected panes.
+- 42 panes have recorded IDs. One previously frozen pane has none.
+- No profile was enabled. No automatic parking change was made. No safety change was made.
+
 ## Fixture measurements
 
-Figures below come from private Linux fixtures with synthetic workloads.
+Figures below are historical figures from private Linux fixtures with synthetic workloads.
 They are fixture evidence, not whole-machine savings claims.
 
 ### Corrected full-history search release check
@@ -106,7 +122,7 @@ Baseline hooks recorded 18 late of 180 hooks.
 
 - Mock launch helpers (M0a fixture only) showed median anonymous PSS about 313 MiB through the package launcher and about 76 MiB direct.
   Process count fell from 18 to 6. Mock helpers only with no real-tool claim.
-- Restarts showed 100 clean restarts with 8 shell panes and zero lost panes and zero extra panes and zero duplicate panes and zero errors.
+- In 100 restarts with eight synthetic panes each, no panes were lost, added or duplicated. No errors occurred.
   First usable pane p95 was 317.251 ms. Exit confirmed.
 
 ### Latest isolated release retest
@@ -149,13 +165,13 @@ Omitting `--workdir` uses the default short private socket paths.
 
 ## Rollback caveats
 
-- Nothing in this branch is installed, so pre-release rollback touches no live service.
+- The release is installed on Linux. Rollback uses the backups and artifact hashes beside `~/recovery/amber-ide/optimization-20261221T030653.sZiDK6Nd/restart.log`. Rollback affects live services.
 - New wire readers must stay in place even when a feature is disabled.
   Omitting a feature from advertised capabilities is the safe disable path.
 - Standard Claude argv is unchanged by the lean-builder work. No lean records exist to migrate on rollback.
 - Direct-launch work changed no production tool configuration. Real tool configurations remain separate owner decisions.
 - Automatic parking rules were not expanded, so existing freeze/protect behavior is the rollback baseline.
-- Web binary, bundle must roll back as a pair, while referenced hashed assets remain available.
+- Web binary and bundle must roll back as a pair while referenced hashed assets remain available.
 - Snapshot-health readers accept older files. Rollback must never restore stale state over live work.
 
 ## What remains open
@@ -171,6 +187,4 @@ Omitting `--workdir` uses the default short private socket paths.
 
 ## Release decision
 
-This branch is not approved for install or rollout in this record. Keep it local, uncommitted, uninstalled.
-A future release needs a separate decision covering commit on current main, Web continuity check, macOS evidence, hardware/physical-device checks where applicable, real-tool trials with owner approval, the V2 verifier sequence.
-Nothing here authorizes restarting the live daemon, web service, or desktop app.
+The Linux desktop, web and router checks passed. The authorized daemon restart runs in a separate systemd job because the deploying process runs inside an Amber pane. The job records activation, session recovery and worktree cleanup in `~/recovery/amber-ide/optimization-20261221T030653.sZiDK6Nd/restart.log`. Backups and artifact hashes are in the same directory.
