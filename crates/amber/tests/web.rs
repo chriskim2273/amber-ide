@@ -1184,6 +1184,16 @@ fn ws_viewer(f: &Fixture, cookie: &str, open_json: String) -> WsViewer {
                 thread_log.binaries.lock().unwrap().push(b.to_vec())
             }
             Ok(_) => {}
+            // The socket carries a 15 s read timeout; under heavy parallel
+            // test load a viewer can legitimately idle longer than that
+            // while the test waits on something else. A read expiry is not
+            // a disconnect — retry it instead of silently killing the
+            // recorder (which would freeze every later occurrence count).
+            // EOF/real errors still break, and disconnect() shutting the
+            // socket down still ends the loop.
+            Err(tungstenite::Error::Io(e))
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut => {}
             Err(_) => break,
         }
     });
@@ -1203,6 +1213,29 @@ fn daemon_input(f: &Fixture, name: &str, text: &str) {
         bytes: text.as_bytes().to_vec(),
     }))
     .unwrap();
+}
+
+/// Turn tty echo off and wait until the shell itself proves it happened.
+///
+/// The ready token is printed by the shell only after `stty -echo`
+/// succeeds (`&&`, same command line), and it is assembled from two
+/// separately quoted pieces, so echoing the typed command line can
+/// never contain the contiguous token. Waiting on the ring for the
+/// shell's own output is therefore proof that echo is already off
+/// before the next input is sent — unlike waiting for `stty -echo`
+/// itself to appear in the ring (the kernel echoes that line whether
+/// or not the shell has run it yet), after which a fixed sleep still
+/// races the shell ever executing it under parallel test load.
+fn disable_echo(f: &Fixture, name: &str, ready: &str) {
+    let (head, tail) = ready.split_at(ready.len() / 2);
+    daemon_input(
+        f,
+        name,
+        &format!("stty -echo && printf '%s%s\\n' '{head}' '{tail}'\n"),
+    );
+    wait_for(Duration::from_secs(10), "echo-off handshake", || {
+        dump_tail_contains(f, name, ready)
+    });
 }
 
 /// One `DumpBacklog` attempt on a fresh direct connection: does the retained
@@ -1258,12 +1291,12 @@ fn second_viewer_gets_private_backlog() {
     });
     // Silence tty echo so later printf output lands on each viewer exactly
     // once (the echoed command line would otherwise double the marker).
-    daemon_input(&f, &name, "stty -echo\n");
-    wait_for(Duration::from_secs(10), "stty to take effect", || {
-        dump_tail_contains(&f, &name, "stty -echo")
-    });
-    std::thread::sleep(Duration::from_millis(300));
-    daemon_input(&f, &name, "printf 'HISTORY-MARKER-1\\nHISTORY-MARKER-2\\n'\n");
+    disable_echo(&f, &name, "W1READY7c41e9a");
+    daemon_input(
+        &f,
+        &name,
+        "printf 'HISTORY-MARKER-%s\\nHISTORY-MARKER-%s\\n' 1 2\n",
+    );
     wait_for(Duration::from_secs(10), "history in the ring", || {
         dump_tail_contains(&f, &name, "HISTORY-MARKER-2")
     });
@@ -1289,7 +1322,7 @@ fn second_viewer_gets_private_backlog() {
     assert_eq!(a.log.backlog_markers(&name).len(), 1, "A got B's backlog marker");
     assert_eq!(a.log.occurrences("HISTORY-MARKER-1"), 1, "A got B's history bytes again");
 
-    daemon_input(&f, &name, "printf 'LIVE-SUFFIX-9\\n'\n");
+    daemon_input(&f, &name, "printf 'LIVE-SUFFIX-%s\\n' 9\n");
     wait_for(Duration::from_secs(10), "live suffix on both viewers", || {
         a.log.occurrences("LIVE-SUFFIX-9") == 1 && b.log.occurrences("LIVE-SUFFIX-9") == 1
     });
@@ -1299,7 +1332,7 @@ fn second_viewer_gets_private_backlog() {
 
     b.disconnect();
     std::thread::sleep(Duration::from_millis(500));
-    daemon_input(&f, &name, "printf 'AFTER-B-LEAVE-7\\n'\n");
+    daemon_input(&f, &name, "printf 'AFTER-B-LEAVE-%s\\n' 7\n");
     wait_for(Duration::from_secs(10), "A keeps typing after B leaves", || {
         a.log.occurrences("AFTER-B-LEAVE-7") == 1
     });
@@ -1343,12 +1376,8 @@ fn cursor_viewer_reattaches_with_empty_delta() {
     wait_for(Duration::from_secs(10), "hub to see the session", || {
         f.get("/api/sessions", Some(&cookie)).2.contains(&name)
     });
-    daemon_input(&f, &name, "stty -echo\n");
-    wait_for(Duration::from_secs(10), "stty to take effect", || {
-        dump_tail_contains(&f, &name, "stty -echo")
-    });
-    std::thread::sleep(Duration::from_millis(300));
-    daemon_input(&f, &name, "printf 'CURSOR-HISTORY-1\\n'\n");
+    disable_echo(&f, &name, "W2READY9b03f7d2");
+    daemon_input(&f, &name, "printf 'CURSOR-HISTORY-%s\\n' 1\n");
     wait_for(Duration::from_secs(10), "history in the ring", || {
         dump_tail_contains(&f, &name, "CURSOR-HISTORY-1")
     });
@@ -1387,7 +1416,7 @@ fn cursor_viewer_reattaches_with_empty_delta() {
     std::thread::sleep(Duration::from_millis(400));
     assert_eq!(b2.log.occurrences("CURSOR-HISTORY-1"), 0, "delta replayed history again");
 
-    daemon_input(&f, &name, "printf 'CURSOR-LIVE-2\\n'\n");
+    daemon_input(&f, &name, "printf 'CURSOR-LIVE-%s\\n' 2\n");
     wait_for(Duration::from_secs(10), "live output after a delta", || {
         b2.log.occurrences("CURSOR-LIVE-2") == 1
     });
