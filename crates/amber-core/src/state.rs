@@ -49,6 +49,46 @@ fn is_closed_token(value: &str, max: usize) -> bool {
 /// this process. The pid disambiguates processes.
 static STATE_FILE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Test-only fault-injection points for [`StateStore::atomic_write_inner`]:
+/// each names the step that must fail so tests can prove temp cleanup,
+/// old-file survival, and error propagation at every boundary. Production
+/// always passes `None`.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AtomicFailPoint {
+    Create,
+    Write,
+    SyncFile,
+    Replace,
+    SyncDir,
+}
+
+/// Production builds never inject a fault, so the `atomic_write_inner`
+/// parameter collapses to `()` (always `None`); the injection checks
+/// below are `#[cfg(test)]`-gated.
+#[cfg(not(test))]
+type AtomicFailPoint = ();
+
+/// Scoped owner of one exclusively-created temp file. While `armed`, drop
+/// removes the temp — this is what every failed [`StateStore::atomic_write`]
+/// attempt leaves behind nothing. Disarmed after a successful rename (the
+/// temp IS the target then and must never be deleted by cleanup).
+struct TmpCleanup {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for TmpCleanup {
+    fn drop(&mut self) {
+        if self.armed {
+            // Best effort: a failed cleanup must never mask the original
+            // error being propagated (and there is no useful recovery here —
+            // the leftover is inert and visible to hygiene counts).
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Kind of a persisted session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -160,12 +200,42 @@ pub struct ClaudeMeta {
     pub agent_kind: Option<SessionKind>,
 }
 
+/// Per-session, per-component snapshot health: the unix-second clock of
+/// each required part's last durable success, plus the outstanding error
+/// when a part is currently failing. Components advance independently — a
+/// pane whose history write failed but whose metadata saved still shows a
+/// fresh `metadata` clock next to a stale `history` one and the error that
+/// explains it — so a reader can tell exactly what a reboot would lose.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionComponentHealth {
+    /// Last successful session-metadata (cwd / resume flags) persist.
+    #[serde(default)]
+    pub metadata: u64,
+    /// Last successful scrollback persist.
+    #[serde(default)]
+    pub history: u64,
+    /// Last successful agent-recording persist (0 = never / not applicable).
+    #[serde(default)]
+    pub recording: u64,
+    /// Outstanding persist error for this session, if any component is
+    /// currently failing. Cleared when a full persist succeeds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Daemon-written proof of snapshot health: when each session's record was
 /// last successfully persisted, and how many per-session writes have failed
 /// since the daemon started. Written to `snapshot-health.json` on every
 /// snapshot so offline tools (`amber ctl doctor`) and `amber ctl status` can
 /// flag a live session whose on-disk record is stale instead of trusting
 /// that the timer must have run.
+///
+/// This file is advisory: it cannot attest to its own failed update, so a
+/// health-write failure is ALSO counted in memory (`health_write_failures`,
+/// carried by every later successful write) and logged — the on-disk copy
+/// simply goes stale until writes work again. All fields past `sessions`
+/// are additive with serde defaults: a health file written by an older
+/// daemon still parses.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SnapshotHealth {
     /// Unix seconds of the last snapshot (full or per-session) that ran.
@@ -176,6 +246,18 @@ pub struct SnapshotHealth {
     /// Per-session unix seconds of the last successful persist.
     #[serde(default)]
     pub sessions: std::collections::HashMap<String, u64>,
+    /// Per-session per-component clocks + outstanding error.
+    #[serde(default)]
+    pub components: std::collections::HashMap<String, SessionComponentHealth>,
+    /// How many snapshot-health writes have failed since daemon start.
+    /// `0` in files written before this field existed (serde default).
+    #[serde(default)]
+    pub health_write_failures: u64,
+    /// Sessions that failed in the most recent full snapshot pass, in pass
+    /// order. Empty when the last pass fully succeeded (or none has run —
+    /// `updated` distinguishes those only together with daemon uptime).
+    #[serde(default)]
+    pub last_pass_failed_sessions: Vec<String>,
 }
 
 impl SnapshotHealth {
@@ -592,6 +674,14 @@ impl StateStore {
     /// the same process share a tmp path and interleave write/rename.
     /// Atomically replace a daemon-owned file, including generated shell startup files.
     pub fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+        Self::atomic_write_inner(path, bytes, None)
+    }
+
+    fn atomic_write_inner(
+        path: &Path,
+        bytes: &[u8],
+        _fail: Option<AtomicFailPoint>,
+    ) -> anyhow::Result<()> {
         let parent = path
             .parent()
             .ok_or_else(|| anyhow::anyhow!("path has no parent: {}", path.display()))?;
@@ -600,18 +690,67 @@ impl StateStore {
             .file_name()
             .ok_or_else(|| anyhow::anyhow!("path has no file name: {}", path.display()))?
             .to_string_lossy();
-        let seq = STATE_FILE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp_path = parent.join(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
-        let mut tmp = fs::File::create(&tmp_path)?;
+        // Exclusive creation: a temp name that already exists belongs to
+        // someone else (a crashed writer from a previous daemon life whose
+        // pid+sequence we reused, or a hostile plant). `File::create` would
+        // truncate it and our cleanup would later delete a file we do not
+        // own; `create_new` + retry with the next sequence never touches it.
+        let mut attempts = 0u32;
+        let (tmp_path, mut tmp) = loop {
+            #[cfg(test)]
+            if _fail == Some(AtomicFailPoint::Create) {
+                anyhow::bail!("injected create failure");
+            }
+            attempts += 1;
+            let seq = STATE_FILE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let candidate = parent.join(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => break (candidate, file),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if attempts >= 1_000 {
+                        // Practically unreachable (each retry takes a fresh
+                        // sequence); bounds a pathological directory full of
+                        // planted temp names instead of spinning forever.
+                        anyhow::bail!(
+                            "could not allocate a unique temp name for {}: {}",
+                            path.display(),
+                            error
+                        );
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
+        // Scoped cleanup: every early return below removes OUR temp file (and
+        // only ours — it was created exclusively above) while preserving the
+        // original error. The guard is disarmed the moment the rename makes
+        // the temp the visible target: after that, a directory-sync failure
+        // reports uncertain durability but must never delete the new file.
+        let mut cleanup = TmpCleanup { path: tmp_path, armed: true };
+        #[cfg(test)]
+        if _fail == Some(AtomicFailPoint::Write) {
+            anyhow::bail!("injected write failure");
+        }
         tmp.write_all(bytes)?;
+        #[cfg(test)]
+        if _fail == Some(AtomicFailPoint::SyncFile) {
+            anyhow::bail!("injected file sync failure");
+        }
         tmp.sync_all()?;
         drop(tmp);
-        if let Err(error) = Self::replace_atomic(&tmp_path, path) {
-            // A failed replacement leaves the old authoritative file intact;
-            // clean our unique temporary file if possible without obscuring
-            // the real replacement error.
-            let _ = fs::remove_file(&tmp_path);
-            return Err(error);
+        #[cfg(test)]
+        if _fail == Some(AtomicFailPoint::Replace) {
+            anyhow::bail!("injected replace failure");
+        }
+        Self::replace_atomic(&cleanup.path, path)?;
+        cleanup.armed = false;
+        #[cfg(test)]
+        if _fail == Some(AtomicFailPoint::SyncDir) {
+            anyhow::bail!("injected directory sync failure");
         }
         Self::sync_dir(parent)?;
         Ok(())
@@ -1292,6 +1431,15 @@ impl StateStore {
         Self::atomic_write(&self.scrollback_path(name), bytes)
     }
 
+    /// Whether a scrollback file exists for `name`. The snapshot's
+    /// changed-check trusts its in-memory stamp only while the file the
+    /// stamp describes is actually there — a deleted file must force a
+    /// rewrite even when the ring counter is unchanged.
+    pub fn scrollback_exists(&self, name: &str) -> bool {
+        // A directory squatting on the path is not a saved scrollback file.
+        fs::metadata(self.scrollback_path(name)).is_ok_and(|m| m.is_file())
+    }
+
     pub fn read_scrollback(&self, name: &str) -> anyhow::Result<Option<Vec<u8>>> {
         match fs::read(self.scrollback_path(name)) {
             Ok(bytes) => Ok(Some(bytes)),
@@ -1590,6 +1738,17 @@ mod tests {
                 ("fresh".to_string(), 990),
                 ("old".to_string(), 100),
             ]),
+            components: HashMap::from([(
+                "fresh".to_string(),
+                SessionComponentHealth {
+                    metadata: 990,
+                    history: 995,
+                    recording: 0,
+                    error: None,
+                },
+            )]),
+            health_write_failures: 3,
+            last_pass_failed_sessions: vec!["old".to_string()],
         };
         store.write_snapshot_health(&health).unwrap();
         assert_eq!(store.read_snapshot_health(), Some(health.clone()));
@@ -1783,6 +1942,144 @@ mod tests {
         assert!(
             final_bytes.iter().all(|&b| b == b'a') || final_bytes.iter().all(|&b| b == b'b'),
             "final file interleaves both threads' payloads"
+        );
+    }
+
+    fn temp_files_in(dir: &Path) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("tmp"))
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn atomic_write_failures_clean_up_temp_and_preserve_old_file() {
+        // Every failure before the rename must (a) leave the old target
+        // byte-identical, (b) leave no temp file owned by the failed
+        // attempt, and (c) propagate the original step's error.
+        for (fail, needle) in [
+            (AtomicFailPoint::Create, "injected create failure"),
+            (AtomicFailPoint::Write, "injected write failure"),
+            (AtomicFailPoint::SyncFile, "injected file sync failure"),
+            (AtomicFailPoint::Replace, "injected replace failure"),
+        ] {
+            let dir = tempdir().unwrap();
+            let target = dir.path().join("slot/session.json");
+            StateStore::atomic_write(&target, b"old-bytes").unwrap();
+            let err = StateStore::atomic_write_inner(&target, b"new-bytes", Some(fail))
+                .unwrap_err();
+            assert!(
+                err.to_string().contains(needle),
+                "{fail:?}: wrong error: {err}"
+            );
+            assert_eq!(
+                fs::read(&target).unwrap(),
+                b"old-bytes",
+                "{fail:?}: old file did not survive a failed attempt"
+            );
+            assert!(
+                temp_files_in(target.parent().unwrap()).is_empty(),
+                "{fail:?}: failed attempt left a temp file behind"
+            );
+        }
+    }
+
+    #[test]
+    fn atomic_write_dir_sync_failure_keeps_new_file_and_reports() {
+        // Directory sync runs AFTER the rename: its failure means durability
+        // is uncertain, so it must propagate — but the visible target is the
+        // new content and cleanup must never delete it.
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("slot/session.json");
+        StateStore::atomic_write(&target, b"old-bytes").unwrap();
+        let err = StateStore::atomic_write_inner(
+            &target,
+            b"new-bytes",
+            Some(AtomicFailPoint::SyncDir),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("injected directory sync failure"), "{err}");
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            b"new-bytes",
+            "cleanup deleted the visibly replaced target"
+        );
+        assert!(temp_files_in(target.parent().unwrap()).is_empty());
+    }
+
+    #[test]
+    fn atomic_write_never_touches_a_pre_existing_temp_name() {
+        // Plant sentinel files at every temp name this call could plausibly
+        // pick (sequence numbers are process-global, so cover a window).
+        // Exclusive creation must skip them all: sentinels stay byte-identical
+        // and the write still succeeds under a fresh name.
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("slot/session.json");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let start = STATE_FILE_SEQ.load(std::sync::atomic::Ordering::Relaxed);
+        let pid = std::process::id();
+        let mut sentinels = Vec::new();
+        for seq in start..start + 256 {
+            let p = target
+                .parent()
+                .unwrap()
+                .join(format!("session.json.{pid}.{seq}.tmp"));
+            fs::write(&p, b"someone-elses-temp").unwrap();
+            sentinels.push(p);
+        }
+        StateStore::atomic_write(&target, b"mine").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"mine");
+        let surviving: Vec<_> = sentinels
+            .iter()
+            .filter(|p| fs::read(p).is_ok_and(|b| b == b"someone-elses-temp"))
+            .collect();
+        assert_eq!(
+            surviving.len(),
+            sentinels.len(),
+            "a pre-existing temp file was truncated or removed"
+        );
+    }
+
+    #[test]
+    fn old_snapshot_health_json_still_parses() {
+        // A health file written before the component/outcome fields existed
+        // must remain readable (additive serde defaults), so an upgraded
+        // daemon never treats its own previous proof as corrupt.
+        let dir = tempdir().unwrap();
+        let store = StateStore::new(dir.path());
+        fs::write(
+            dir.path().join("snapshot-health.json"),
+            br#"{"updated":1000,"failures":2,"sessions":{"fresh":990}}"#,
+        )
+        .unwrap();
+        let health = store.read_snapshot_health().expect("old health must parse");
+        assert_eq!(health.updated, 1000);
+        assert_eq!(health.failures, 2);
+        assert_eq!(health.sessions.get("fresh"), Some(&990));
+        assert!(health.components.is_empty());
+        assert_eq!(health.health_write_failures, 0);
+        assert!(health.last_pass_failed_sessions.is_empty());
+    }
+
+    #[test]
+    fn snapshot_health_write_failure_is_reported_not_swallowed() {
+        // The store layer must surface an advisory-health write failure as
+        // an Err (the manager counts + logs it); a directory squatting on
+        // the health path makes the rename fail deterministically.
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("snapshot-health.json")).unwrap();
+        let store = StateStore::new(dir.path());
+        let health = SnapshotHealth {
+            updated: 1,
+            ..SnapshotHealth::default()
+        };
+        assert!(
+            store.write_snapshot_health(&health).is_err(),
+            "health write over a directory must error"
         );
     }
 

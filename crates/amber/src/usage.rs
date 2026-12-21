@@ -1030,6 +1030,19 @@ mod tests {
     }
 
     #[test]
+    fn http_403_is_needs_auth_for_claude() {
+        // Claude shares the 401|403 branch (unlike antigravity, whose 403
+        // names a license/client gate): a rejected claude token is an auth
+        // problem the user fixes by re-running claude.
+        let dir = creds_dir("SECRET-TOKEN");
+        let body = r#"{"error":{"type":"authentication_error","message":"invalid token"}}"#;
+        let u = claude_usage_with(Some(dir.path()), 1_000, &http_runner(403, body));
+        assert_eq!(u.state, "needs-auth");
+        let d = u.detail.unwrap();
+        assert!(d.contains("token rejected"), "got: {d}");
+    }
+
+    #[test]
     fn http_500_names_the_status_and_the_server_message() {
         let dir = creds_dir("SECRET-TOKEN");
         let body = r#"{"error":{"message":"overloaded_error: try again"}}"#;
@@ -1115,6 +1128,49 @@ mod tests {
         let second = claude_poll(&cache, Some(dir.path()), 30_060, &run);
         assert_eq!(CALLS.load(Ordering::SeqCst), 2, "a manual refresh bypasses the steady gate");
         assert_eq!(second.updated, 30_060);
+    }
+
+    #[test]
+    fn repeated_refresh_requests_coalesce_into_one_forced_fetch() {
+        // D4: panels that become visible (or spam refresh) must not be able
+        // to stack forced fetches. The force flag is a bool, coalesced by
+        // `request_refresh`: N requests inside one window buy exactly one
+        // fetch, and the next in-window poll reuses the stored row.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        CALLS.store(0, Ordering::SeqCst);
+        let run = |_a: &[&str]| {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            Ok(RunOutput { ok: true, status: String::new(), stdout: LIVE_BODY.to_string() })
+        };
+        let dir = creds_dir("SECRET-TOKEN");
+        let cache = UsageCache::new();
+        let first = claude_poll(&cache, Some(dir.path()), 40_000, &run);
+        assert_eq!(first.state, "ok");
+        cache.store(vec![first]);
+
+        for _ in 0..5 {
+            cache.request_refresh();
+        }
+        let forced = claude_poll(&cache, Some(dir.path()), 40_060, &run);
+        assert_eq!(
+            CALLS.load(Ordering::SeqCst),
+            2,
+            "five refresh requests must coalesce into one forced fetch"
+        );
+        // The poller stores each fetch before the next tick; reuse serves
+        // the stored row, never a re-stamped one.
+        cache.store(vec![forced]);
+        let reused = claude_poll(&cache, Some(dir.path()), 40_120, &run);
+        assert_eq!(
+            CALLS.load(Ordering::SeqCst),
+            2,
+            "a consumed refresh must not stack into a second forced fetch"
+        );
+        assert_eq!(
+            reused.updated, 40_060,
+            "reuse keeps the forced fetch's sample time"
+        );
     }
 
     #[test]

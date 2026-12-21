@@ -1,4 +1,4 @@
-import { useMemo, useState, type RefObject } from 'react'
+import { memo, useMemo, useState, type RefObject } from 'react'
 import { mergePiTimeline, type PiToolState } from './piModel'
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -164,11 +164,36 @@ function SafeInline({ value }: { value: string }): JSX.Element {
   })}</>
 }
 
+// Completed blocks are immutable: during streaming only the tail's value
+// changes, so identical text must not be re-parsed on every token. Bounded
+// LRU keyed by the exact string; oversized values are never retained.
+const BLOCK_CACHE_LIMIT = 256
+const BLOCK_CACHE_MAX_CHARS = 262_144
+const blockCache = new Map<string, MarkdownBlock[]>()
+
+export function cachedMarkdownBlocks(value: string): MarkdownBlock[] {
+  const hit = blockCache.get(value)
+  if (hit) {
+    blockCache.delete(value)
+    blockCache.set(value, hit)
+    return hit
+  }
+  const parsed = markdownBlocks(value)
+  if (value.length <= BLOCK_CACHE_MAX_CHARS) {
+    if (blockCache.size >= BLOCK_CACHE_LIMIT) {
+      const oldest = blockCache.keys().next().value
+      if (oldest !== undefined) blockCache.delete(oldest)
+    }
+    blockCache.set(value, parsed)
+  }
+  return parsed
+}
+
 /** React-safe Markdown: no raw HTML, no remote images, and only explicit
  * http(s) links. Exported for focused pure tests as well as the transcript. */
-export function SafeMarkdown({ value }: { value: string }): JSX.Element {
+export const SafeMarkdown = memo(function SafeMarkdown({ value }: { value: string }): JSX.Element {
   return <div className="pi-markdown">
-    {markdownBlocks(value).map((block, index) => {
+    {cachedMarkdownBlocks(value).map((block, index) => {
       if (block.kind === 'code') return <pre key={index} data-language={block.language}><code>{block.value}</code><CopyButton value={block.value} label="Copy code" /></pre>
       if (block.kind === 'heading') {
         const Heading = block.level === 1 ? 'h2' : block.level === 2 ? 'h3' : 'h4'
@@ -190,7 +215,7 @@ export function SafeMarkdown({ value }: { value: string }): JSX.Element {
       return <p key={index}><SafeInline value={block.value} /></p>
     })}
   </div>
-}
+})
 
 function CopyButton({ value, label }: { value: string; label: string }): JSX.Element {
   const [copied, setCopied] = useState(false)
@@ -242,16 +267,29 @@ export function messageParts(message: unknown): PiMessagePart[] {
   return parts.length > 0 ? parts : [{ kind: 'text', value: '' }]
 }
 
-function ToolCard({ tool }: { tool: PiToolState }): JSX.Element {
+const ToolCard = memo(function ToolCard({ tool }: { tool: PiToolState }): JSX.Element {
   const value = tool.result ?? tool.partial ?? tool.args
   const rendered = value === undefined ? '' : displayText(value)
   return <details className={`pi-tool-card${tool.error ? ' error' : ''}`} open={tool.running}>
     <summary><span className={`pi-tool-dot${tool.running ? ' running' : ''}`} />{tool.name}<span>{tool.running ? 'running' : tool.error ? 'failed' : 'done'}</span></summary>
     {rendered && <pre>{rendered.slice(0, 20_000)}<CopyButton value={rendered} label={`Copy ${tool.name} result`} /></pre>}
   </details>
+})
+
+interface MessageProps { message: unknown; tools: PiToolState[]; streaming?: boolean }
+
+// A completed message is immutable: its object identity survives timeline
+// merges, and mergePiTimeline only rebuilds the tools *array*, reusing the
+// same tool objects for unchanged tools. Compare element-wise so completed
+// messages bail out of streaming re-renders and only the changing tail —
+// the live message, or a message whose tool actually changed — re-renders.
+function messagePropsEqual(prev: MessageProps, next: MessageProps): boolean {
+  if (prev.message !== next.message || prev.streaming !== next.streaming) return false
+  if (prev.tools === next.tools) return true
+  return prev.tools.length === next.tools.length && prev.tools.every((tool, index) => tool === next.tools[index])
 }
 
-function Message({ message, tools, streaming = false }: { message: unknown; tools: PiToolState[]; streaming?: boolean }): JSX.Element {
+const Message = memo(function Message({ message, tools, streaming = false }: MessageProps): JSX.Element {
   const role = roleOf(message)
   const parts = messageParts(message)
   const byId = new Map(tools.map((tool) => [tool.id, tool]))
@@ -272,7 +310,7 @@ function Message({ message, tools, streaming = false }: { message: unknown; tool
       <CopyButton value={parts.map((part) => part.value).join('\n')} label="Copy message" />
     </div>
   </article>
-}
+}, messagePropsEqual)
 
 export interface PiTranscriptProps {
   messages: unknown[]

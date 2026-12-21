@@ -132,6 +132,54 @@ export type PiCommand =
   | { kind: 'Abort' }
   | { kind: 'SetThinkingLevel'; level: string }
 
+/** B1 feature strings, aligned with amber-core::proto. Unknown feature
+ * strings in a Capabilities reply are ignored by consumers. */
+export const FEATURE_CAPABILITIES = 'capabilities'
+export const FEATURE_MEMORY_DETAILS = 'memory-details'
+
+export const MEMORY_SOURCE_CGROUP2 = 'cgroup2'
+export const MEMORY_SOURCE_PROCESS_TREE_RSS = 'process-tree-rss'
+export const MEMORY_SOURCE_UNAVAILABLE = 'unavailable'
+
+/** True when a Capabilities reply advertises `feature`. */
+export function hasDaemonCapability(features: readonly string[] | undefined, feature: string): boolean {
+  return features !== undefined && features.includes(feature)
+}
+
+/**
+ * One session's explicit detailed-memory row. Counters are optional: an
+ * absent field means unknown/unreadable — it is omitted, never decoded as
+ * 0 (a measured 0 stays 0). `incarnation` is the ring-epoch string.
+ */
+export interface MemoryDetail {
+  name: string
+  slot: number
+  incarnation: string
+  source: string
+  partial: boolean
+  charged_kib?: number | undefined
+  anon_kib?: number | undefined
+  file_kib?: number | undefined
+  kernel_kib?: number | undefined
+  swap_kib?: number | undefined
+  rss_kib?: number | undefined
+}
+
+/** Solicited detailed-memory snapshot (reply to GetMemoryDetails). */
+export interface MemoryDetailsReport {
+  source: string
+  sampled_at_ms: number
+  partial: boolean
+  sessions_total: number
+  charged_kib?: number | undefined
+  anon_kib?: number | undefined
+  file_kib?: number | undefined
+  kernel_kib?: number | undefined
+  swap_kib?: number | undefined
+  rss_kib?: number | undefined
+  sessions: MemoryDetail[]
+}
+
 export type ControlMsg =
   | { kind: 'Hello' }
   | { kind: 'ListSessions' }
@@ -196,6 +244,12 @@ export type ControlMsg =
   | { kind: 'GetMemoryBudget' }
   // Daemon reply to both. Numeric fields default to 0 = absent on the wire.
   | { kind: 'BudgetApplied'; mb: number; effective_budget_kb: number; cgroup_limit_kb: number; session_high_kb: number }
+  // B1 capability discovery + M1 detailed memory: solicited replies only,
+  // never broadcast. A missing Capabilities reply means a legacy daemon.
+  | { kind: 'GetCapabilities' }
+  | { kind: 'Capabilities'; features: string[] }
+  | { kind: 'GetMemoryDetails' }
+  | { kind: 'MemoryDetails'; report: MemoryDetailsReport }
   | { kind: 'SessionList'; names: string[] }
   | { kind: 'Sessions'; sessions: SessionInfo[] }
   | { kind: 'SessionsChanged'; added: SessionInfo[]; removed: string[] }
@@ -236,6 +290,8 @@ function msgToJson(m: ControlMsg): unknown {
     case 'ClearRecoveryEvents':
     case 'RecoveryEventsCleared':
     case 'ListClosed':
+    case 'GetCapabilities':
+    case 'GetMemoryDetails':
       return m.kind // unit variant -> bare string
     case 'WatchMemoryPressure':
       return { WatchMemoryPressure: { version: m.version } }
@@ -326,6 +382,10 @@ function msgToJson(m: ControlMsg): unknown {
       return { SetMemoryBudget: { mb: m.mb } }
     case 'GetMemoryBudget':
       return 'GetMemoryBudget'
+    case 'Capabilities':
+      return { Capabilities: { features: m.features } }
+    case 'MemoryDetails':
+      return { MemoryDetails: { report: m.report } }
     case 'SessionList':
       return { SessionList: { names: m.names } }
     case 'Sessions':
@@ -596,6 +656,7 @@ function jsonToMsg(v: unknown): ControlMsg | null {
         v === 'ListSessionsDetailed' || v === 'Snapshot' || v === 'SnapshotOk' ||
         v === 'ClearRecoveryEvents' || v === 'RecoveryEventsCleared' ||
         v === 'ListClosed' ||
+        v === 'GetCapabilities' || v === 'GetMemoryDetails' ||
         v === 'GetUsage' || v === 'RefreshUsage') {
       return { kind: v }
     }
@@ -698,6 +759,10 @@ function jsonToMsg(v: unknown): ControlMsg | null {
           cgroup_limit_kb: (body['cgroup_limit_kb'] as number) ?? 0,
           session_high_kb: (body['session_high_kb'] as number) ?? 0,
         }
+      case 'Capabilities':
+        return { kind: 'Capabilities', features: stringArrayField(body, 'features', []) }
+      case 'MemoryDetails':
+        return { kind: 'MemoryDetails', report: decodeMemoryDetailsReport(body['report']) }
       case 'SessionList': return { kind: 'SessionList', names: body['names'] as string[] }
       case 'Sessions': return { kind: 'Sessions', sessions: decodeSessionInfos(body['sessions']) }
       case 'SessionsChanged': return { kind: 'SessionsChanged', added: decodeSessionInfos(body['added']), removed: body['removed'] as string[] }
@@ -817,6 +882,53 @@ function decodeRecoveryEvents(value: unknown): RecoveryEvent[] {
       ...(code === undefined ? {} : { code }),
     }
   })
+}
+
+/** Absent counter -> undefined (unknown); present must be a finite number. */
+function optionalCounterField(body: Record<string, unknown>, key: string): number | undefined {
+  const value = body[key]
+  if (value === undefined) return undefined
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) throw new Error(`invalid ${key}`)
+  return value
+}
+
+function decodeMemoryDetail(value: unknown): MemoryDetail {
+  if (!value || typeof value !== 'object') throw new Error('invalid memory detail')
+  const body = value as Record<string, unknown>
+  const incarnation = body['incarnation']
+  return {
+    name: stringField(body, 'name'),
+    slot: optionalNumberField(body, 'slot', 0),
+    incarnation: incarnation === undefined ? '0' : String(incarnation),
+    source: stringField(body, 'source'),
+    partial: body['partial'] === true,
+    charged_kib: optionalCounterField(body, 'charged_kib'),
+    anon_kib: optionalCounterField(body, 'anon_kib'),
+    file_kib: optionalCounterField(body, 'file_kib'),
+    kernel_kib: optionalCounterField(body, 'kernel_kib'),
+    swap_kib: optionalCounterField(body, 'swap_kib'),
+    rss_kib: optionalCounterField(body, 'rss_kib'),
+  }
+}
+
+export function decodeMemoryDetailsReport(value: unknown): MemoryDetailsReport {
+  if (!value || typeof value !== 'object') throw new Error('invalid memory details report')
+  const body = value as Record<string, unknown>
+  const sessions = body['sessions']
+  if (sessions !== undefined && !Array.isArray(sessions)) throw new Error('invalid memory detail sessions')
+  return {
+    source: stringField(body, 'source'),
+    sampled_at_ms: optionalNumberField(body, 'sampled_at_ms', 0),
+    partial: body['partial'] === true,
+    sessions_total: optionalNumberField(body, 'sessions_total', 0),
+    charged_kib: optionalCounterField(body, 'charged_kib'),
+    anon_kib: optionalCounterField(body, 'anon_kib'),
+    file_kib: optionalCounterField(body, 'file_kib'),
+    kernel_kib: optionalCounterField(body, 'kernel_kib'),
+    swap_kib: optionalCounterField(body, 'swap_kib'),
+    rss_kib: optionalCounterField(body, 'rss_kib'),
+    sessions: (sessions ?? []).map(decodeMemoryDetail),
+  }
 }
 
 // Kinds a NEWER daemon may send that this client predates (forward

@@ -3,7 +3,7 @@ import { emptyProductivity, nextPresetInputSlot, parseProductivity, replayProduc
 import { parseProjectProfile } from './projectProfile'
 import { parseCheckpoint, serializeCheckpoint } from './checkpoint'
 import { parseHandoff, serializeHandoff } from './handoff'
-import type { WorkspaceDoc } from './workspaceFile'
+import { buildLoadPlan, WORKSPACE_FILE_MAX_BYTES, WORKSPACE_SCROLLBACK_MAX_BYTES, WORKSPACE_SCROLLBACK_MAX_CHARS, WORKSPACE_TOTAL_SCROLLBACK_MAX_BYTES, type WorkspaceDoc } from './workspaceFile'
 
 const doc: WorkspaceDoc = { version: 1, scope: 'one', workspaces: [{ tabs: [] }] }
 
@@ -71,6 +71,36 @@ describe('productivity schemas', () => {
     const parsed = parseCheckpoint(text)
     expect(parsed.checkpoint.name).toBe('before replace')
     expect(parsed.workspaces).toEqual(doc.workspaces)
+  })
+
+  it('checkpointUsesWorkspaceBudget', () => {
+    const FULL_B64 = 'A'.repeat(WORKSPACE_SCROLLBACK_MAX_CHARS - 1) + '='
+    const meta = { id: 'checkpoint-budget', name: 'budget', createdAt: 7, scope: 'one' as const, automatic: true }
+    const withScrollbacks = (scrollbacks: string[]): WorkspaceDoc => ({
+      version: 2, scope: 'one',
+      workspaces: [{ tabs: [{ tab: 1, tree: null, panes: scrollbacks.map((scrollback, i) => ({ id: `p${i}`, kind: 'shell' as const, cwd: '/w', ord: i, scrollback })) }] }],
+    })
+    // Exactly eight full rings: readable checkpoint at the decoded total.
+    const eight = withScrollbacks(Array.from({ length: 8 }, () => FULL_B64))
+    const parsed = parseCheckpoint(serializeCheckpoint(eight, meta))
+    expect(parsed.checkpoint).toEqual(meta)
+    let n = 0
+    const plan = buildLoadPlan(parsed, { mode: 'new', nextWs: 3, mintId: () => `m${n++}` })
+    expect(Object.values(plan.scrollback).reduce((sum, bytes) => sum + bytes.byteLength, 0)).toBe(WORKSPACE_TOTAL_SCROLLBACK_MAX_BYTES)
+    expect(Object.values(plan.scrollback).every((bytes) => bytes.byteLength === WORKSPACE_SCROLLBACK_MAX_BYTES)).toBe(true)
+    // One decoded byte over the total never serializes.
+    expect(() => serializeCheckpoint(withScrollbacks([...Array.from({ length: 8 }, () => FULL_B64), 'AQ==']), meta))
+      .toThrow('WORKSPACE_SCROLLBACK_LIMIT')
+  })
+
+  it('checkpoint file over the workspace limit fails with the workspace limit', () => {
+    const meta = { id: 'checkpoint-budget', name: 'budget', createdAt: 7, scope: 'one' as const, automatic: true }
+    // The 128 MiB outer guard delegates to the 32 MiB workspace limit: a
+    // checkpoint file over 32 MiB (but under 128 MiB) fails as WORKSPACE_FILE_LIMIT.
+    const oversized = JSON.stringify({ checkpoint: meta, version: 2, scope: 'one', workspaces: [], pad: 'x'.repeat(WORKSPACE_FILE_MAX_BYTES) })
+    expect(() => parseCheckpoint(oversized)).toThrow('WORKSPACE_FILE_LIMIT')
+    // Invalid metadata is rejected by the writer, not just the reader.
+    expect(() => serializeCheckpoint(doc, { ...meta, id: 'BAD ID' })).toThrow(/checkpoint id/)
   })
 
   it('serializes bounded handoffs without a reusable daemon name', () => {

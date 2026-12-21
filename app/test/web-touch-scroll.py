@@ -244,6 +244,10 @@ def check_scroll(browser, origin, path, kind):
     terminals[-1].send(b"\x1b[?1000l\x1b[?1006l\r\nMouse disabled")
     expect(screen.get_by_text("Mouse disabled", exact=False)).to_be_visible()
     swipe(cdp, bounds, 100)
+    # Quiet interval after touchend: late inertia must not add bytes either.
+    # A mouse-disabled alternate-screen swipe contributes zero bytes.
+    page.wait_for_timeout(600)
+    assert inputs == [], (path, inputs)
     textarea = page.locator(".xterm-helper-textarea:visible")
     textarea.evaluate("(el) => el.blur()")
     page.get_by_role("button", name="Page Up").tap()
@@ -258,7 +262,23 @@ def check_scroll(browser, origin, path, kind):
         if len(inputs) >= 3:
             break
         page.wait_for_timeout(25)
+    page.wait_for_timeout(600)
     assert inputs == [b"\x1b[5~", b"\x1b[6~", b"\x1b[5~"], (path, inputs)
+
+    # Mouse reporting toggled off mid-swipe: the gesture stays with its
+    # owner, so neither the move nor its inertia may add bytes.
+    inputs.clear()
+    terminals[-1].send(b"\x1b[?1000h\x1b[?1006hMouse back on")
+    expect(screen.get_by_text("Mouse back on", exact=False)).to_be_visible()
+    cx = round(bounds["x"] + bounds["width"] / 2)
+    cy = round(bounds["y"] + bounds["height"] / 2)
+    cdp.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [{"x": cx, "y": cy, "id": 0}]})
+    terminals[-1].send(b"\x1b[?1000l\x1b[?1006lMouse off again")
+    expect(screen.get_by_text("Mouse off again", exact=False)).to_be_visible()
+    cdp.send("Input.dispatchTouchEvent", {"type": "touchMove", "touchPoints": [{"x": cx, "y": cy + 100, "id": 0}]})
+    cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+    page.wait_for_timeout(600)
+    assert inputs == [], (path, inputs)
 
     inputs.clear()
     terminals[-1].send(b"\x1b[?1049l" + b"Output line\r\n" * 70 + b"Latest line")

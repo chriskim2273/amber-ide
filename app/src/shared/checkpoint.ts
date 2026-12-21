@@ -1,6 +1,10 @@
-import { parseWorkspaceFile, type WorkspaceDoc } from './workspaceFile'
+import { assertWorkspaceFileBytes, parseWorkspaceFile, utf8ByteLength, WORKSPACE_FILE_MAX_BYTES, type WorkspaceDoc } from './workspaceFile'
 
 export const CHECKPOINT_ID = /^[a-z0-9-]{8,64}$/
+// Outer read guard for checkpoint files. The effective limit delegates to
+// the workspace budget (WORKSPACE_FILE_MAX_BYTES, 32 MiB) inside
+// parseWorkspaceFile, so a checkpoint between the two limits fails with the
+// workspace limit — the same limit every portable save enforces.
 export const CHECKPOINT_FILE_MAX = 128 * 1024 * 1024
 export interface CheckpointMeta {
   id: string
@@ -24,11 +28,13 @@ export function parseCheckpointMeta(meta: unknown): CheckpointMeta {
 }
 
 export function parseCheckpoint(text: string): CheckpointDoc {
-  if (new TextEncoder().encode(text).length > CHECKPOINT_FILE_MAX) throw new Error('checkpoint exceeds 128 MiB')
+  if (utf8ByteLength(text, CHECKPOINT_FILE_MAX) > CHECKPOINT_FILE_MAX) throw new Error('checkpoint exceeds 128 MiB')
   let raw: unknown
   try { raw = JSON.parse(text) } catch { throw new Error('invalid checkpoint JSON') }
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('invalid checkpoint')
   const checkpoint = parseCheckpointMeta((raw as Record<string, unknown>)['checkpoint'])
+  // Delegates to the workspace limit (32 MiB file, 16 MiB decoded histories)
+  // and the full structural validator — the effective failing limit.
   const doc = parseWorkspaceFile(text)
   return { ...doc, checkpoint }
 }
@@ -36,5 +42,14 @@ export function parseCheckpoint(text: string): CheckpointDoc {
 export function serializeCheckpoint(doc: WorkspaceDoc, checkpoint: CheckpointMeta): string {
   // Metadata first lets the index read a tiny bounded prefix; restoring is the
   // only operation that parses the potentially 128 MiB workspace payload.
-  return JSON.stringify({ checkpoint, ...doc })
+  parseCheckpointMeta(checkpoint)
+  const text = JSON.stringify({ checkpoint, ...doc })
+  assertWorkspaceFileBytes(text)
+  // Same checks as every workspace save/read: an over-budget or malformed
+  // checkpoint must never be written over a prior valid one.
+  parseWorkspaceFile(text)
+  return text
 }
+
+// Re-exported so checkpoint callers report the effective workspace limit.
+export { WORKSPACE_FILE_MAX_BYTES }

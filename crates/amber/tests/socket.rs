@@ -126,12 +126,19 @@ fn prepare_trapped_agent(manager: &SessionManager, state_root: &Path, name: &str
     manager
         .create(name, "/tmp", amber_core::state::SessionKind::Shell)
         .unwrap();
-    manager.write(name, b"stty -echo\n").unwrap();
-    thread::sleep(Duration::from_millis(50));
+    // One line, run left to right: `stty -echo` first, then both traps,
+    // and only then the ready marker (`&&` throughout, so a failed
+    // stty/trap prints no marker and the poll below times out). Every
+    // marker is split by '' concatenation, so the typed line — echoed
+    // by the tty/readline until stty runs, however slow shell startup
+    // is under load — never contains a contiguous marker. The ready
+    // marker in scrollback can therefore only come from the executed
+    // echo, after both traps are installed; the signal markers likewise
+    // can only appear when a trap actually fires.
     manager
         .write(
             name,
-            b"trap 'echo SOCKET_SUSPEND_SIGNAL' USR1; trap 'echo SOCKET_RESUME_SIGNAL' USR2; echo TRAPS_READY\n",
+            b"stty -echo && trap 'echo SOCKET_''SUSPEND_SIGNAL' USR1 && trap 'echo SOCKET_''RESUME_SIGNAL' USR2 && echo TRAPS_''READY\n",
         )
         .unwrap();
     let session = manager.session(name).unwrap();
@@ -704,6 +711,61 @@ fn agent_hook_captures_one_session_and_acks_only_after_it_lands() {
         |f| matches!(f, Frame::Control(ControlMsg::Error { .. })),
         Duration::from_secs(5),
     );
+}
+
+#[test]
+fn agent_hook_burst_acks_each_connection() {
+    // A burst of hooks on independent connections (the 45-pane session
+    // start shape): every waiter gets its own SnapshotOk once its pane
+    // is captured — coalescing must never drop, delay past the reply
+    // timeout, or falsely ack a waiter.
+    let (socket_path, dir) = start_daemon();
+    let mut stream = connect_with_retry(&socket_path);
+    let mut decoder = Decoder::new();
+    let names = ["burst-a", "burst-b", "burst-c", "burst-d"];
+    for name in names {
+        send(
+            &mut stream,
+            &Frame::Control(ControlMsg::Create {
+                name: name.into(),
+                cwd: "/tmp".into(),
+                kind: "shell".into(),
+                title: None,
+            }),
+        );
+        read_frame_until(
+            &mut stream,
+            &mut decoder,
+            |f| matches!(f, Frame::Control(ControlMsg::Created { .. })),
+            Duration::from_secs(5),
+        );
+    }
+    let mut threads = Vec::new();
+    for name in names {
+        let socket_path = socket_path.clone();
+        threads.push(thread::spawn(move || {
+            let mut conn = connect_with_retry(&socket_path);
+            let mut dec = Decoder::new();
+            send(
+                &mut conn,
+                &Frame::Control(ControlMsg::AgentHook { name: name.into() }),
+            );
+            read_frame_until(
+                &mut conn,
+                &mut dec,
+                |f| matches!(f, Frame::Control(ControlMsg::SnapshotOk)),
+                Duration::from_secs(10),
+            );
+        }));
+    }
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    let health = std::fs::read_to_string(dir.path().join("state/snapshot-health.json"))
+        .expect("hook burst must write snapshot health");
+    for name in names {
+        assert!(health.contains(name), "health must name {name}: {health}");
+    }
 }
 
 #[test]
@@ -1517,6 +1579,27 @@ fn input_uses_the_same_focus_boundary_before_write() {
     {
         assert!(Instant::now() < deadline, "input never reached resumed session");
         thread::sleep(Duration::from_millis(10));
+    }
+    #[cfg(unix)]
+    {
+        // The fixture shell was never SIGSTOP-suspended (claim_suspend
+        // only models the parked origin), so delivery alone would pass
+        // even if the focus boundary forgot to signal. The input line
+        // above doubles as the wake-up for a trap deferred while the
+        // shell sat in its interactive read; require the SIGUSR2 to
+        // have actually fired.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !session
+            .scrollback()
+            .windows(b"SOCKET_RESUME_SIGNAL".len())
+            .any(|w| w == b"SOCKET_RESUME_SIGNAL")
+        {
+            assert!(
+                Instant::now() < deadline,
+                "input reached session without the focus resume signal"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
     }
     assert_eq!(session.suspend_origin(), SuspendOrigin::None);
 }

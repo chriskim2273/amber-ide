@@ -250,6 +250,21 @@ enum CtlAction {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
+    /// Report detailed per-session memory (explicit, read-only, cached
+    /// 10 s by the daemon). Requires a B1-capable daemon; an older daemon
+    /// is reported as unsupported instead of silently returning nothing.
+    /// `--summary` (default) prints totals; `--details` also prints one
+    /// row per session; `--json` prints the wire report.
+    Memory {
+        #[arg(long, conflicts_with = "details")]
+        summary: bool,
+        #[arg(long)]
+        details: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
     /// Ask the running daemon to flush a snapshot to the state store now.
     SnapshotNow {
         #[arg(long)]
@@ -447,6 +462,9 @@ fn main() -> anyhow::Result<()> {
             CtlAction::Budget { set, systemd, socket } => {
                 run_budget(set.as_deref(), systemd, &resolve_socket(socket)?)
             }
+            CtlAction::Memory { summary: _, details, json, socket } => {
+                run_memory(details, json, &resolve_socket(socket)?)
+            }
             CtlAction::SnapshotNow { socket } => run_snapshot_now(&resolve_socket(socket)?),
             CtlAction::Install { dry_run, web } => run_install(dry_run, web),
             CtlAction::Uninstall { dry_run, purge_binary, purge_state, web } => {
@@ -503,6 +521,7 @@ fn run_doctor(root: Option<PathBuf>) -> anyhow::Result<()> {
     } else {
         println!("codex:  not found via your login shell (codex panes will fall back to a shell)");
     }
+    print_codex_hook_diagnostic();
     if let Some(path) = amber::opencode::resolve_opencode() {
         let mut cfg = store.load_config()?;
         cfg.opencode_path = Some(path.clone());
@@ -529,7 +548,7 @@ fn run_doctor(root: Option<PathBuf>) -> anyhow::Result<()> {
         println!("pi:     not found via your login shell (pi panes will fall back to a shell)");
     }
 
-    print_snapshot_health(&store, None);
+    print_snapshot_health(&store, &root, None);
 
     match claude::resolve_claude() {
         Some(path) => {
@@ -543,6 +562,39 @@ fn run_doctor(root: Option<PathBuf>) -> anyhow::Result<()> {
             println!("claude: NOT FOUND via your login shell — install it or add it to PATH");
             std::process::exit(1);
         }
+    }
+}
+
+/// Read-only Codex hook diagnostic for doctor: classifies the hooks file
+/// without installing, creating parent/lock/temp files, following a
+/// symlinked hooks file, or printing its contents, the hook command, or any
+/// credentials. Advisory only — it never changes the doctor's exit status.
+fn print_codex_hook_diagnostic() {
+    match amber::codex::hooks_path() {
+        Some(path) => {
+            // The exact command this binary would install; when the exe
+            // cannot be resolved (an outage), any amber hook still counts.
+            let expected = amber::manager::resolve_command_exe()
+                .ok()
+                .map(|exe| amber::manager::hook_command(&exe));
+            let diagnostic =
+                amber::codex::diagnose_global_codex_hook_in(&path, expected.as_deref());
+            println!("{}", codex_hook_diagnostic_line(&path, diagnostic));
+        }
+        None => println!("codex-hook: ⚠ could not locate the Codex hooks file"),
+    }
+}
+
+fn codex_hook_diagnostic_line(path: &Path, diagnostic: amber::codex::HookDiagnostic) -> String {
+    match diagnostic {
+        amber::codex::HookDiagnostic::Present => {
+            format!("codex-hook: {} ({})", diagnostic.summary(), path.display())
+        }
+        _ => format!(
+            "codex-hook: ⚠ {} ({})",
+            diagnostic.summary(),
+            path.display()
+        ),
     }
 }
 
@@ -585,44 +637,283 @@ fn run_install_pi_extension() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Report snapshot health from `snapshot-health.json`: a live session whose
-/// record was not persisted within three snapshot intervals is stale, and
-/// any counted write failure is shown. Advisory only — never fails the
-/// caller. `live` names come from the daemon when available (status);
-/// doctor falls back to the stored session list.
-fn print_snapshot_health(store: &StateStore, live: Option<&[String]>) {
-    let Some(health) = store.read_snapshot_health() else {
-        println!("snapshot: no snapshot has completed yet");
-        return;
-    };
-    let interval = store
-        .load_config()
-        .map(|cfg| cfg.snapshot_interval_secs)
-        .unwrap_or(10);
-    let names: Vec<String> = match live {
-        Some(names) => names.to_vec(),
-        None => store
-            .list_sessions()
-            .map(|metas| metas.into_iter().map(|meta| meta.name).collect())
-            .unwrap_or_default(),
-    };
+/// Report snapshot health from `snapshot-health.json`: current failures
+/// (outstanding errors, last-pass failures, stale records/health) separate
+/// from history (counters since daemon start). Advisory only. `live` names
+/// come from the daemon (status); without them the stored/on-disk flavour
+/// is labelled as such — it never proves a running daemon is healthy.
+fn print_snapshot_health(store: &StateStore, root: &Path, live: Option<&[String]>) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    if health.failures > 0 {
-        println!(
-            "snapshot: ⚠ {} session write failure(s) since daemon start",
-            health.failures
-        );
+    let tmp = scan_state_temps(root, now);
+    for line in snapshot_health_lines(store, root, live, now, volume_space(root), &tmp) {
+        println!("{line}");
     }
-    let stale = health.stale_sessions(&names, now, interval.saturating_mul(3).saturating_add(5));
-    if stale.is_empty() {
-        if health.failures == 0 {
-            println!("snapshot: all {} session record(s) fresh", names.len());
-        }
+}
+
+fn snapshot_health_lines(
+    store: &StateStore,
+    root: &Path,
+    live: Option<&[String]>,
+    now: u64,
+    volume: Option<(u64, Option<u64>)>,
+    tmp: &StateTmpStats,
+) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let advisory = if live.is_some() {
+        "live session names from the daemon; counters from the on-disk advisory file"
     } else {
-        println!("snapshot: ⚠ stale record(s) for: {}", stale.join(", "));
+        "stored session records; on-disk advisory only — may not reflect a running daemon"
+    };
+    let Some(health) = store.read_snapshot_health() else {
+        lines.push("snapshot: no snapshot has completed yet (no readable snapshot-health.json)".into());
+        lines.push(format!("snapshot: ({advisory})"));
+        push_volume_tmp_lines(&mut lines, volume, tmp);
+        if let Some(line) = low_space_guidance(volume, tmp) { lines.push(line); }
+        lines.push("snapshot: next: once the daemon is running, `amber ctl snapshot-now` records the first health file".into());
+        return lines;
+    };
+    let interval = store.load_config().map(|cfg| cfg.snapshot_interval_secs).unwrap_or(10);
+    let threshold = interval.saturating_mul(3).saturating_add(5);
+    let names: Vec<String> = match live {
+        Some(names) => names.to_vec(),
+        None => store.list_sessions().map(|m| m.into_iter().map(|meta| meta.name).collect()).unwrap_or_default(),
+    };
+    // Offline with no stored list: fall back to last-known names in health.
+    let shown: Vec<String> = if names.is_empty() {
+        let mut known: Vec<String> = health.sessions.keys().chain(health.components.keys()).cloned().collect();
+        known.sort(); known.dedup(); known
+    } else { names.clone() };
+    let stale = health.stale_sessions(&shown, now, threshold);
+    let health_age = (health.updated > 0).then(|| now.saturating_sub(health.updated));
+    let health_stale = health_age.is_none_or(|age| age > threshold);
+    let failing: Vec<String> = shown.iter().filter(|n| health.components.get(n.as_str()).and_then(|c| c.error.as_deref()).is_some()).cloned().collect();
+    let last_failed: Vec<String> = shown.iter().filter(|n| health.last_pass_failed_sessions.contains(n)).cloned().collect();
+    let current_problem = !failing.is_empty() || !last_failed.is_empty() || !stale.is_empty() || health_stale;
+    let last_capture = shown.iter().filter_map(|n| health.sessions.get(n)).max();
+    if current_problem {
+        let headline = if health_stale {
+            format!("snapshot: ⚠ on-disk snapshot health is stale (updated {} ago) — last-known state, not live proof", health_age.map(fmt_age).as_deref().unwrap_or("unknown"))
+        } else if !failing.is_empty() {
+            format!("snapshot: ⚠ currently failing to persist: {}", failing.join(", "))
+        } else if !stale.is_empty() {
+            format!("snapshot: ⚠ stale record(s) for: {}", stale.join(", "))
+        } else {
+            format!("snapshot: ⚠ last snapshot pass failed for: {}", last_failed.join(", "))
+        };
+        lines.push(headline);
+    } else if shown.is_empty() {
+        lines.push("snapshot: no sessions to check".into());
+    } else {
+        lines.push(format!("snapshot: all {} session record(s) fresh (last successful capture {})", shown.len(), clock_age(now, last_capture.copied().unwrap_or(0))));
+    }
+    lines.push(format!("snapshot: ({advisory})"));
+    if health.failures > 0 || health.health_write_failures > 0 {
+        let pass = if health.last_pass_failed_sessions.is_empty() { "last pass clean — past failures only, no action needed unless they recur" } else { "last pass still failing (see current failures above)" };
+        lines.push(format!("snapshot: history: {} session write failure(s), {} health-write failure(s) since daemon start (on-disk counters; {pass})", health.failures, health.health_write_failures));
+    }
+    let mut flagged: Vec<&String> = shown.iter().filter(|n| stale.contains(n) || failing.contains(n) || last_failed.contains(n)).collect();
+    flagged.sort();
+    for name in flagged { lines.push(component_line(&health, name, now, root)); }
+    push_volume_tmp_lines(&mut lines, volume, tmp);
+    if current_problem {
+        if !failing.is_empty() || !stale.is_empty() || !last_failed.is_empty() {
+            if let Some(line) = low_space_guidance(volume, tmp) { lines.push(line); }
+            lines.push("snapshot: next: run `amber ctl snapshot-now`, then re-run `amber ctl doctor`; if it still fails, note the failing component above and check the daemon logs".into());
+        }
+        if health_stale && live.is_some() {
+            lines.push("snapshot: next: the daemon is up but its health file is not updating — check state-volume permissions/space and recent daemon logs".into());
+        } else if health_stale {
+            lines.push("snapshot: next: start the daemon (snapshots resume automatically) so fresh health is recorded".into());
+        }
+    }
+    lines
+}
+
+/// Per-session detail for a flagged session. Component clocks stamp their
+/// last *write*, so a verified-unchanged component reads "never" yet may be
+/// durable; a missing entry reads "unknown".
+fn component_line(health: &amber_core::state::SnapshotHealth, name: &str, now: u64, root: &Path) -> String {
+    let session = clock_age(now, health.sessions.get(name).copied().unwrap_or(0));
+    let Some(comp) = health.components.get(name) else {
+        return format!("snapshot:   {name}: last full capture {session}; components unknown (no component record)");
+    };
+    let mut line = format!("snapshot:   {name}: last full capture {session}; metadata {}, history {}, recording {}", clock_age(now, comp.metadata), clock_age(now, comp.history), clock_age(now, comp.recording));
+    if let Some(error) = &comp.error {
+        let failing = failing_components(error);
+        let label = if failing.is_empty() { "unknown".to_string() } else { failing.join(", ") };
+        line.push_str(&format!(" — error: {} (failing: {label})", sanitize_error(error, root)));
+    }
+    line
+}
+
+fn failing_components(error: &str) -> Vec<String> {
+    error
+        .split(';')
+        .filter_map(|part| {
+            let label = part.trim().split(": ").next()?.trim();
+            matches!(label, "metadata" | "recording" | "history")
+                .then(|| label.to_string())
+        })
+        .collect()
+}
+
+/// Error text as shown to the user: one line, state-root paths masked,
+/// length-capped. Contents and other paths in daemon errors must not leak.
+fn sanitize_error(error: &str, root: &Path) -> String {
+    let first = error.lines().next().unwrap_or_default();
+    let root_str = root.display().to_string();
+    let cleaned = if root_str.is_empty() {
+        first.to_string()
+    } else {
+        first.replace(&root_str, "<state>")
+    };
+    let mut out: String = cleaned.chars().take(160).collect();
+    if cleaned.chars().count() > 160 {
+        out.push('…');
+    }
+    out
+}
+
+fn push_volume_tmp_lines(lines: &mut Vec<String>, volume: Option<(u64, Option<u64>)>, tmp: &StateTmpStats) {
+    match volume {
+        Some((avail, inodes)) => {
+            let inode_text = inodes.map(|free| format!(" ({free} inodes free)")).unwrap_or_default();
+            lines.push(format!("snapshot: volume: {} available{inode_text}", fmt_bytes(avail)));
+        }
+        None => lines.push("snapshot: volume: free space unavailable on this platform".into()),
+    }
+    if tmp.count > 0 {
+        lines.push(format!("snapshot: leftover temp files: {} ({}; <1h: {}, 1-24h: {}, >24h: {}) — never deleted here{}", tmp.count, fmt_bytes(tmp.bytes), tmp.young, tmp.day, tmp.old, if tmp.truncated { " (scan capped)" } else { "" }));
+    }
+}
+
+fn low_space_guidance(volume: Option<(u64, Option<u64>)>, tmp: &StateTmpStats) -> Option<String> {
+    let (avail, _) = volume?;
+    (avail < tmp.state_bytes || avail < 16 * 1024 * 1024).then(|| format!("snapshot: next: free space on the state volume first (only {} available vs ~{} of existing state files) — writes cannot succeed until then", fmt_bytes(avail), fmt_bytes(tmp.state_bytes)))
+}
+
+#[derive(Debug, Default)]
+struct StateTmpStats {
+    count: u64,
+    bytes: u64,
+    young: u64,
+    day: u64,
+    old: u64,
+    /// Total bytes of regular files under the state root (depth-bounded):
+    /// a rough proxy for what the next full snapshot needs to rewrite.
+    state_bytes: u64,
+    truncated: bool,
+}
+
+/// Aggregate leftover `*.tmp` files by count/bytes/age band, plus total
+/// state bytes. Read-only; symlinks are never followed.
+fn scan_state_temps(root: &Path, now: u64) -> StateTmpStats {
+    let mut stats = StateTmpStats::default();
+    let mut stack: Vec<(PathBuf, u32)> = vec![(root.to_path_buf(), 0)];
+    let mut visited: u64 = 0;
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > 50_000 {
+                stats.truncated = true;
+                return stats;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                if depth < 4 {
+                    stack.push((entry.path(), depth + 1));
+                }
+                continue;
+            }
+            if !file_type.is_file() {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            stats.state_bytes = stats.state_bytes.saturating_add(meta.len());
+            if entry.file_name().to_string_lossy().ends_with(".tmp") {
+                stats.count += 1;
+                stats.bytes = stats.bytes.saturating_add(meta.len());
+                let age = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| now.saturating_sub(d.as_secs())).unwrap_or(0);
+                match age {
+                    0..=3_599 => stats.young += 1,
+                    3_600..=86_399 => stats.day += 1,
+                    _ => stats.old += 1,
+                }
+            }
+        }
+    }
+    stats
+}
+
+/// Free bytes (and free inodes where the platform reports them) on the
+/// state volume. `None` where unsupported or the query fails — callers
+/// render that as unavailable, never as zero.
+#[cfg(unix)]
+fn volume_space(path: &Path) -> Option<(u64, Option<u64>)> {
+    use std::os::unix::ffi::OsStrExt;
+    let cpath = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(cpath.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    let block = st.f_frsize as u64;
+    #[cfg(not(target_os = "linux"))]
+    let block = st.f_bsize as u64;
+    #[cfg(target_os = "linux")]
+    let inodes = Some(st.f_favail as u64);
+    #[cfg(not(target_os = "linux"))]
+    let inodes: Option<u64> = None;
+    Some(((st.f_bavail as u64).saturating_mul(block), inodes))
+}
+
+#[cfg(not(unix))]
+fn volume_space(_path: &Path) -> Option<(u64, Option<u64>)> {
+    None
+}
+
+fn fmt_age(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3_600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h", secs / 3_600)
+    } else {
+        format!("{}d", secs / 86_400)
+    }
+}
+
+fn clock_age(now: u64, clock: u64) -> String {
+    if clock == 0 {
+        "never".to_string()
+    } else {
+        format!("{} ago", fmt_age(now.saturating_sub(clock)))
+    }
+}
+
+fn fmt_bytes(bytes: u64) -> String {
+    const KIB: u64 = 1 << 10;
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    if bytes >= GIB {
+        format!("{:.1} GiB", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{} KiB", bytes / KIB)
+    } else {
+        format!("{bytes} B")
     }
 }
 
@@ -785,7 +1076,7 @@ fn run_status(socket: &Path) -> anyhow::Result<()> {
                 {
                     println!("daemon: up ({}) — {} session(s)", socket.display(), names.len());
                     if let Ok(root) = amber::platform::state_root() {
-                        print_snapshot_health(&StateStore::new(&root), Some(&names));
+                        print_snapshot_health(&StateStore::new(&root), &root, Some(&names));
                     }
                     print_crash_report();
                     return Ok(());
@@ -799,6 +1090,11 @@ fn run_status(socket: &Path) -> anyhow::Result<()> {
         }
         Err(_) => {
             println!("daemon: unreachable at {}", socket.display());
+            // Offline triage: last-known on-disk health, labelled advisory
+            // inside — never presented as live daemon health.
+            if let Ok(root) = amber::platform::state_root() {
+                print_snapshot_health(&StateStore::new(&root), &root, None);
+            }
             print_crash_report();
             std::process::exit(1);
         }
@@ -1105,6 +1401,201 @@ fn read_budget_reply(
             Err(e) => return Err(e.into()),
         }
     }
+}
+
+/// `amber ctl memory`: capability-probe first (B1), then one solicited
+/// detailed-memory request on the same connection. A daemon that never
+/// answers the probe is a legacy daemon — report that explicitly instead
+/// of printing empty/zero numbers.
+fn run_memory(details: bool, json: bool, socket: &Path) -> anyhow::Result<()> {
+    let mut stream = transport::connect(socket)
+        .map_err(|e| anyhow::anyhow!("daemon unreachable at {}: {e}", socket.display()))?;
+    let report = fetch_memory_report(
+        &mut stream,
+        std::time::Duration::from_secs(3),
+        std::time::Duration::from_secs(10),
+    )?;
+    if json {
+        println!("{}", serde_json::to_string(&report)?);
+    } else if details {
+        println!(
+            "{}",
+            render_memory_details(&report, amber::memory_details::now_ms())
+        );
+    } else {
+        println!(
+            "{}",
+            render_memory_summary(&report, amber::memory_details::now_ms())
+        );
+    }
+    Ok(())
+}
+
+/// Probe-then-fetch over one connection: `GetCapabilities` first; only a
+/// reply advertising `memory-details` earns the `GetMemoryDetails` request.
+/// Silence (legacy daemon), a reply without the feature, and `Error` all
+/// fail explicitly — the CLI never prints invented numbers for them.
+fn fetch_memory_report(
+    stream: &mut LocalStream,
+    probe_timeout: std::time::Duration,
+    reply_timeout: std::time::Duration,
+) -> anyhow::Result<proto::MemoryDetailsReport> {
+    stream.write_all(&proto::encode(&Frame::Control(ControlMsg::GetCapabilities)))?;
+    let features = match read_memory_reply(stream, probe_timeout, &["Capabilities", "Error"])? {
+        ControlMsg::Capabilities { features } => features,
+        ControlMsg::Error { msg } => anyhow::bail!("daemon refused capability probe: {msg}"),
+        other => anyhow::bail!("unexpected reply to capability probe: {other:?}"),
+    };
+    if !features.iter().any(|f| f == proto::FEATURE_MEMORY_DETAILS) {
+        anyhow::bail!(
+            "this daemon does not advertise `{}` (legacy daemon?) — restart amber to use `ctl memory`",
+            proto::FEATURE_MEMORY_DETAILS
+        );
+    }
+    stream.write_all(&proto::encode(&Frame::Control(
+        ControlMsg::GetMemoryDetails,
+    )))?;
+    match read_memory_reply(stream, reply_timeout, &["MemoryDetails", "Error"])? {
+        ControlMsg::MemoryDetails { report } => Ok(report),
+        ControlMsg::Error { msg } => anyhow::bail!("{msg}"),
+        other => anyhow::bail!("unexpected reply to memory-details request: {other:?}"),
+    }
+}
+
+/// Read frames until one whose variant `kind` is in `want` (or Error);
+/// other frames are skipped. Timeout/EOF is an error the caller maps to
+/// the legacy-daemon case — probe replies are solicited, so silence is
+/// meaningful, never retried.
+fn read_memory_reply(
+    stream: &mut LocalStream,
+    timeout: std::time::Duration,
+    want: &[&str],
+) -> anyhow::Result<ControlMsg> {
+    fn kind_of(msg: &ControlMsg) -> &'static str {
+        match msg {
+            ControlMsg::Capabilities { .. } => "Capabilities",
+            ControlMsg::MemoryDetails { .. } => "MemoryDetails",
+            ControlMsg::Error { .. } => "Error",
+            _ => "",
+        }
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    let mut decoder = Decoder::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        if let Some(Frame::Control(msg)) = decoder.next_frame()? {
+            if want.contains(&kind_of(&msg)) {
+                return Ok(msg);
+            }
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            anyhow::bail!("timed out waiting for the daemon's reply — is it older than this command? restart amber and retry");
+        }
+        match stream.read_with_timeout(&mut buf, remaining) {
+            Ok(0) => anyhow::bail!(
+                "no reply from the daemon — is it older than this command? restart amber and retry"
+            ),
+            Ok(n) => decoder.feed(&buf[..n]),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                anyhow::bail!("timed out waiting for the daemon's reply — is it older than this command? restart amber and retry")
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+fn fmt_kib(value: Option<u64>) -> String {
+    match value {
+        Some(kib) if kib.is_multiple_of(1024 * 1024) && kib > 0 => {
+            format!("{} GiB", kib / (1024 * 1024))
+        }
+        Some(kib) => format!("{} MiB", kib / 1024),
+        None => "—".to_string(),
+    }
+}
+
+/// One-line-per-counter totals block shared by summary and details views.
+/// Absent counters render `—` (unknown), never 0.
+fn memory_totals(report: &proto::MemoryDetailsReport) -> Vec<String> {
+    vec![
+        format!("source          : {}", report.source),
+        format!("current (charged): {}", fmt_kib(report.charged_kib)),
+        format!("anon            : {}", fmt_kib(report.anon_kib)),
+        format!("file            : {}", fmt_kib(report.file_kib)),
+        format!("kernel          : {}", fmt_kib(report.kernel_kib)),
+        format!("swap            : {}", fmt_kib(report.swap_kib)),
+        format!("rss (fallback)  : {}", fmt_kib(report.rss_kib)),
+    ]
+}
+
+fn memory_age_ms(report: &proto::MemoryDetailsReport, now_ms: u64) -> u64 {
+    now_ms.saturating_sub(report.sampled_at_ms)
+}
+
+fn render_memory_summary(report: &proto::MemoryDetailsReport, now_ms: u64) -> String {
+    let mut lines = memory_totals(report);
+    lines.push(format!(
+        "sessions        : {} of {} reported",
+        report.sessions.len(),
+        report.sessions_total
+    ));
+    lines.push(format!("sample age      : {} ms", memory_age_ms(report, now_ms)));
+    if report.partial {
+        lines.push(
+            "note: partial sample — some counters/sessions unavailable (see --details)"
+                .to_string(),
+        );
+    }
+    if report.source == proto::MEMORY_SOURCE_PROCESS_TREE_RSS {
+        lines.push(
+            "note: process-tree RSS estimate (no delegated cgroup containment); \
+             anon/file/kernel/swap unavailable"
+                .to_string(),
+        );
+    }
+    lines.join("\n")
+}
+
+fn render_memory_details(report: &proto::MemoryDetailsReport, now_ms: u64) -> String {
+    let mut lines = memory_totals(report);
+    lines.push(format!(
+        "sessions        : {} of {} reported (sample age {} ms)",
+        report.sessions.len(),
+        report.sessions_total,
+        memory_age_ms(report, now_ms)
+    ));
+    if report.partial {
+        lines.push("note: partial sample".to_string());
+    }
+    lines.push(String::new());
+    lines.push(format!(
+        "{:<22} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10}  source/flags",
+        "session", "current", "anon", "file", "kernel", "swap", "rss"
+    ));
+    for row in &report.sessions {
+        let mib = |v: Option<u64>| match v {
+            Some(kib) => (kib / 1024).to_string(),
+            None => "—".to_string(),
+        };
+        let flags = if row.partial { "partial" } else { "" };
+        lines.push(format!(
+            "{:<22} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10}  {} {}",
+            row.name,
+            mib(row.charged_kib),
+            mib(row.anon_kib),
+            mib(row.file_kib),
+            mib(row.kernel_kib),
+            mib(row.swap_kib),
+            mib(row.rss_kib),
+            row.source,
+            flags,
+        ));
+    }
+    lines.join("\n")
 }
 
 /// Root used by `run`/`hook`: `AMBER_STATE_DIR` if set (the daemon sets it
@@ -2618,6 +3109,26 @@ mod tests {
     }
 
     #[test]
+    fn codex_hook_diagnostic_line_warns_redacted_and_present_is_plain() {
+        let path = Path::new("/home/user/.codex/hooks.json");
+        let present =
+            codex_hook_diagnostic_line(path, amber::codex::HookDiagnostic::Present);
+        assert!(present.starts_with("codex-hook: SessionStart hook registered"), "{present}");
+        assert!(!present.contains('⚠'), "{present}");
+        for diagnostic in [
+            amber::codex::HookDiagnostic::Missing,
+            amber::codex::HookDiagnostic::Invalid,
+            amber::codex::HookDiagnostic::Conflict,
+            amber::codex::HookDiagnostic::Failed,
+        ] {
+            let line = codex_hook_diagnostic_line(path, diagnostic);
+            assert!(line.starts_with("codex-hook: ⚠ "), "{line}");
+            assert!(line.contains("hooks.json"), "{line}");
+            assert!(!line.contains("hook\""), "no command/contents leak: {line}");
+        }
+    }
+
+    #[test]
     fn parses_budget_sizes_in_binary_units() {
         assert_eq!(parse_size_mb("20G").unwrap(), Some(20 * 1024));
         assert_eq!(parse_size_mb("1536M").unwrap(), Some(1536));
@@ -2630,6 +3141,290 @@ mod tests {
         assert!(parse_size_mb("G").is_err());
         assert!(parse_size_mb("-5G").is_err());
         assert!(parse_size_mb("").is_err());
+    }
+
+    fn memory_report_fixture() -> proto::MemoryDetailsReport {
+        proto::MemoryDetailsReport {
+            source: proto::MEMORY_SOURCE_CGROUP2.to_string(),
+            sampled_at_ms: 1_700_000_000_000,
+            partial: true,
+            sessions_total: 2,
+            charged_kib: Some(3072),
+            anon_kib: Some(1024),
+            file_kib: Some(2048),
+            kernel_kib: None,
+            swap_kib: Some(0),
+            rss_kib: None,
+            sessions: vec![proto::MemoryDetail {
+                name: "amber-1-1-0-a".to_string(),
+                slot: 1,
+                incarnation: 7,
+                source: proto::MEMORY_SOURCE_CGROUP2.to_string(),
+                partial: true,
+                charged_kib: Some(3072),
+                anon_kib: Some(1024),
+                file_kib: Some(2048),
+                kernel_kib: None,
+                swap_kib: Some(0),
+                rss_kib: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn memory_summary_shows_source_counters_age_and_partial_flag() {
+        let text = render_memory_summary(&memory_report_fixture(), 1_700_000_005_000);
+        assert!(text.contains("source          : cgroup2"), "{text}");
+        assert!(text.contains("current (charged): 3 MiB"), "{text}");
+        assert!(text.contains("anon            : 1 MiB"), "{text}");
+        assert!(text.contains("kernel          : —"), "absent counter renders unknown, not 0: {text}");
+        assert!(text.contains("swap            : 0 MiB"), "measured zero renders as zero: {text}");
+        assert!(text.contains("sessions        : 1 of 2 reported"), "{text}");
+        assert!(text.contains("sample age      : 5000 ms"), "{text}");
+        assert!(text.contains("partial sample"), "{text}");
+    }
+
+    #[test]
+    fn memory_details_renders_rows_with_absent_counters() {
+        let text = render_memory_details(&memory_report_fixture(), 1_700_000_000_000);
+        assert!(text.contains("amber-1-1-0-a"), "{text}");
+        assert!(text.contains("cgroup2 partial"), "{text}");
+        // Kernel cell is the unknown marker, swap cell the measured zero.
+        let row = text.lines().find(|l| l.contains("amber-1-1-0-a")).unwrap();
+        assert!(row.contains("—"), "{row}");
+        assert!(row.contains(" 0 "), "{row}");
+    }
+
+    #[test]
+    fn memory_summary_flags_rss_fallback_source() {
+        let mut report = memory_report_fixture();
+        report.source = proto::MEMORY_SOURCE_PROCESS_TREE_RSS.to_string();
+        report.partial = false;
+        let text = render_memory_summary(&report, report.sampled_at_ms);
+        assert!(text.contains("process-tree RSS estimate"), "{text}");
+        assert!(!text.contains("partial sample"), "{text}");
+    }
+
+    fn snapshot_text(dir: &Path, health: Option<amber_core::state::SnapshotHealth>, now: u64, live: Option<&[String]>) -> String {
+        let store = StateStore::new(dir);
+        if let Some(health) = health {
+            store.write_snapshot_health(&health).unwrap();
+        }
+        snapshot_health_lines(&store, dir, live, now, None, &StateTmpStats::default()).join("\n")
+    }
+
+    #[test]
+    fn snapshot_current_failure_separates_history_and_masks_paths() {
+        use amber_core::state::{SessionComponentHealth, SnapshotHealth};
+        let dir = tempfile::tempdir().unwrap();
+        let now = 1_000_000;
+        let root = dir.path().display().to_string();
+        let health = SnapshotHealth {
+            updated: now - 5,
+            failures: 5,
+            sessions: [("bad".into(), now - 3_600), ("good".into(), now - 5)].into(),
+            components: [("bad".into(), SessionComponentHealth {
+                metadata: now - 10,
+                history: now - 7_200,
+                recording: 0,
+                error: Some(format!("history: write failed for {root}/scrollback/bad.bin: No space left on device")),
+            })].into(),
+            health_write_failures: 2,
+            last_pass_failed_sessions: vec!["bad".into()],
+        };
+        let text = snapshot_text(dir.path(), Some(health), now, Some(&["bad".into(), "good".into()]));
+        assert!(text.contains("currently failing to persist: bad"), "{text}");
+        assert!(text.contains("history: 5 session write failure(s), 2 health-write"), "{text}");
+        assert!(text.contains("bad: last full capture 1h ago; metadata 10s ago, history 2h ago, recording never"), "{text}");
+        assert!(text.contains("(failing: history)"), "{text}");
+        assert!(!text.contains(&root), "state paths must not leak: {text}");
+        assert!(text.contains("<state>/scrollback/bad.bin"), "{text}");
+        assert!(text.contains("amber ctl snapshot-now"), "guidance: {text}");
+        assert!(!text.contains("all 2 session record(s) fresh"), "{text}");
+    }
+
+    #[test]
+    fn snapshot_historic_failures_only_read_as_recovered() {
+        use amber_core::state::{SessionComponentHealth, SnapshotHealth};
+        let dir = tempfile::tempdir().unwrap();
+        let now = 1_000_000;
+        let health = SnapshotHealth {
+            updated: now - 5,
+            failures: 3,
+            sessions: [("good".into(), now - 5)].into(),
+            components: [("good".into(), SessionComponentHealth { metadata: now - 6, history: now - 7, recording: 0, error: None })].into(),
+            health_write_failures: 1,
+            last_pass_failed_sessions: Vec::new(),
+        };
+        let text = snapshot_text(dir.path(), Some(health), now, Some(&["good".into()]));
+        let headline = text.lines().next().unwrap();
+        assert!(headline.contains("all 1 session record(s) fresh"), "{text}");
+        assert!(!headline.contains('⚠'), "{text}");
+        assert!(text.contains("past failures only"), "{text}");
+        assert!(!text.contains("snapshot-now"), "no recovery guidance when only history remains: {text}");
+    }
+
+    #[test]
+    fn snapshot_legacy_health_is_stale_with_unknown_components() {
+        let dir = tempfile::tempdir().unwrap();
+        // Pre-component health shape: only updated/failures/sessions parse.
+        std::fs::write(dir.path().join("snapshot-health.json"), r#"{"updated":990000,"failures":1,"sessions":{"old":990000}}"#).unwrap();
+        let text = snapshot_text(dir.path(), None, 1_000_000, Some(&["old".into(), "ghost".into()]));
+        assert!(text.contains("on-disk snapshot health is stale"), "{text}");
+        assert!(text.contains("last-known state, not live proof"), "{text}");
+        assert!(text.contains("old: last full capture"), "{text}");
+        assert!(text.contains("components unknown (no component record)"), "{text}");
+        assert!(text.contains("ghost: last full capture never"), "{text}");
+    }
+
+    #[test]
+    fn snapshot_offline_flavour_is_labelled_advisory() {
+        use amber_core::state::SnapshotHealth;
+        let dir = tempfile::tempdir().unwrap();
+        let now = 1_000_000;
+        let health = SnapshotHealth { updated: now - 5, sessions: [("stored1".into(), now - 5)].into(), ..SnapshotHealth::default() };
+        // No stored session files: the shown set falls back to health keys.
+        let text = snapshot_text(dir.path(), Some(health), now, None);
+        assert!(text.contains("on-disk advisory only — may not reflect a running daemon"), "{text}");
+        assert!(text.contains("all 1 session record(s) fresh"), "{text}");
+    }
+
+    #[test]
+    fn snapshot_no_health_file_still_reports_volume_and_tmp() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = snapshot_text(dir.path(), None, 1_000_000, None);
+        assert!(text.contains("no snapshot has completed yet"), "{text}");
+        assert!(text.contains("free space unavailable"), "injected None volume renders unavailable, not zero: {text}");
+    }
+
+    #[test]
+    fn scan_state_temps_aggregates_without_touching_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("sessions")).unwrap();
+        let tmp = root.join("a.json.111.1.tmp");
+        std::fs::write(&tmp, b"0123456789").unwrap();
+        let old_tmp = root.join("sessions/b.bin.222.2.tmp");
+        std::fs::write(&old_tmp, vec![b'x'; 2_048]).unwrap();
+        std::fs::write(root.join("sessions/keep.json"), vec![b'y'; 100]).unwrap();
+        std::fs::write(root.join("notes.txt"), b"1234567").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(root.join("sessions/keep.json"), root.join("link.tmp")).unwrap();
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+            let cpath = std::ffi::CString::new(old_tmp.as_os_str().as_encoded_bytes()).unwrap();
+            let times = [libc::timespec { tv_sec: now - 90_000, tv_nsec: 0 }, libc::timespec { tv_sec: now - 90_000, tv_nsec: 0 }];
+            assert_eq!(unsafe { libc::utimensat(libc::AT_FDCWD, cpath.as_ptr(), times.as_ptr(), 0) }, 0);
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let stats = scan_state_temps(root, now);
+        assert_eq!(stats.count, 2, "{stats:?}");
+        assert_eq!(stats.bytes, 2_058, "{stats:?}");
+        assert_eq!(stats.state_bytes, 2_165, "{stats:?}");
+        assert_eq!(stats.young + stats.day + stats.old, 2, "{stats:?}");
+        #[cfg(unix)]
+        assert_eq!(stats.old, 1, "{stats:?}");
+        assert!(tmp.is_file() && old_tmp.is_file(), "scan must never delete");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn volume_space_reads_the_state_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        let (avail, inodes) = volume_space(dir.path()).expect("tempdir volume must resolve");
+        assert!(avail > 0);
+        #[cfg(target_os = "linux")]
+        assert!(inodes.is_some_and(|free| free > 0));
+        assert!(volume_space(&dir.path().join("missing")).is_none());
+    }
+
+    #[test]
+    fn low_space_guidance_only_fires_when_space_is_tight() {
+        let tight = StateTmpStats { state_bytes: 10_000, ..StateTmpStats::default() };
+        assert!(low_space_guidance(Some((1_024, None)), &tight).is_some());
+        assert!(low_space_guidance(Some((1 << 30, None)), &tight).is_none());
+        assert!(low_space_guidance(None, &tight).is_none(), "unknown volume never claims low space");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn memory_probe_fetches_only_after_advertising_and_fails_legacy_peers() {
+        use std::io::Write as _;
+        // Happy path: fake peer asserts the solicited order, then replies.
+        let (mut client, mut peer) = amber::transport::test_pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut decoder = Decoder::new();
+            let mut buf = [0u8; 8192];
+            fn next(
+                peer: &mut amber::transport::LocalStream,
+                decoder: &mut Decoder,
+                buf: &mut [u8; 8192],
+            ) -> ControlMsg {
+                loop {
+                    if let Some(Frame::Control(msg)) = decoder.next_frame().unwrap() {
+                        return msg;
+                    }
+                    let n = peer.read_with_timeout(buf, Duration::from_secs(5)).unwrap();
+                    assert!(n > 0, "client vanished");
+                    decoder.feed(&buf[..n]);
+                }
+            }
+            assert_eq!(next(&mut peer, &mut decoder, &mut buf), ControlMsg::GetCapabilities);
+            peer.write_all(&proto::encode(&Frame::Control(ControlMsg::Capabilities {
+                features: vec!["future-thing".into(), proto::FEATURE_MEMORY_DETAILS.into()],
+            })))
+            .unwrap();
+            assert_eq!(
+                next(&mut peer, &mut decoder, &mut buf),
+                ControlMsg::GetMemoryDetails
+            );
+            peer.write_all(&proto::encode(&Frame::Control(ControlMsg::MemoryDetails {
+                report: memory_report_fixture(),
+            })))
+            .unwrap();
+        });
+        let report = fetch_memory_report(
+            &mut client,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(report.charged_kib, Some(3072));
+        server.join().unwrap();
+
+        // Legacy peer: consumes the probe, never answers -> explicit error.
+        let (mut client, mut peer) = amber::transport::test_pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            let _ = peer.read_with_timeout(&mut buf, Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let error = fetch_memory_report(
+            &mut client,
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error}");
+        server.join().unwrap();
+
+        // Capable probe, feature absent: refused before any data request.
+        let (mut client, mut peer) = amber::transport::test_pair().unwrap();
+        let server = std::thread::spawn(move || {
+            peer.write_all(&proto::encode(&Frame::Control(ControlMsg::Capabilities {
+                features: vec!["capabilities".into()],
+            })))
+            .unwrap();
+        });
+        let error = fetch_memory_report(
+            &mut client,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("does not advertise"), "{error}");
+        server.join().unwrap();
     }
 
     #[test]

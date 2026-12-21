@@ -2,7 +2,7 @@ import { memo, useEffect, useRef, useState } from 'react'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { WebglAddon } from '@xterm/addon-webgl'
-import { altScrollKeys, takeWholeLines, AXIS_LOCK_PX, FLICK_DECAY, FLICK_MIN_LINES, MAX_ALT_KEYS } from './touchInput'
+import { altScrollKeys, takeWholeLines, touchAxisLock, FLICK_DECAY, FLICK_MIN_LINES, MAX_ALT_KEYS } from './touchInput'
 import { keyboardInset, keyboardOpen, terminalLift } from './keyboardViewport'
 import { SearchAddon } from '@xterm/addon-search'
 import '@xterm/xterm/css/xterm.css'
@@ -10,6 +10,7 @@ import { appChord } from './keys'
 import { takeReplay } from './replay'
 import { decodeOsc52Payload } from './osc'
 import { KeyboardInputModeTracker, shiftEnterSequence } from './terminalKeys'
+import { ReplayQueue } from './replayQueue'
 import { installTerminalUnicode } from './terminalUnicode'
 import { loadOptionalWebgl } from './terminalRenderer'
 import { installTerminalImages, trimLeadingPartialGraphics } from './terminalImages'
@@ -249,6 +250,10 @@ export const Pane = memo(function Pane(
   // called when the client utilityProcess restarts (portEpoch) and the old port
   // is dead.
   const acquireRef = useRef<() => void>(() => {})
+  // The mount effect's ReplayQueue, shared with the run-state transition
+  // effect below so a transition settle can be ordered behind an
+  // in-flight sliced replay instead of landing mid-write.
+  const replayQueueRef = useRef<ReplayQueue | null>(null)
 
   useEffect(() => {
     const host = hostRef.current
@@ -383,6 +388,27 @@ export const Pane = memo(function Pane(
     let port: MessagePort | null = null
     let wired = false
     const keyboardMode = new KeyboardInputModeTracker()
+    // All port output funnels through one ordered queue: replay frames are
+    // sliced and parsed one write callback at a time, live output waits
+    // behind them, and a tagged delivery is acknowledged to the router only
+    // after xterm has parsed its last slice (never after disposal).
+    const replayQueue = new ReplayQueue(
+      {
+        write: (data, done) => term.write(data, done),
+        feedKeys: (data) => keyboardMode.feed(data),
+        resetTerminal: () => {
+          term.reset()
+          images?.reset()
+          keyboardMode.reset()
+        },
+        settle: () => settleReplayForRunState(term, runStateRef.current),
+      },
+      {
+        trimLeadingGraphics: trimLeadingPartialGraphics,
+        onParsed: (generation, deliveryId) => port?.postMessage({ generation, deliveryId, parsed: true }),
+      },
+    )
+    replayQueueRef.current = replayQueue
 
     // App chords (Cmd on mac / Ctrl+Shift on Linux) must not be sent to the
     // pty — return false so xterm neither renders nor forwards them; the event
@@ -689,16 +715,26 @@ export const Pane = memo(function Pane(
       }
     }
     const onTouchMove = (ev: TouchEvent): void => {
-      if (!touch || ev.touches.length !== touch.fingers) return
+      if (!touch) return
+      // A change in contacts ends Amber's ownership of this sequence.
+      if (ev.touches.length !== touch.fingers) { touch = null; return }
       const t = touchPoint(ev.touches)
       if (!t) return
+      // Amber owns a gesture that started in this pane. Stop the move here,
+      // ahead of xterm's document-level gesture handler, so it cannot also
+      // translate the drag (arrows or wheel reports) on top of scrollLines.
+      // stopPropagation alone leaves taps, selection and browser panning be.
+      ev.stopPropagation()
       const dx = t.clientX - touch.x
       const dy = t.clientY - touch.y
       // Lock the axis once so a horizontal drag doesn't scroll the terminal.
-      if (touch.axis === null && (Math.abs(dx) > AXIS_LOCK_PX || Math.abs(dy) > AXIS_LOCK_PX)) {
-        cancelHold()
-        if (held) setTouchPaste(null)
-        touch.axis = Math.abs(dy) > Math.abs(dx) ? 'y' : 'x'
+      if (touch.axis === null) {
+        const locked = touchAxisLock(dx, dy)
+        if (locked) {
+          cancelHold()
+          if (held) setTouchPaste(null)
+          touch.axis = locked
+        }
       }
       if (touch.axis !== 'y') return
       const cell = cellPx()
@@ -717,6 +753,9 @@ export const Pane = memo(function Pane(
       if (whole) scrollLines(whole, t)
     }
     const onTouchEnd = (ev: TouchEvent): void => {
+      // A locked gesture is Amber's: keep xterm from adding inertia arrows
+      // after touchend. An unlocked tap still reaches it (and TUI clicks).
+      if (touch?.axis) ev.stopPropagation()
       // Only a short, stationary, single-finger tap still has a pending hold.
       // Some browsers omit the later mouse events. Keep them for TUI clicks.
       const tap = holdTimer !== undefined && ev.touches.length === 0 && tapGeneration === inputGeneration.current
@@ -731,9 +770,17 @@ export const Pane = memo(function Pane(
       }
       touch = null
     }
-    const onTouchCancel = (): void => {
+    const onTouchCancel = (ev: TouchEvent): void => {
+      if (touch?.axis) ev.stopPropagation()
       cancelHold()
       if (held) setTouchPaste(null)
+      held = false
+      touch = null
+      stopFlick()
+    }
+    // Losing the window mid-gesture releases ownership like a cancel.
+    const onWindowBlur = (): void => {
+      cancelHold()
       held = false
       touch = null
       stopFlick()
@@ -750,6 +797,7 @@ export const Pane = memo(function Pane(
       host.addEventListener('touchmove', onTouchMove, { passive: false })
       host.addEventListener('touchend', onTouchEnd, { passive: false })
       host.addEventListener('touchcancel', onTouchCancel, { passive: true })
+      window.addEventListener('blur', onWindowBlur)
     }
 
     // OSC 2 title changes (e.g. shell PROMPT_COMMAND). Registered once; the
@@ -800,8 +848,19 @@ export const Pane = memo(function Pane(
       port?.close() // drop the previous (now-dead) port on a re-acquire
       port = e.ports[0]
       portRef.current = port
+      // A freshly wired port belongs to a new router lineage (its generation
+      // numbering restarts) and its fresh attach answers with a full replay,
+      // so anything still queued from the dead port is superseded, never
+      // acknowledged to the new router.
+      replayQueue.invalidatePending()
       port.onmessage = (ev) => {
-        const m = ev.data as { data?: Uint8Array; backlog?: boolean; hostGrid?: { cols: number; rows: number } }
+        const m = ev.data as {
+          data?: Uint8Array
+          backlog?: boolean
+          hostGrid?: { cols: number; rows: number }
+          generation?: unknown
+          deliveryId?: unknown
+        }
         if (m.hostGrid) {
           hostGrid.current = m.hostGrid
           if (fitModeRef.current === 'scale') applyScale()
@@ -814,41 +873,26 @@ export const Pane = memo(function Pane(
         // itself, and a reset that lands on a later frame wipes a live pane
         // instead of de-duplicating it (observed on a real daemon restart —
         // the pane went blank while the daemon still held the history).
+        //
+        // The queue preserves the frame as one logical delivery: a re-attach
+        // replay resets terminal, images and key modes ONCE before its first
+        // slice (skipped for the pane's FIRST backlog: a `.amberws` load
+        // stages replay bytes before the port is wired, and clearing would
+        // wipe exactly the history that load exists to restore; also skipped
+        // for an EMPTY replay, which must not blank a live pane but still
+        // consumes the arm and acknowledges). Modes settle exactly once,
+        // after the backlog's last slice has parsed. Untagged legacy frames
+        // (web/old peers) flow through the same queue with no ack.
         const isBacklog = m.backlog === true
-        // An EMPTY replay frame is a real answer, not a no-op: the daemon tags
-        // it to consume this pane's "next frame is the replay" arm (an empty
-        // replay that were simply omitted would leave that arm to tag the next
-        // LIVE frame as scrollback). There is nothing to de-duplicate and
-        // nothing to draw, so neither the buffer nor the modes may be touched —
-        // a reset here would blank a live pane whose session had no scrollback
-        // to hand back. The arm still gets set: a LATER replay is history this
-        // terminal now shows.
-        if (isBacklog && m.data.length === 0) {
-          attachedOnceRef.current = true
-          return
-        }
-        // A re-attach replays history this terminal ALREADY shows, so without a
-        // clear each reconnect appended a duplicate copy — cosmetically wrong,
-        // and it grew the buffer by up to a full backlog every time until
-        // xterm's own scrollback limit evicted it. reset() (not clear()) because
-        // the replay re-executes raw escape codes and must start from a known
-        // state. Skipped for the pane's FIRST backlog: a `.amberws` load stages
-        // replay bytes before the port is wired, and clearing would wipe exactly
-        // the history that load exists to restore.
-        if (isBacklog && attachedOnceRef.current) {
-          term.reset()
-          images?.reset()
-          keyboardMode.reset()
-        }
-        keyboardMode.feed(m.data)
-        if (isBacklog) {
-          attachedOnceRef.current = true
-          // xterm parses writes asynchronously. Settle only once the replay
-          // has been parsed, and retain modes while a live agent owns them.
-          term.write(trimLeadingPartialGraphics(m.data), () => settleReplayForRunState(term, runStateRef.current))
-        } else {
-          term.write(m.data) // xterm.write accepts Uint8Array (UTF-8)
-        }
+        const reset = isBacklog && m.data.length > 0 && attachedOnceRef.current
+        if (isBacklog) attachedOnceRef.current = true
+        replayQueue.enqueue({
+          data: m.data, // xterm.write accepts Uint8Array (UTF-8)
+          backlog: isBacklog,
+          reset,
+          generation: typeof m.generation === 'number' && Number.isSafeInteger(m.generation) ? m.generation : undefined,
+          deliveryId: typeof m.deliveryId === 'number' && Number.isSafeInteger(m.deliveryId) ? m.deliveryId : undefined,
+        })
       }
       // Port delivery and reattachment can finish in any order. Only the
       // workspace or a user gesture may transfer focus between live panes.
@@ -884,11 +928,14 @@ export const Pane = memo(function Pane(
         host.removeEventListener('touchmove', onTouchMove)
         host.removeEventListener('touchend', onTouchEnd)
         host.removeEventListener('touchcancel', onTouchCancel)
+        window.removeEventListener('blur', onWindowBlur)
       }
       ro.disconnect()
       if (terminalRegistry?.get(session) === terminalApi) terminalRegistry.delete(session)
       resultsSub.dispose()
       clipboard.dispose()
+      if (replayQueueRef.current === replayQueue) replayQueueRef.current = null
+      replayQueue.dispose() // a disposed terminal never acknowledges a delivery (nor runs a queued settle)
       port?.close()
       // Release the CLIENT side too. Closing our end alone left the
       // utilityProcess holding its half forever (its port map is keyed by
@@ -967,14 +1014,24 @@ export const Pane = memo(function Pane(
   // no backlog will ever re-settle it, so settle the modes it may have left
   // behind (a relaunch re-enables what it needs). Transitions INTO live never
   // settle — the TUI owns the modes from its own startup output.
+  //
+  // The settle is queued as a barrier behind the logical write currently
+  // being sliced/parsed, never fired synchronously mid-write: remaining
+  // replay slices could otherwise re-enable the stale alt screen/mouse
+  // modes after the settle (or the settle could read a half-parsed
+  // buffer). When the barrier executes it re-reads the LATEST run state
+  // and buffer, so a transition back to live in the meantime preserves a
+  // live TUI's modes; supersession, port re-acquire and disposal drop
+  // the barrier instead of settling stale state.
   const prevRunStateRef = useRef(runState)
   useEffect(() => {
     const prev = prevRunStateRef.current
     prevRunStateRef.current = runState
     if (!isLiveTuiRunState(prev) || isLiveTuiRunState(runState)) return
-    const term = termRef.current
-    if (!term) return
-    settleReplayForRunState(term, runState)
+    replayQueueRef.current?.enqueueBarrier(() => {
+      const term = termRef.current
+      if (term) settleReplayForRunState(term, runStateRef.current)
+    })
   }, [runState])
 
   // Font-size changes (chord). memo re-renders on the new `fontSize` prop but the

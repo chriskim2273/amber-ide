@@ -117,6 +117,103 @@ pub struct ClosedSessionInfo {
     pub resumable: bool,
 }
 
+/// Feature string advertised in [`ControlMsg::Capabilities`] when the daemon
+/// answers [`ControlMsg::GetCapabilities`]. Clients must ignore feature
+/// strings they do not know, and treat a missing reply as a legacy peer.
+pub const FEATURE_CAPABILITIES: &str = "capabilities";
+
+/// Feature string for the solicited, read-only detailed memory report
+/// ([`ControlMsg::GetMemoryDetails`] / [`ControlMsg::MemoryDetails`]).
+pub const FEATURE_MEMORY_DETAILS: &str = "memory-details";
+
+/// Memory counters came from each session leaf's cgroup2 `memory.current` /
+/// `memory.stat` (parent-level charges, counted once per session).
+pub const MEMORY_SOURCE_CGROUP2: &str = "cgroup2";
+/// Memory counters are a process-tree RSS estimate (macOS today, or a Linux
+/// daemon without delegated cgroup containment). Unsupported fields are
+/// absent, never zero-filled.
+pub const MEMORY_SOURCE_PROCESS_TREE_RSS: &str = "process-tree-rss";
+/// No usable memory source for this row/report.
+pub const MEMORY_SOURCE_UNAVAILABLE: &str = "unavailable";
+
+/// The features this build actually implements. Keep in lockstep with the
+/// daemon dispatch and the TS decoder; rollback = drop the entry here while
+/// keeping the reader.
+pub fn supported_features() -> Vec<String> {
+    vec![
+        FEATURE_CAPABILITIES.to_string(),
+        FEATURE_MEMORY_DETAILS.to_string(),
+    ]
+}
+
+/// One session's detailed memory observation (explicit request only — never
+/// part of the periodic sampler). Every counter is optional: an unreadable
+/// or unsupported field is ABSENT (`None`), never reported as 0, so a partial
+/// sample cannot masquerade as a measured zero. `source` names where the
+/// counters came from; `partial` flags any missing expected field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryDetail {
+    pub name: String,
+    /// Stable session slot the cgroup leaf is keyed by (0 = unassigned).
+    #[serde(default)]
+    pub slot: u32,
+    /// Ring incarnation (epoch) of the live session this row was measured
+    /// against, as a decimal string (see `epoch_string`). `"0"` = unknown.
+    /// A row whose incarnation no longer matches the live session is stale
+    /// (the slot was reused) and must be discarded by the collector.
+    #[serde(default, with = "epoch_string", skip_serializing_if = "is_zero")]
+    pub incarnation: u64,
+    pub source: String,
+    #[serde(default)]
+    pub partial: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charged_kib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anon_kib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_kib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_kib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_kib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rss_kib: Option<u64>,
+}
+
+/// A solicited detailed-memory snapshot: per-session rows plus totals.
+/// Totals are summed from the rows with exactly one charge per session
+/// (cgroup parent charge, or the RSS fallback — never both), so the
+/// aggregate cannot double-count supervisor/workload or parent/leaf pairs.
+/// A total is `None` when no row carried that counter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryDetailsReport {
+    /// Dominant row source: `cgroup2`, `process-tree-rss`, or `unavailable`.
+    pub source: String,
+    /// Unix epoch milliseconds when this snapshot was collected.
+    #[serde(default)]
+    pub sampled_at_ms: u64,
+    /// True when any expected session/field was missing, capped, or stale.
+    #[serde(default)]
+    pub partial: bool,
+    /// Live sessions in scope when collected (coverage denominator).
+    #[serde(default)]
+    pub sessions_total: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charged_kib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anon_kib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_kib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_kib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_kib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rss_kib: Option<u64>,
+    #[serde(default)]
+    pub sessions: Vec<MemoryDetail>,
+}
+
 /// Epochs ride the JSON wire as STRINGS: they are nanos-derived u64s whose
 /// magnitude exceeds JavaScript's 2^53 integer precision. `JSON.parse` would
 /// silently round one, and a rounded epoch fails its equality check on every
@@ -797,6 +894,24 @@ pub enum ControlMsg {
         #[serde(default)]
         session_high_kb: u64,
     },
+    /// Client -> daemon: ask which opt-in extensions this peer supports.
+    /// Solicited only; the daemon replies [`ControlMsg::Capabilities`] on
+    /// this connection. A legacy daemon silently skips the unknown variant,
+    /// so a missing reply means "legacy behavior" — never block attachment
+    /// on discovery, and never retry a user mutation because of it.
+    GetCapabilities,
+    /// Daemon -> client: the features this peer actually implements. Unknown
+    /// feature strings are ignored by readers (forward compatibility).
+    Capabilities { features: Vec<String> },
+    /// Client -> daemon: request the detailed per-session memory report.
+    /// Read-only, explicit, and capability-gated by callers; the daemon may
+    /// also answer it directly (older daemons skip it). Replies
+    /// [`ControlMsg::MemoryDetails`] on this connection only — never
+    /// broadcast to watchers that did not ask.
+    GetMemoryDetails,
+    /// Daemon -> client: the detailed memory snapshot (see
+    /// [`MemoryDetailsReport`]).
+    MemoryDetails { report: MemoryDetailsReport },
     /// Client -> daemon: report each agent provider's plan-quota snapshot.
     /// Answered from the daemon's 60 s poller cache — NEVER a live fetch on the
     /// connection read thread, behind which every multiplexed control frame
@@ -903,6 +1018,10 @@ fn known_control_variant(name: &str) -> bool {
             | "SetMemoryBudget"
             | "GetMemoryBudget"
             | "BudgetApplied"
+            | "GetCapabilities"
+            | "Capabilities"
+            | "GetMemoryDetails"
+            | "MemoryDetails"
             | "SessionList"
             | "Created"
             | "Killed"
@@ -1426,6 +1545,102 @@ mod tests {
             session_high_kb: 4_194_304,
         });
         assert_eq!(roundtrip(&full), full);
+    }
+
+    #[test]
+    fn capability_and_memory_details_messages_roundtrip() {
+        for frame in [
+            Frame::Control(ControlMsg::GetCapabilities),
+            Frame::Control(ControlMsg::GetMemoryDetails),
+            Frame::Control(ControlMsg::Capabilities {
+                features: supported_features(),
+            }),
+        ] {
+            assert_eq!(roundtrip(&frame), frame);
+        }
+        // Golden wire shapes (externally tagged, unit variants are bare).
+        let json = serde_json::to_string(&ControlMsg::GetCapabilities).unwrap();
+        assert_eq!(json, r#""GetCapabilities""#);
+        let json = serde_json::to_string(&ControlMsg::Capabilities {
+            features: vec!["capabilities".into(), "memory-details".into()],
+        })
+        .unwrap();
+        assert_eq!(json, r#"{"Capabilities":{"features":["capabilities","memory-details"]}}"#);
+
+        let report = MemoryDetailsReport {
+            source: MEMORY_SOURCE_CGROUP2.into(),
+            sampled_at_ms: 1_700_000_000_000,
+            partial: true,
+            sessions_total: 2,
+            charged_kib: Some(3000),
+            anon_kib: Some(1000),
+            file_kib: Some(1500),
+            kernel_kib: Some(500),
+            swap_kib: None,
+            rss_kib: None,
+            sessions: vec![MemoryDetail {
+                name: "amber-1-1-0-a".into(),
+                slot: 3,
+                incarnation: 9_007_199_254_740_993,
+                source: MEMORY_SOURCE_CGROUP2.into(),
+                partial: true,
+                charged_kib: Some(3000),
+                anon_kib: Some(1000),
+                file_kib: Some(1500),
+                kernel_kib: Some(500),
+                swap_kib: None,
+                rss_kib: None,
+            }],
+        };
+        let frame = Frame::Control(ControlMsg::MemoryDetails { report: report.clone() });
+        assert_eq!(roundtrip(&frame), frame);
+        // The incarnation rides as a string (beyond JS safe-integer range).
+        let json = serde_json::to_string(&ControlMsg::MemoryDetails { report }).unwrap();
+        assert!(json.contains(r#""incarnation":"9007199254740993""#), "{json}");
+        assert!(!json.contains("swap_kib"), "absent counters are omitted, not zeroed: {json}");
+    }
+
+    #[test]
+    fn memory_details_missing_counters_decode_as_absent_not_zero() {
+        // An older/partial peer omits counters entirely: every one must
+        // decode as None (unknown), never as a measured 0.
+        let msg: ControlMsg = serde_json::from_str(
+            r#"{"MemoryDetails":{"report":{"source":"cgroup2","sessions":[{"name":"s","source":"cgroup2"}]}}}"#,
+        )
+        .unwrap();
+        let ControlMsg::MemoryDetails { report } = msg else {
+            panic!("expected MemoryDetails, got {msg:?}")
+        };
+        assert_eq!(report.charged_kib, None);
+        assert_eq!(report.swap_kib, None);
+        assert_eq!(report.sessions_total, 0);
+        let row = &report.sessions[0];
+        assert_eq!(row.charged_kib, None);
+        assert_eq!(row.anon_kib, None);
+        assert_eq!(row.incarnation, 0);
+        assert!(!row.partial);
+        // An explicit zero IS a measurement and survives as Some(0).
+        let msg: ControlMsg = serde_json::from_str(
+            r#"{"MemoryDetails":{"report":{"source":"cgroup2","swap_kib":0,"sessions":[{"name":"s","source":"cgroup2","swap_kib":0}]}}}"#,
+        )
+        .unwrap();
+        let ControlMsg::MemoryDetails { report } = msg else {
+            panic!("expected MemoryDetails, got {msg:?}")
+        };
+        assert_eq!(report.swap_kib, Some(0));
+        assert_eq!(report.sessions[0].swap_kib, Some(0));
+    }
+
+    #[test]
+    fn malformed_capabilities_is_not_skipped_as_an_unknown_variant() {
+        // Known variant + malformed fields is a hard error (not the
+        // log-and-skip path reserved for genuinely unknown variants).
+        let mut d = Decoder::new();
+        d.feed(&encode_raw_control(br#"{"Capabilities":{"features":"memory-details"}}"#));
+        assert!(d.next_decoded().is_err());
+        let mut d = Decoder::new();
+        d.feed(&encode_raw_control(br#"{"MemoryDetails":{"report":{"source":7}}}"#));
+        assert!(d.next_decoded().is_err());
     }
 
     #[test]

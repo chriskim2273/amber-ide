@@ -25,6 +25,15 @@ export default defineConfig({
   },
   renderer: {
     plugins: [react()],
+    // Dev dependency optimizer: pin the esbuild target to es2022 (the
+    // tsconfig and web-build target). Vite's default optimizer target list
+    // includes safari14, and esbuild cannot lower destructuring for it —
+    // pre-bundling CodeMirror, marked, and xterm failed with "Transforming
+    // destructuring ... is not supported yet", breaking `electron-vite dev`.
+    // The renderer runs in current Chromium, so es2022 needs no lowering.
+    optimizeDeps: {
+      esbuildOptions: { target: 'es2022' },
+    },
     build: { rollupOptions: { input: resolve('src/renderer/index.html') } },
   },
 })

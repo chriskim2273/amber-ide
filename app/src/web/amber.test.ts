@@ -1,6 +1,7 @@
-import { describe, it, expect, vi, afterEach } from 'vitest'
+import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest'
 import {
   parseServerMsg, toDaemonEvent, ControlLink, PaneLink, PiPaneLink, createAmber,
+  reconnectDelayMs, MAX_PENDING_PANE_DELIVERIES,
   type SocketLike, type PortLike, type AmberDeps, type RouterApi, type BrowserApi,
 } from './amber'
 
@@ -128,14 +129,16 @@ describe('PaneLink', () => {
     const port = new FakePort()
     new PaneLink('s1', () => socket, port, () => {})
     socket.open()
-    expect(socket.sent).toEqual([JSON.stringify({ t: 'open', name: 's1' })])
+    // A fresh PaneLink is a new terminal: the epoch-0 cursor opts into
+    // the negotiated announcement but presents no watermark.
+    expect(socket.sent).toEqual([JSON.stringify({ t: 'open', name: 's1', cursor: { epoch: '0', offset: 0 } })])
 
     socket.emit(JSON.stringify({ t: 'backlog', name: 's1' }))
     socket.emit(new Uint8Array([1, 2, 3]))
     socket.emit(new Uint8Array([4, 5]))
     expect(port.posted).toEqual([
-      { data: new Uint8Array([1, 2, 3]), backlog: true },
-      { data: new Uint8Array([4, 5]) },
+      { data: new Uint8Array([1, 2, 3]), backlog: true, generation: 1, deliveryId: 1 },
+      { data: new Uint8Array([4, 5]), generation: 1, deliveryId: 2 },
     ])
   })
 
@@ -268,7 +271,7 @@ describe('PaneLink', () => {
     vi.advanceTimersByTime(5000)
     expect(calls).toBe(2)
     sockets[1]!.open()
-    expect(sockets[1]!.sent).toEqual([JSON.stringify({ t: 'open', name: 's1' })])
+    expect(sockets[1]!.sent).toEqual([JSON.stringify({ t: 'open', name: 's1', cursor: { epoch: '0', offset: 0 } })])
   })
 
   it('reports semantic transport loss immediately and drops commands until the replacement socket opens', () => {
@@ -336,6 +339,449 @@ describe('PaneLink', () => {
     amber.openPane('s1') // remount before the first close() lands
     expect(firstPaneSocket.closed).toBe(true)
     expect(calls).toBe(3)
+  })
+})
+
+describe('PaneLink cursor (W2/W3)', () => {
+  // Deterministic jitter: with rand()=0 every reconnect delay is exactly
+  // half its exponential base, so timer advances below are exact.
+  beforeEach(() => { vi.spyOn(Math, 'random').mockReturnValue(0) })
+  afterEach(() => { vi.restoreAllMocks() })
+
+  function backlogMarker(name: string, epoch: string, endOffset: number, full: boolean): string {
+    return JSON.stringify({ t: 'backlog', name, epoch, endOffset, full })
+  }
+
+  function ack(port: FakePort, generation: number, deliveryId: number): void {
+    port.fromRenderer({ generation, deliveryId, parsed: true })
+  }
+
+  function lastOpen(socket: FakeSocket): { t: string; name: string; cursor?: { epoch: string; offset: number } } {
+    const raw = socket.sent[socket.sent.length - 1]
+    return JSON.parse(String(raw))
+  }
+
+  interface PaneCtx { sockets: FakeSocket[]; port: FakePort; link: PaneLink }
+
+  function paneCtx(name = 's1'): PaneCtx {
+    const sockets: FakeSocket[] = []
+    const port = new FakePort()
+    const link = new PaneLink(name, () => { const s = new FakeSocket(); sockets.push(s); return s }, port, () => {})
+    return { sockets, port, link }
+  }
+
+  function current(ctx: PaneCtx): FakeSocket {
+    const s = ctx.sockets[ctx.sockets.length - 1]!
+    s.open()
+    return s
+  }
+
+  /** Drop the current socket, run the reconnect timer out, open its replacement. */
+  function dropAndReopen(ctx: PaneCtx): FakeSocket {
+    ctx.sockets[ctx.sockets.length - 1]!.close()
+    vi.advanceTimersByTime(30_000)
+    return current(ctx)
+  }
+
+  /** Drive a fresh link to a committed cursor of `{epoch, end}` (gen 1 acked). */
+  function committedCtx(epoch = '7', end = 100): PaneCtx {
+    vi.useFakeTimers()
+    const ctx = paneCtx()
+    const s = current(ctx)
+    s.emit(backlogMarker('s1', epoch, end, true))
+    s.emit(new Uint8Array([9, 9, 9])) // frame length never commits; the ack does
+    ack(ctx.port, 1, 1)
+    return ctx
+  }
+
+  it('parses negotiated backlog fields additively and drops mistyped ones', () => {
+    expect(parseServerMsg('{"t":"backlog","name":"s","epoch":"1712345678901234567","endOffset":42,"full":false}'))
+      .toEqual({ t: 'backlog', name: 's', epoch: '1712345678901234567', endOffset: 42, full: false })
+    expect(parseServerMsg('{"t":"backlog","name":"s","epoch":7,"endOffset":"42","full":"yes"}'))
+      .toEqual({ t: 'backlog', name: 's' })
+    expect(parseServerMsg('{"t":"backlog","name":"s","epoch":"7"}'))
+      .toEqual({ t: 'backlog', name: 's', epoch: '7' })
+  })
+
+  it('reconnectDelayMs doubles from 250ms to a 10s cap with equal jitter', () => {
+    const zero = () => 0
+    const one = () => 1
+    expect(reconnectDelayMs(0, zero)).toBe(125)
+    expect(reconnectDelayMs(0, one)).toBe(250)
+    expect(reconnectDelayMs(1, zero)).toBe(250)
+    expect(reconnectDelayMs(1, one)).toBe(500)
+    expect(reconnectDelayMs(2, () => 0.5)).toBe(750)
+    expect(reconnectDelayMs(5, one)).toBe(8000)
+    expect(reconnectDelayMs(6, zero)).toBe(5000)
+    expect(reconnectDelayMs(6, one)).toBe(10_000)
+    expect(reconnectDelayMs(1000, one)).toBe(10_000)
+    expect(reconnectDelayMs(-1, one)).toBe(250)
+    expect(reconnectDelayMs(Number.NaN, one)).toBe(250)
+    for (let attempt = 0; attempt <= 8; attempt++) {
+      const base = Math.min(10_000, 250 * 2 ** attempt)
+      for (const r of [0, 0.25, 0.5, 0.75, 1]) {
+        const delay = reconnectDelayMs(attempt, () => r)
+        expect(delay).toBeGreaterThanOrEqual(base / 2)
+        expect(delay).toBeLessThanOrEqual(base)
+      }
+    }
+  })
+
+  it('commits only acked contiguous bytes, with the epoch kept as an exact string', () => {
+    const epoch = '1712345678901234567' // > 2^53: any numeric round-trip corrupts it
+    const ctx = committedCtx(epoch, 100)
+    const first = ctx.sockets[0]!
+    expect(lastOpen(first)).toEqual({ t: 'open', name: 's1', cursor: { epoch: '0', offset: 0 } })
+    expect(ctx.port.posted).toEqual([
+      { data: new Uint8Array([9, 9, 9]), backlog: true, generation: 1, deliveryId: 1 },
+    ])
+
+    // Live frame acked in order advances the watermark past the replay end.
+    first.emit(new Uint8Array([1, 2, 3, 4]))
+    expect(ctx.port.posted[1]).toEqual({ data: new Uint8Array([1, 2, 3, 4]), generation: 1, deliveryId: 2 })
+    ack(ctx.port, 1, 2)
+
+    const second = dropAndReopen(ctx)
+    expect(lastOpen(second)).toEqual({ t: 'open', name: 's1', cursor: { epoch, offset: 104 } })
+
+    // A delta appends without a reset and can itself be committed by ack.
+    second.emit(backlogMarker('s1', epoch, 109, false))
+    second.emit(new Uint8Array([5, 6, 7, 8, 9]))
+    expect(ctx.port.posted[2]).toEqual({ data: new Uint8Array([5, 6, 7, 8, 9]), generation: 2, deliveryId: 3 })
+    ack(ctx.port, 2, 3)
+    const third = dropAndReopen(ctx)
+    expect(lastOpen(third).cursor).toEqual({ epoch, offset: 109 })
+  })
+
+  it('does not present a cursor for an announced-but-unacked replay', () => {
+    vi.useFakeTimers()
+    const ctx = paneCtx()
+    const first = current(ctx)
+    first.emit(backlogMarker('s1', '7', 100, true))
+    first.emit(new Uint8Array([1, 2, 3]))
+    // No ack: the pane may be mid-parse, so the applied prefix is uncertain
+    // and the reconnect must force a full reset, not resume at 100.
+    const second = dropAndReopen(ctx)
+    expect(lastOpen(second).cursor).toEqual({ epoch: '0', offset: 0 })
+  })
+
+  it('empty delta posts an untagged empty frame and commits in place', () => {
+    const ctx = committedCtx('7', 50)
+    const second = dropAndReopen(ctx)
+    expect(lastOpen(second).cursor).toEqual({ epoch: '7', offset: 50 })
+
+    second.emit(backlogMarker('s1', '7', 50, false))
+    second.emit(new Uint8Array(0))
+    // No `backlog` flag: an empty delta must not reset the surviving pane.
+    expect(ctx.port.posted[1]).toEqual({ data: new Uint8Array(0), generation: 2, deliveryId: 2 })
+    ack(ctx.port, 2, 2)
+
+    const third = dropAndReopen(ctx)
+    expect(lastOpen(third).cursor).toEqual({ epoch: '7', offset: 50 })
+  })
+
+  it('applies exactly the four gap bytes for a four-byte delta', () => {
+    const ctx = committedCtx('7', 100)
+    const second = dropAndReopen(ctx)
+    second.emit(backlogMarker('s1', '7', 104, false))
+    second.emit(new Uint8Array([10, 11, 12, 13]))
+    expect(ctx.port.posted[1]).toEqual({
+      data: new Uint8Array([10, 11, 12, 13]), generation: 2, deliveryId: 2,
+    })
+  })
+
+  it('a stale-epoch full answer resets and re-commits under the new epoch', () => {
+    const ctx = committedCtx('7', 100)
+    const second = dropAndReopen(ctx)
+    expect(lastOpen(second).cursor).toEqual({ epoch: '7', offset: 100 })
+
+    second.emit(backlogMarker('s1', '9', 10, true))
+    second.emit(new Uint8Array([1]))
+    expect(ctx.port.posted[1]).toEqual({
+      data: new Uint8Array([1]), backlog: true, generation: 2, deliveryId: 2,
+    })
+    ack(ctx.port, 2, 2)
+    const third = dropAndReopen(ctx)
+    expect(lastOpen(third).cursor).toEqual({ epoch: '9', offset: 10 })
+  })
+
+  it('never applies an unsolicited overlapping delta re-announced on the same socket', () => {
+    const ctx = committedCtx('7', 100)
+    const second = dropAndReopen(ctx) // presents {7,100}; gen 2
+    second.emit(backlogMarker('s1', '7', 104, false))
+    second.emit(new Uint8Array([1, 2, 3, 4]))
+    ack(ctx.port, 2, 2) // committed 104
+    second.emit(new Uint8Array([5, 6, 7, 8])) // live, streamEnd 108
+    ack(ctx.port, 2, 3) // committed 108 — well past the sent cursor {7,100}
+    const postedBefore = ctx.port.posted.length
+
+    // The server-side viewer drops its daemon link and reconnects
+    // internally, re-announcing from the ORIGINALLY sent cursor {7,100}
+    // on this same socket. The following 8 bytes are already applied.
+    second.emit(backlogMarker('s1', '7', 108, false))
+    second.emit(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]))
+    expect(ctx.port.posted.length).toBe(postedBefore) // overlap never applied
+    expect(second.closed).toBe(true) // socket recycled, pane kept mounted
+
+    // Reconnect resumes from the safe committed cursor; the missed tail
+    // then arrives exactly once, as a delta.
+    vi.advanceTimersByTime(30_000)
+    const third = current(ctx)
+    expect(lastOpen(third).cursor).toEqual({ epoch: '7', offset: 108 })
+    third.emit(backlogMarker('s1', '7', 112, false))
+    third.emit(new Uint8Array([20, 21, 22, 23]))
+    expect(ctx.port.posted[ctx.port.posted.length - 1]).toEqual({
+      data: new Uint8Array([20, 21, 22, 23]), generation: 3, deliveryId: 4,
+    })
+  })
+
+  it('does not apply an unsolicited delta while live bytes are still unacked', () => {
+    const ctx = committedCtx('7', 100)
+    const second = dropAndReopen(ctx)
+    second.emit(backlogMarker('s1', '7', 104, false))
+    second.emit(new Uint8Array([1, 2, 3, 4]))
+    ack(ctx.port, 2, 2) // committed 104
+    second.emit(new Uint8Array([5, 6, 7, 8])) // live id 3, NOT acked: streamEnd 108, committed 104
+    const postedBefore = ctx.port.posted.length
+
+    second.emit(backlogMarker('s1', '7', 108, false))
+    second.emit(new Uint8Array(8))
+    expect(ctx.port.posted.length).toBe(postedBefore)
+    expect(second.closed).toBe(true)
+
+    // Reconnecting before the in-flight delivery drains makes the prefix
+    // uncertain, so the next open must force a full reset.
+    vi.advanceTimersByTime(30_000)
+    const third = current(ctx)
+    expect(lastOpen(third).cursor).toEqual({ epoch: '0', offset: 0 })
+  })
+
+  it('applies an unsolicited delta that starts exactly at the applied position', () => {
+    const ctx = committedCtx('7', 100)
+    const second = dropAndReopen(ctx) // sentCursor {7,100}, gen 2
+    second.emit(backlogMarker('s1', '7', 100, false))
+    second.emit(new Uint8Array(0))
+    ack(ctx.port, 2, 2) // committed stays 100; nothing applied past the sent cursor
+
+    // Backend flap with no new output applied yet: the re-announced
+    // delta is precisely the missing tail, safe to append in-generation.
+    second.emit(backlogMarker('s1', '7', 106, false))
+    second.emit(new Uint8Array([1, 2, 3, 4, 5, 6]))
+    expect(ctx.port.posted[ctx.port.posted.length - 1]).toEqual({
+      data: new Uint8Array([1, 2, 3, 4, 5, 6]), generation: 2, deliveryId: 3,
+    })
+    ack(ctx.port, 2, 3)
+    const third = dropAndReopen(ctx)
+    expect(lastOpen(third).cursor).toEqual({ epoch: '7', offset: 106 })
+  })
+
+  it('an unsolicited full replay resets under a new generation; stale acks cannot commit it', () => {
+    const ctx = committedCtx('7', 100)
+    const first = ctx.sockets[0]!
+    first.emit(new Uint8Array([1, 2, 3, 4]))
+    ack(ctx.port, 1, 2) // committed 104, gen 1
+
+    // Same socket, live stream: a full re-announce must reset (never
+    // append a whole scrollback onto the surviving screen).
+    first.emit(backlogMarker('s1', '7', 200, true))
+    first.emit(new Uint8Array(20))
+    expect(ctx.port.posted[2]).toEqual({
+      data: new Uint8Array(20), backlog: true, generation: 2, deliveryId: 3,
+    })
+
+    // A stale-generation ack arriving now must not commit the new end.
+    ack(ctx.port, 1, 2)
+    ack(ctx.port, 2, 99999)
+    const second = dropAndReopen(ctx)
+    expect(lastOpen(second).cursor).toEqual({ epoch: '0', offset: 0 })
+
+    // Acking the full replay in its own generation commits normally.
+    second.emit(backlogMarker('s1', '7', 200, true))
+    second.emit(new Uint8Array(20))
+    ack(ctx.port, 3, 4)
+    const third = dropAndReopen(ctx)
+    expect(lastOpen(third).cursor).toEqual({ epoch: '7', offset: 200 })
+  })
+
+  it('legacy bare markers and pre-announcement frames render full but never commit a cursor', () => {
+    vi.useFakeTimers()
+    const ctx = paneCtx()
+    const first = current(ctx)
+    first.emit(JSON.stringify({ t: 'backlog', name: 's1' }))
+    first.emit(new Uint8Array([1, 2, 3]))
+    first.emit(new Uint8Array([4, 5]))
+    expect(ctx.port.posted).toEqual([
+      { data: new Uint8Array([1, 2, 3]), backlog: true, generation: 1, deliveryId: 1 },
+      { data: new Uint8Array([4, 5]), generation: 1, deliveryId: 2 },
+    ])
+    ack(ctx.port, 1, 1)
+    ack(ctx.port, 1, 2)
+
+    const second = dropAndReopen(ctx)
+    expect(lastOpen(second).cursor).toEqual({ epoch: '0', offset: 0 })
+
+    // A binary frame with no marker at all is the same legacy replay.
+    second.emit(new Uint8Array([7]))
+    expect(ctx.port.posted[2]).toEqual({
+      data: new Uint8Array([7]), backlog: true, generation: 2, deliveryId: 3,
+    })
+    ack(ctx.port, 2, 3)
+    const third = dropAndReopen(ctx)
+    expect(lastOpen(third).cursor).toEqual({ epoch: '0', offset: 0 })
+  })
+
+  it('malformed negotiated markers render full but commit nothing', () => {
+    vi.useFakeTimers()
+    const ctx = paneCtx()
+    const first = current(ctx)
+    // 2^53+1 as raw wire text: JSON.parse yields an unsafe integer.
+    first.emit('{"t":"backlog","name":"s1","epoch":"7","endOffset":9007199254740993,"full":true}')
+    first.emit(new Uint8Array([1, 2, 3]))
+    expect(ctx.port.posted[0]).toEqual({
+      data: new Uint8Array([1, 2, 3]), backlog: true, generation: 1, deliveryId: 1,
+    })
+    ack(ctx.port, 1, 1)
+    const second = dropAndReopen(ctx)
+    expect(lastOpen(second).cursor).toEqual({ epoch: '0', offset: 0 })
+
+    // Partial fields are malformed too, never a half-trusted cursor.
+    second.emit(JSON.stringify({ t: 'backlog', name: 's1', epoch: '7' }))
+    second.emit(new Uint8Array([4]))
+    expect(ctx.port.posted[1]).toEqual({
+      data: new Uint8Array([4]), backlog: true, generation: 2, deliveryId: 2,
+    })
+    ack(ctx.port, 2, 2)
+    const third = dropAndReopen(ctx)
+    expect(lastOpen(third).cursor).toEqual({ epoch: '0', offset: 0 })
+  })
+
+  it('swallows a delta whose frame length contradicts the announcement and forces full', () => {
+    const ctx = committedCtx('7', 100)
+    const second = dropAndReopen(ctx)
+    second.emit(backlogMarker('s1', '7', 104, false))
+    second.emit(new Uint8Array([1, 2, 3])) // announced 4 gap bytes, sent 3
+    expect(ctx.port.posted.length).toBe(1) // only the gen-1 full frame
+    expect(second.closed).toBe(true)
+
+    vi.advanceTimersByTime(30_000)
+    const third = current(ctx)
+    expect(lastOpen(third).cursor).toEqual({ epoch: '0', offset: 0 })
+    third.emit(backlogMarker('s1', '7', 104, true))
+    third.emit(new Uint8Array([1, 2, 3, 4]))
+    expect(ctx.port.posted[1]).toEqual({
+      data: new Uint8Array([1, 2, 3, 4]), backlog: true, generation: 3, deliveryId: 2,
+    })
+  })
+
+  it('late callbacks from a replaced socket cannot inject frames, close its replacement, or commit', () => {
+    const ctx = committedCtx('7', 100)
+    const first = ctx.sockets[0]!
+    const second = dropAndReopen(ctx) // gen 2, presents {7,100}
+    second.emit(backlogMarker('s1', '7', 104, false))
+    second.emit(new Uint8Array([1, 2, 3, 4]))
+    ack(ctx.port, 2, 2) // committed 104
+    const postedBefore = ctx.port.posted.length
+
+    // Everything the replaced socket still delivers is ignored.
+    first.emit(backlogMarker('s1', '7', 999, true))
+    first.emit(new Uint8Array([8, 8, 8]))
+    first.close()
+    expect(ctx.port.posted.length).toBe(postedBefore)
+    expect(second.closed).toBe(false)
+
+    // The replacement socket is unaffected and keeps streaming.
+    second.emit(new Uint8Array([5]))
+    expect(ctx.port.posted[postedBefore]).toEqual({
+      data: new Uint8Array([5]), generation: 2, deliveryId: 3,
+    })
+
+    // Stale-generation and unknown-id acks cannot commit delivery 3;
+    // dropping now must therefore force a full reset, not resume at 105.
+    ack(ctx.port, 1, 3)
+    ctx.port.fromRenderer({ generation: 2, deliveryId: 99999, parsed: true })
+    ctx.port.fromRenderer({ generation: 2, deliveryId: 3, parsed: false })
+    const third = dropAndReopen(ctx)
+    expect(lastOpen(third).cursor).toEqual({ epoch: '0', offset: 0 })
+  })
+
+  it('bounds unacked deliveries: a non-acking renderer recycles the socket to a full replay', () => {
+    const ctx = committedCtx('7', 10)
+    const first = ctx.sockets[0]!
+    for (let i = 0; i < MAX_PENDING_PANE_DELIVERIES; i++) first.emit(new Uint8Array([1]))
+    expect(ctx.port.posted.length).toBe(1 + MAX_PENDING_PANE_DELIVERIES)
+    expect(first.closed).toBe(false)
+
+    first.emit(new Uint8Array([1])) // exceeds the bound: dropped, socket recycled
+    expect(ctx.port.posted.length).toBe(1 + MAX_PENDING_PANE_DELIVERIES)
+    expect(first.closed).toBe(true)
+    first.emit(new Uint8Array([1])) // poisoned socket: still nothing posted
+    expect(ctx.port.posted.length).toBe(1 + MAX_PENDING_PANE_DELIVERIES)
+
+    vi.advanceTimersByTime(30_000)
+    const second = current(ctx)
+    expect(lastOpen(second).cursor).toEqual({ epoch: '0', offset: 0 })
+  })
+
+  it('drops input while disconnected and never replays it after reconnect', () => {
+    const ctx = committedCtx('7', 10)
+    const first = ctx.sockets[0]!
+    first.sent.length = 0
+    first.close()
+    ctx.port.fromRenderer({ data: new Uint8Array([97]) }) // 'a' into a dead socket
+    expect(first.sent).toEqual([])
+
+    vi.advanceTimersByTime(30_000)
+    const second = ctx.sockets[ctx.sockets.length - 1]!
+    ctx.port.fromRenderer({ data: new Uint8Array([98]) }) // 'b' while CONNECTING
+    second.open()
+    // Only the open went out — neither dropped keystroke is replayed.
+    expect(second.sent).toEqual([
+      JSON.stringify({ t: 'open', name: 's1', cursor: { epoch: '7', offset: 10 } }),
+    ])
+    ctx.port.fromRenderer({ data: new Uint8Array([99]) }) // 'c' on the healthy socket
+    expect(second.sent[1]).toEqual(new Uint8Array([99]))
+  })
+
+  it('forwards the host grid again on the replacement socket after a drop', () => {
+    const ctx = committedCtx('7', 10)
+    const grid = JSON.stringify({ t: 'sessions', sessions: [{ name: 's1', cols: 100, rows: 40 }] })
+    ctx.sockets[0]!.emit(grid)
+    expect(ctx.port.posted[ctx.port.posted.length - 1]).toEqual({ hostGrid: { cols: 100, rows: 40 } })
+
+    const second = dropAndReopen(ctx)
+    second.emit(grid)
+    expect(ctx.port.posted[ctx.port.posted.length - 1]).toEqual({ hostGrid: { cols: 100, rows: 40 } })
+  })
+
+  it('reconnects with jittered exponential backoff and resets after a healthy marker', () => {
+    vi.useFakeTimers() // rand()===0 (beforeEach): delays are 125, 250, 500, ...
+    const ctx = paneCtx()
+    const s0 = current(ctx)
+    expect(ctx.sockets.length).toBe(1)
+
+    s0.close()
+    vi.advanceTimersByTime(124)
+    expect(ctx.sockets.length).toBe(1)
+    vi.advanceTimersByTime(1)
+    expect(ctx.sockets.length).toBe(2)
+
+    // Second consecutive failure (never opened, no marker): doubled delay.
+    ctx.sockets[1]!.close()
+    vi.advanceTimersByTime(249)
+    expect(ctx.sockets.length).toBe(2)
+    vi.advanceTimersByTime(1)
+    expect(ctx.sockets.length).toBe(3)
+
+    // A consumed backlog marker proves the upstream healthy again.
+    const s2 = ctx.sockets[2]!
+    s2.open()
+    s2.emit(JSON.stringify({ t: 'backlog', name: 's1' }))
+    s2.emit(new Uint8Array([1]))
+    s2.close()
+    vi.advanceTimersByTime(124)
+    expect(ctx.sockets.length).toBe(3)
+    vi.advanceTimersByTime(1)
+    expect(ctx.sockets.length).toBe(4)
   })
 })
 
@@ -626,8 +1072,34 @@ describe('createAmber', () => {
     // index 0 is createAmber's own ControlLink socket, not a pane's.
     sockets[1]!.open()
     sockets[2]!.open()
-    expect(sockets[1]!.sent).toEqual([JSON.stringify({ t: 'open', name: 'a' })])
-    expect(sockets[2]!.sent).toEqual([JSON.stringify({ t: 'open', name: 'b' })])
+    expect(sockets[1]!.sent).toEqual([JSON.stringify({ t: 'open', name: 'a', cursor: { epoch: '0', offset: 0 } })])
+    expect(sockets[2]!.sent).toEqual([JSON.stringify({ t: 'open', name: 'b', cursor: { epoch: '0', offset: 0 } })])
+  })
+
+  it('a remounted pane presents a fresh epoch-0 cursor, never the dead terminal\'s watermark', () => {
+    const sockets: FakeSocket[] = []
+    const panePorts: FakePort[] = []
+    const amber = createAmber(deps({
+      connectSocket: () => { const s = new FakeSocket(); sockets.push(s); return s },
+      newChannel: () => { const port1 = new FakePort(); panePorts.push(port1); return { port1, port2: {} } },
+      postPanePort: () => {},
+    }))
+    amber.openPane('s1')
+    const firstPane = sockets[1]!
+    firstPane.open()
+    firstPane.emit(JSON.stringify({ t: 'backlog', name: 's1', epoch: '7', endOffset: 10, full: true }))
+    firstPane.emit(new Uint8Array([1]))
+    panePorts[0]!.fromRenderer({ generation: 1, deliveryId: 1, parsed: true }) // committed {7,10}
+
+    // Remount (unmount + fresh Pane): the new PaneLink must not inherit
+    // the old terminal's cursor — its xterm is empty and needs the full
+    // replay a delta would skip.
+    amber.openPane('s1')
+    const remounted = sockets[2]!
+    remounted.open()
+    expect(JSON.parse(String(remounted.sent[0]))).toEqual({
+      t: 'open', name: 's1', cursor: { epoch: '0', offset: 0 },
+    })
   })
 
   it('focusSession emits the explicit focus shape exactly once', () => {

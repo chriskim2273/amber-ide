@@ -2140,8 +2140,12 @@ async function main(): Promise<void> {
   // Portable workspace file: native save dialog + atomic write (layout-save
   // precedent). Returns true on write, false on cancel.
   ipcMain.handle('workspace-save-file', async (_e, json: string, suggestedName: string) => {
-    if (typeof json !== 'string') throw new Error('WORKSPACE_REQUEST_INVALID')
+    if (typeof json !== 'string' || typeof suggestedName !== 'string') throw new Error('WORKSPACE_REQUEST_INVALID')
     assertWorkspaceFileBytes(json)
+    // Full read/write symmetry before any dialog or disk I/O: structure,
+    // caps and DECODED history budgets — a successful save must always be
+    // readable back, and an over-budget save leaves any existing file alone.
+    parseWorkspaceFile(json)
     const r = await dialog.showSaveDialog(win, {
       defaultPath: suggestedName,
       filters: [{ name: 'amber workspace', extensions: ['amberws'] }],
@@ -2151,8 +2155,13 @@ async function main(): Promise<void> {
     // add it so the open filter finds the file later.
     const p = r.filePath.endsWith('.amberws') ? r.filePath : r.filePath + '.amberws'
     const tmp = `${p}.${process.pid}.${randomUUID()}.tmp`
-    await writeFile(tmp, json, { mode: 0o600 })
-    await rename(tmp, p)
+    try {
+      await writeFile(tmp, json, { mode: 0o600 })
+      await rename(tmp, p)
+    } catch (error) {
+      await rm(tmp, { force: true }).catch(() => {})
+      throw error
+    }
     return true
   })
   // Native open dialog; returns the file text, or null on cancel.

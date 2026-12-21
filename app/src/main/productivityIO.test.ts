@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import { mkdtemp, mkdir, writeFile, symlink } from 'node:fs/promises'
+import { mkdtemp, mkdir, writeFile, readFile, readdir, symlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { loadProductivityFile, saveProductivityFile, readProjectProfile, writeCheckpoint, readCheckpoint, deleteCheckpoint, listCheckpoints, contained } from './productivityIO'
 import { serializeCheckpoint } from '../shared/checkpoint'
-import type { WorkspaceDoc } from '../shared/workspaceFile'
+import { WORKSPACE_FILE_MAX_BYTES, WORKSPACE_SCROLLBACK_MAX_CHARS, type WorkspaceDoc } from '../shared/workspaceFile'
 
 const doc: WorkspaceDoc = { version: 1, scope: 'one', workspaces: [{ tabs: [] }] }
 
@@ -74,5 +74,57 @@ describe('productivity IO', () => {
     await symlink(outside, join(dir, 'checkpoint-link.amberws'))
     expect((await listCheckpoints(root)).map((entry) => entry.id)).not.toContain('checkpoint-link')
     await expect(readCheckpoint(root, 'checkpoint-link')).rejects.toThrow(/regular file/)
+  })
+
+  it('checkpointUsesWorkspaceBudget and a failed write leaves the prior checkpoint byte-identical', async () => {
+    const FULL_B64 = 'A'.repeat(WORKSPACE_SCROLLBACK_MAX_CHARS - 1) + '='
+    const root = await mkdtemp(join(tmpdir(), 'amber-checkpoint-budget-'))
+    const id = 'checkpoint-budget'
+    const meta = { id, name: 'budget', createdAt: 30, scope: 'one' as const, automatic: false }
+    const valid = serializeCheckpoint(doc, meta)
+    await writeCheckpoint(root, id, valid)
+    const path = join(root, 'checkpoints', `${id}.amberws`)
+    // Nine full rings in hand-crafted text (bypassing serializeCheckpoint):
+    // writeCheckpoint must validate before replacing the prior valid file.
+    const nine = { version: 2, scope: 'one', workspaces: [{ tabs: [{ tab: 1, tree: null, panes: Array.from({ length: 9 }, (_, i) => ({ id: `p${i}`, kind: 'shell', cwd: '/w', ord: i, scrollback: FULL_B64 })) }] }] }
+    await expect(writeCheckpoint(root, id, JSON.stringify({ checkpoint: meta, ...nine }))).rejects.toThrow('WORKSPACE_SCROLLBACK_LIMIT')
+    expect(await readFile(path, 'utf8')).toBe(valid)
+    expect(await readCheckpoint(root, id)).toBe(valid)
+    // Malformed JSON and over-workspace-limit files likewise never replace it.
+    await expect(writeCheckpoint(root, id, '{broken')).rejects.toThrow(/checkpoint/)
+    expect(await readFile(path, 'utf8')).toBe(valid)
+    const oversized = JSON.stringify({ checkpoint: meta, version: 2, scope: 'one', workspaces: [], pad: 'x'.repeat(WORKSPACE_FILE_MAX_BYTES) })
+    await expect(writeCheckpoint(root, id, oversized)).rejects.toThrow('WORKSPACE_FILE_LIMIT')
+    expect(await readFile(path, 'utf8')).toBe(valid)
+  })
+
+  it('a failed checkpoint write removes only its own temp file', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'amber-checkpoint-tmp-'))
+    const id = 'checkpoint-blocked'
+    const dir = join(root, 'checkpoints')
+    await mkdir(join(dir, `${id}.amberws`), { recursive: true })
+    const text = serializeCheckpoint(doc, { id, name: 'blocked', createdAt: 1, scope: 'one', automatic: false })
+    await expect(writeCheckpoint(root, id, text)).rejects.toThrow()
+    expect((await readdir(dir)).filter((entry) => entry.endsWith('.tmp'))).toEqual([])
+  })
+
+  it('refuses a productivity save whose template doc fails workspace checks', async () => {
+    const FULL_B64 = 'A'.repeat(WORKSPACE_SCROLLBACK_MAX_CHARS - 1) + '='
+    const root = await mkdtemp(join(tmpdir(), 'amber-productivity-budget-'))
+    const path = join(root, 'productivity.json')
+    expect(await saveProductivityFile(path, '{"version":1}', null)).toEqual({ ok: true, version: '{"version":1}' })
+    const panes = (scrollback: string) => [{ id: 'p0', kind: 'shell', cwd: '/w', ord: 0, scrollback }]
+    const templateText = (scrollback: string) => JSON.stringify({
+      version: 1,
+      templates: [{ id: 'template-over', name: 'over', createdAt: 1, doc: { version: 2, scope: 'one', workspaces: [{ tabs: [{ tab: 1, tree: null, panes: panes(scrollback) }] }] } }],
+    })
+    // Malformed history padding inside a template doc: rejected by the same
+    // workspace reader checks, prior valid file untouched.
+    expect(await saveProductivityFile(path, templateText('AB=C'), '{"version":1}')).toEqual({ error: 'invalid productivity file' })
+    expect(await loadProductivityFile(path)).toEqual({ text: '{"version":1}', version: '{"version":1}' })
+    // Nine full rings cannot even fit the 4 MiB productivity cap.
+    const nine = { version: 1, templates: [{ id: 'template-nine', name: 'nine', createdAt: 1, doc: { version: 2, scope: 'one', workspaces: [{ tabs: [{ tab: 1, tree: null, panes: Array.from({ length: 9 }, (_, i) => ({ id: `p${i}`, kind: 'shell', cwd: '/w', ord: i, scrollback: FULL_B64 })) }] }] } }] }
+    expect(await saveProductivityFile(path, JSON.stringify(nine), '{"version":1}')).toEqual({ error: 'productivity file exceeds 4 MiB' })
+    expect(await loadProductivityFile(path)).toEqual({ text: '{"version":1}', version: '{"version":1}' })
   })
 })

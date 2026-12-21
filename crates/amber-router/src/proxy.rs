@@ -446,8 +446,12 @@ pub async fn proxy_stream(
         let url = chat_completions_url(&provider.base_url);
         let sent = prepare_body(&body, &endpoint.model_id, &provider.drop_params);
         let key = state.registry.key(&endpoint).to_string();
-        let first_byte = Duration::from_millis(provider.first_byte_timeout_ms);
+        let first_byte_timeout = Duration::from_millis(provider.first_byte_timeout_ms);
         let started = Instant::now();
+        // Cap the header wait at the remaining total deadline, as
+        // `proxy_once` does: first-byte is a per-attempt budget inside the
+        // total, never an extension of it.
+        let first_byte = first_byte_timeout.min(deadline.saturating_duration_since(Instant::now()));
 
         // Bound waiting for response headers. Do not use reqwest's whole-request
         // `.timeout(first_byte)`: that would also kill a committed stream whose
@@ -577,7 +581,13 @@ pub async fn proxy_stream(
             continue;
         }
 
-        match gate_stream(resp, first_byte).await {
+        // The gate inherits whatever is left of this attempt's first-byte
+        // budget (headers already spent part of it) and of the total
+        // deadline, whichever runs out first.
+        let gate_budget = first_byte_timeout
+            .saturating_sub(started.elapsed())
+            .min(deadline.saturating_duration_since(Instant::now()));
+        match gate_stream(resp, gate_budget).await {
             Ok(gated) => {
                 attempts.push(Attempt {
                     label: label.clone(),

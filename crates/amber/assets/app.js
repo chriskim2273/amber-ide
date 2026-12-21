@@ -1078,9 +1078,15 @@ function main() {
   }, { passive: false });
 
   screenEl.addEventListener('touchmove', function (ev) {
-    if (!touch || ev.touches.length !== touch.fingers) return;
+    if (!touch) return;
+    // A change in contacts ends this client's ownership of the sequence.
+    if (ev.touches.length !== touch.fingers) { touch = null; return; }
     var t = touchPoint(ev.touches);
     if (!t) return;
+    // The terminal boundary owns a gesture that started here: stop the move
+    // ahead of xterm's document gesture handler so it cannot also translate
+    // the drag (arrows or wheel reports) on top of scrollLines.
+    ev.stopPropagation();
     var dx = t.clientX - touch.x, dy = t.clientY - touch.y;
     // Lock the axis once, on the first meaningful movement: vertical scrolls the
     // terminal, horizontal stays a native pan of #screen.
@@ -1102,14 +1108,21 @@ function main() {
     if (whole) { touch.acc -= whole; scrollLines(whole, t); }
   }, { passive: false });
 
-  screenEl.addEventListener('touchend', function () {
+  screenEl.addEventListener('touchend', function (ev) {
+    // A locked gesture is ours: keep xterm from adding inertia arrows.
+    if (touch && touch.axis) ev.stopPropagation();
     if (!claudeFullscreen() && touch && touch.fingers === 1 && touch.axis === 'y' && Math.abs(touch.v) > 0.4) {
       flick = Math.max(-6, Math.min(6, touch.v));
       flickTimer = requestAnimationFrame(runFlick);
     }
     touch = null;
   }, { passive: true });
-  screenEl.addEventListener('touchcancel', function () { touch = null; stopFlick(); }, { passive: true });
+  screenEl.addEventListener('touchcancel', function (ev) {
+    if (touch && touch.axis) ev.stopPropagation();
+    touch = null; stopFlick();
+  }, { passive: true });
+  // Losing the window mid-gesture releases ownership like a cancel.
+  window.addEventListener('blur', function () { touch = null; stopFlick(); });
 
   // Trackpad/mouse wheel (desktop browser hitting the same UI): xterm handles
   // the wheel itself on the normal screen, but the transform-scaled host can

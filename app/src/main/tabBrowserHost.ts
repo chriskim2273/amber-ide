@@ -203,7 +203,7 @@ export class TabBrowserHost {
       if (activation.freeze) this.freezeAdmissionVictim(id, activation.freeze)
       const runtime = this.makeRuntime(id)
       if (options.visible) {
-        for (const [otherId, other] of this.runtimes) if (otherId !== id) { other.page.hide(); other.visible = false; this.capacity.protect(otherId, false) }
+        for (const [otherId, other] of this.runtimes) if (otherId !== id) { if (other.visible) other.page.hide(); other.visible = false; this.capacity.protect(otherId, false) }
         runtime.page.show(); runtime.visible = true; this.capacity.protect(id, true)
       } else { runtime.page.hide(); runtime.visible = false }
       return { status: this.status(id), page: runtime.page }
@@ -240,19 +240,29 @@ export class TabBrowserHost {
     const record = this.record(id); const runtime = this.runtimes.get(record.id)
     if (!runtime) throw new Error('BROWSER_FROZEN')
     if (bounds) runtime.page.setBounds?.(bounds)
-    for (const [otherId, other] of this.runtimes) if (otherId !== record.id) { other.page.hide(); other.visible = false; this.capacity.protect(otherId, false) }
+    for (const [otherId, other] of this.runtimes) if (otherId !== record.id) { if (other.visible) other.page.hide(); other.visible = false; this.capacity.protect(otherId, false) }
     runtime.page.show(); runtime.visible = true; this.capacity.protect(record.id, true)
     record.lastFocusedAt = this.now(); this.capacity.touch(record.id, record.lastFocusedAt)
     const status = this.status(record.id); this.emitRuntime(record.id); return status
   }
 
-  hide(id: string): void { const record = this.record(id); const runtime = this.runtimes.get(record.id); runtime?.page.hide(); runtime?.page.automation?.hideCursor?.(); if (runtime) { runtime.visible = false; runtime.focused = false }; this.capacity.protect(record.id, false); this.emitRuntime(record.id) }
+  hide(id: string): void {
+    const record = this.record(id); const runtime = this.runtimes.get(record.id)
+    // Repeated hides (surface revoke, tab switches, unmount) must not repeat
+    // the native detach/cursor work once the page is already hidden.
+    if (runtime && (runtime.visible || runtime.focused)) { runtime.page.hide(); runtime.page.automation?.hideCursor?.() }
+    if (runtime) { runtime.visible = false; runtime.focused = false }
+    this.capacity.protect(record.id, false); this.emitRuntime(record.id)
+  }
   isVisible(id: string): boolean { return isOpaqueBrowserId(id) && this.runtimes.get(id)?.visible === true }
 
   async captureFrame(id: string, signal?: AbortSignal): Promise<BrowserBinaryAttachment> {
     const record = this.record(id)
     const runtime = this.runtimes.get(record.id)
-    if (!runtime) throw new Error('BROWSER_FROZEN')
+    // A hidden page has no surface to capture: refuse instead of paying for a
+    // capture the rail cannot show (the caller keeps its last frame). This
+    // mirrors remoteInput, which already requires a visible page.
+    if (!runtime || !runtime.visible) throw new Error('BROWSER_FROZEN')
     if (signal?.aborted) throw new Error('ACTION_CANCELLED')
     if (!runtime.page.captureFrame) throw new Error('BROWSER_FROZEN')
     const frame = await abortable(runtime.page.captureFrame(signal), signal ?? new AbortController().signal)
@@ -681,8 +691,17 @@ export class TabBrowserHost {
   close(id: string): void {
     const record = this.record(id)
     this.capacity.cancel(record.id)
-    this.runtimes.get(record.id)?.page.destroy()
-    this.runtimes.delete(record.id); this.capacity.markFrozen(record.id)
+    const runtime = this.runtimes.get(record.id)
+    // Same teardown as freeze(): tombstone the runtime BEFORE destroying the
+    // page so a synchronous or late adapter callback cannot reuse the old
+    // generation, drop owned pending operations, and invalidate automation.
+    this.runtimes.delete(record.id)
+    if (runtime) {
+      runtime.suppressEvents = true; runtime.pendingOperations.clear(); runtime.page.automation?.invalidate()
+      runtime.generation += 1; this.generationFloor.set(record.id, runtime.generation)
+      try { runtime.page.destroy() } catch { /* disposal is best effort */ }
+    }
+    this.capacity.markFrozen(record.id)
     delete this.state.records[record.id]
   }
 

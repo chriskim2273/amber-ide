@@ -155,8 +155,13 @@ import {
   WORKSPACE_FILE_MAX_BYTES,
   WORKSPACE_MAX_PANES_PER_TAB,
   WORKSPACE_MAX_TREE_DEPTH,
+  WORKSPACE_SCROLLBACK_MAX_BYTES,
   WORKSPACE_SCROLLBACK_MAX_CHARS,
+  WORKSPACE_TOTAL_SCROLLBACK_MAX_BYTES,
+  WORKSPACE_TOTAL_SCROLLBACK_MAX_CHARS,
   WORKSPACE_VERSION,
+  decodedHistoryBytes,
+  validateWorkspaceDoc,
   parseWorkspaceFile,
   serializeWorkspaceFile,
   treeToPlaceholders,
@@ -544,5 +549,143 @@ describe('planLoad', () => {
     const plan = planLoad(multiWsDoc(0), { mode: 'replace', currentWs: 2, liveWs: [1, 2], mintId: mkMint() })
     expect(plan.creates).toEqual([])
     expect(plan.targetWorkspaces).toEqual([])
+  })
+})
+
+describe('R1 read/write symmetry', () => {
+  const FULL = WORKSPACE_SCROLLBACK_MAX_BYTES
+  // Valid encoding of FULL zero-ish bytes: max chars, one padding char.
+  const FULL_B64 = 'A'.repeat(WORKSPACE_SCROLLBACK_MAX_CHARS - 1) + '='
+  const ringLive = (count: number): SaveWorkspace[] => [{
+    ws: 1,
+    tabs: [{ tab: 1, panes: Array.from({ length: count }, (_, i) => ({
+      name: `amber-1-1-${i}-r${i}`, cwd: '/w', kind: 'shell', ord: i,
+      ...(i === 0 ? { title: 'é'.repeat(60) } : {}),
+    })) }],
+  }]
+  const ringDumps = (count: number): Record<string, Uint8Array> => Object.fromEntries(
+    Array.from({ length: count }, (_, i) => [`amber-1-1-${i}-r${i}`, new Uint8Array(FULL).fill(65 + i)]),
+  )
+  const patternPanes = (scrollbacks: string[]) => scrollbacks.map((scrollback, i) => ({
+    id: `p${i}`, kind: 'shell' as const, cwd: '/w', ord: i, scrollback,
+  }))
+  const patternDoc = (scrollbacks: string[]): WorkspaceDoc => ({
+    version: WORKSPACE_VERSION, scope: 'one',
+    workspaces: [{ tabs: [{ tab: 1, tree: null, panes: patternPanes(scrollbacks) }] }],
+  })
+
+  it('decodedHistoryBytes counts decoded bytes and rejects malformed padding', () => {
+    expect(decodedHistoryBytes('')).toBe(0)
+    expect(decodedHistoryBytes('AAAA')).toBe(3)
+    expect(decodedHistoryBytes('AQI=')).toBe(2)
+    expect(decodedHistoryBytes('AQ==')).toBe(1)
+    expect(decodedHistoryBytes(FULL_B64)).toBe(FULL)
+    for (const bad of ['A', 'AB', 'ABC', 'A===', 'AB=C', '====', 'AQ==AQ==', 'AQ== ', ' AQ==', 'AQ==\n', 'AQ!=', 'A===AAAA']) {
+      expect(() => decodedHistoryBytes(bad), bad).toThrow('WORKSPACE_SCROLLBACK_INVALID')
+    }
+    expect(() => decodedHistoryBytes('A'.repeat(WORKSPACE_SCROLLBACK_MAX_CHARS + 4))).toThrow('WORKSPACE_SCROLLBACK_LIMIT')
+  })
+
+  it('roundTripsEightIndependentlyPaddedRings', () => {
+    const dumps = ringDumps(8)
+    const doc = assembleSave('one', ringLive(8), { version: 1, activeWorkspace: 1, workspaces: {} }, dumps)
+    const panes = doc.workspaces[0]!.tabs[0]!.panes
+    // The regression: eight individually padded encodings exceed the old
+    // aggregate character budget while decoding to exactly the 16 MiB total.
+    const encoded = panes.reduce((sum, pane) => sum + pane.scrollback.length, 0)
+    expect(encoded).toBeGreaterThan(WORKSPACE_TOTAL_SCROLLBACK_MAX_CHARS)
+    expect(panes.reduce((sum, pane) => sum + decodedHistoryBytes(pane.scrollback), 0)).toBe(WORKSPACE_TOTAL_SCROLLBACK_MAX_BYTES)
+    const parsed = parseWorkspaceFile(serializeWorkspaceFile(doc))
+    expect(parsed).toEqual(doc)
+    expect(parsed.workspaces[0]!.tabs[0]!.panes[0]!.title).toBe('é'.repeat(60))
+    const plan = buildLoadPlan(parsed, { mode: 'new', nextWs: 9, mintId: mkMint() })
+    expect(plan.creates).toHaveLength(8)
+    for (const [index, create] of plan.creates.entries()) {
+      const bytes = plan.scrollback[create.name]!
+      expect(Buffer.from(bytes).equals(Buffer.from(dumps[`amber-1-1-${index}-r${index}`]!))).toBe(true)
+    }
+  })
+
+  it('round-trips 0, 1 and 7 full rings byte-for-byte', () => {
+    for (const count of [0, 1, 7]) {
+      const dumps = ringDumps(count)
+      const doc = assembleSave('one', ringLive(count), { version: 1, activeWorkspace: 1, workspaces: {} }, dumps)
+      const parsed = parseWorkspaceFile(serializeWorkspaceFile(doc))
+      expect(parsed).toEqual(doc)
+    }
+  })
+
+  it('rejectsOneDecodedByteOver', () => {
+    // Per-pane: one byte over the 2 MiB decoded cap fails in assembleSave,
+    // before any encoding or disk I/O.
+    const live1 = ringLive(1)
+    expect(() => assembleSave('one', live1, { version: 1, activeWorkspace: 1, workspaces: {} },
+      { 'amber-1-1-0-r0': new Uint8Array(FULL + 1) })).toThrow('WORKSPACE_SCROLLBACK_LIMIT')
+    // Total: eight full rings plus a single decoded byte.
+    const live9 = ringLive(9)
+    const dumps9 = { ...ringDumps(8), 'amber-1-1-8-r8': new Uint8Array([1]) }
+    expect(() => assembleSave('one', live9, { version: 1, activeWorkspace: 1, workspaces: {} }, dumps9))
+      .toThrow('WORKSPACE_SCROLLBACK_LIMIT')
+    // Reader: 16 MiB + 1 decoded byte in crafted text.
+    const overTotal = patternDoc([...Array.from({ length: 8 }, () => FULL_B64), 'AQ=='])
+    expect(() => parseWorkspaceFile(JSON.stringify(overTotal))).toThrow('WORKSPACE_SCROLLBACK_LIMIT')
+    expect(() => validateWorkspaceDoc(overTotal)).toThrow('WORKSPACE_SCROLLBACK_LIMIT')
+    // Reader: one pane whose padded encoding decodes to FULL + 1.
+    const overPane = patternDoc(['A'.repeat(WORKSPACE_SCROLLBACK_MAX_CHARS)])
+    expect(() => parseWorkspaceFile(JSON.stringify(overPane))).toThrow('WORKSPACE_SCROLLBACK_LIMIT')
+  })
+
+  it('writer rejects nine full panes the reader would reject', () => {
+    const doc9 = patternDoc(Array.from({ length: 9 }, () => FULL_B64))
+    expect(() => serializeWorkspaceFile(doc9)).toThrow('WORKSPACE_SCROLLBACK_LIMIT')
+    expect(() => parseWorkspaceFile(JSON.stringify(doc9))).toThrow('WORKSPACE_SCROLLBACK_LIMIT')
+    // Nine tiny histories are within budget: the cap is decoded bytes, not panes.
+    const tiny = patternDoc(Array.from({ length: 9 }, () => 'AAAA'))
+    expect(parseWorkspaceFile(serializeWorkspaceFile(tiny))).toEqual(tiny)
+  })
+
+  it('rejects malformed padding, dangerous keys and invalid trees on read and write', () => {
+    for (const scrollback of ['AB', 'A===', 'AB=C', '====', 'AQ==AQ==']) {
+      const doc = patternDoc([scrollback])
+      expect(() => parseWorkspaceFile(JSON.stringify(doc)), scrollback).toThrow('WORKSPACE_SCROLLBACK_INVALID')
+      expect(() => serializeWorkspaceFile(doc), scrollback).toThrow('WORKSPACE_SCROLLBACK_INVALID')
+    }
+    // One- and two-byte tails round-trip to exact bytes.
+    for (const [scrollback, bytes] of [['AQ==', [1]], ['AQI=', [1, 2]], ['AAAA', [0, 0, 0]]] as const) {
+      const parsed = parseWorkspaceFile(serializeWorkspaceFile(patternDoc([scrollback])))
+      const plan = buildLoadPlan(parsed, { mode: 'new', nextWs: 2, mintId: mkMint() })
+      expect(Array.from(Object.values(plan.scrollback)[0]!)).toEqual([...bytes])
+    }
+    const dangerous = patternDoc([''])
+    dangerous.workspaces[0]!.tabs[0]!.panes[0]!.id = '__proto__'
+    expect(() => parseWorkspaceFile(JSON.stringify(dangerous))).toThrow(/WORKSPACE_PANE_KEY/)
+    expect(() => serializeWorkspaceFile(dangerous)).toThrow(/WORKSPACE_PANE_KEY/)
+    const badTree = patternDoc([''])
+    badTree.workspaces[0]!.tabs[0]!.tree = { kind: 'leaf', paneId: 'constructor' }
+    expect(() => parseWorkspaceFile(JSON.stringify(badTree))).toThrow(/WORKSPACE_TREE_LIMIT/)
+    expect(() => serializeWorkspaceFile(badTree)).toThrow(/WORKSPACE_TREE_LIMIT/)
+    const bogusTree = { ...patternDoc(['']), workspaces: [{ tabs: [{ tab: 1, tree: { kind: 'bogus' }, panes: patternPanes(['']) }] }] } as unknown as WorkspaceDoc
+    expect(() => serializeWorkspaceFile(bogusTree)).toThrow(/WORKSPACE_TREE_LIMIT/)
+    const duplicate = patternDoc(['', ''])
+    duplicate.workspaces[0]!.tabs[0]!.panes[1]!.id = 'p0'
+    expect(() => parseWorkspaceFile(JSON.stringify(duplicate))).toThrow(/duplicate/)
+    expect(() => serializeWorkspaceFile(duplicate)).toThrow(/duplicate/)
+    // Multibyte titles are bounded in bytes: 60 × 'é' (120 bytes) survives,
+    // 61 × 'é' is dropped by the reader exactly as before.
+    const longTitle = patternDoc([''])
+    longTitle.workspaces[0]!.tabs[0]!.panes[0]!.title = 'é'.repeat(61)
+    expect(parseWorkspaceFile(serializeWorkspaceFile(longTitle)).workspaces[0]!.tabs[0]!.panes[0]!.title).toBeUndefined()
+  })
+
+  it('keeps v1 editor/browser data readable through the symmetric writer', () => {
+    const legacy = { version: 1, scope: 'one', workspaces: [{ tabs: [{ tab: 1, tree: { kind: 'split', dir: 'h', ratio: 0.5, a: { kind: 'leaf', paneId: 'p0' }, b: { kind: 'leaf', paneId: 'p1' } }, panes: [
+      { id: 'p0', kind: 'editor', cwd: '', ord: 0, scrollback: '', path: '/tmp/a.md' },
+      { id: 'p1', kind: 'browser', cwd: '', ord: 1, scrollback: '', url: 'https://example.test/' },
+    ] }] }] }
+    const parsed = parseWorkspaceFile(JSON.stringify(legacy))
+    const reparsed = parseWorkspaceFile(serializeWorkspaceFile(parsed))
+    expect(reparsed.workspaces[0]!.tabs[0]!.panes.map((pane) => pane.kind)).toEqual(['editor'])
+    expect(reparsed.workspaces[0]!.tabs[0]!.panes[0]!.path).toBe('/tmp/a.md')
+    expect(reparsed.workspaces[0]!.tabs[0]!.browser?.safeRestoreUrl).toBe('https://example.test/')
   })
 })

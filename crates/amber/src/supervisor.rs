@@ -1019,7 +1019,13 @@ pub fn run_session(
                 // trust. Global SessionStart hook + AMBER_SESSION records the id.
                 codex::ensure_cwd_trusted(&cwd);
                 if let Ok(exe) = crate::manager::resolve_command_exe() {
-                    codex::ensure_global_codex_hook(&crate::manager::hook_command(&exe));
+                    // Journal a failed install (bounded, category-only) so it
+                    // outlives this pane's stderr; supervision itself is
+                    // unchanged — a missing hook never blocks the launch.
+                    let outcome = codex::ensure_global_codex_hook_checked(
+                        &crate::manager::hook_command(&exe),
+                    );
+                    codex::record_hook_install_failure(&store, outcome, Some(name));
                 }
                 Agent::Codex
             }

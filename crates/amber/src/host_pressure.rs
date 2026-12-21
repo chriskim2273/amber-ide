@@ -103,6 +103,36 @@ impl HostPressureState {
     }
 }
 
+/// A host-pressure victim. It carries only host-policy truth: user activity
+/// deliberately excludes PTY output, while measured memory breaks ties. The
+/// slot, scrollback incarnation and child pid/start identity bind the
+/// selection to one live incarnation so the manager can refuse a replaced
+/// session reusing the same name. `incarnation` is an explicit epoch counter
+/// captured from the session ring, never a raw allocation address cast to an
+/// integer: a freed address can be reused by a recreated session (ABA),
+/// while the epoch is unique per session ring for the life of the process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostPressureCandidate {
+    pub name: String,
+    pub memory_kb: u64,
+    pub last_user_ms: u64,
+    pub protected: bool,
+    pub slot: u32,
+    pub incarnation: u64,
+    pub pid: Option<u32>,
+    pub pid_start_time: Option<u64>,
+    pub foreground: bool,
+}
+
+/// First candidate in caller-ranked order that the host policy may park.
+/// Protected and foreground panes are excluded here as well as by the
+/// manager's snapshot, so a stale or hand-built list cannot select them.
+pub fn select_candidate(candidates: &[HostPressureCandidate]) -> Option<&HostPressureCandidate> {
+    candidates
+        .iter()
+        .find(|candidate| !candidate.protected && !candidate.foreground)
+}
+
 /// Parse `avg10` from one PSI row, rejecting missing, malformed, and non-finite
 /// values. The caller decides which PSI row (`some` or `full`) is appropriate.
 pub fn parse_psi_avg10(row: &str) -> Option<f64> {
@@ -308,6 +338,40 @@ mod tests {
             state.step(130_001, Some(sample(25.0, 0.0, 0.0))),
             vec![HostPressureCause::Cpu],
             true,
+        );
+    }
+
+    fn host_candidate(name: &str, foreground: bool, protected: bool) -> HostPressureCandidate {
+        HostPressureCandidate {
+            name: name.to_string(),
+            memory_kb: 10,
+            last_user_ms: 0,
+            protected,
+            slot: 1,
+            incarnation: 0,
+            pid: None,
+            pid_start_time: None,
+            foreground,
+        }
+    }
+
+    #[test]
+    fn host_selection_skips_foreground_and_protected_panes() {
+        // The manager snapshot already excludes the foreground slot; the pure
+        // selector must refuse it too so no caller can park the pane the user
+        // is looking at, however the candidate list was built.
+        let candidates = vec![
+            host_candidate("foreground", true, false),
+            host_candidate("protected", false, true),
+            host_candidate("eligible", false, false),
+        ];
+        assert_eq!(
+            select_candidate(&candidates).map(|candidate| candidate.name.as_str()),
+            Some("eligible"),
+        );
+        assert_eq!(
+            select_candidate(&candidates[..2]).map(|candidate| candidate.name.as_str()),
+            None,
         );
     }
 }

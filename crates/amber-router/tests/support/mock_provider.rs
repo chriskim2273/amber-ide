@@ -47,6 +47,8 @@ pub enum Reply {
     SseKeepAlives {
         interval: Duration,
     },
+    /// 200 SSE headers, then a body that never yields a frame.
+    SseStalled,
 }
 
 #[derive(Clone)]
@@ -181,6 +183,17 @@ async fn handle(State(state): State<MockState>) -> Response {
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from_stream(stream))
+                .unwrap()
+        }
+
+        Reply::SseStalled => {
+            // Headers go out, then nothing: the caller's first-frame gate is
+            // the only thing that can end this response.
+            let body = stream::pending::<Result<Bytes, std::io::Error>>();
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from_stream(body))
                 .unwrap()
         }
 

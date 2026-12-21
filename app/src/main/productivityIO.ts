@@ -4,12 +4,20 @@ import type { LoadProductivityResult, SaveProductivityResult } from '../shared/p
 import { parseProjectProfile, type ProjectProfile } from '../shared/projectProfile'
 import { CHECKPOINT_FILE_MAX, CHECKPOINT_ID, parseCheckpoint, parseCheckpointMeta, type CheckpointSummary } from '../shared/checkpoint'
 import { readSafeTextFile, SafeFileReadError } from './safeFileReader'
+import { parseWorkspaceFile } from '../shared/workspaceFile'
 
 async function atomicWrite(path: string, text: string): Promise<void> {
   await mkdir(dirname(path), { recursive: true })
   const tmp = `${path}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`
-  await writeFile(tmp, text, { mode: 0o600 })
-  await rename(tmp, path)
+  try {
+    await writeFile(tmp, text, { mode: 0o600 })
+    await rename(tmp, path)
+  } catch (error) {
+    // Only ever remove the temp this attempt created; the prior target (if
+    // any) is untouched because replacement happens only via rename above.
+    await rm(tmp, { force: true }).catch(() => {})
+    throw error
+  }
 }
 
 export async function loadProductivityFile(path: string): Promise<LoadProductivityResult> {
@@ -36,6 +44,18 @@ export async function saveProductivityFile(
       const raw = JSON.parse(text) as unknown
       if (!raw || typeof raw !== 'object' || Array.isArray(raw) || (raw as Record<string, unknown>)['version'] !== 1) {
         return { error: 'invalid productivity file' }
+      }
+      // Embedded template docs must pass the same workspace reader checks
+      // (structure + decoded-history budgets) the loader applies, so a save
+      // can never replace a valid file with templates the reader would drop.
+      const templates = (raw as Record<string, unknown>)['templates']
+      if (templates !== undefined) {
+        if (!Array.isArray(templates)) return { error: 'invalid productivity file' }
+        for (const template of templates) {
+          if (!template || typeof template !== 'object' || Array.isArray(template)) continue
+          if (!('doc' in template)) continue
+          parseWorkspaceFile(JSON.stringify((template as Record<string, unknown>)['doc']))
+        }
       }
     } catch { return { error: 'invalid productivity file' } }
     await atomicWrite(path, text)
@@ -80,6 +100,9 @@ function checkpointPath(root: string, id: string): string {
 }
 
 export async function writeCheckpoint(root: string, id: string, text: string): Promise<void> {
+  // Validate the final text (workspace structure + decoded budgets, via the
+  // 128 MiB outer guard delegating to the 32 MiB workspace limit) BEFORE
+  // replacing any prior valid checkpoint.
   const parsed = parseCheckpoint(text)
   if (parsed.checkpoint.id !== id) throw new Error('checkpoint id does not match document')
   await atomicWrite(checkpointPath(root, id), text)

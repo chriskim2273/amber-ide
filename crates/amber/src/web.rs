@@ -4,9 +4,13 @@
 //! Spec: `docs/superpowers/specs/2026-07-19-amber-web-mobile-design.md`.
 //!
 //! This is a daemon **client**, not a second daemon (CLAUDE.md core rule #1):
-//! it holds ONE unix-socket connection and multiplexes every browser tab over
-//! it exactly like the Electron client (`Attach` per session, `Data` frames
-//! tagged by name).
+//! it holds ONE shared unix-socket connection for control (`WatchSessions`,
+//! lifecycle gestures, input, telemetry, polls) and multiplexes every browser
+//! tab over it, PLUS one private data attachment per active viewer/session
+//! pair ([`viewer`]) over which that viewer's bytes — including its initial
+//! scrollback replay — arrive. The replay is therefore private by
+//! construction: a second viewer joining a session can no longer re-tag or
+//! re-send history to the first (W1).
 //!
 //! # Browser ⇄ server protocol
 //!
@@ -16,7 +20,13 @@
 //! browser → server:
 //! - `{"t":"open","name":"<session>"}` — attach that session on this
 //!   connection. One open session per connection; `open` while another is
-//!   open switches (`Detach` old, `Attach` new).
+//!   open switches (private-viewer teardown old, new private attach). An
+//!   optional negotiated cursor may ride along:
+//!   `"cursor":{"epoch":"<decimal string>","offset":<u64>}` asks for a delta
+//!   replay from that watermark; the reply `backlog` marker then carries
+//!   `epoch`/`endOffset`/`full` (additive fields — see [`viewer`]). A
+//!   malformed cursor falls back to a full replay; omitting it keeps the
+//!   legacy bare marker exactly as released clients expect.
 //! - `{"t":"close","name":"<session>"}` — detach it.
 //! - `{"t":"resize","name":"..","cols":n,"rows":n}` — resize that session's
 //!   pty (2026-08-01 decision reversing the earlier "never resize" rule; see
@@ -71,7 +81,7 @@
 //!   never on the shared daemon-read thread (the backlog head-of-line lesson
 //!   in CLAUDE.md).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -83,7 +93,9 @@ use std::time::{Duration, Instant};
 
 use amber_core::proto::{self, ControlMsg, Decoded, Decoder, Frame, SessionInfo};
 use serde_json::Value;
-use crate::transport::{self, LocalReader, LocalWriter};
+use crate::transport::{self, LocalReader};
+#[cfg(test)]
+use crate::transport::LocalWriter;
 
 use crate::layout_cas;
 use crate::manager::SessionManager;
@@ -91,6 +103,14 @@ use crate::mosaic;
 use crate::browser_ops;
 use crate::router_ops;
 use crate::routerctl;
+
+/// Per-viewer private daemon attachments (W1) — see that module for the
+/// cursor-negotiation protocol the TS counterpart implements against.
+mod viewer;
+/// The ordered, bounded writer for the shared control link (W3): every
+/// daemon-bound frame is queued here and written by one thread per
+/// connection, so no socket write ever happens under `HubInner`.
+mod upstream;
 
 // ---- constant-time comparison ------------------------------------------
 
@@ -404,7 +424,13 @@ fn write_clipboard_image_in(dir: &Path, ext: &str, bytes: &[u8]) -> std::io::Res
 /// by the pane-parity pass).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrowserMsg {
-    Open { name: String },
+    Open {
+        name: String,
+        /// Optional negotiated delta-replay cursor (W1/W2): present only
+        /// when the browser explicitly opted in on this `open`. `None`
+        /// keeps the legacy full-replay semantics byte-for-byte.
+        cursor: Option<BrowserCursor>,
+    },
     Close { name: String },
     Focus { name: String },
     Create { name: String, cwd: String, kind: String, title: Option<String> },
@@ -474,6 +500,34 @@ pub enum BrowserMsg {
     ForgetClosed { id: String },
 }
 
+/// A browser-presented delta-replay watermark: the ring `epoch` (decimal
+/// string on the wire, matching the daemon's `AttachResume` encoding) and
+/// the absolute byte `offset` the presenter has safely consumed. Only ever
+/// meaningful when the presenter opted in by sending it — the server never
+/// invents one on a client's behalf.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BrowserCursor {
+    pub epoch: u64,
+    pub offset: u64,
+}
+
+/// Parse an optional `cursor` object from an `open` frame. Anything
+/// malformed (epoch not a decimal string/u64, offset not a u64) degrades
+/// to `None` — a legacy full replay — rather than failing the open: a
+/// hostile or buggy cursor can at worst spend bytes, never lose them,
+/// because the daemon falls back to a full replay on any mismatch.
+fn parse_browser_cursor(value: Option<&serde_json::Value>) -> Option<BrowserCursor> {
+    let value = value?;
+    let epoch_value = value.get("epoch")?;
+    let epoch = match epoch_value {
+        serde_json::Value::String(s) => s.parse::<u64>().ok()?,
+        serde_json::Value::Number(n) => n.as_u64()?,
+        _ => return None,
+    };
+    let offset = value.get("offset")?.as_u64()?;
+    Some(BrowserCursor { epoch, offset })
+}
+
 /// Parse a browser control (JSON text) frame. `None` for malformed JSON, an
 /// unknown `t`, or a missing/!string field — the caller ignores it.
 pub fn parse_browser_msg(text: &str) -> Option<BrowserMsg> {
@@ -487,7 +541,10 @@ pub fn parse_browser_msg(text: &str) -> Option<BrowserMsg> {
         v.get(k)?.as_array()?.iter().map(|value| value.as_str().map(str::to_string)).collect::<Option<Vec<_>>>()
     };
     match v.get("t")?.as_str()? {
-        "open" => Some(BrowserMsg::Open { name: f("name")? }),
+        "open" => Some(BrowserMsg::Open {
+            name: f("name")?,
+            cursor: parse_browser_cursor(v.get("cursor")),
+        }),
         "close" => Some(BrowserMsg::Close { name: f("name")? }),
         "focus" => Some(BrowserMsg::Focus { name: f("name")? }),
         "create" => Some(BrowserMsg::Create {
@@ -651,7 +708,10 @@ pub fn map_browser_msg(
     // Exhaustive match: adding a browser message forces a decision here, so a
     // forbidden control can never become reachable by accident.
     match msg {
-        BrowserMsg::Open { name } => {
+        // The hub translates the Attach/Detach this produces into starting
+        // and stopping the client's PRIVATE viewer attachment (see
+        // `viewer`); they are never written to the shared control link.
+        BrowserMsg::Open { name, .. } => {
             if !live(name) {
                 return Vec::new();
             }
@@ -912,6 +972,17 @@ const CT_CSS: &str = "text/css; charset=utf-8";
 const CT_JSON: &str = "application/json";
 const CT_MANIFEST: &str = "application/manifest+json";
 const CT_PNG: &str = "image/png";
+const CT_WASM: &str = "application/wasm";
+
+/// Cache policy for everything except content-hashed public bundle assets:
+/// HTML, the manifest/icon, legacy embedded pages, cookies, control/API
+/// responses and errors must never be cached (the [`respond`] default).
+const CACHE_NO_STORE: &str = "no-store";
+/// Cache policy for content-hashed public bundle assets only (`/assets/`
+/// files whose name carries a Vite content hash): the URL changes whenever
+/// the bytes do, so clients and shared caches may keep them for a year and
+/// revalidate never. HTML still points at the current hashes on every load.
+const CACHE_IMMUTABLE: &str = "public, max-age=31536000, immutable";
 
 /// The static asset for a path, if any. These are **public**: the QR/URL
 /// carries the token in the fragment, which the browser never sends, so only
@@ -1234,6 +1305,22 @@ fn ts_net_host(host: Option<&str>) -> bool {
 /// is evicted (socket closed) and the phone reconnects. Mirrors the
 /// `watchers.rs` bounded-queue + laggard-eviction discipline.
 const CLIENT_QUEUE_DEPTH: usize = 512;
+/// Per-client queued BYTES (W3), counted payload + [`OUT_OVERHEAD`] per
+/// frame, including the frame a writer thread is currently blocked sending
+/// (released only when that send completes — see [`Hub::note_out_sent`]).
+/// 8 MiB fits every legitimate single frame this server forwards — a 2 MiB
+/// ring replay, a Pi event at its 4 MiB cap, a 100-pane sessions snapshot —
+/// so the lone-oversize allowance in `try_queue_one` is a progress
+/// guarantee, not a path real frames take. Accumulation past the cap
+/// evicts only the wedged client; everyone else's queues are untouched.
+const CLIENT_QUEUE_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Process-wide queued bytes across every browser client (W3). A viewer
+/// burst cannot starve control for the rest: past this bound the client
+/// that would exceed it is evicted and reconnects cleanly.
+const GLOBAL_QUEUE_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Per-frame accounting overhead (WS framing + queue node), charged on top
+/// of payload length so tiny-frame floods also cost budget.
+const OUT_OVERHEAD: usize = 64;
 const DAEMON_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const RECONNECT_MIN: Duration = Duration::from_millis(250);
@@ -1259,6 +1346,20 @@ enum Out {
     Binary(Arc<Vec<u8>>),
 }
 
+impl Out {
+    /// Bytes charged against the queue budgets (W3): payload plus a fixed
+    /// per-frame overhead. Reserved BEFORE the frame is copied into the
+    /// channel (`try_queue_one`) and released when the writer thread
+    /// finishes sending it (`Hub::note_out_sent`).
+    fn charge(&self) -> usize {
+        let payload = match self {
+            Out::Text(t) => t.len(),
+            Out::Binary(b) => b.len(),
+        };
+        payload + OUT_OVERHEAD
+    }
+}
+
 struct PendingTitle {
     client: u64,
     /// A `Create{title}` confirmation is complete only after both Created and
@@ -1274,11 +1375,28 @@ struct Client {
     /// The one semantic Pi session this socket observes, if any.
     pi: Option<String>,
     tx: SyncSender<Out>,
+    /// Bytes currently reserved against this client's queue budget:
+    /// everything in the channel plus the frame its writer is sending.
+    queued_bytes: usize,
+    /// Frames currently reserved (same lifetime as `queued_bytes`).
+    queued_msgs: usize,
+    /// When the oldest reserved frame was queued; `None` iff the queue is
+    /// drained. Reported as queue age in `/api/status` (W3 lifetime bound).
+    queued_since: Option<Instant>,
+}
+
+impl Client {
+    fn new(id: u64, tx: SyncSender<Out>) -> Self {
+        Client { id, open: None, pi: None, tx, queued_bytes: 0, queued_msgs: 0, queued_since: None }
+    }
 }
 
 struct HubInner {
-    /// Write half of the single daemon connection; `None` while unreachable.
-    daemon: Option<LocalWriter>,
+    /// Writer for the single shared daemon (control) connection; `None`
+    /// while unreachable or after that link's writer failed/was
+    /// disconnected. Frames are queued onto it ([`Hub::write_daemon`]);
+    /// the socket itself is owned by its writer thread (W3).
+    daemon: Option<upstream::Handle>,
     /// Only a complete Sessions frame on THIS daemon link validates the cache.
     /// Deltas, layout changes and a connected writer alone cannot do that.
     snapshot_received: bool,
@@ -1287,13 +1405,15 @@ struct HubInner {
     layout: String,
     layout_dirty: bool,
     clients: Vec<Client>,
-    /// Session names whose next `Frame::Data` is an `Attach` backlog replay
-    /// (2026-08-01 webapp-pivot §4.1 fix). Populated by
-    /// [`Hub::write_daemon_tracking`], the ONE place an `Attach` is ever sent
-    /// — whether from a browser `Open` or from `run_daemon_link`'s own
-    /// reconnect re-attach — so both paths get the same tag instead of only
-    /// the browser-initiated one.
-    pending_backlog: HashSet<String>,
+    /// Sum of every client's `queued_bytes` (W3 global budget). Maintained
+    /// incrementally: added on reserve, released on send-completion, and
+    /// subtracted wholesale when a client is removed/evicted.
+    total_queued_bytes: usize,
+    /// Private per-viewer daemon attachments (W1), keyed by browser client
+    /// id — a client opens at most one session at a time. This replaces the
+    /// old name-keyed `pending_backlog` set, which delivered viewer B's
+    /// replay (and its marker) to viewer A as well.
+    viewers: HashMap<u64, viewer::Handle>,
     /// Client ids awaiting a `DumpBacklog` reply, keyed by session name (a
     /// `Frame::Backlog` carries no client id, so this is the only way to
     /// route the one-shot reply back to whoever asked).
@@ -1325,11 +1445,21 @@ struct Borrow {
     set: Option<(u16, u16)>,
 }
 
-/// The single daemon connection, multiplexed across every browser client.
+/// The single shared CONTROL daemon connection, multiplexed across every
+/// browser client, plus the registry of private per-viewer data
+/// attachments ([`viewer`]).
 pub struct Hub {
     socket: PathBuf,
     root: PathBuf,
     inner: Mutex<HubInner>,
+    /// Monotonic viewer generation. A forwarding viewer thread must match
+    /// the generation registered under its client id or its bytes are
+    /// refused as late data for a replaced viewer (W1).
+    next_viewer_generation: AtomicU64,
+    /// Monotonic generation of the shared control link's upstream writer.
+    /// A writer thread's failure callback may invalidate only the
+    /// generation it was spawned for, never its replacement (W3).
+    next_upstream_generation: AtomicU64,
     /// Sidecar parsing lives on the one-second poll thread. Cache its bounded
     /// fallback by file identity so a malformed/oversized file is not read,
     /// parsed, and dropped every tick.
@@ -1383,13 +1513,16 @@ impl Hub {
                 layout: String::new(),
                 layout_dirty: false,
                 clients: Vec::new(),
-                pending_backlog: HashSet::new(),
+                total_queued_bytes: 0,
+                viewers: HashMap::new(),
                 dump_pending: HashMap::new(),
                 title_pending: HashMap::new(),
                 usage: String::new(),
                 borrows: HashMap::new(),
             }),
             layout_cache: Mutex::new(mosaic::LayoutCache::default()),
+            next_viewer_generation: AtomicU64::new(0),
+            next_upstream_generation: AtomicU64::new(0),
             next_id: AtomicU64::new(0),
             started: Instant::now(),
         })
@@ -1428,13 +1561,29 @@ impl Hub {
                     "pi": c.pi,
                     // Phase B (spec §2.2) fills this with the borrowed grid.
                     "borrow": serde_json::Value::Null,
+                    // W3 queue accounting: reserved frames/bytes and the
+                    // age of the oldest one. Zero/`null` age means drained.
+                    "queuedMessages": c.queued_msgs,
+                    "queuedBytes": c.queued_bytes,
+                    "queuedAgeMs": c.queued_since.map(|t| t.elapsed().as_millis() as u64),
                 })
             })
             .collect();
+        let upstream = inner.daemon.as_ref().map(|h| h.stats());
         serde_json::json!({
             "port": port,
             "uptime_secs": self.started.elapsed().as_secs(),
             "sessions": inner.sessions.len(),
+            "viewers": inner.viewers.len(),
+            "queuedBytes": inner.total_queued_bytes,
+            // W3 upstream queue: frames/bytes reserved on the shared
+            // daemon link (in-flight included) and the oldest one's age.
+            // Null age means the writer is drained (or no link).
+            "upstreamQueuedMessages": upstream.map_or(0, |s| s.msgs),
+            "upstreamQueuedBytes": upstream.map_or(0, |s| s.bytes),
+            "upstreamQueuedAgeMs": upstream
+                .and_then(|s| s.oldest_age)
+                .map(|age| age.as_millis() as u64),
             "clients": clients,
         })
         .to_string()
@@ -1468,7 +1617,7 @@ impl Hub {
         serde_json::json!({
             "sessions": sessions,
             "layout": layout,
-            "upstreamFresh": inner.daemon.is_some() && inner.snapshot_received,
+            "upstreamFresh": Self::daemon_connected(inner) && inner.snapshot_received,
         })
     }
 
@@ -1493,78 +1642,204 @@ impl Hub {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = sync_channel(CLIENT_QUEUE_DEPTH);
         let mut inner = self.inner.lock().unwrap();
-        let _ = tx.try_send(Self::sessions_msg(&inner));
-        if inner.daemon.is_none() {
-            let _ = tx.try_send(Self::error_msg("daemon unreachable"));
+        inner.clients.push(Client::new(id, tx));
+        let initial = Self::sessions_msg(&inner);
+        Self::try_queue_one(&mut inner, id, initial);
+        if !Self::daemon_connected(&inner) {
+            // May have just evicted the newborn client if its first frame
+            // somehow failed; `try_queue_one` is a no-op for a missing id.
+            let err = Self::error_msg("daemon unreachable");
+            Self::try_queue_one(&mut inner, id, err);
         }
-        inner.clients.push(Client { id, open: None, pi: None, tx });
         (id, rx)
     }
 
     fn remove_client(&self, id: u64) {
         let mut inner = self.inner.lock().unwrap();
         let Some(pos) = inner.clients.iter().position(|c| c.id == id) else { return };
+        Self::evict_client_locked(&mut inner, pos);
+    }
+
+    /// Remove the client at `pos` and release everything it held: its
+    /// queued-byte reservation, its grid borrows (exactly once — the
+    /// borrow map entry is taken, so a later stale release finds nothing),
+    /// its pending title acks, and its private viewer attachment. Shared
+    /// by socket-close removal and queue-overflow eviction so the two
+    /// paths can never drift apart (W3).
+    fn evict_client_locked(inner: &mut HubInner, pos: usize) {
+        let client = inner.clients.remove(pos);
+        inner.total_queued_bytes =
+            inner.total_queued_bytes.saturating_sub(client.queued_bytes);
         // A phone that walks out of Wi-Fi range never sends `release`, so the
         // socket dying IS the release. This is the whole reason the borrow map
         // lives server-side rather than in the shim (spec §2.2).
-        Self::release_all(&mut inner, id);
-        Self::forget_title_client(&mut inner, id);
-        let open = inner.clients.remove(pos).open;
-        Self::detach_if_unwanted(&mut inner, open);
+        Self::release_all(inner, client.id);
+        Self::forget_title_client(inner, client.id);
+        Self::stop_viewer(inner, client.id, None);
     }
 
-    /// Detach `name` from the daemon unless another browser client still has
-    /// it open (one daemon connection is shared by every tab).
-    fn detach_if_unwanted(inner: &mut HubInner, name: Option<String>) {
-        let Some(name) = name else { return };
-        if inner.clients.iter().any(|c| c.open.as_deref() == Some(name.as_str())) {
-            return;
-        }
-        Self::write_daemon(inner, &Frame::Control(ControlMsg::Detach { name }));
-    }
-
-    /// Write one frame to the daemon. Unix retains `SO_SNDTIMEO`; every
-    /// platform also gets the same wall-clock bound. A failure drops the link
-    /// so the supervisor reconnects.
-    fn write_daemon(inner: &mut HubInner, frame: &Frame) {
-        let bytes = proto::encode(frame);
-        let failed = match inner.daemon.as_mut() {
-            Some(stream) => {
-                let wrote = crate::daemon::write_bounded(stream, &bytes, DAEMON_WRITE_TIMEOUT)
-                    .and_then(|()| stream.flush());
-                if let Err(error) = &wrote {
-                    eprintln!("amber web: daemon write failed: {error}");
-                }
-                wrote.is_err()
-            }
-            None => true,
+    /// Stop `client`'s private viewer attachment, optionally only when it
+    /// is attached to `name`. Cancels the generation (late frames from
+    /// the dying thread are then refused under the lock) and wakes its
+    /// reader by shutting the socket down — a quick syscall, safe to do
+    /// inline; the thread itself never writes to the browser from here.
+    fn stop_viewer(inner: &mut HubInner, client: u64, name: Option<&str>) {
+        let wanted = match name {
+            Some(name) => inner
+                .viewers
+                .get(&client)
+                .is_some_and(|h| h.name == name),
+            None => inner.viewers.contains_key(&client),
         };
-        if failed {
-            if let Some(mut writer) = inner.daemon.take() {
-                // The read half shares this local connection. Dropping only
-                // the writer leaves a Windows named-pipe reader polling the
-                // still-open handle forever, so force-close both directions
-                // and let `run_daemon_link` enter its reconnect state.
-                let _ = writer.shutdown();
+        if wanted {
+            if let Some(handle) = inner.viewers.remove(&client) {
+                handle.cancel_and_shutdown();
             }
         }
     }
 
-    /// [`write_daemon`], plus: if `frame` is an `Attach`, remember that this
-    /// session's next `Frame::Data` is the backlog replay (2026-08-01
-    /// webapp-pivot §4.1). The daemon always sends the backlog as the first
-    /// `Data` frame after an `Attach` (`daemon.rs`'s subscribe-then-forward
-    /// ordering), so whichever code sends the `Attach` is the one place that
-    /// can know this for certain — never a "next message after X" guess. This
-    /// is the ONLY place `Attach` is written (both a browser `Open` and
-    /// `run_daemon_link`'s own reconnect re-attach route through it), so both
-    /// get tagged, not just the browser-initiated one. Mirrors the Electron
-    /// client's `router.ts::sendAttach`/`awaitingBacklog`.
-    fn write_daemon_tracking(inner: &mut HubInner, frame: &Frame) {
-        if let Frame::Control(ControlMsg::Attach { name, .. }) = frame {
-            inner.pending_backlog.insert(name.clone());
+    /// Start (or restart) `client`'s private viewer for `name`,
+    /// replacing any existing attachment. Spawning happens under the lock
+    /// but the thread's first lock acquisition is its first forward, so
+    /// this cannot deadlock; the connect itself runs off-lock.
+    fn start_viewer(
+        self: &Arc<Self>,
+        inner: &mut HubInner,
+        client: u64,
+        name: &str,
+        cursor: Option<BrowserCursor>,
+    ) {
+        Self::stop_viewer(inner, client, None);
+        let generation = self.next_viewer_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let negotiated = cursor.map(|c| viewer::Cursor { epoch: c.epoch, offset: c.offset });
+        let (handle, spec) = viewer::new_viewer(client, name, generation, negotiated);
+        inner.viewers.insert(client, handle);
+        let hub = Arc::clone(self);
+        thread::spawn(move || viewer::run(hub, spec));
+    }
+
+    /// Forward one frame from a viewer thread — only while that exact
+    /// generation is still the registered viewer for the client and the
+    /// client still has the session open. Returns false when the viewer
+    /// was replaced/cancelled/evicted (the thread then stops).
+    fn queue_viewer_out(
+        &self,
+        client: u64,
+        generation: u64,
+        name: &str,
+        msg: Out,
+    ) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let current = inner
+            .viewers
+            .get(&client)
+            .is_some_and(|h| h.generation == generation && !h.is_cancelled());
+        if !current {
+            return false;
         }
-        Self::write_daemon(inner, frame);
+        let still_open = inner
+            .clients
+            .iter()
+            .any(|c| c.id == client && c.open.as_deref() == Some(name));
+        if !still_open {
+            return false;
+        }
+        Self::try_queue_one(&mut inner, client, msg)
+    }
+
+    /// Mark a viewer's replay as delivered (frees its initialization slot).
+    fn viewer_replay_done(&self, client: u64, generation: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(handle) = inner.viewers.get_mut(&client) {
+            if handle.generation == generation {
+                handle.initializing = false;
+            }
+        }
+    }
+
+    /// A viewer thread exiting removes its own registry entry if it is
+    /// still the registered generation (teardown may have beaten it to
+    /// the removal — either way the entry goes exactly once).
+    fn viewer_finished(&self, client: u64, generation: u64) {
+        let handle = {
+            let mut inner = self.inner.lock().unwrap();
+            match inner.viewers.get(&client) {
+                Some(h) if h.generation == generation => inner.viewers.remove(&client),
+                _ => None,
+            }
+        };
+        if let Some(handle) = handle {
+            handle.cancel_and_shutdown();
+        }
+    }
+
+    /// Whether the shared daemon link has a live writer. A handle whose
+    /// writer thread already failed (but whose callback has not taken the
+    /// hub lock yet) reads as disconnected, so freshness and the mutation
+    /// gate never trust a link that is already known-dead.
+    fn daemon_connected(inner: &HubInner) -> bool {
+        inner.daemon.as_ref().is_some_and(|h| !h.is_closed())
+    }
+
+    /// Queue one frame for the daemon on its single ordered writer (W3).
+    /// Never writes to the socket and never blocks while `inner` is held:
+    /// the frame is encoded, charged against the upstream bounds
+    /// (in-flight included), and enqueued in O(1) bookkeeping. On
+    /// overload — or if the writer has already died — the link generation
+    /// is invalidated *now*: the handle is taken, freshness is withdrawn
+    /// and signalled to browsers, pending dump/title correlations are
+    /// dropped, and the writer is disconnected (its thread shuts the
+    /// socket down to wake the reader, discards everything unsent, and
+    /// exits; nothing is joined here and nothing is ever resent on the
+    /// replacement link). With no link at all the frame is dropped, as
+    /// before: callers that must not lose a mutation are gated on
+    /// freshness upstream of this, and polls simply retry next tick.
+    fn write_daemon(inner: &mut HubInner, frame: &Frame) {
+        let Some(handle) = inner.daemon.clone() else { return };
+        match handle.try_send(frame) {
+            Ok(()) => {}
+            Err(upstream::SendError::Overloaded) => {
+                eprintln!(
+                    "amber web: daemon upstream queue overloaded; \
+                     disconnecting link without resending queued frames"
+                );
+                Self::invalidate_upstream_locked(inner, handle.generation());
+            }
+            Err(upstream::SendError::Closed) => {
+                Self::invalidate_upstream_locked(inner, handle.generation());
+            }
+        }
+    }
+
+    /// Tear down upstream generation `generation` if it is still the
+    /// registered link. Idempotent across its three triggers (writer
+    /// failure callback, overload in [`Hub::write_daemon`], reader-loop
+    /// exit in `run_daemon_link`): the first wins, later ones find the
+    /// generation gone — or replaced — and do nothing, so a stale writer
+    /// can never invalidate its successor. Freshness is withdrawn and
+    /// signalled before the writer is disconnected, while the hub lock is
+    /// held; disconnect itself is queue bookkeeping + a notify (no I/O,
+    /// no join), and the writer thread's socket shutdown is what wakes
+    /// the reader half sharing this connection.
+    fn invalidate_upstream_locked(inner: &mut HubInner, generation: u64) -> bool {
+        let current = inner.daemon.as_ref().map(|h| h.generation()) == Some(generation);
+        if !current {
+            return false;
+        }
+        let handle = inner.daemon.take();
+        if std::mem::take(&mut inner.snapshot_received) {
+            let lost = Out::Text(Arc::new(r#"{"t":"upstream","fresh":false}"#.into()));
+            Self::queue(inner, |_| true, lost);
+        }
+        // A DumpBacklog/TitleSet correlation whose reply rode the dead
+        // link will never arrive; dropping it here is the bounded hygiene
+        // the reader-loop teardown used to do alone. Nothing is retried.
+        inner.dump_pending.clear();
+        inner.title_pending.clear();
+        if let Some(handle) = handle {
+            handle.disconnect();
+        }
+        true
     }
 
     fn prune_title_pending(inner: &mut HubInner) {
@@ -1675,24 +1950,97 @@ impl Hub {
     }
 
     /// Queue `msg` to every client matching `want`, evicting any whose queue
-    /// is full or whose writer thread is gone. Never blocks.
+    /// is full (frames, per-client bytes, or global bytes) or whose writer
+    /// thread is gone. Never blocks: the byte budget is RESERVED before
+    /// the frame is copied into the channel and released by the writer
+    /// thread when its send completes ([`Hub::note_out_sent`]), so a slow
+    /// viewer holds budget — and then gets evicted — instead of stalling
+    /// the daemon read thread or any other client's queue (W3).
     fn queue(inner: &mut HubInner, want: impl Fn(&Client) -> bool, msg: Out) {
-        let mut evicted: Vec<Option<String>> = Vec::new();
-        inner.clients.retain(|c| {
-            if !want(c) {
-                return true;
-            }
-            match c.tx.try_send(msg.clone()) {
-                Ok(()) => true,
-                Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
-                    evicted.push(c.open.clone());
-                    false
-                }
-            }
-        });
-        for open in evicted {
-            Self::detach_if_unwanted(inner, open);
+        let ids: Vec<u64> = inner
+            .clients
+            .iter()
+            .filter(|c| want(c))
+            .map(|c| c.id)
+            .collect();
+        for id in ids {
+            Self::try_queue_one(inner, id, msg.clone());
         }
+    }
+
+    /// Reserve budget for `msg` on client `id` and enqueue it, or evict
+    /// that client (releasing its borrow/viewer/reservations exactly once)
+    /// when a bound is exceeded. Returns whether the frame was queued.
+    /// A single frame larger than the per-client cap is still admitted
+    /// onto an EMPTY queue — it is the only way a legitimate maximum-size
+    /// frame can make progress, and the NEXT frame will evict if the
+    /// client has not drained by then. The global cap has no such
+    /// allowance.
+    fn try_queue_one(inner: &mut HubInner, id: u64, msg: Out) -> bool {
+        let Some(pos) = inner.clients.iter().position(|c| c.id == id) else {
+            return false;
+        };
+        let charge = msg.charge();
+        let (reason, admitted) = {
+            let c = &inner.clients[pos];
+            if c.queued_msgs >= CLIENT_QUEUE_DEPTH {
+                ("queue full (messages)", false)
+            } else if inner.total_queued_bytes + charge > GLOBAL_QUEUE_MAX_BYTES {
+                ("queue full (global bytes)", false)
+            } else if c.queued_msgs > 0
+                && c.queued_bytes + charge > CLIENT_QUEUE_MAX_BYTES
+            {
+                ("queue full (client bytes)", false)
+            } else {
+                ("", true)
+            }
+        };
+        if !admitted {
+            eprintln!(
+                "amber web: evicting slow client {id}: {reason} \
+                 ({} messages, {} bytes queued)",
+                inner.clients[pos].queued_msgs, inner.clients[pos].queued_bytes
+            );
+            Self::evict_client_locked(inner, pos);
+            return false;
+        }
+        match inner.clients[pos].tx.try_send(msg) {
+            Ok(()) => {
+                let c = &mut inner.clients[pos];
+                if c.queued_msgs == 0 {
+                    c.queued_since = Some(Instant::now());
+                }
+                c.queued_msgs += 1;
+                c.queued_bytes += charge;
+                inner.total_queued_bytes += charge;
+                true
+            }
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                // Channel accounting disagrees with our counters (writer
+                // died): trust the channel and evict.
+                eprintln!("amber web: evicting client {id}: writer gone or channel full");
+                Self::evict_client_locked(inner, pos);
+                false
+            }
+        }
+    }
+
+    /// Release one frame's reservation after its writer-thread send
+    /// completed (successfully or not — the client is being torn down
+    /// either way after a failed send, and its remaining reservation is
+    /// subtracted wholesale at removal). No-op when the client is already
+    /// gone: eviction already subtracted its full reservation, so
+    /// subtracting again here would underflow the global total.
+    fn note_out_sent(&self, id: u64, out: &Out) {
+        let charge = out.charge();
+        let mut inner = self.inner.lock().unwrap();
+        let Some(c) = inner.clients.iter_mut().find(|c| c.id == id) else { return };
+        c.queued_bytes = c.queued_bytes.saturating_sub(charge);
+        c.queued_msgs = c.queued_msgs.saturating_sub(1);
+        if c.queued_msgs == 0 {
+            c.queued_since = None;
+        }
+        inner.total_queued_bytes = inner.total_queued_bytes.saturating_sub(charge);
     }
 
     /// Record the grid a session had BEFORE a browser client could touch it.
@@ -1769,7 +2117,7 @@ impl Hub {
 
     /// A browser control (JSON text) frame. The ONLY path from browser input
     /// to daemon control messages, via [`map_browser_msg`].
-    fn handle_browser(&self, id: u64, text: &str) {
+    fn handle_browser(self: &Arc<Self>, id: u64, text: &str) {
         // Unknown `t` / malformed JSON: ignored, never an error that closes.
         let Some(msg) = parse_browser_msg(text) else { return };
         let mut inner = self.inner.lock().unwrap();
@@ -1800,7 +2148,7 @@ impl Hub {
         // During a reconnect old clients may still send a mutation based on
         // cached rows. Keep subscriptions and grid handback available, but
         // never forward such a command to an unverified replacement link.
-        if inner.daemon.is_some()
+        if Self::daemon_connected(&inner)
             && !inner.snapshot_received
             && !matches!(
                 msg,
@@ -1825,6 +2173,15 @@ impl Hub {
                 return;
             }
         }
+        // Viewer capacity (W1): refuse the NEW attachment visibly instead
+        // of evicting anyone else's. The client's previous open/viewer (if
+        // it was switching sessions) stays exactly as it was, so a retry
+        // `open` after a slot frees works against unchanged state.
+        if matches!(msg, BrowserMsg::Open { .. }) && !viewer::can_start(&inner, id) {
+            let err = Self::error_msg("too many viewers; retry shortly");
+            Self::queue(&mut inner, |c| c.id == id, err);
+            return;
+        }
         match &msg {
             BrowserMsg::Create { name, title, .. } if title.is_some() => {
                 Self::track_title_pending(&mut inner, id, name, title.as_ref(), true);
@@ -1837,7 +2194,7 @@ impl Hub {
         // Borrow bookkeeping (spec §2.2) BEFORE the open field moves: a client
         // changing which session it looks at releases what it held.
         match &msg {
-            BrowserMsg::Open { name } => {
+            BrowserMsg::Open { name, .. } => {
                 if previous.as_deref() != Some(name.as_str()) {
                     Self::release_all(&mut inner, id);
                 }
@@ -1857,7 +2214,7 @@ impl Hub {
             _ => inner.clients[pos].pi.clone(),
         };
         inner.clients[pos].open = match &msg {
-            BrowserMsg::Open { name } => Some(name.clone()),
+            BrowserMsg::Open { name, .. } => Some(name.clone()),
             BrowserMsg::Close { .. } | BrowserMsg::PiOpen { .. } => None,
             BrowserMsg::Focus { .. }
             | BrowserMsg::Create { .. }
@@ -1887,20 +2244,37 @@ impl Hub {
             | BrowserMsg::Resize { .. } => previous,
         };
         for control in controls {
-            if let ControlMsg::Detach { name } = &control {
-                // Another tab still wants this session's output.
-                if inner.clients.iter().any(|c| c.open.as_deref() == Some(name.as_str())) {
-                    continue;
+            match control {
+                // Terminal attachments are PRIVATE per viewer (W1): an
+                // Attach starts this client's own daemon connection and a
+                // Detach stops exactly that viewer's — neither is written
+                // to the shared control link, and neither can affect any
+                // other viewer's stream. The cursor rides along only when
+                // the browser negotiated one on this `open`.
+                ControlMsg::Attach { name, .. } => {
+                    let cursor = match &msg {
+                        BrowserMsg::Open { cursor, .. } => *cursor,
+                        _ => None,
+                    };
+                    self.start_viewer(&mut inner, id, &name, cursor);
                 }
+                ControlMsg::Detach { name } => {
+                    Self::stop_viewer(&mut inner, id, Some(&name));
+                }
+                // Correlate this client to the ONE-SHOT Backlog reply the
+                // daemon will send for a DumpBacklog — `on_frame`'s
+                // `Frame::Backlog` arm has no other way to know who asked.
+                // (Pty `Data` needs no such correlation any more: it only
+                // ever arrives on a viewer's own connection now.)
+                ControlMsg::DumpBacklog { name } => {
+                    inner.dump_pending.entry(name.clone()).or_default().push(id);
+                    Self::write_daemon(
+                        &mut inner,
+                        &Frame::Control(ControlMsg::DumpBacklog { name }),
+                    );
+                }
+                other => Self::write_daemon(&mut inner, &Frame::Control(other)),
             }
-            // Correlate this client to the ONE-SHOT Backlog reply the daemon
-            // will send for a DumpBacklog — `on_frame`'s `Frame::Backlog` arm
-            // has no other way to know who asked (unlike pty `Data`, which
-            // routes by whichever client has the session `open`).
-            if let ControlMsg::DumpBacklog { name } = &control {
-                inner.dump_pending.entry(name.clone()).or_default().push(id);
-            }
-            Self::write_daemon_tracking(&mut inner, &Frame::Control(control));
         }
     }
 
@@ -1927,28 +2301,12 @@ impl Hub {
     fn on_frame(&self, frame: Frame) {
         let mut inner = self.inner.lock().unwrap();
         match frame {
-            Frame::Data { session, bytes } => {
-                // §4.1 fix: this session's next Data frame after an Attach we
-                // ourselves sent (browser `Open` OR our own daemon-reconnect
-                // re-attach — see `write_daemon_tracking`) is the backlog
-                // replay. Tag it with a marker text frame first so the
-                // browser-side shim can reset() before it, exactly like the
-                // Electron client's `router.ts` already does for its own
-                // connection.
-                if inner.pending_backlog.remove(&session) {
-                    let marker = Out::Text(Arc::new(
-                        serde_json::json!({ "t": "backlog", "name": session.clone() })
-                            .to_string(),
-                    ));
-                    Self::queue(
-                        &mut inner,
-                        |c| c.open.as_deref() == Some(session.as_str()),
-                        marker,
-                    );
-                }
-                let msg = Out::Binary(Arc::new(bytes));
-                Self::queue(&mut inner, |c| c.open.as_deref() == Some(session.as_str()), msg);
-            }
+            // Terminal bytes never arrive on the shared CONTROL link any
+            // more: each viewer owns a private daemon connection (`viewer`).
+            // A Data frame here would be stray/legacy noise — drop it
+            // rather than broadcast it name-wide, which is exactly the
+            // cross-viewer leak W1 removes.
+            Frame::Data { .. } => {}
             Frame::Backlog { session, bytes } => {
                 // Reply to a browser `DumpBacklog` (spec §3 "Backlog" row) —
                 // routed back to whichever client id(s) asked, not by `open`
@@ -2142,7 +2500,11 @@ impl Hub {
 /// `WatchSessions` so that sweep cannot evict the socket. Pressure watches
 /// and the 1 s session poll stay. The unsubscribe latches until amber-web
 /// restarts, which is how activity returns after the daemon queue can hold a
-/// sweep. On reconnect every session a browser still has open is re-attached.
+/// sweep. Viewer data attachments are independent connections and are NOT
+/// touched by a control-link reconnect: mounted terminals keep streaming
+/// (read-only freshness rules still gate input/mutations on the control
+/// snapshot, exactly as before), and a viewer whose own link drops
+/// reconnects itself in `viewer::run`.
 fn run_daemon_link(hub: Arc<Hub>) {
     let mut backoff = RECONNECT_MIN;
     let mut quick_drops: u8 = 0;
@@ -2154,9 +2516,32 @@ fn run_daemon_link(hub: Arc<Hub>) {
                 let Ok((read_half, writer)) = stream.into_split() else { continue };
                 let _ = writer.set_write_timeout(Some(DAEMON_WRITE_TIMEOUT));
                 let connected_at = Instant::now();
+                // One ordered writer thread for this connection (W3). Its
+                // failure callback invalidates *this* generation only:
+                // by the time a wedged write times out and the callback
+                // runs, `run_daemon_link` may already have installed the
+                // replacement on a fresh generation. The thread is never
+                // joined — here or anywhere — so a replacement installs
+                // as soon as the reader half exits, while the old writer
+                // finishes its bounded write and shuts its socket down.
+                let generation =
+                    hub.next_upstream_generation.fetch_add(1, Ordering::Relaxed) + 1;
+                let weak_hub = Arc::downgrade(&hub);
+                let on_failure: upstream::FailureHook = Arc::new(move || {
+                    if let Some(hub) = weak_hub.upgrade() {
+                        let mut inner = hub.inner.lock().unwrap();
+                        Hub::invalidate_upstream_locked(&mut inner, generation);
+                    }
+                });
+                let handle = upstream::Handle::spawn(
+                    writer,
+                    generation,
+                    upstream::Limits::production(DAEMON_WRITE_TIMEOUT),
+                    on_failure,
+                );
                 {
                     let mut inner = hub.inner.lock().unwrap();
-                    inner.daemon = Some(writer);
+                    inner.daemon = Some(handle);
                     // The next full snapshot must be published even if unchanged.
                     inner.snapshot_received = false;
                     if watch_sessions {
@@ -2185,22 +2570,9 @@ fn run_daemon_link(hub: Arc<Hub>) {
                             }),
                         );
                     }
-                    let mut reattach: Vec<String> =
-                        inner.clients.iter().filter_map(|c| c.open.clone()).collect();
-                    reattach.sort();
-                    reattach.dedup();
-                    for name in reattach {
-                        // §4.1 fix: this reconnect's re-attach is exactly the
-                        // path that used to arrive untagged (`amber web`
-                        // reconnecting to the DAEMON, independent of any
-                        // browser event) — route it through the same tracked
-                        // write a browser `Open` uses so its backlog reply
-                        // gets tagged too.
-                        Hub::write_daemon_tracking(
-                            &mut inner,
-                            &Frame::Control(ControlMsg::Attach { name, raw_client: false, preview: false, resume: None }),
-                        );
-                    }
+                    // No terminal re-attach here (W1): viewers hold their
+                    // own daemon connections and survive this reconnect
+                    // untouched.
                 }
                 hub.read_loop(read_half);
                 if watch_sessions {
@@ -2216,25 +2588,33 @@ fn run_daemon_link(hub: Arc<Hub>) {
                         quick_drops = 0;
                     }
                 }
-                let mut inner = hub.inner.lock().unwrap();
-                inner.daemon = None;
-                // Invalidate immediately, including a quick reconnect that
-                // succeeds before the first failed connection attempt. Retain
-                // the displayed rows and leave old clients' list shape intact.
-                if std::mem::take(&mut inner.snapshot_received) {
-                    let lost = Out::Text(Arc::new(r#"{"t":"upstream","fresh":false}"#.into()));
-                    Hub::queue(&mut inner, |_| true, lost);
+                {
+                    let mut inner = hub.inner.lock().unwrap();
+                    // Invalidate immediately, including a quick reconnect
+                    // that succeeds before the first failed connection
+                    // attempt. Retain the displayed rows and leave old
+                    // clients' list shape intact. If this link's writer
+                    // already failed, its callback performed this same
+                    // generation-checked teardown and queued the lost
+                    // signal; the `None` arm only re-applies the bounded
+                    // hygiene below to correlations registered since.
+                    // A dropped DumpBacklog is not retried, so its
+                    // client-side caller times out on its own. Viewer
+                    // registrations deliberately SURVIVE: their
+                    // attachments are independent connections recovering
+                    // on their own threads. The session list and layout
+                    // stay: a transient gap must not publish
+                    // `sessions:[]`.
+                    match inner.daemon.as_ref().map(|h| h.generation()) {
+                        Some(current) => {
+                            Hub::invalidate_upstream_locked(&mut inner, current);
+                        }
+                        None => {
+                            inner.dump_pending.clear();
+                            inner.title_pending.clear();
+                        }
+                    }
                 }
-                // Bounded hygiene: an Attach/DumpBacklog that never got its
-                // reply because the daemon died mid-flight would otherwise
-                // leak its entry forever. Reattaching on the next reconnect
-                // (above) re-inserts pending_backlog fresh; a dropped
-                // DumpBacklog is not retried, so its client-side caller times
-                // out on its own. The session list and layout stay: a
-                // transient gap must not publish `sessions:[]`.
-                inner.pending_backlog.clear();
-                inner.dump_pending.clear();
-                inner.title_pending.clear();
             }
             Err(_) => {
                 let mut inner = hub.inner.lock().unwrap();
@@ -2295,7 +2675,7 @@ pub fn serve(
                 inner.layout_dirty = true;
             }
             inner.file = file;
-            if inner.daemon.is_some() {
+            if Hub::daemon_connected(&inner) {
                 Hub::write_daemon(&mut inner, &Frame::Control(ControlMsg::ListSessionsDetailed));
             }
         });
@@ -2308,7 +2688,7 @@ pub fn serve(
         thread::spawn(move || loop {
             {
                 let mut inner = hub.inner.lock().unwrap();
-                if inner.daemon.is_some() {
+                if Hub::daemon_connected(&inner) {
                     Hub::write_daemon(&mut inner, &Frame::Control(ControlMsg::GetUsage));
                 }
             }
@@ -2341,9 +2721,25 @@ fn respond(
     extra: &[String],
     body: &[u8],
 ) -> std::io::Result<()> {
+    respond_inner(stream, status, ctype, extra, body, CACHE_NO_STORE, false)
+}
+
+/// Write a response with an explicit cache policy and optional HEAD
+/// semantics (headers carry the representation length, no body is written).
+/// Only the static bundle routes use this; everything else keeps the
+/// `no-store` default of [`respond`].
+fn respond_inner(
+    stream: &mut TcpStream,
+    status: &str,
+    ctype: &str,
+    extra: &[String],
+    body: &[u8],
+    cache_control: &str,
+    head_only: bool,
+) -> std::io::Result<()> {
     let mut head = format!(
         "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\
-         Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n",
+         Cache-Control: {cache_control}\r\nX-Content-Type-Options: nosniff\r\n",
         body.len()
     );
     if !ctype.is_empty() {
@@ -2355,7 +2751,9 @@ fn respond(
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
-    stream.write_all(body)?;
+    if !head_only {
+        stream.write_all(body)?;
+    }
     stream.flush()
 }
 
@@ -2920,33 +3318,85 @@ fn handle_conn(
         // self-contained/offline; that's proving-order item 4. Same-origin as
         // everything else in this file on purpose: a cross-origin page would
         // fail both the WS `Origin` check and the `SameSite=Strict` cookie.
-        ("GET", "/app") | ("GET", "/app/") => match web_asset(&hub.root, "index.html") {
-            Some((body, ctype)) => Ok(respond(&mut stream, "200 OK", ctype, &[], &body)?),
-            None => Ok(respond(
-                &mut stream,
-                "404 Not Found",
-                "",
-                &[],
-                b"web bundle not built - run `npm run build:web` in app/",
-            )?),
-        },
-        ("GET", p) if p.starts_with("/assets/") => match web_asset(&hub.root, p) {
-            Some((body, ctype)) => Ok(respond(&mut stream, "200 OK", ctype, &[], &body)?),
-            None => Ok(respond(&mut stream, "404 Not Found", "", &[], b"")?),
-        },
+        ("GET" | "HEAD", "/app") | ("GET" | "HEAD", "/app/") => {
+            let head_only = req.method == "HEAD";
+            match web_asset(&hub.root, "index.html") {
+                Some((body, ctype)) => Ok(respond_inner(
+                    &mut stream, "200 OK", ctype, &[], &body, CACHE_NO_STORE, head_only,
+                )?),
+                None => Ok(respond_inner(
+                    &mut stream,
+                    "404 Not Found",
+                    "",
+                    &[],
+                    b"web bundle not built - run `npm run build:web` in app/",
+                    CACHE_NO_STORE,
+                    head_only,
+                )?),
+            }
+        }
+        ("GET" | "HEAD", p) if p.starts_with("/assets/") => {
+            let head_only = req.method == "HEAD";
+            let accept = accept_encoding_header(&req);
+            match web_asset_negotiated(&hub.root, p, accept.as_deref()) {
+                Ok(asset) => {
+                    let mut extra = Vec::new();
+                    if let Some(enc) = asset.encoding {
+                        extra.push(format!("Content-Encoding: {}", enc.token()));
+                    }
+                    let cache = if asset.immutable {
+                        // The bytes at this URL depend on Accept-Encoding, so
+                        // caches must key on it even for identity responses.
+                        extra.push("Vary: Accept-Encoding".to_string());
+                        CACHE_IMMUTABLE
+                    } else {
+                        CACHE_NO_STORE
+                    };
+                    Ok(respond_inner(
+                        &mut stream, "200 OK", asset.ctype, &extra, &asset.body, cache, head_only,
+                    )?)
+                }
+                Err(StaticAssetError::NotAcceptable) => {
+                    Ok(respond(&mut stream, "406 Not Acceptable", "", &[], b"")?)
+                }
+                Err(StaticAssetError::NotFound) => Ok(respond_inner(
+                    &mut stream, "404 Not Found", "", &[], b"", CACHE_NO_STORE, head_only,
+                )?),
+            }
+        }
         // PWA install surface (spec §7). Public like the rest of the bundle —
         // the manifest and icon hold no secrets, and the security boundary is
         // still `/api/*` + `/ws`. Without these "Add to Home Screen" gives a
         // browser-chrome window instead of a standalone app, and the URL bar
         // eats ~15% of a phone screen.
-        ("GET", "/manifest.webmanifest") => match web_asset(&hub.root, "manifest.webmanifest") {
-            Some((body, _)) => Ok(respond(&mut stream, "200 OK", CT_MANIFEST, &[], &body)?),
-            None => Ok(respond(&mut stream, "404 Not Found", "", &[], b"")?),
-        },
-        ("GET", "/icon.png") => match web_asset(&hub.root, "icon.png") {
-            Some((body, _)) => Ok(respond(&mut stream, "200 OK", CT_PNG, &[], &body)?),
-            None => Ok(respond(&mut stream, "404 Not Found", "", &[], b"")?),
-        },
+        ("GET" | "HEAD", "/manifest.webmanifest") => {
+            let head_only = req.method == "HEAD";
+            match web_asset(&hub.root, "manifest.webmanifest") {
+                Some((body, _)) => Ok(respond_inner(
+                    &mut stream, "200 OK", CT_MANIFEST, &[], &body, CACHE_NO_STORE, head_only,
+                )?),
+                None => Ok(respond_inner(
+                    &mut stream, "404 Not Found", "", &[], b"", CACHE_NO_STORE, head_only,
+                )?),
+            }
+        }
+        ("GET" | "HEAD", "/icon.png") => {
+            let head_only = req.method == "HEAD";
+            match web_asset(&hub.root, "icon.png") {
+                Some((body, _)) => Ok(respond_inner(
+                    &mut stream, "200 OK", CT_PNG, &[], &body, CACHE_NO_STORE, head_only,
+                )?),
+                None => Ok(respond_inner(
+                    &mut stream, "404 Not Found", "", &[], b"", CACHE_NO_STORE, head_only,
+                )?),
+            }
+        }
+        ("HEAD", path) if asset(path).is_some() => {
+            let (body, ctype) = asset(path).unwrap();
+            Ok(respond_inner(
+                &mut stream, "200 OK", ctype, &[], body, CACHE_NO_STORE, true,
+            )?)
+        }
         ("GET", path) => match asset(path) {
             Some((body, ctype)) => Ok(respond(&mut stream, "200 OK", ctype, &[], body)?),
             None => Ok(respond(&mut stream, "404 Not Found", "", &[], b"")?),
@@ -2975,18 +3425,261 @@ fn web_asset(root: &Path, rel: &str) -> Option<(Vec<u8>, &'static str)> {
         return None;
     }
     let rel = rel.trim_start_matches('/');
-    let path = {
-        let installed = root.join("web").join(rel);
-        if installed.is_file() { installed } else { Path::new("app/out/web").join(rel) }
-    };
-    let ctype = if rel.ends_with(".js") {
+    let path = web_bundle_path(root, rel);
+    let ctype = content_type_for(rel);
+    std::fs::read(&path).ok().map(|b| (b, ctype))
+}
+
+/// Resolve a bundle-relative path to the file to read: the installed bundle
+/// under `<root>/web/` when present, else the dev build at `app/out/web/`.
+fn web_bundle_path(root: &Path, rel: &str) -> PathBuf {
+    let installed = root.join("web").join(rel);
+    if installed.is_file() { installed } else { Path::new("app/out/web").join(rel) }
+}
+
+fn content_type_for(rel: &str) -> &'static str {
+    if rel.ends_with(".js") {
         CT_JS
     } else if rel.ends_with(".css") {
         CT_CSS
+    } else if rel.ends_with(".wasm") {
+        CT_WASM
+    } else if rel.ends_with(".png") {
+        CT_PNG
+    } else if rel.ends_with(".webmanifest") {
+        CT_MANIFEST
     } else {
         CT_HTML
+    }
+}
+
+/// Whether `rel` (a request path such as `/assets/index-AbCd1234.js`) names a
+/// content-hashed public bundle asset: under `assets/`, a `.js`/`.css`/`.wasm`
+/// file whose stem ends `-<hash>` with Vite's 8-character base64url hash.
+/// Mirrors the `HASHED` pattern in `app/scripts/precompress-web.mjs`. Only
+/// these URLs may carry the immutable cache policy or a precompressed
+/// variant; everything else stays `no-store` identity.
+fn is_hashed_asset(rel: &str) -> bool {
+    let rel = rel.trim_start_matches('/');
+    let Some(rest) = rel.strip_prefix("assets/") else { return false };
+    let base = rest.rsplit('/').next().unwrap_or(rest);
+    let Some((stem, ext)) = base.rsplit_once('.') else { return false };
+    if ext != "js" && ext != "css" && ext != "wasm" {
+        return false;
+    }
+    // `<name>-<8-char hash>`: the dash sits exactly 9 bytes before the end
+    // of the stem (the hash itself may contain `-`, so anchor on length).
+    let bytes = stem.as_bytes();
+    bytes.len() > 9
+        && bytes[bytes.len() - 9] == b'-'
+        && bytes[bytes.len() - 8..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+}
+
+/// A precompressed content encoding the bundle can offer, in server
+/// preference order for equal quality weights (Brotli first: it is the
+/// smaller representation for JS/CSS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContentEncoding {
+    Brotli,
+    Gzip,
+}
+
+impl ContentEncoding {
+    fn token(self) -> &'static str {
+        match self {
+            ContentEncoding::Brotli => "br",
+            ContentEncoding::Gzip => "gzip",
+        }
+    }
+    fn suffix(self) -> &'static str {
+        match self {
+            ContentEncoding::Brotli => ".br",
+            ContentEncoding::Gzip => ".gz",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Negotiated {
+    Encoding(ContentEncoding),
+    Identity,
+    NotAcceptable,
+}
+
+/// Parse an RFC 9110 `qvalue` (`0`, `0.5`, `1.000`, …). Anything malformed —
+/// non-numeric, negative, more than 3 fraction digits, or above 1 — is
+/// `None`, and the caller treats the whole encoding token as absent.
+fn parse_qvalue(raw: &str) -> Option<f32> {
+    let raw = raw.trim();
+    let (int, frac) = match raw.split_once('.') {
+        Some((int, frac)) => (int, frac),
+        None => (raw, ""),
     };
-    std::fs::read(&path).ok().map(|b| (b, ctype))
+    if int.is_empty()
+        || !int.bytes().all(|b| b.is_ascii_digit())
+        || frac.len() > 3
+        || !frac.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let value: f32 = raw.parse().ok()?;
+    (0.0..=1.0).contains(&value).then_some(value)
+}
+
+/// The quality weights carried by one `Accept-Encoding` header value:
+/// `(br, gzip, identity, *)`, each `None` when not listed with a valid `q`.
+/// The first valid occurrence of a token wins; unknown tokens are ignored.
+fn encoding_qualities(header: &str) -> (Option<f32>, Option<f32>, Option<f32>, Option<f32>) {
+    let (mut br, mut gzip, mut identity, mut star) = (None, None, None, None);
+    for part in header.split(',') {
+        let mut pieces = part.split(';');
+        let token = pieces.next().unwrap_or("").trim().to_ascii_lowercase();
+        let mut quality = Some(1.0f32);
+        for param in pieces {
+            let Some((name, value)) = param.split_once('=') else { continue };
+            if name.trim().eq_ignore_ascii_case("q") {
+                quality = parse_qvalue(value);
+                break;
+            }
+        }
+        let Some(q) = quality else { continue };
+        let slot = match token.as_str() {
+            "br" => &mut br,
+            "gzip" => &mut gzip,
+            "identity" => &mut identity,
+            "*" => &mut star,
+            _ => continue,
+        };
+        if slot.is_none() {
+            *slot = Some(q);
+        }
+    }
+    (br, gzip, identity, star)
+}
+
+/// Negotiate one representation for an `Accept-Encoding` header. The
+/// highest-quality available encoding wins, Brotli breaking ties; an
+/// encoding the client did not list counts only via `*`. Identity is the
+/// fallback unless the client excluded it (`identity;q=0`, or `*;q=0`
+/// without an explicit identity entry) — then, with nothing acceptable
+/// left, the answer is `NotAcceptable` rather than bytes the client
+/// refused. No header at all means identity only.
+fn negotiate_encoding(
+    accept: Option<&str>,
+    has_br: bool,
+    has_gzip: bool,
+) -> Negotiated {
+    let Some(accept) = accept else { return Negotiated::Identity };
+    let (br, gzip, identity, star) = encoding_qualities(accept);
+    let effective = |q: Option<f32>| q.or(star);
+    let mut best: Option<(ContentEncoding, f32)> = None;
+    for (enc, available, listed) in [
+        (ContentEncoding::Brotli, has_br, effective(br)),
+        (ContentEncoding::Gzip, has_gzip, effective(gzip)),
+    ] {
+        let Some(q) = listed.filter(|q| *q > 0.0 && available) else { continue };
+        // Brotli is considered first and only a strictly higher quality
+        // displaces it, so equal weights keep the server preference.
+        if best.is_none_or(|(_, best_q)| q > best_q) {
+            best = Some((enc, q));
+        }
+    }
+    if let Some((enc, _)) = best {
+        return Negotiated::Encoding(enc);
+    }
+    match effective(identity) {
+        Some(0.0) => Negotiated::NotAcceptable,
+        _ => Negotiated::Identity,
+    }
+}
+
+/// Join every `Accept-Encoding` header line (HTTP allows repeating the
+/// header; [`Request::header`] alone would see only the first).
+fn accept_encoding_header(req: &Request) -> Option<String> {
+    let mut values = req
+        .headers
+        .iter()
+        .filter(|(k, _)| k == "accept-encoding")
+        .map(|(_, v)| v.as_str());
+    let first = values.next()?;
+    let mut joined = first.to_string();
+    for value in values {
+        joined.push(',');
+        joined.push_str(value);
+    }
+    Some(joined)
+}
+
+struct StaticAsset {
+    body: Vec<u8>,
+    ctype: &'static str,
+    encoding: Option<ContentEncoding>,
+    immutable: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StaticAssetError {
+    NotFound,
+    NotAcceptable,
+}
+
+/// Load one `/assets/…` file, negotiating a precompressed sibling when the
+/// asset is content-hashed JS/CSS and the client accepts an available
+/// variant. Direct requests for a `.gz`/`.br` sibling are refused — the
+/// suffixes are an internal representation detail, never addressable, so a
+/// request can only ever name the original file. Variants are read from the
+/// same directory the original resolved to (installed bundle or dev build).
+fn web_asset_negotiated(
+    root: &Path,
+    rel: &str,
+    accept_encoding: Option<&str>,
+) -> Result<StaticAsset, StaticAssetError> {
+    if rel.contains("..") || rel.ends_with(".gz") || rel.ends_with(".br") {
+        return Err(StaticAssetError::NotFound);
+    }
+    let rel = rel.trim_start_matches('/');
+    let immutable = is_hashed_asset(rel);
+    let compressible =
+        immutable && (rel.ends_with(".js") || rel.ends_with(".css"));
+    let path = web_bundle_path(root, rel);
+    if !path.is_file() {
+        return Err(StaticAssetError::NotFound);
+    }
+    let sibling = |enc: ContentEncoding| {
+        let mut os = path.as_os_str().to_owned();
+        os.push(enc.suffix());
+        PathBuf::from(os)
+    };
+    let has_br = compressible && sibling(ContentEncoding::Brotli).is_file();
+    let has_gzip = compressible && sibling(ContentEncoding::Gzip).is_file();
+    let ctype = content_type_for(rel);
+    let read = |p: &Path| std::fs::read(p).map_err(|_| StaticAssetError::NotFound);
+    match negotiate_encoding(accept_encoding, has_br, has_gzip) {
+        Negotiated::NotAcceptable => Err(StaticAssetError::NotAcceptable),
+        Negotiated::Identity => Ok(StaticAsset {
+            body: read(&path)?,
+            ctype,
+            encoding: None,
+            immutable,
+        }),
+        Negotiated::Encoding(enc) => {
+            let variant = sibling(enc);
+            // A variant that vanished between the existence check and the
+            // read falls back to the original bytes, still labelled with
+            // the negotiated encoding only when the variant was served.
+            match std::fs::read(&variant) {
+                Ok(body) => Ok(StaticAsset { body, ctype, encoding: Some(enc), immutable }),
+                Err(_) => Ok(StaticAsset {
+                    body: read(&path)?,
+                    ctype,
+                    encoding: None,
+                    immutable,
+                }),
+            }
+        }
+    }
 }
 
 /// Pump one browser WebSocket. Reads happen here; ALL writes happen on a
@@ -3001,14 +3694,20 @@ fn ws_session(stream: TcpStream, hub: &Arc<Hub>) -> anyhow::Result<()> {
     let shutdown = stream.try_clone()?;
     let (id, rx) = hub.add_client();
 
+    let hub_writer = Arc::clone(hub);
     let writer = thread::spawn(move || {
         let mut ws = WebSocket::from_raw_socket(write_stream, Role::Server, None);
         while let Ok(out) = rx.recv() {
-            let msg = match out {
+            let msg = match &out {
                 Out::Text(t) => Message::text(t.as_str()),
                 Out::Binary(b) => Message::binary(b.as_slice().to_vec()),
             };
-            if ws.send(msg).is_err() {
+            let sent = ws.send(msg);
+            // Release this frame's W3 byte reservation whether the send
+            // worked or not: a failed send ends the connection and the
+            // reader's remove_client subtracts whatever else remains.
+            hub_writer.note_out_sent(id, &out);
+            if sent.is_err() {
                 break;
             }
         }
@@ -3043,14 +3742,11 @@ mod tests {
     #[test]
     fn ui_telemetry_stays_on_the_control_socket() {
         let (tx, _rx) = std::sync::mpsc::sync_channel(1);
-        let control = Client { id: 1, open: None, pi: None, tx: tx.clone() };
-        let pane = Client {
-            id: 2,
-            open: Some("amber-1-1-0-a".into()),
-            pi: None,
-            tx: tx.clone(),
-        };
-        let pi = Client { id: 3, open: None, pi: Some("amber-1-1-0-p".into()), tx };
+        let control = Client::new(1, tx.clone());
+        let mut pane = Client::new(2, tx.clone());
+        pane.open = Some("amber-1-1-0-a".into());
+        let mut pi = Client::new(3, tx);
+        pi.pi = Some("amber-1-1-0-p".into());
         assert!(Hub::wants_ui_telemetry(&control));
         assert!(!Hub::wants_ui_telemetry(&pane));
         assert!(!Hub::wants_ui_telemetry(&pi));
@@ -3615,6 +4311,106 @@ mod tests {
     }
 
     #[test]
+    fn encoding_negotiation_prefers_quality_then_brotli() {
+        use ContentEncoding::{Brotli, Gzip};
+        let both = |h: Option<&str>| negotiate_encoding(h, true, true);
+        assert_eq!(both(None), Negotiated::Identity);
+        assert_eq!(both(Some("")), Negotiated::Identity);
+        assert_eq!(both(Some("gzip")), Negotiated::Encoding(Gzip));
+        assert_eq!(both(Some("br")), Negotiated::Encoding(Brotli));
+        // Equal weights: server preference (Brotli), listed in any order.
+        assert_eq!(both(Some("gzip, br")), Negotiated::Encoding(Brotli));
+        assert_eq!(both(Some("br, gzip")), Negotiated::Encoding(Brotli));
+        assert_eq!(both(Some("*")), Negotiated::Encoding(Brotli));
+        // Quality wins over preference; q=0 refuses that encoding only.
+        assert_eq!(both(Some("br;q=0.2, gzip;q=0.9")), Negotiated::Encoding(Gzip));
+        assert_eq!(both(Some("br;q=0, gzip")), Negotiated::Encoding(Gzip));
+        assert_eq!(both(Some("BR;q=1.0, GZip;q=0.5")), Negotiated::Encoding(Brotli));
+        assert_eq!(both(Some("gzip;q=0, br;q=0")), Negotiated::Identity);
+        assert_eq!(both(Some("zstd")), Negotiated::Identity);
+        // Wildcard quality applies to unlisted encodings; explicit wins.
+        assert_eq!(both(Some("*;q=0.4, gzip;q=0.9")), Negotiated::Encoding(Gzip));
+        assert_eq!(both(Some("*;q=0.4, br;q=0")), Negotiated::Encoding(Gzip));
+    }
+
+    #[test]
+    fn encoding_negotiation_identity_exclusion_and_missing_variants() {
+        use ContentEncoding::{Brotli, Gzip};
+        // Identity explicitly or implicitly refused, nothing acceptable left.
+        assert_eq!(
+            negotiate_encoding(Some("identity;q=0"), true, true),
+            Negotiated::NotAcceptable
+        );
+        assert_eq!(
+            negotiate_encoding(Some("gzip;q=0, br;q=0, identity;q=0"), true, true),
+            Negotiated::NotAcceptable
+        );
+        assert_eq!(
+            negotiate_encoding(Some("*;q=0"), true, true),
+            Negotiated::NotAcceptable
+        );
+        // …but an acceptable variant still serves.
+        assert_eq!(
+            negotiate_encoding(Some("identity;q=0, gzip"), true, true),
+            Negotiated::Encoding(Gzip)
+        );
+        assert_eq!(
+            negotiate_encoding(Some("*;q=0, br"), true, true),
+            Negotiated::Encoding(Brotli)
+        );
+        // Missing variant: the wanted encoding is absent on disk, the other
+        // is unlisted (not acceptable), so identity serves instead of 406 —
+        // unless identity was refused too.
+        assert_eq!(negotiate_encoding(Some("br"), false, true), Negotiated::Identity);
+        assert_eq!(negotiate_encoding(Some("br, gzip"), false, true), Negotiated::Encoding(Gzip));
+        assert_eq!(negotiate_encoding(Some("br"), false, false), Negotiated::Identity);
+        assert_eq!(
+            negotiate_encoding(Some("identity;q=0, br"), false, true),
+            Negotiated::NotAcceptable
+        );
+        assert_eq!(
+            negotiate_encoding(Some("*;q=0"), false, false),
+            Negotiated::NotAcceptable
+        );
+    }
+
+    #[test]
+    fn encoding_negotiation_malformed_quality_never_selects_the_token() {
+        use ContentEncoding::Gzip;
+        for bad in ["gzip;q=banana", "gzip;q=2", "gzip;q=1.5", "gzip;q=", "gzip;q=-0.5", "gzip;q=0.1234"] {
+            assert_eq!(
+                negotiate_encoding(Some(bad), true, true),
+                Negotiated::Identity,
+                "{bad} must not select gzip"
+            );
+        }
+        // A malformed token does not poison the rest of the header.
+        assert_eq!(
+            negotiate_encoding(Some("gzip;q=banana, br"), true, true),
+            Negotiated::Encoding(ContentEncoding::Brotli)
+        );
+        assert_eq!(negotiate_encoding(Some(" gzip ; q=0.5 "), true, true), Negotiated::Encoding(Gzip));
+        assert_eq!(parse_qvalue("1.000"), Some(1.0));
+        assert_eq!(parse_qvalue("0."), Some(0.0));
+        assert_eq!(parse_qvalue(".5"), None);
+    }
+
+    #[test]
+    fn hashed_asset_detection_matches_vite_names() {
+        assert!(is_hashed_asset("/assets/index-387GNbBU.js"));
+        assert!(is_hashed_asset("assets/main-Cf-fR41v.js")); // dash inside the hash
+        assert!(is_hashed_asset("/assets/Editor-BfMUHmOH.css"));
+        assert!(is_hashed_asset("/assets/index-Bl9UDbUr.css"));
+        assert!(!is_hashed_asset("/assets/plain.js"));
+        assert!(!is_hashed_asset("/assets/some-long-name.js"));
+        assert!(!is_hashed_asset("/index-387GNbBU.js")); // not under assets/
+        assert!(!is_hashed_asset("/assets/index-387GNbBU.js.gz")); // variant, not an asset
+        assert!(!is_hashed_asset("/assets/index-387GNb.js")); // short hash
+        assert!(!is_hashed_asset("/assets/index-387GNbBUX.js")); // long hash
+        assert!(!is_hashed_asset("/assets/index-387GNbBU.png"));
+    }
+
+    #[test]
     fn embedded_mobile_client_has_sticky_shift() {
         let js = include_str!("../assets/app.js");
         let html = include_str!("../assets/index.html");
@@ -3749,6 +4545,141 @@ mod tests {
         assert!(hub.inner.lock().unwrap().borrows.is_empty());
     }
 
+    /// Drain every already-queued frame for `id`, releasing each frame's
+    /// reservation exactly as the ws writer thread does after its send.
+    fn drain_and_release(hub: &Hub, id: u64, rx: &Receiver<Out>) {
+        while let Ok(out) = rx.try_recv() {
+            hub.note_out_sent(id, &out);
+        }
+    }
+
+    #[test]
+    fn queued_bytes_return_to_zero() {
+        let hub = borrow_hub(vec![s("a", "shell")]);
+        let (id, rx) = hub.add_client();
+        drain_and_release(&hub, id, &rx);
+        {
+            let inner = hub.inner.lock().unwrap();
+            assert_eq!(inner.clients[0].queued_bytes, 0);
+            assert_eq!(inner.clients[0].queued_msgs, 0);
+            assert!(inner.clients[0].queued_since.is_none());
+            assert_eq!(inner.total_queued_bytes, 0);
+        }
+        // Reserve one payload + overhead, in-flight included, then release.
+        {
+            let mut inner = hub.inner.lock().unwrap();
+            Hub::queue(
+                &mut inner,
+                |c| c.id == id,
+                Out::Binary(Arc::new(vec![7u8; 100])),
+            );
+        }
+        {
+            let inner = hub.inner.lock().unwrap();
+            assert_eq!(inner.clients[0].queued_bytes, 100 + OUT_OVERHEAD);
+            assert_eq!(inner.clients[0].queued_msgs, 1);
+            assert!(inner.clients[0].queued_since.is_some());
+            assert_eq!(inner.total_queued_bytes, 100 + OUT_OVERHEAD);
+        }
+        let sent = recv_out(&rx);
+        hub.note_out_sent(id, &sent);
+        let inner = hub.inner.lock().unwrap();
+        assert_eq!(inner.clients[0].queued_bytes, 0, "reservation leaked after send");
+        assert_eq!(inner.clients[0].queued_msgs, 0);
+        assert!(inner.clients[0].queued_since.is_none());
+        assert_eq!(inner.total_queued_bytes, 0, "global reservation leaked after send");
+    }
+
+    #[test]
+    fn slow_viewer_cannot_block_controls() {
+        let hub = borrow_hub(vec![s("amber-1-1-0-a", "claude")]);
+        let (slow, rx_slow) = hub.add_client();
+        let (fast, rx_fast) = hub.add_client();
+        drain_and_release(&hub, slow, &rx_slow);
+        drain_and_release(&hub, fast, &rx_fast);
+        // The slow client holds a grid borrow, as after `open` + `resize`.
+        {
+            let mut inner = hub.inner.lock().unwrap();
+            let pos = inner.clients.iter().position(|c| c.id == slow).unwrap();
+            inner.clients[pos].open = Some("amber-1-1-0-a".into());
+            inner.borrows.insert(
+                "amber-1-1-0-a".into(),
+                Borrow { client: slow, prior: (80, 24), set: Some((46, 40)) },
+            );
+        }
+        // A lone maximum-size frame is admitted onto the empty queue; the
+        // next byte of backlog then evicts ONLY the slow client.
+        {
+            let mut inner = hub.inner.lock().unwrap();
+            Hub::queue(
+                &mut inner,
+                |c| c.id == slow,
+                Out::Binary(Arc::new(vec![0u8; CLIENT_QUEUE_MAX_BYTES])),
+            );
+            assert!(inner.clients.iter().any(|c| c.id == slow), "lone frame must be admitted");
+            Hub::queue(
+                &mut inner,
+                |c| c.id == slow,
+                Out::Binary(Arc::new(vec![1u8; 1])),
+            );
+        }
+        let inner = hub.inner.lock().unwrap();
+        assert!(!inner.clients.iter().any(|c| c.id == slow), "wedged client not evicted");
+        assert!(inner.clients.iter().any(|c| c.id == fast), "healthy client was evicted too");
+        assert!(inner.borrows.is_empty(), "evicted client's borrow leaked");
+        assert_eq!(inner.total_queued_bytes, 0, "evicted reservation not released");
+        drop(inner);
+        // Control still flows to the healthy client afterwards.
+        hub.on_frame(Frame::Control(ControlMsg::Sessions {
+            sessions: vec![s("amber-1-1-0-a", "claude")],
+        }));
+        let mut saw_sessions = false;
+        while let Ok(out) = rx_fast.try_recv() {
+            if let Out::Text(t) = out {
+                if t.contains("\"t\":\"sessions\"") {
+                    saw_sessions = true;
+                }
+            }
+        }
+        assert!(saw_sessions, "control push never reached the healthy client");
+    }
+
+    #[test]
+    fn disconnect_frees_borrow_once_and_cancels_the_viewer() {
+        let hub = borrow_hub(vec![s("amber-1-1-0-a", "claude")]);
+        let (id, rx) = hub.add_client();
+        // Register a viewer exactly as `start_viewer` would (no thread:
+        // the registry entry is what teardown must release), plus the
+        // borrow `open`+`resize` would have recorded.
+        let (handle, _spec) = viewer::new_viewer(id, "amber-1-1-0-a", 7, None);
+        {
+            let mut inner = hub.inner.lock().unwrap();
+            inner.viewers.insert(id, handle);
+            inner.borrows.insert(
+                "amber-1-1-0-a".into(),
+                Borrow { client: id, prior: (80, 24), set: Some((46, 40)) },
+            );
+            let pos = inner.clients.iter().position(|c| c.id == id).unwrap();
+            inner.clients[pos].open = Some("amber-1-1-0-a".into());
+        }
+        hub.remove_client(id);
+        {
+            let inner = hub.inner.lock().unwrap();
+            assert!(inner.borrows.is_empty(), "borrow not freed on disconnect");
+            assert!(inner.viewers.is_empty(), "viewer registration leaked on disconnect");
+            assert_eq!(inner.total_queued_bytes, 0, "queue reservation leaked on disconnect");
+        }
+        // Exactly once: a stale second removal (reader thread finally
+        // noticing) finds nothing and changes nothing.
+        hub.remove_client(id);
+        let inner = hub.inner.lock().unwrap();
+        assert!(inner.borrows.is_empty());
+        assert!(inner.viewers.is_empty());
+        assert_eq!(inner.total_queued_bytes, 0);
+        drop(inner);
+        let _ = rx;
+    }
+
     #[test]
     fn opening_another_session_releases_the_first() {
         let hub = borrow_hub(vec![s("amber-1-1-0-a", "claude"), s("amber-1-1-1-b", "shell")]);
@@ -3787,7 +4718,7 @@ mod tests {
     fn parse_browser_msg_accepts_the_whole_whitelist() {
         assert_eq!(
             parse_browser_msg(r#"{"t":"open","name":"amber-1-1-0-a"}"#),
-            Some(BrowserMsg::Open { name: "amber-1-1-0-a".into() })
+            Some(BrowserMsg::Open { name: "amber-1-1-0-a".into(), cursor: None })
         );
         assert_eq!(
             parse_browser_msg(r#"{"t":"close","name":"s"}"#),
@@ -4136,12 +5067,12 @@ mod tests {
         let live = [s("s", "shell"), s("t", "shell")];
         // open with nothing open -> just Attach.
         assert_eq!(
-            map_browser_msg(&BrowserMsg::Open { name: "s".into() }, None, &live),
+            map_browser_msg(&BrowserMsg::Open { name: "s".into(), cursor: None }, None, &live),
             vec![ControlMsg::Attach { name: "s".into(), raw_client: false, preview: false, resume: None }]
         );
         // open while another is open -> switch (Detach old, Attach new).
         assert_eq!(
-            map_browser_msg(&BrowserMsg::Open { name: "t".into() }, Some("s"), &live),
+            map_browser_msg(&BrowserMsg::Open { name: "t".into(), cursor: None }, Some("s"), &live),
             vec![
                 ControlMsg::Detach { name: "s".into() },
                 ControlMsg::Attach { name: "t".into(), raw_client: false, preview: false, resume: None },
@@ -4149,7 +5080,7 @@ mod tests {
         );
         // re-open the same session -> no churn.
         assert_eq!(
-            map_browser_msg(&BrowserMsg::Open { name: "s".into() }, Some("s"), &live),
+            map_browser_msg(&BrowserMsg::Open { name: "s".into(), cursor: None }, Some("s"), &live),
             vec![ControlMsg::Attach { name: "s".into(), raw_client: false, preview: false, resume: None }]
         );
         // close -> Detach.
@@ -4165,7 +5096,7 @@ mod tests {
         // the daemon at all (spec §5: "only for a name currently in the live
         // session list").
         let live = [s("s", "shell")];
-        assert!(map_browser_msg(&BrowserMsg::Open { name: "ghost".into() }, None, &live).is_empty());
+        assert!(map_browser_msg(&BrowserMsg::Open { name: "ghost".into(), cursor: None }, None, &live).is_empty());
         assert!(map_browser_msg(&BrowserMsg::Close { name: "ghost".into() }, None, &live)
             .is_empty());
         assert!(map_browser_msg(&BrowserMsg::Focus { name: "ghost".into() }, None, &live)
@@ -4833,7 +5764,19 @@ mod tests {
             let mut inner = hub.inner.lock().unwrap();
             assert!(inner.daemon.is_some());
             Hub::write_daemon(&mut inner, &Frame::Control(ControlMsg::WatchSessions));
-            assert!(inner.daemon.is_none());
+        }
+        // The writer is asynchronous now (W3): the enqueued frame fails
+        // on its writer thread, whose callback then drops the daemon
+        // handle and shuts the socket down to wake the reader. The
+        // contract is unchanged — the handle goes away and the link
+        // reconnects — only the timing moved off the caller's lock.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while hub.inner.lock().unwrap().daemon.is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "failed upstream writer never dropped the daemon handle"
+            );
+            thread::sleep(Duration::from_millis(10));
         }
 
         listener.set_nonblocking(true).unwrap();
@@ -4850,6 +5793,214 @@ mod tests {
                 }
                 Err(error) => panic!("second daemon accept failed: {error}"),
             }
+        }
+    }
+
+    /// W3: a wedged upstream writer (daemon not reading) must not stall
+    /// unrelated hub work, overload must invalidate freshness
+    /// immediately, and nothing queued behind the stuck frame may ever
+    /// be sent after the link is torn down.
+    #[test]
+    fn backpressured_upstream_never_blocks_hub_and_overload_invalidates() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::new(dir.path().join("daemon.sock"), dir.path().to_path_buf());
+        let (client_id, rx) = hub.add_client();
+        let _ = recv_out(&rx);
+        let _ = recv_out(&rx);
+        hub.on_frame(Frame::Control(ControlMsg::Sessions {
+            sessions: vec![s("amber-1-1-0-a", "shell")],
+        }));
+        let _ = recv_out(&rx);
+        {
+            let mut inner = hub.inner.lock().unwrap();
+            inner
+                .clients
+                .iter_mut()
+                .find(|c| c.id == client_id)
+                .unwrap()
+                .open = Some("amber-1-1-0-a".into());
+        }
+
+        let (sink, control) = upstream::StallSink::new();
+        let failures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hook: upstream::FailureHook = {
+            let failures = Arc::clone(&failures);
+            Arc::new(move || {
+                failures.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        let handle = upstream::Handle::spawn(
+            sink,
+            77,
+            upstream::Limits {
+                max_msgs: 2,
+                max_bytes: 1 << 20,
+                max_age: Duration::from_secs(30),
+                write_timeout: Duration::from_millis(200),
+            },
+            hook,
+        );
+        {
+            let mut inner = hub.inner.lock().unwrap();
+            inner.daemon = Some(handle.clone());
+            inner.snapshot_received = true;
+        }
+
+        hub.input(client_id, vec![b'a'; 8]);
+        hub.input(client_id, vec![b'b'; 8]);
+        control.wait_entered(1);
+        assert_eq!(handle.stats().msgs, 2, "in-flight + queued, both charged");
+
+        // Unrelated hub work completes while the writer is wedged — run
+        // it under a timeout so a regression fails instead of hanging.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let hub2 = Arc::clone(&hub);
+        thread::spawn(move || {
+            let _ = done_tx.send(hub2.sessions_json());
+        });
+        let body = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("hub blocked behind the wedged upstream writer");
+        assert!(body.contains("amber-1-1-0-a"), "{body}");
+        assert!(body.contains("\"upstreamFresh\":true"), "{body}");
+
+        // The next input overloads the tiny queue: explicit disconnect.
+        // Freshness is withdrawn while the writer is still stalled.
+        hub.input(client_id, vec![b'c'; 8]);
+        {
+            let inner = hub.inner.lock().unwrap();
+            assert!(inner.daemon.is_none(), "overloaded upstream must leave the hub now");
+            assert!(!inner.snapshot_received, "freshness must invalidate promptly");
+        }
+        let stale: serde_json::Value =
+            serde_json::from_str(&hub.sessions_json()).unwrap();
+        assert_eq!(stale["upstreamFresh"], false);
+        let Out::Text(lost) = recv_out(&rx) else { panic!("expected the lost-upstream signal") };
+        let lost: serde_json::Value = serde_json::from_str(&lost).unwrap();
+        assert_eq!(lost, serde_json::json!({ "t": "upstream", "fresh": false }));
+
+        // Input on a stale link is gated off entirely, never queued.
+        hub.input(client_id, vec![b'd'; 8]);
+
+        control.release();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !handle.is_done() {
+            assert!(Instant::now() < deadline, "writer thread never exited");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            control.written(),
+            proto::encode(&Frame::Data {
+                session: "amber-1-1-0-a".into(),
+                bytes: vec![b'a'; 8]
+            }),
+            "only the frame already in flight may complete; queued input is discarded, not resent"
+        );
+        assert_eq!(control.shutdowns(), 1);
+        assert_eq!(failures.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            handle.stats(),
+            upstream::Stats { msgs: 0, bytes: 0, oldest_age: None },
+            "overload must release every upstream reservation"
+        );
+    }
+
+    /// W3: disconnecting a link's writer wakes its blocked reader half,
+    /// the failure hook invalidates the hub generation, and a
+    /// replacement writer serves only new frames — nothing from the dead
+    /// link is replayed onto it.
+    #[cfg(unix)]
+    #[test]
+    fn upstream_disconnect_wakes_reader_and_replacement_writer_serves() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::new(dir.path().join("daemon.sock"), dir.path().to_path_buf());
+        let failures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hook_for = |generation: u64| -> upstream::FailureHook {
+            let weak = Arc::downgrade(&hub);
+            let failures = Arc::clone(&failures);
+            Arc::new(move || {
+                failures.fetch_add(1, Ordering::SeqCst);
+                if let Some(hub) = weak.upgrade() {
+                    let mut inner = hub.inner.lock().unwrap();
+                    Hub::invalidate_upstream_locked(&mut inner, generation);
+                }
+            })
+        };
+
+        let (peer, web_end) = transport::test_pair().unwrap();
+        let (mut peer_read, _peer_write) = peer.into_split().unwrap();
+        let (web_read, web_write) = web_end.into_split().unwrap();
+        let handle1 = upstream::Handle::spawn(
+            web_write,
+            41,
+            upstream::Limits::production(Duration::from_secs(1)),
+            hook_for(41),
+        );
+        {
+            let mut inner = hub.inner.lock().unwrap();
+            inner.daemon = Some(handle1.clone());
+            inner.snapshot_received = true;
+        }
+        let (reader_done_tx, reader_done_rx) = std::sync::mpsc::channel();
+        let reader_hub = Arc::clone(&hub);
+        thread::spawn(move || {
+            reader_hub.read_loop(web_read);
+            let _ = reader_done_tx.send(());
+        });
+        {
+            let mut inner = hub.inner.lock().unwrap();
+            Hub::write_daemon(&mut inner, &Frame::Control(ControlMsg::WatchSessions));
+        }
+        let mut peer_reader = FrameReader::new(&mut peer_read);
+        assert_eq!(peer_reader.next(), Frame::Control(ControlMsg::WatchSessions));
+        drop(peer_reader);
+
+        handle1.disconnect();
+        reader_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reader half stayed blocked after upstream disconnect");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !handle1.is_done() || hub.inner.lock().unwrap().daemon.is_some() {
+            assert!(Instant::now() < deadline, "writer/hook teardown never settled");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(failures.load(Ordering::SeqCst), 1);
+        assert!(!hub.inner.lock().unwrap().snapshot_received);
+
+        let (peer2, web_end2) = transport::test_pair().unwrap();
+        let (mut peer2_read, _peer2_write) = peer2.into_split().unwrap();
+        let (_web_read2, web_write2) = web_end2.into_split().unwrap();
+        let handle2 = upstream::Handle::spawn(
+            web_write2,
+            42,
+            upstream::Limits::production(Duration::from_secs(1)),
+            hook_for(42),
+        );
+        {
+            let mut inner = hub.inner.lock().unwrap();
+            inner.daemon = Some(handle2.clone());
+        }
+        {
+            let mut inner = hub.inner.lock().unwrap();
+            Hub::write_daemon(
+                &mut inner,
+                &Frame::Control(ControlMsg::WatchMemoryPressure { version: 2 }),
+            );
+        }
+        let mut peer2_reader = FrameReader::new(&mut peer2_read);
+        assert_eq!(
+            peer2_reader.next(),
+            Frame::Control(ControlMsg::WatchMemoryPressure { version: 2 })
+        );
+        drop(peer2_reader);
+        let extra = read_frames_for(&mut peer2_read, Duration::from_millis(300));
+        assert!(extra.is_empty(), "dead link's frames must not replay: {extra:?}");
+
+        handle2.disconnect();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !handle2.is_done() {
+            assert!(Instant::now() < deadline, "replacement writer never exited");
+            thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -4897,13 +6048,32 @@ mod tests {
         }
         fn next(&mut self) -> Frame {
             let mut buf = [0u8; 4096];
+            // Accepted sockets carry a 5 s read timeout, so a single
+            // `read` expiry surfaces as WouldBlock — under heavy parallel
+            // test load the hub/viewer threads may legitimately need
+            // longer than that to produce the next frame. Retry those
+            // expiries until a generous deadline instead of panicking on
+            // the timeout itself; EOF and real errors still fail at once,
+            // and a frame that genuinely never arrives still asserts.
+            let deadline = Instant::now() + Duration::from_secs(30);
             loop {
                 if let Some(f) = self.dec.next_frame().unwrap() {
                     return f;
                 }
-                let n = self.stream.read(&mut buf).unwrap();
-                assert!(n > 0, "fake daemon connection closed unexpectedly");
-                self.dec.feed(&buf[..n]);
+                match self.stream.read(&mut buf) {
+                    Ok(0) => panic!("fake daemon connection closed unexpectedly"),
+                    Ok(n) => self.dec.feed(&buf[..n]),
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            || error.kind() == std::io::ErrorKind::TimedOut =>
+                    {
+                        assert!(
+                            Instant::now() < deadline,
+                            "fake daemon frame never arrived within 30s"
+                        );
+                    }
+                    Err(error) => panic!("reading fake daemon frame failed: {error}"),
+                }
             }
         }
     }
@@ -4969,16 +6139,16 @@ mod tests {
         }
     }
 
-    /// 2026-08-01 webapp-pivot §4.1 regression: `amber web` re-Attaches on ITS
-    /// OWN reconnect to the daemon, independent of any browser event, and that
-    /// path used to arrive untagged — the browser couldn't tell it was a
-    /// replay, so history duplicated (confirmed live: an extra unearned prompt
-    /// line after a daemon-only restart). Drives a fake daemon by hand (a raw
-    /// `UnixListener`, not the real `Daemon`/`SessionManager`) so the
-    /// disconnect/reconnect is deterministic rather than racing a real child
-    /// process. Revert `write_daemon_tracking`'s use in `run_daemon_link` (i.e.
-    /// go back to plain `write_daemon` there) and this test fails on the
-    /// second `backlog` assertion.
+    /// 2026-08-01 webapp-pivot §4.1 regression, W1 form: when the DAEMON
+    /// restarts (every connection dies) with no browser-side event, the
+    /// viewer's private attachment reconnects by itself and its replay
+    /// arrives tagged exactly like the browser-initiated one — the browser
+    /// must never see an untagged history dump. The control link's own
+    /// reconnect deliberately does NOT re-attach anything. Drives a fake
+    /// daemon by hand (a raw listener, not the real `Daemon`) so the
+    /// disconnect/reconnect is deterministic rather than racing a real
+    /// child process. Remove the viewer's reconnect loop in `viewer::run`
+    /// and this test fails on the second `backlog` assertion.
     #[cfg(unix)]
     #[test]
     fn daemon_reconnect_reattach_tags_its_backlog_reply() {
@@ -4996,7 +6166,7 @@ mod tests {
         let conn = listener.accept().unwrap();
         conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let (mut conn_read, mut conn_write_half) = conn.into_split().unwrap();
-        let mut r1 = FrameReader::new(&mut conn_read);
+        let r1 = FrameReader::new(&mut conn_read);
 
         conn_write(&mut conn_write_half, &Frame::Control(ControlMsg::Sessions { sessions: vec![s("s1", "shell")] }));
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -5013,39 +6183,184 @@ mod tests {
         }
 
         hub.handle_browser(id, r#"{"t":"open","name":"s1"}"#);
-        // `run_daemon_link` already wrote a `WatchSessions` the moment it
-        // connected (before any client existed) — skip past it to the Attach
-        // the just-issued Open produced.
+        // W1: the Open produced a PRIVATE viewer connection, not an Attach
+        // on the control connection above (`r1` must stay silent now).
+        // The viewer opts in daemon-side with `resume`, so answer like the
+        // real daemon does: announcement first, then the one replay frame.
+        let viewer_conn = listener.accept().unwrap();
+        viewer_conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (mut viewer_read, mut viewer_write) = viewer_conn.into_split().unwrap();
+        let mut vr1 = FrameReader::new(&mut viewer_read);
         loop {
-            if matches!(r1.next(), Frame::Control(ControlMsg::Attach { name, .. }) if name == "s1") {
+            if matches!(vr1.next(), Frame::Control(ControlMsg::Attach { name, resume: Some(_), .. }) if name == "s1") {
                 break;
             }
         }
-        conn_write(&mut conn_write_half, &Frame::Data { session: "s1".into(), bytes: b"first-backlog".to_vec() });
+        conn_write(&mut viewer_write, &Frame::Control(ControlMsg::AttachBacklog {
+            name: "s1".into(), epoch: 1, end_offset: 13, full: true,
+        }));
+        conn_write(&mut viewer_write, &Frame::Data { session: "s1".into(), bytes: b"first-backlog".to_vec() });
         assert_eq!(expect_backlog(&rx, "s1"), b"first-backlog");
 
-        // --- The daemon dies and a fresh connection replaces it, with NO
-        // browser-side event at all: this is the bug's exact trigger. ------
+        // --- The daemon dies wholesale and both links reconnect on their
+        // own, with NO browser-side event at all: this is the bug's exact
+        // trigger. Control reconnects send no Attach; the VIEWER reconnect
+        // re-attaches privately. The two reconnects race, so accept both
+        // connections and classify each by its first frame. -------------
         drop(r1);
+        drop(vr1);
         conn_write_half.shutdown().unwrap();
-        let conn2 = listener.accept().unwrap();
-        conn2.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let (mut conn2_read, mut conn2_write) = conn2.into_split().unwrap();
-        let mut r2 = FrameReader::new(&mut conn2_read);
-        // `run_daemon_link` sends WatchSessions before re-attaching every
-        // session a client still has open — skip past it.
-        loop {
-            if matches!(r2.next(), Frame::Control(ControlMsg::Attach { name, .. }) if name == "s1") {
-                break;
+        viewer_write.shutdown().unwrap();
+        let mut reconnected_viewer: Option<LocalWriter> = None;
+        for _ in 0..2 {
+            let conn = listener.accept().unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let (mut read_half, write_half) = conn.into_split().unwrap();
+            let first = FrameReader::new(&mut read_half).next();
+            if matches!(first, Frame::Control(ControlMsg::Attach { name, .. }) if name == "s1") {
+                reconnected_viewer = Some(write_half);
             }
         }
-        conn_write(&mut conn2_write, &Frame::Data { session: "s1".into(), bytes: b"replayed-after-restart".to_vec() });
+        let mut viewer_write = reconnected_viewer.expect("viewer never reconnected on its own");
+        conn_write(&mut viewer_write, &Frame::Control(ControlMsg::AttachBacklog {
+            name: "s1".into(), epoch: 1, end_offset: 23, full: true,
+        }));
+        conn_write(&mut viewer_write, &Frame::Data { session: "s1".into(), bytes: b"replayed-after-restart".to_vec() });
 
         // The fix: the browser gets the SAME tagged marker for this
-        // reconnect-driven re-attach as it did for the browser-initiated one
-        // (tolerating the "daemon unreachable" sessions/error pair the
+        // reconnect-driven replay as it did for the browser-initiated one
+        // (tolerating the upstream-fresh/daemon-unreachable texts the
         // disconnect itself broadcasts first).
         assert_eq!(expect_backlog(&rx, "s1"), b"replayed-after-restart");
+    }
+
+    /// Regression (same-connection reconnect): a cursor-negotiated viewer
+    /// whose PRIVATE daemon link drops must not re-present its initial
+    /// cursor on the reconnect attach. The first attach already forwarded
+    /// the delta + live tail, but the server never learned the browser's
+    /// parsed offset — re-sending epoch 9/offset 5 would make the daemon
+    /// replay that delta a second time into an appending terminal. The
+    /// reconnect therefore attaches at epoch 0, and the marker it earns
+    /// announces `full: true` so the browser resets instead of appending.
+    /// Deterministic fake-daemon twin of
+    /// `daemon_reconnect_reattach_tags_its_backlog_reply` above; remove
+    /// the `attach_sent` gate in `viewer::run` and the epoch-0 assertion
+    /// below fails with the stale cursor.
+    #[cfg(unix)]
+    #[test]
+    fn viewer_reconnect_after_negotiated_attach_forces_full_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("fake-daemon.sock");
+        let listener = transport::bind(&sock).unwrap();
+
+        let hub = Hub::new(sock, dir.path().to_path_buf());
+        {
+            let hub = Arc::clone(&hub);
+            thread::spawn(move || run_daemon_link(hub));
+        }
+
+        let conn = listener.accept().unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (mut conn_read, mut conn_write_half) = conn.into_split().unwrap();
+        let r1 = FrameReader::new(&mut conn_read);
+
+        conn_write(&mut conn_write_half, &Frame::Control(ControlMsg::Sessions { sessions: vec![s("s1", "shell")] }));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !hub.inner.lock().unwrap().sessions.iter().any(|x| x.name == "s1") {
+            assert!(Instant::now() < deadline, "hub never learned about s1");
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let (id, rx) = hub.add_client();
+        match recv_out(&rx) {
+            Out::Text(t) => assert!(t.contains("\"t\":\"sessions\""), "{t}"),
+            other => panic!("expected the initial sessions push, got {other:?}"),
+        }
+
+        // Browser opens WITH a negotiated cursor at epoch 9 / offset 5.
+        hub.handle_browser(
+            id,
+            r#"{"t":"open","name":"s1","cursor":{"epoch":"9","offset":5}}"#,
+        );
+        let viewer_conn = listener.accept().unwrap();
+        viewer_conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (mut viewer_read, mut viewer_write) = viewer_conn.into_split().unwrap();
+        let mut vr1 = FrameReader::new(&mut viewer_read);
+        // First attach: the negotiated cursor rides along verbatim.
+        let first_resume = match vr1.next() {
+            Frame::Control(ControlMsg::Attach { resume, .. }) => resume,
+            other => panic!("expected the viewer Attach, got {other:?}"),
+        };
+        assert_eq!(
+            first_resume.map(|r| (r.epoch, r.offset)),
+            Some((9, 5)),
+            "first attach must present the browser's cursor"
+        );
+        conn_write(&mut viewer_write, &Frame::Control(ControlMsg::AttachBacklog {
+            name: "s1".into(), epoch: 9, end_offset: 13, full: false,
+        }));
+        conn_write(&mut viewer_write, &Frame::Data { session: "s1".into(), bytes: b"delta-tail".to_vec() });
+
+        // Drain to the backlog marker, capturing it whole this time.
+        let next_backlog = |rx: &Receiver<Out>| -> (serde_json::Value, Vec<u8>) {
+            let marker = loop {
+                if let Out::Text(t) = recv_out(rx) {
+                    if is_backlog_marker(&t, "s1") {
+                        break serde_json::from_str(&t).unwrap();
+                    }
+                }
+            };
+            match recv_out(rx) {
+                Out::Binary(b) => (marker, b.as_ref().clone()),
+                other => panic!("expected the backlog payload right after its marker, got {other:?}"),
+            }
+        };
+        let (marker, payload) = next_backlog(&rx);
+        assert_eq!(marker["full"], false, "first reply is the negotiated delta: {marker}");
+        assert_eq!(marker["epoch"], "9", "{marker}");
+        assert_eq!(marker["endOffset"], 13, "{marker}");
+        assert_eq!(payload, b"delta-tail");
+
+        // The daemon dies wholesale; both links reconnect on their own
+        // with no browser-side event. Classify the two reconnects by
+        // their first frames, exactly like the legacy test above.
+        drop(r1);
+        drop(vr1);
+        conn_write_half.shutdown().unwrap();
+        viewer_write.shutdown().unwrap();
+        let mut reconnected_viewer: Option<LocalWriter> = None;
+        let mut reconnect_resume = None;
+        for _ in 0..2 {
+            let conn = listener.accept().unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let (mut read_half, write_half) = conn.into_split().unwrap();
+            if let Frame::Control(ControlMsg::Attach { name, resume, .. }) =
+                FrameReader::new(&mut read_half).next()
+            {
+                if name == "s1" {
+                    reconnected_viewer = Some(write_half);
+                    reconnect_resume = resume;
+                }
+            }
+        }
+        let mut viewer_write = reconnected_viewer.expect("viewer never reconnected on its own");
+        // THE regression assertion: the reconnect attach must NOT resend
+        // the initial epoch-9/offset-5 cursor.
+        assert_eq!(
+            reconnect_resume.map(|r| (r.epoch, r.offset)),
+            Some((0, 0)),
+            "reconnect resent the stale initial cursor instead of forcing a full replay"
+        );
+        conn_write(&mut viewer_write, &Frame::Control(ControlMsg::AttachBacklog {
+            name: "s1".into(), epoch: 9, end_offset: 29, full: true,
+        }));
+        conn_write(&mut viewer_write, &Frame::Data { session: "s1".into(), bytes: b"full-history-again".to_vec() });
+
+        let (marker, payload) = next_backlog(&rx);
+        assert_eq!(marker["full"], true, "reconnect replay must announce a full reset: {marker}");
+        assert_eq!(marker["epoch"], "9", "{marker}");
+        assert_eq!(marker["endOffset"], 29, "{marker}");
+        assert_eq!(payload, b"full-history-again");
     }
 
     #[cfg(unix)]
@@ -5100,11 +6415,9 @@ mod tests {
         // would put a once-a-minute payload on the session-truth path.
         let hub = borrow_hub(vec![s("a", "shell")]);
         let (tx, rx) = std::sync::mpsc::sync_channel(8);
-        hub.inner
-            .lock()
-            .unwrap()
-            .clients
-            .push(Client { id: 1, open: Some("a".into()), pi: None, tx });
+        let mut client = Client::new(1, tx);
+        client.open = Some("a".into());
+        hub.inner.lock().unwrap().clients.push(client);
         hub.on_frame(Frame::Control(ControlMsg::Usage { providers: vec![] }));
         // Nothing was queued at the client, and the cache took the value.
         assert!(rx.try_recv().is_err(), "a Usage frame must not reach a browser");
@@ -5176,7 +6489,7 @@ mod tests {
         // whitelist and still cannot reach these controls.
         let live = [s("a", "shell"), s("b", "claude")];
         let msgs = [
-            BrowserMsg::Open { name: "a".into() },
+            BrowserMsg::Open { name: "a".into(), cursor: None },
             BrowserMsg::Close { name: "a".into() },
             BrowserMsg::Focus { name: "a".into() },
             BrowserMsg::Resize { name: "a".into(), cols: 80, rows: 24 },

@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import type { Frame } from '../shared/proto'
 
 // `commands.ts` holds the mapping precisely so this test needs no live socket:
@@ -39,6 +39,11 @@ describe('handleDaemonCommand', () => {
     ])
   })
 
+  it('maps capability discovery and detailed-memory requests', () => {
+    expect(sent({ cmd: 'getCapabilities' })).toEqual([{ type: 'control', msg: { kind: 'GetCapabilities' } }])
+    expect(sent({ cmd: 'getMemoryDetails' })).toEqual([{ type: 'control', msg: { kind: 'GetMemoryDetails' } }])
+  })
+
   it('maps protection toggles to SetProtected control messages', () => {
     expect(sent({ cmd: 'setProtected', name: 's', protected: true })).toEqual([
       { type: 'control', msg: { kind: 'SetProtected', name: 's', protected: true } },
@@ -46,6 +51,33 @@ describe('handleDaemonCommand', () => {
     expect(sent({ cmd: 'setProtected', name: 's', protected: false })).toEqual([
       { type: 'control', msg: { kind: 'SetProtected', name: 's', protected: false } },
     ])
+  })
+
+  it('routes a requestId dump to the isolated dump client, not the shared connection', () => {
+    const out: Frame[] = []
+    const dumps = { request: vi.fn(), cancel: vi.fn() }
+    handleDaemonCommand({ send: (f: Frame) => out.push(f) }, { cmd: 'dumpBacklog', name: 's', requestId: 7 }, dumps)
+    expect(dumps.request).toHaveBeenCalledWith(7, 's')
+    expect(out).toEqual([])
+  })
+
+  it('keeps a name-only dump on the legacy shared-connection path', () => {
+    const out: Frame[] = []
+    const dumps = { request: vi.fn(), cancel: vi.fn() }
+    handleDaemonCommand({ send: (f: Frame) => out.push(f) }, { cmd: 'dumpBacklog', name: 's' }, dumps)
+    expect(dumps.request).not.toHaveBeenCalled()
+    expect(out).toEqual([{ type: 'control', msg: { kind: 'DumpBacklog', name: 's' } }])
+  })
+
+  it('routes cancelDump to the isolated dump client; harmless without one', () => {
+    const dumps = { request: vi.fn(), cancel: vi.fn() }
+    handleDaemonCommand({ send: () => {} }, { cmd: 'cancelDump', requestId: 7 }, dumps)
+    expect(dumps.cancel).toHaveBeenCalledWith(7)
+    expect(() => handleDaemonCommand({ send: () => {} }, { cmd: 'cancelDump', requestId: 7 })).not.toThrow()
+    // A requestId dump with no isolated client still goes out legacy-style.
+    const out: Frame[] = []
+    handleDaemonCommand({ send: (f: Frame) => out.push(f) }, { cmd: 'dumpBacklog', name: 's', requestId: 7 })
+    expect(out).toEqual([{ type: 'control', msg: { kind: 'DumpBacklog', name: 's' } }])
   })
 
   it('maps closed-pane list, reopen, and forget', () => {

@@ -116,6 +116,17 @@ export const FLICK_DECAY = 0.94
 export const FLICK_MIN_LINES = 0.15
 /** Axis lock threshold, in CSS px. */
 export const AXIS_LOCK_PX = 6
+
+/**
+ * The axis a drag locks to, once it moves past `AXIS_LOCK_PX` from its start:
+ * `null` while still undecided, `'y'` for a (mostly) vertical drag, `'x'`
+ * otherwise (a tie locks horizontal, leaving the native pan alone).
+ */
+export function touchAxisLock(dx: number, dy: number): 'x' | 'y' | null {
+  if (Math.abs(dx) <= AXIS_LOCK_PX && Math.abs(dy) <= AXIS_LOCK_PX) return null
+  return Math.abs(dy) > Math.abs(dx) ? 'y' : 'x'
+}
+
 /** Cap on wheel reports or fallback arrow keys in one alt-screen scroll update. */
 export const MAX_ALT_KEYS = 24
 

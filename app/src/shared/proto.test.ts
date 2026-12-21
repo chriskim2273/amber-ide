@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest'
-import { encode, Decoder, type Frame } from './proto'
+import { encode, Decoder, hasDaemonCapability, FEATURE_MEMORY_DETAILS, type Frame } from './proto'
 
 function roundtrip(f: Frame): Frame {
   const d = new Decoder()
@@ -32,6 +32,80 @@ describe('proto', () => {
     const bodyLen = new DataView(wire.buffer).getUint32(0, false)
     expect(new TextDecoder().decode(wire.slice(5, 4 + bodyLen)))
       .toBe('{"TitleSet":{"name":"amber-1-1-0-a","title":"Build"}}')
+  })
+
+  it('roundtrips capability discovery and memory-details messages', () => {
+    const frames: Frame[] = [
+      { type: 'control', msg: { kind: 'GetCapabilities' } },
+      { type: 'control', msg: { kind: 'GetMemoryDetails' } },
+      { type: 'control', msg: { kind: 'Capabilities', features: ['capabilities', 'memory-details', 'future-thing'] } },
+      {
+        type: 'control',
+        msg: {
+          kind: 'MemoryDetails',
+          report: {
+            source: 'cgroup2',
+            sampled_at_ms: 1700000000000,
+            partial: true,
+            sessions_total: 2,
+            charged_kib: 3072,
+            anon_kib: 1024,
+            file_kib: 2048,
+            swap_kib: 0,
+            sessions: [{
+              name: 'amber-1-1-0-a', slot: 1, incarnation: '9007199254740993',
+              source: 'cgroup2', partial: true,
+              charged_kib: 3072, anon_kib: 1024, file_kib: 2048, swap_kib: 0,
+            }],
+          },
+        },
+      },
+    ]
+    for (const frame of frames) expect(roundtrip(frame)).toEqual(frame)
+    // Golden wire shapes match the Rust serde output.
+    expect(new TextDecoder().decode(encode(frames[0]!).slice(5))).toBe('"GetCapabilities"')
+    expect(new TextDecoder().decode(encode(frames[1]!).slice(5))).toBe('"GetMemoryDetails"')
+    expect(new TextDecoder().decode(encode(frames[2]!).slice(5)))
+      .toBe('{"Capabilities":{"features":["capabilities","memory-details","future-thing"]}}')
+    // Unknown feature strings are tolerated (ignored by consumers).
+    expect(hasDaemonCapability(['future-thing'], FEATURE_MEMORY_DETAILS)).toBe(false)
+    expect(hasDaemonCapability(['capabilities', FEATURE_MEMORY_DETAILS], FEATURE_MEMORY_DETAILS)).toBe(true)
+    expect(hasDaemonCapability(undefined, FEATURE_MEMORY_DETAILS)).toBe(false)
+  })
+
+  it('decodes absent memory counters as undefined, never 0, and keeps measured zeros', () => {
+    const frame = decodeControlJson(
+      '{"MemoryDetails":{"report":{"source":"process-tree-rss","sampled_at_ms":5,"sessions":['
+      + '{"name":"s","source":"process-tree-rss","partial":true,"rss_kib":64},'
+      + '{"name":"z","source":"cgroup2","swap_kib":0}]}}}',
+    )
+    expect(frame).toEqual({
+      type: 'control',
+      msg: {
+        kind: 'MemoryDetails',
+        report: {
+          source: 'process-tree-rss',
+          sampled_at_ms: 5,
+          partial: false,
+          sessions_total: 0,
+          sessions: [
+            { name: 's', slot: 0, incarnation: '0', source: 'process-tree-rss', partial: true, rss_kib: 64 },
+            { name: 'z', slot: 0, incarnation: '0', source: 'cgroup2', partial: false, swap_kib: 0 },
+          ],
+        },
+      },
+    })
+    if (frame.type !== 'control' || frame.msg.kind !== 'MemoryDetails') throw new Error('expected MemoryDetails')
+    expect(frame.msg.report.sessions[0]!.anon_kib).toBeUndefined()
+    expect(frame.msg.report.sessions[1]!.swap_kib).toBe(0)
+  })
+
+  it('rejects malformed capabilities and memory-details payloads', () => {
+    expect(() => decodeControlJson('{"Capabilities":{"features":"memory-details"}}')).toThrow()
+    expect(() => decodeControlJson('{"Capabilities":{"features":[1]}}')).toThrow()
+    expect(() => decodeControlJson('{"MemoryDetails":{"report":{"source":7}}}')).toThrow()
+    expect(() => decodeControlJson('{"MemoryDetails":{"report":{"source":"cgroup2","charged_kib":-1}}}')).toThrow()
+    expect(() => decodeControlJson('{"MemoryDetails":{"report":{"source":"cgroup2","sessions":[{"name":"s"}]}}}')).toThrow()
   })
 
   it('roundtrips a control frame', () => {

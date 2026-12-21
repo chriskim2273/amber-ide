@@ -64,7 +64,26 @@ export interface PortLike {
   onmessage: ((e: { data: unknown }) => void) | null
 }
 
-const RECONNECT_MS = 1000 // ponytail: fixed retry, no backoff ladder — matches the spike; revisit if flapping in practice
+// Capped exponential reconnect (W3): 250 ms doubling to a 10 s ceiling,
+// equal jitter applied per schedule. The attempt counter resets once the
+// upstream proves healthy again (PaneLink: a backlog marker is consumed;
+// ControlLink: a fresh sessions snapshot lands) — a long-lived connection
+// that drops therefore retries at the floor, while a flapping upstream
+// backs off instead of hot-looping sockets.
+export const RECONNECT_BASE_MS = 250
+export const RECONNECT_MAX_MS = 10_000
+
+/** Jittered delay before reconnect attempt `attempt` (0-based): half the
+ * capped exponential base plus a uniform share of the other half, so the
+ * delay always lies in `[base/2, base]`. `rand` is injectable for tests. */
+export function reconnectDelayMs(attempt: number, rand: () => number = Math.random): number {
+  const safeAttempt = Number.isSafeInteger(attempt) && attempt > 0 ? attempt : 0
+  const base = Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * 2 ** safeAttempt)
+  const fraction = rand()
+  const clamped = fraction >= 0 && fraction <= 1 ? fraction : 0
+  return Math.round(base / 2 + clamped * (base / 2))
+}
+
 // Matches main.tsx's layout-write debounce (see `PaneLink`'s doc comment) —
 // same "only the settled size matters" policy, reused rather than a second number.
 const RESIZE_DEBOUNCE_MS = 300
@@ -76,7 +95,10 @@ export type ServerMsg =
   | { t: 'upstream'; fresh: false }
   | { t: 'exit'; name: string; code: number }
   | { t: 'error'; msg: string }
-  | { t: 'backlog'; name: string }
+  // `epoch`/`endOffset`/`full` are the negotiated cursor fields
+  // (`crates/amber/src/web/viewer.rs`): present only together, only when
+  // this `open` carried a `cursor`. Legacy servers/markers omit all three.
+  | { t: 'backlog'; name: string; epoch?: string; endOffset?: number; full?: boolean }
   | { t: 'backlogReply'; name: string }
   | { t: 'activity'; name: string }
   | { t: 'memory'; name: string; rss_kb: number; growing: boolean }
@@ -152,7 +174,16 @@ export function parseServerMsg(text: string): ServerMsg | null {
     case 'error':
       return { t: 'error', msg: raw['msg'] as string }
     case 'backlog':
-      return { t: 'backlog', name: raw['name'] as string }
+      // Additive cursor fields ride only when correctly typed; semantic
+      // validation (decimal-string epoch, safe-integer offset) is
+      // PaneLink's job, which treats any partial/invalid set as a legacy
+      // full replay that can commit nothing.
+      return {
+        t: 'backlog', name: raw['name'] as string,
+        ...(typeof raw['epoch'] === 'string' ? { epoch: raw['epoch'] } : {}),
+        ...(typeof raw['endOffset'] === 'number' ? { endOffset: raw['endOffset'] } : {}),
+        ...(typeof raw['full'] === 'boolean' ? { full: raw['full'] } : {}),
+      }
     case 'backlogReply':
       return { t: 'backlogReply', name: raw['name'] as string }
     case 'activity':
@@ -297,6 +328,7 @@ export class ControlLink {
   private socket: SocketLike
   private targets: Set<string> | null = null
   private displayedSnapshot = false
+  private reconnectAttempt = 0
 
   get ready(): boolean {
     return this.targets !== null && this.socket.readyState === SOCKET_OPEN
@@ -343,7 +375,7 @@ export class ControlLink {
         if (this.socket !== s) return
         this.socket = this.connectSocket()
         this.wire()
-      }, RECONNECT_MS)
+      }, reconnectDelayMs(this.reconnectAttempt++))
     }
     s.onerror = (): void => {
       try {
@@ -387,6 +419,9 @@ export class ControlLink {
           return
         }
         this.displayedSnapshot = true
+        // A fresh authoritative snapshot proves the upstream healthy, so
+        // the next drop retries from the backoff floor again.
+        this.reconnectAttempt = 0
         const recovered = !this.ready
         this.targets = new Set(msg.sessions.map(row => row.name as string))
         this.dispatch(toDaemonEvent(msg))
@@ -431,14 +466,100 @@ export class ControlLink {
 
 // ---- PaneLink: one dedicated connection per open pane ----------------------
 
+/** The negotiated delta-replay cursor presented on `open` (W2). `epoch`
+ * stays a decimal STRING end to end — ring epochs exceed JS's safe-integer
+ * range, so it is only ever compared, never converted. */
+export interface PaneCursor {
+  epoch: string
+  offset: number
+}
+
+/** Safety valve mirroring `router.ts`: bound deliveries awaiting the
+ * renderer's parsed acknowledgement. Exceeding it means the renderer is
+ * not draining, so the socket is recycled and the next `open` falls back
+ * to a full replay rather than growing this list without bound. */
+export const MAX_PENDING_PANE_DELIVERIES = 8192
+
+function isSafeOffset(v: unknown): v is number {
+  return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0
+}
+
+function isEpochString(v: unknown): v is string {
+  return typeof v === 'string' && v.length > 0 && /^[0-9]+$/.test(v)
+}
+
+/** One forwarded binary frame awaiting the renderer's parsed ack. */
+interface PendingPaneDelivery {
+  id: number
+  generation: number
+  /** Exclusive stream end this delivery commits when acked (null: none). */
+  endOffset: number | null
+  epoch: string | null
+  acked: boolean
+}
+
+/**
+ * What replay the next binary frame is. `'awaiting-announce'` spans the
+ * window between our `open` and the server's `backlog` marker; a binary
+ * frame landing there came from a wire that never announces (legacy), so
+ * it is the untagged full replay. `'full'` resets the terminal,
+ * `'delta'` appends at the presented cursor; `'full-uncommitted'` is a
+ * full-shaped frame whose announcement carried no usable cursor fields,
+ * so it renders (as a reset) but can commit no watermark.
+ */
+type PendingReplay = 'awaiting-announce' | 'full' | 'delta' | 'full-uncommitted'
+
 /** One pane's dedicated `/ws` connection + the `MessageChannel` port bridged
  * to it (spec §2.2/§4a). Reproduces the preload's `pane-port` contract
  * exactly: raw pty bytes flow to `port.postMessage`, keystrokes flow back as
- * binary sends — `Pane.tsx` needs no changes to consume either end. */
+ * binary sends — `Pane.tsx` needs no changes to consume either end.
+ *
+ * Cursor negotiation (W2, mirroring `app/src/client/router.ts`): every
+ * `open` carries an additive `cursor`. A fresh `PaneLink` presents
+ * `{epoch:'0',offset:0}` — a new terminal is empty and must take the full
+ * replay the server answers with `full:true`. A surviving link presents
+ * its COMMITTED watermark (epoch string + absolute offset) only when
+ * every delivery posted to the pane has been acknowledged as parsed
+ * (`{generation, deliveryId, parsed:true}` back over the port); the
+ * committed cursor advances exclusively over that contiguous acked
+ * prefix — never on announcement, never on `postMessage`. An
+ * unacknowledged delivery at reconnect time makes the applied prefix
+ * uncertain, so the old generation is invalidated and `{epoch:'0'}`
+ * forces a controlled full reset instead of risking a duplicated prefix.
+ * A legacy server ignores `cursor` and answers with the bare marker:
+ * the frame still renders as a full reset but commits nothing.
+ *
+ * The server-side viewer thread reconnects to the daemon itself after a
+ * backend drop and re-announces on THIS socket from the cursor
+ * ORIGINALLY sent at `open` (`viewer.rs`). If the terminal has since
+ * advanced past that cursor, the re-announced delta would overlap bytes
+ * already applied. That overlap is detected below and never applied:
+ * the frame is swallowed, the socket is recycled, and the next `open`
+ * presents the safe committed cursor (or `{epoch:'0'}` — a full reset —
+ * when the acked prefix is uncertain). A re-announced FULL replay is
+ * always safe to apply as a reset. The pane itself is never remounted
+ * for any of this; input is dropped, never queued or replayed. */
 export class PaneLink {
   private socket: SocketLike
-  private awaitingBacklog = false
   private retry: ReturnType<typeof setTimeout> | null = null
+  private reconnectAttempt = 0
+  // --- W2 cursor state (one link == one mounted terminal's lifetime) ---
+  private generation = 0
+  private nextDeliveryId = 1
+  private deliveries: PendingPaneDelivery[] = []
+  private committedEpoch: string | null = null
+  private committedOffset = 0
+  private announcedEpoch: string | null = null
+  private announcedEnd: number | null = null
+  private streamEpoch: string | null = null
+  private streamEnd: number | null = null
+  private pendingKind: PendingReplay | null = null
+  /** Cursor presented by the CURRENT socket's `open` — the start the
+   * server replays deltas from, including on its internal reconnects. */
+  private sentCursor: PaneCursor = { epoch: '0', offset: 0 }
+  /** This socket is being torn down because its stream can no longer be
+   * spliced safely; every further frame on it is swallowed. */
+  private poisoned = false
   // Debounces the pane's own `{resize:{cols,rows}}` port message (below) —
   // cleared and restarted on every one, so only the size the drag SETTLES on
   // reaches the wire. Mirrors main.tsx's 300 ms "no write mid-drag" layout
@@ -462,8 +583,33 @@ export class PaneLink {
     this.socket = connectSocket()
     this.wire()
     this.port.onmessage = (e: { data: unknown }): void => {
-      const m = e.data as { data?: Uint8Array; resize?: { cols: number; rows: number } }
-      if (!this.closed && m.data && this.canInput() && this.socket.readyState === SOCKET_OPEN) {
+      const m = e.data as {
+        data?: Uint8Array
+        resize?: { cols: number; rows: number }
+        generation?: unknown
+        deliveryId?: unknown
+        parsed?: unknown
+      }
+      // Parsed acknowledgement from the renderer's ordered xterm callback
+      // (see `Pane.tsx`/`replayQueue.ts`): the ONLY proof that bytes were
+      // consumed, hence the only thing that may advance the committed
+      // cursor. Stale generations/unknown ids/non-parsed messages are
+      // ignored — they cannot prove the current terminal parsed anything.
+      if ('parsed' in m) {
+        if (
+          m.parsed === true
+          && isSafeOffset(m.generation)
+          && typeof m.deliveryId === 'number'
+          && Number.isSafeInteger(m.deliveryId)
+        ) {
+          this.onParsedAck(m.generation, m.deliveryId)
+        }
+        return
+      }
+      // Input on a poisoned socket is dropped, never queued for replay:
+      // the socket is being recycled and a keystroke must not land twice
+      // (or on a stream whose position we no longer trust).
+      if (!this.closed && !this.poisoned && m.data && this.canInput() && this.socket.readyState === SOCKET_OPEN) {
         this.socket.send(m.data instanceof Uint8Array ? m.data : new Uint8Array(m.data))
       }
       // The browser may now resize its own pty (2026-08-01 decision reversing
@@ -476,7 +622,7 @@ export class PaneLink {
         if (this.resizeTimer !== null) clearTimeout(this.resizeTimer)
         this.resizeTimer = setTimeout(() => {
           this.resizeTimer = null
-          if (!this.closed && this.canInput() && this.socket.readyState === SOCKET_OPEN) {
+          if (!this.closed && !this.poisoned && this.canInput() && this.socket.readyState === SOCKET_OPEN) {
             this.socket.send(JSON.stringify({ t: 'resize', name: this.session, cols, rows }))
           }
         }, RESIZE_DEBOUNCE_MS)
@@ -493,15 +639,17 @@ export class PaneLink {
       // Sent on EVERY (re)connect, first one included — there is no separate
       // "queued open at construction time" path competing with it, which is
       // what let the spike's `everConnected` guard exist to fix a double-
-      // Attach in the first place. One trigger, one send.
-      s.send(JSON.stringify({ t: 'open', name: session }))
+      // Attach in the first place. One trigger, one send. The cursor rides
+      // along (see `sendOpen`): `{epoch:'0'}` opts a fresh terminal into
+      // the announcement; a surviving terminal presents its committed
+      // watermark instead.
+      this.sendOpen(s)
       // Empty shells can be silent. Transport availability does not imply
       // that a command has completed or that the agent is working.
       this.onReady(true)
     }
     s.onclose = (): void => {
       if (this.closed || this.socket !== s || this.retry !== null) return
-      this.awaitingBacklog = false
       if (this.resizeTimer !== null) clearTimeout(this.resizeTimer)
       this.resizeTimer = null
       this.onReady(false)
@@ -510,7 +658,7 @@ export class PaneLink {
         if (this.closed || this.socket !== s) return
         this.socket = this.connectSocket()
         this.wire()
-      }, RECONNECT_MS)
+      }, reconnectDelayMs(this.reconnectAttempt++))
     }
     s.onerror = (): void => {
       try {
@@ -521,16 +669,18 @@ export class PaneLink {
     }
     s.onmessage = (e: { data: unknown }): void => {
       if (this.closed || this.socket !== s || this.retry !== null) return
+      // A poisoned socket is being torn down (see `poisonSocket`): swallow
+      // everything it still delivers so no overlapping or unspliceable
+      // frame can reach the pane. The reconnect presents a safe cursor.
+      if (this.poisoned) return
       if (typeof e.data !== 'string') {
-        const backlog = this.awaitingBacklog
-        this.awaitingBacklog = false
-        this.port.postMessage(backlog ? { data: toBytes(e.data), backlog: true } : { data: toBytes(e.data) })
+        this.onBinaryFrame(toBytes(e.data))
         return
       }
       const msg = parseServerMsg(e.data)
       if (!msg) return
       if (msg.t === 'backlog') {
-        this.awaitingBacklog = true
+        this.onBacklogMarker(msg)
         return
       }
       if (msg.t === 'exit') {
@@ -547,6 +697,297 @@ export class PaneLink {
         }
       }
     }
+  }
+
+  /**
+   * Send the `open` for one socket generation, choosing the replay the
+   * surviving terminal actually needs (mirrors `router.ts::sendAttach`).
+   * The committed watermark is presented ONLY when every delivery so far
+   * has been acknowledged — an unacknowledged delivery makes the applied
+   * prefix uncertain (the renderer may be mid-parse), so the old
+   * generation is invalidated and `{epoch:'0',offset:0}` forces a
+   * controlled full reset on the replacement socket. With no committed
+   * watermark yet, `{epoch:'0',offset:0}` still opts this connection
+   * into the announcement that establishes the cursor.
+   */
+  private sendOpen(s: SocketLike): void {
+    const uncertain = this.deliveries.some((d) => !d.acked)
+    this.generation += 1
+    // The previous generation can no longer be acknowledged meaningfully:
+    // its deliveries are dropped, and any late ack for them is stale.
+    this.deliveries = []
+    this.announcedEpoch = null
+    this.announcedEnd = null
+    this.streamEpoch = null
+    this.streamEnd = null
+    this.poisoned = false
+    let cursor: PaneCursor
+    if (!uncertain && this.committedEpoch !== null && isSafeOffset(this.committedOffset)) {
+      cursor = { epoch: this.committedEpoch, offset: this.committedOffset }
+    } else {
+      if (uncertain) {
+        // Never let a later reconnect resurrect the uncertain prefix as
+        // a delta start: the terminal may hold a partial slice of it.
+        this.committedEpoch = null
+        this.committedOffset = 0
+      }
+      cursor = { epoch: '0', offset: 0 }
+    }
+    this.sentCursor = cursor
+    this.pendingKind = 'awaiting-announce'
+    s.send(JSON.stringify({ t: 'open', name: this.session, cursor }))
+  }
+
+  /** Tag one delivery for the pane port, exactly mirroring `router.ts`:
+   * full replays carry `backlog:true` (the pane resets), deltas and live
+   * frames do not. The delivery commits its end offset only when the
+   * renderer acknowledges it as parsed. */
+  private tagDelivery(endOffset: number | null, epoch: string | null): PendingPaneDelivery {
+    const delivery: PendingPaneDelivery = {
+      id: this.nextDeliveryId++,
+      generation: this.generation,
+      endOffset,
+      epoch,
+      acked: false,
+    }
+    this.deliveries.push(delivery)
+    return delivery
+  }
+
+  /**
+   * Advance the committed watermark over the contiguous acked prefix.
+   * Stale generations and unknown ids are ignored: they cannot prove the
+   * current terminal parsed anything.
+   */
+  private onParsedAck(generation: number, deliveryId: number): void {
+    if (generation !== this.generation) return
+    const delivery = this.deliveries.find((d) => d.id === deliveryId)
+    if (!delivery || delivery.generation !== generation) return
+    delivery.acked = true
+    while (this.deliveries[0]?.acked) {
+      const head = this.deliveries.shift() as PendingPaneDelivery
+      if (head.endOffset !== null && head.epoch !== null) {
+        this.committedEpoch = head.epoch
+        this.committedOffset = head.endOffset
+      }
+    }
+  }
+
+  /** Forget every cursor claim. The next `open` presents `{epoch:'0'}`
+   * and takes a full replay — the safe fallback for a stream position
+   * this link can no longer describe (legacy wire, unsafe offset). */
+  private clearCommitted(): void {
+    this.committedEpoch = null
+    this.committedOffset = 0
+    this.announcedEpoch = null
+    this.announcedEnd = null
+    this.streamEpoch = null
+    this.streamEnd = null
+  }
+
+  /**
+   * Recycle this socket because its stream can no longer be spliced
+   * safely (overlap, length mismatch, pending-delivery bound). Every
+   * further frame on it is swallowed; `onclose` drives the jittered
+   * reconnect, whose `open` presents the committed cursor when the
+   * acked prefix has drained by then, else a full-reset `{epoch:'0'}`.
+   * The mounted pane and its geometry are untouched — only the
+   * transport generation turns over.
+   */
+  private poisonSocket(): void {
+    this.pendingKind = null
+    this.poisoned = true
+    try {
+      this.socket.close()
+    } catch {
+      /* onclose drives the reconnect; a socket that refuses to close
+         still cannot deliver past the `poisoned` guard above. */
+    }
+  }
+
+  /**
+   * Classify a `backlog` marker. All-negotiated-fields + decimal epoch +
+   * safe offset is a cursor announcement; nothing at all is the legacy
+   * bare marker; anything partial or unsafe is malformed and must render
+   * as a full reset that commits nothing.
+   */
+  private classifyMarker(msg: Extract<ServerMsg, { t: 'backlog' }>): 'legacy' | 'malformed' | 'negotiated' {
+    const present = [msg.epoch, msg.endOffset, msg.full].filter((v) => v !== undefined).length
+    if (present === 0) return 'legacy'
+    if (
+      present === 3
+      && isEpochString(msg.epoch)
+      && isSafeOffset(msg.endOffset)
+      && typeof msg.full === 'boolean'
+    ) {
+      return 'negotiated'
+    }
+    return 'malformed'
+  }
+
+  /** Arm the pending replay from a negotiated announcement. Sets the
+   * expected stream position; commits nothing (that waits for the ack). */
+  private armNegotiated(epoch: string, endOffset: number, full: boolean): void {
+    this.announcedEpoch = epoch
+    this.announcedEnd = endOffset
+    this.streamEpoch = epoch
+    this.streamEnd = endOffset
+    this.pendingKind = full ? 'full' : 'delta'
+  }
+
+  /**
+   * Handle one `backlog` marker — the announcement for the one binary
+   * frame that follows it (including a zero-length frame).
+   *
+   * Before the first frame of this socket generation (`awaiting-announce`,
+   * or a duplicate marker still awaiting its frame) the announcement
+   * simply describes that frame; a duplicate replaces the pending one
+   * because nothing for it has been posted to the pane yet.
+   *
+   * On a LIVE stream (`pendingKind === null`) a marker is unsolicited:
+   * the server-side viewer reconnected to the daemon and re-announced
+   * from the cursor sent at `open`. A full replay is safe (reset, then
+   * apply) and supersedes queued deliveries under a new generation. A
+   * delta is safe ONLY when nothing has been applied beyond the sent
+   * cursor yet — committed and announced stream positions both still
+   * sit exactly on it — because its bytes start there; anything further
+   * means those bytes are already (or are being) applied and the delta
+   * would duplicate them. Overlap is never applied: the socket is
+   * recycled and the next `open` resumes from the safe committed cursor.
+   */
+  private onBacklogMarker(msg: Extract<ServerMsg, { t: 'backlog' }>): void {
+    const kind = this.classifyMarker(msg)
+    const firstCycle = this.pendingKind !== null
+
+    if (kind === 'negotiated') {
+      const epoch = msg.epoch as string
+      const endOffset = msg.endOffset as number
+      const full = msg.full as boolean
+      if (!full && (this.sentCursor.epoch === '0' || epoch !== this.sentCursor.epoch || endOffset < this.sentCursor.offset)) {
+        // A delta from a stream identity/position we never presented
+        // cannot be spliced onto this terminal under any reading.
+        this.clearCommitted()
+        this.poisonSocket()
+        return
+      }
+      if (firstCycle) {
+        this.armNegotiated(epoch, endOffset, full)
+      } else if (full) {
+        // Unsolicited full replay: payload is the whole scrollback, so
+        // the pane's reset makes overlap impossible. Supersede anything
+        // still queued from the old generation (its acks would never
+        // legitimately arrive — `replayQueue` drops superseded frames).
+        this.generation += 1
+        this.deliveries = []
+        this.armNegotiated(epoch, endOffset, full)
+      } else if (
+        this.committedEpoch === epoch
+        && this.streamEpoch === epoch
+        && this.committedOffset === this.sentCursor.offset
+        && this.streamEnd === this.sentCursor.offset
+      ) {
+        // Nothing applied beyond the sent cursor: this delta is exactly
+        // the missing tail, appended in the same generation.
+        this.armNegotiated(epoch, endOffset, full)
+      } else {
+        // OVERLAP: the terminal has already applied bytes past the
+        // sent cursor (committed, or announced/in-flight via
+        // `streamEnd`), and this delta starts again at the sent cursor.
+        // Never apply it: recycle the socket and resume from the safe
+        // committed cursor on the next open.
+        this.poisonSocket()
+        return
+      }
+    } else {
+      // Legacy bare marker or malformed announcement: the next frame is
+      // a full replay that commits nothing. On a live stream that is an
+      // unsolicited re-announce — supersede queued deliveries under a
+      // new generation, as for a negotiated full.
+      if (!firstCycle) {
+        this.generation += 1
+        this.deliveries = []
+      }
+      this.announcedEpoch = null
+      this.announcedEnd = null
+      this.pendingKind = 'full-uncommitted'
+    }
+    // The upstream answered an attach: it is healthy, so the next drop
+    // retries from the backoff floor.
+    this.reconnectAttempt = 0
+  }
+
+  /** Forward one binary frame to the pane port under the cursor state
+   * machine. Mirrors `router.ts`'s Data arms exactly. */
+  private onBinaryFrame(bytes: Uint8Array): void {
+    // Bound pending state BEFORE copying anything further: a renderer
+    // that stops acknowledging must not let this list (or the pane
+    // queue behind it) grow without bound. The dropped frame is
+    // recovered by the full replay the recycled socket's open forces.
+    if (this.deliveries.length >= MAX_PENDING_PANE_DELIVERIES) {
+      this.clearCommitted()
+      this.poisonSocket()
+      return
+    }
+    const pending = this.pendingKind
+    if (pending !== null) {
+      this.pendingKind = null
+      if (pending === 'awaiting-announce') {
+        // Old daemon/legacy wire: no announcement exists, so this IS the
+        // untagged full replay. Drop any committed watermark — nothing
+        // on that wire maintains it.
+        this.clearCommitted()
+        const delivery = this.tagDelivery(null, null)
+        this.port.postMessage({ data: bytes, backlog: true, generation: delivery.generation, deliveryId: delivery.id })
+        return
+      }
+      if (pending === 'full-uncommitted') {
+        // Full-shaped frame with no usable cursor fields: render the
+        // reset, commit nothing, and forget the old watermark (the
+        // snapshot's start offset is unknowable, so a later delta from
+        // it would duplicate the replayed prefix).
+        this.clearCommitted()
+        const delivery = this.tagDelivery(null, null)
+        this.port.postMessage({ data: bytes, backlog: true, generation: delivery.generation, deliveryId: delivery.id })
+        return
+      }
+      // Committable replay: 'full' resets first, 'delta' appends. Either
+      // way it commits `announcedEnd` only once parsed — the frame's own
+      // length is never counted (a full replay carries the mode preamble).
+      if (pending === 'delta') {
+        // A delta must be EXACTLY the bytes between the presented
+        // cursor and the announced end. Any other length means the
+        // stream position does not match the announcement — applying
+        // it would silently duplicate or skip a prefix, so recycle.
+        const expected = (this.announcedEnd as number) - this.sentCursor.offset
+        if (
+          this.announcedEpoch !== this.sentCursor.epoch
+          || expected < 0
+          || bytes.length !== expected
+        ) {
+          this.clearCommitted()
+          this.poisonSocket()
+          return
+        }
+      }
+      const delivery = this.tagDelivery(this.announcedEnd, this.announcedEpoch)
+      this.port.postMessage(
+        pending === 'full'
+          ? { data: bytes, backlog: true, generation: delivery.generation, deliveryId: delivery.id }
+          : { data: bytes, generation: delivery.generation, deliveryId: delivery.id },
+      )
+      return
+    }
+    // Live output after the replay. Its exclusive end continues from the
+    // announced stream position; it commits only on ack. Raw bytes only —
+    // the administrative full-replay preamble never enters this accounting
+    // because a committable announcement sets `streamEnd` absolutely.
+    let endOffset: number | null = null
+    if (this.streamEnd !== null) {
+      endOffset = this.streamEnd + bytes.length
+      this.streamEnd = endOffset
+    }
+    const delivery = this.tagDelivery(endOffset, endOffset !== null ? this.streamEpoch : null)
+    this.port.postMessage({ data: bytes, generation: delivery.generation, deliveryId: delivery.id })
   }
 
   /** Tear down this pane: close the port, then the socket. No `{t:'close'}`
@@ -596,6 +1037,7 @@ export class PiPaneLink {
   private socket: SocketLike
   private closed = false
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  private reconnectAttempt = 0
 
   constructor(
     private readonly session: string,
@@ -680,6 +1122,7 @@ export class PiPaneLink {
     const socket = this.socket
     socket.onopen = (): void => {
       if (this.closed || this.socket !== socket) return
+      this.reconnectAttempt = 0
       socket.send(JSON.stringify({ t: 'piOpen', name: this.session }))
     }
     socket.onclose = (): void => {
@@ -693,7 +1136,7 @@ export class PiPaneLink {
         if (this.closed) return
         this.socket = this.connectSocket()
         this.wire()
-      }, RECONNECT_MS)
+      }, reconnectDelayMs(this.reconnectAttempt++))
     }
     socket.onerror = (): void => {
       if (this.closed || this.socket !== socket) return

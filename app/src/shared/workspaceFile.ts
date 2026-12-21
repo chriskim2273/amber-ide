@@ -34,8 +34,39 @@ export const WORKSPACE_TOTAL_SCROLLBACK_MAX_BYTES = 16 * 1024 * 1024
 export const WORKSPACE_MAX_RECOVERY_ITEMS = 100
 // Four base64 characters encode three bytes. Permit the normal padded form and
 // the final partial quantum, with one extra quantum for harmless padding.
+// Retained for compatibility with existing callers/tests; budgets below are
+// enforced on DECODED bytes (see decodedHistoryBytes): eight individually
+// padded 2 MiB histories encode to MORE characters than one encoding of the
+// 16 MiB total, so aggregate character accounting both rejected legal files
+// and let the writer emit over-budget ones.
 export const WORKSPACE_SCROLLBACK_MAX_CHARS = Math.ceil(WORKSPACE_SCROLLBACK_MAX_BYTES / 3) * 4
 export const WORKSPACE_TOTAL_SCROLLBACK_MAX_CHARS = Math.ceil(WORKSPACE_TOTAL_SCROLLBACK_MAX_BYTES / 3) * 4
+
+/**
+ * Decoded byte count of a base64 history string, without decoding it.
+ * Bounds the encoded length first, then validates alphabet, quantum and
+ * terminal padding (`=` only as a one- or two-character suffix of the final
+ * quantum). Throws WORKSPACE_SCROLLBACK_LIMIT over the per-pane encoded
+ * bound and WORKSPACE_SCROLLBACK_INVALID on malformed input.
+ */
+export function decodedHistoryBytes(value: string): number {
+  if (value.length > WORKSPACE_SCROLLBACK_MAX_CHARS) fail('WORKSPACE_SCROLLBACK_LIMIT')
+  if (value.length === 0) return 0
+  if (value.length % 4 !== 0) fail('WORKSPACE_SCROLLBACK_INVALID')
+  let padding = 0
+  if (value.endsWith('==')) padding = 2
+  else if (value.endsWith('=')) padding = 1
+  const bodyLength = value.length - padding
+  for (let i = 0; i < bodyLength; i++) {
+    const code = value.charCodeAt(i)
+    const valid = (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a)
+      || (code >= 0x30 && code <= 0x39) || code === 0x2b || code === 0x2f
+    if (!valid) fail('WORKSPACE_SCROLLBACK_INVALID')
+  }
+  const decoded = 3 * (value.length / 4) - padding
+  if (!Number.isSafeInteger(decoded) || decoded < 0) fail('WORKSPACE_SCROLLBACK_LIMIT')
+  return decoded
+}
 
 export function utf8ByteLength(value: string, stopAfter = Number.MAX_SAFE_INTEGER): number {
   let bytes = 0
@@ -117,16 +148,17 @@ function toBase64(bytes: Uint8Array): string {
   return btoa(bin)
 }
 function fromBase64(b64: string): Uint8Array {
-  if (b64.length > WORKSPACE_SCROLLBACK_MAX_CHARS) throw new Error('WORKSPACE_SCROLLBACK_LIMIT')
+  const decoded = decodedHistoryBytes(b64)
+  if (decoded > WORKSPACE_SCROLLBACK_MAX_BYTES) throw new Error('WORKSPACE_SCROLLBACK_LIMIT')
   let bin: string
   try { bin = atob(b64) } catch { throw new Error('WORKSPACE_SCROLLBACK_INVALID') }
-  if (bin.length > WORKSPACE_SCROLLBACK_MAX_BYTES) throw new Error('WORKSPACE_SCROLLBACK_LIMIT')
+  if (bin.length !== decoded) throw new Error('WORKSPACE_SCROLLBACK_INVALID')
   const out = new Uint8Array(bin.length)
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
   return out
 }
 
-interface ParseBudget { panes: number; scrollbackChars: number; treeNodes: number; recovery: number }
+interface ParseBudget { panes: number; scrollbackBytes: number; treeNodes: number; recovery: number }
 function utf8Bytes(value: string): number { return utf8ByteLength(value) }
 function boundedString(value: unknown, limit: number, code: string): string {
   if (typeof value !== 'string') fail(code)
@@ -175,9 +207,13 @@ function parsePane(v: unknown, budget: ParseBudget): WsPane {
   const scrollback = boundedString(p['scrollback'], WORKSPACE_SCROLLBACK_MAX_CHARS, 'WORKSPACE_SCROLLBACK_LIMIT')
   budget.panes += 1
   if (budget.panes > WORKSPACE_MAX_TOTAL_PANES) fail('WORKSPACE_PANE_LIMIT')
-  budget.scrollbackChars += scrollback.length
-  if (budget.scrollbackChars > WORKSPACE_TOTAL_SCROLLBACK_MAX_CHARS) fail('WORKSPACE_SCROLLBACK_LIMIT')
-  if (scrollback !== '' && !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u.test(scrollback)) fail('WORKSPACE_SCROLLBACK_INVALID')
+  // Budgets are decoded bytes, not encoded characters: eight legal 2 MiB
+  // histories each carry their own padding quantum and encode to more than
+  // WORKSPACE_TOTAL_SCROLLBACK_MAX_CHARS in aggregate.
+  const decoded = decodedHistoryBytes(scrollback)
+  if (decoded > WORKSPACE_SCROLLBACK_MAX_BYTES) fail('WORKSPACE_SCROLLBACK_LIMIT')
+  budget.scrollbackBytes += decoded
+  if (!Number.isSafeInteger(budget.scrollbackBytes) || budget.scrollbackBytes > WORKSPACE_TOTAL_SCROLLBACK_MAX_BYTES) fail('WORKSPACE_SCROLLBACK_LIMIT')
   const frozenNote = typeof p['frozenNote'] === 'string'
     ? boundedString(p['frozenNote'], WORKSPACE_MAX_NOTE_BYTES, 'WORKSPACE_NOTE_LIMIT') : undefined
   const url = kind === 'browser' && typeof p['url'] === 'string'
@@ -290,7 +326,7 @@ export function parseWorkspaceFile(text: string): WorkspaceDoc {
   if (d['scope'] !== 'one' && d['scope'] !== 'all') fail('WORKSPACE_SCOPE')
   if (!Array.isArray(d['workspaces'])) fail('WORKSPACE_WORKSPACE_ARRAY: workspaces must be an array')
   if (d['workspaces'].length > WORKSPACE_MAX_WORKSPACES) fail('WORKSPACE_WORKSPACE_LIMIT')
-  const budget: ParseBudget = { panes: 0, scrollbackChars: 0, treeNodes: 0, recovery: 0 }
+  const budget: ParseBudget = { panes: 0, scrollbackBytes: 0, treeNodes: 0, recovery: 0 }
   return {
     version: WORKSPACE_VERSION,
     scope: d['scope'],
@@ -298,12 +334,51 @@ export function parseWorkspaceFile(text: string): WorkspaceDoc {
   }
 }
 
+/**
+ * Shared document validator for in-memory WorkspaceDoc values (the object
+ * counterpart of parseWorkspaceFile). Runs the exact reader pipeline —
+ * structure, string/tree/pane caps, dangerous placeholder keys, duplicate
+ * placeholders, decoded-history budgets, browser shape — and returns the
+ * normalized document the reader produces. In-memory browserRecovery
+ * intents (which the v2 wire form intentionally omits) are validated with
+ * the same browser parser and reattached, so import planning keeps them.
+ */
+export function validateWorkspaceDoc(doc: WorkspaceDoc): WorkspaceDoc {
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) fail('WORKSPACE_TOP_LEVEL')
+  let text: string | undefined
+  try { text = JSON.stringify(doc) } catch { fail('WORKSPACE_JSON_INVALID') }
+  if (typeof text !== 'string') fail('WORKSPACE_JSON_INVALID')
+  const normalized = parseWorkspaceFile(text)
+  let recoveryTotal = 0
+  const sourceWorkspaces = Array.isArray(doc.workspaces) ? doc.workspaces : []
+  for (let w = 0; w < sourceWorkspaces.length; w++) {
+    const sourceWorkspace = sourceWorkspaces[w]
+    const sourceTabs = Array.isArray(sourceWorkspace?.tabs) ? sourceWorkspace.tabs : []
+    const normalizedTabs = normalized.workspaces[w]?.tabs ?? []
+    for (let t = 0; t < sourceTabs.length; t++) {
+      const recovery = sourceTabs[t]?.browserRecovery
+      if (!Array.isArray(recovery) || recovery.length === 0) continue
+      recoveryTotal += recovery.length
+      if (recoveryTotal > WORKSPACE_MAX_RECOVERY_ITEMS) fail('WORKSPACE_RECOVERY_LIMIT')
+      const validated = recovery.map((entry) => parseWsBrowser(entry))
+      const tab = normalizedTabs[t]
+      if (tab) tab.browserRecovery = validated
+    }
+  }
+  return normalized
+}
+
 export function serializeWorkspaceFile(doc: WorkspaceDoc): string {
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) fail('WORKSPACE_TOP_LEVEL')
   const text = JSON.stringify({
     version: WORKSPACE_VERSION, scope: doc.scope,
     workspaces: doc.workspaces.map((workspace) => ({ ...workspace, tabs: workspace.tabs.map(({ browserRecovery: _recovery, ...tab }) => tab) })),
   })
   assertWorkspaceFileBytes(text)
+  // Read/write symmetry: never emit a file the reader would reject (nine
+  // over-budget histories, malformed padding, invalid trees). Unknown safe
+  // fields in the text are preserved for the reader to ignore, as before.
+  parseWorkspaceFile(text)
   return text
 }
 
@@ -357,6 +432,17 @@ export function assembleSave(
   sidecar: LayoutFile,
   dumps: Record<string, Uint8Array>,
 ): WorkspaceDoc {
+  // Preflight decoded budgets before encoding anything: an over-budget save
+  // must fail before disk I/O (and before allocating tens of MiB of base64).
+  let decodedTotal = 0
+  for (const ws of live) for (const tab of ws.tabs) for (const pane of tab.panes) {
+    if (pane.kind === 'editor') continue
+    const dump = dumps[pane.name]
+    if (!dump) continue
+    if (dump.byteLength > WORKSPACE_SCROLLBACK_MAX_BYTES) throw new Error('WORKSPACE_SCROLLBACK_LIMIT')
+    decodedTotal += dump.byteLength
+    if (!Number.isSafeInteger(decodedTotal) || decodedTotal > WORKSPACE_TOTAL_SCROLLBACK_MAX_BYTES) throw new Error('WORKSPACE_SCROLLBACK_LIMIT')
+  }
   const frozen = sidecar.frozen ?? {}
   const workspaces: WsWorkspace[] = live.map((ws) => {
     const wsSide = sidecar.workspaces[String(ws.ws)]
@@ -469,10 +555,9 @@ export function buildLoadPlan(doc: WorkspaceDoc, opts: LoadOptions): LoadPlan {
         creates.push({ name, cwd: pane.cwd, kind: pane.kind, ...(pane.title ? { title: pane.title } : {}) })
         if (pane.frozenNote !== undefined) frozen[name] = pane.frozenNote === '' ? {} : { note: pane.frozenNote }
         if (pane.scrollback !== '') {
-          const bytes = fromBase64(pane.scrollback)
-          totalScrollbackBytes += bytes.byteLength
-          if (totalScrollbackBytes > WORKSPACE_TOTAL_SCROLLBACK_MAX_BYTES) throw new Error('WORKSPACE_SCROLLBACK_LIMIT')
-          scrollback[name] = bytes
+          totalScrollbackBytes += decodedHistoryBytes(pane.scrollback)
+          if (!Number.isSafeInteger(totalScrollbackBytes) || totalScrollbackBytes > WORKSPACE_TOTAL_SCROLLBACK_MAX_BYTES) throw new Error('WORKSPACE_SCROLLBACK_LIMIT')
+          scrollback[name] = fromBase64(pane.scrollback)
         }
       }
       // A saved null tree stays null — the renderer reconciles it to equal

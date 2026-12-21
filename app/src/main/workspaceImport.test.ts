@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { emptyBrowserState } from '../shared/tabBrowserState'
-import { parseWorkspaceFile, type WorkspaceDoc } from '../shared/workspaceFile'
+import { parseWorkspaceFile, WORKSPACE_SCROLLBACK_MAX_BYTES, WORKSPACE_SCROLLBACK_MAX_CHARS, WORKSPACE_TOTAL_SCROLLBACK_MAX_BYTES, type WorkspaceDoc } from '../shared/workspaceFile'
 import { commitPreparedWorkspaceImport, prepareWorkspaceImport } from './workspaceImport'
 import { TabBrowserStateStore } from './tabBrowserStateStore'
 import { stageWorkspaceBrowserState } from './tabBrowserService'
@@ -75,6 +75,48 @@ describe('prepareWorkspaceImport', () => {
     const prepared = prepareWorkspaceImport({ current: { version: 2, activeWorkspace: 1, workspaces: { '1': current.workspaces['1']! } }, browserState: emptyBrowserState(1), doc: legacy, mode: 'new', activeWorkspace: 1, mintId: () => 'mint' })
     expect(prepared.browsers.entries).toHaveLength(1)
     expect(prepared.browsers.recovery).toEqual([expect.objectContaining({ browser: expect.objectContaining({ safeRestoreUrl: 'https://two.test/' }) })])
+  })
+
+  it('rejects over-budget, malformed and dangerous docs before planning', () => {
+    const FULL_B64 = 'A'.repeat(WORKSPACE_SCROLLBACK_MAX_CHARS - 1) + '='
+    const base = { current: { version: 2, activeWorkspace: 1, workspaces: { '1': current.workspaces['1']! } }, browserState: null, mode: 'new' as const, activeWorkspace: 1, mintId: () => 'mint' }
+    const withPanes = (panes: WorkspaceDoc['workspaces'][number]['tabs'][number]['panes']): WorkspaceDoc => ({
+      version: 2, scope: 'one', workspaces: [{ tabs: [{ tab: 1, tree: null, panes }] }],
+    })
+    const pane = (i: number, scrollback: string) => ({ id: `p${i}`, kind: 'shell' as const, cwd: '/tmp', ord: i, scrollback })
+    expect(() => prepareWorkspaceImport({ ...base, doc: withPanes(Array.from({ length: 9 }, (_, i) => pane(i, FULL_B64))) }))
+      .toThrow('WORKSPACE_SCROLLBACK_LIMIT')
+    expect(() => prepareWorkspaceImport({ ...base, doc: withPanes([...Array.from({ length: 8 }, (_, i) => pane(i, FULL_B64)), pane(8, 'AQ==')]) }))
+      .toThrow('WORKSPACE_SCROLLBACK_LIMIT')
+    expect(() => prepareWorkspaceImport({ ...base, doc: withPanes([pane(0, 'AB=C')]) })).toThrow('WORKSPACE_SCROLLBACK_INVALID')
+    const dangerous = withPanes([pane(0, '')])
+    dangerous.workspaces[0]!.tabs[0]!.panes[0]!.id = '__proto__'
+    expect(() => prepareWorkspaceImport({ ...base, doc: dangerous })).toThrow(/WORKSPACE_PANE_KEY/)
+    const badTree: WorkspaceDoc = { version: 2, scope: 'one', workspaces: [{ tabs: [{ tab: 1, tree: { kind: 'leaf', paneId: 'constructor' }, panes: [pane(0, '')] }] }] }
+    expect(() => prepareWorkspaceImport({ ...base, doc: badTree })).toThrow(/WORKSPACE_TREE_LIMIT/)
+  })
+
+  it('accepts exactly eight full rings and commits nothing over budget', async () => {
+    const FULL_B64 = 'A'.repeat(WORKSPACE_SCROLLBACK_MAX_CHARS - 1) + '='
+    const eight: WorkspaceDoc = {
+      version: 2, scope: 'one',
+      workspaces: [{ tabs: [{ tab: 1, tree: null, panes: Array.from({ length: 8 }, (_, i) => ({ id: `p${i}`, kind: 'shell' as const, cwd: '/tmp', ord: i, scrollback: FULL_B64 })) }] }],
+    }
+    const prepared = prepareWorkspaceImport({ current: { version: 2, activeWorkspace: 1, workspaces: { '1': current.workspaces['1']! } }, browserState: null, doc: eight, mode: 'new', activeWorkspace: 1, mintId: () => 'mint' })
+    const decoded = Object.values(prepared.plan.scrollback)
+    expect(decoded).toHaveLength(8)
+    expect(decoded.reduce((sum, bytes) => sum + bytes.byteLength, 0)).toBe(WORKSPACE_TOTAL_SCROLLBACK_MAX_BYTES)
+    expect(decoded.every((bytes) => bytes.byteLength === WORKSPACE_SCROLLBACK_MAX_BYTES)).toBe(true)
+    // A hand-tampered prepared plan is refused at commit, layout untouched.
+    const dir = await mkdtemp(join(tmpdir(), 'amber-workspace-import-budget-')); dirs.push(dir)
+    const path = join(dir, 'ui-layout.json')
+    const initial = await saveLayoutFile(path, serializeLayout({ version: 2, activeWorkspace: 1, workspaces: { '1': current.workspaces['1']! } }), null)
+    if (!('ok' in initial)) throw new Error('fixture save failed')
+    const before = await readFile(path, 'utf8')
+    prepared.plan.scrollback['amber-tampered'] = new Uint8Array(WORKSPACE_SCROLLBACK_MAX_BYTES + 1)
+    await expect(commitPreparedWorkspaceImport({ prepared, layoutPath: path, expectedLayoutVersion: initial.version, browserStore: null, browserHost: null }))
+      .rejects.toThrow('WORKSPACE_SCROLLBACK_LIMIT')
+    expect(await readFile(path, 'utf8')).toBe(before)
   })
 
   it('requires no BrowserHost for a terminal/editor-only new import', async () => {

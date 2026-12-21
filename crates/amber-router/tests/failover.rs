@@ -23,6 +23,24 @@ fn cfg_for(urls: &[(&str, &str)]) -> Config {
     Config::load_str(&src, &|_| None).unwrap()
 }
 
+/// Like `cfg_for`, with explicit total/first-byte budgets for deadline tests.
+fn cfg_timed(urls: &[(&str, &str)], total_timeout_ms: u64, first_byte_timeout_ms: u64) -> Config {
+    let providers: String = urls
+        .iter()
+        .map(|(name, url)| {
+            format!(
+                "\n[[provider]]\nname = \"{name}\"\nbase_url = \"{url}\"\nkeys = [\"k\"]\nmax_inflight_per_key = 2\ndefault_cooldown_ms = 50\nmax_cooldown_ms = 500\ntotal_timeout_ms = {total_timeout_ms}\nfirst_byte_timeout_ms = {first_byte_timeout_ms}\n"
+            )
+        })
+        .collect();
+    let chain: String = urls
+        .iter()
+        .map(|(name, _)| format!("  {{ provider = \"{name}\", model = \"real-{name}\" }},\n"))
+        .collect();
+    let src = format!("[server]\n{providers}\n[[alias]]\nname = \"smart\"\nchain = [\n{chain}]\n");
+    Config::load_str(&src, &|_| None).unwrap()
+}
+
 fn ok_body() -> serde_json::Value {
     json!({ "id": "x", "choices": [{ "message": { "role": "assistant", "content": "hi" } }] })
 }
@@ -361,4 +379,139 @@ async fn failed_body_read_after_2xx_fails_over() {
         out.attempts[0].outcome
     );
     assert_eq!(p2.hits(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rate_limit_cooldown_is_honoured_then_the_provider_recovers() {
+    // `retry-after: 1` is honored verbatim by the health layer.
+    let recovered = json!({
+        "id": "y",
+        "choices": [{ "message": { "role": "assistant", "content": "recovered" } }]
+    });
+    let p1 = MockProvider::start(vec![
+        Reply::Status {
+            code: 429,
+            body: "limit".into(),
+            retry_after: Some("1".into()),
+        },
+        Reply::Ok { body: recovered },
+    ]);
+    let p2 = MockProvider::start(vec![Reply::Ok { body: ok_body() }]);
+
+    let state = AppState::new(cfg_for(&[("a", &p1.base_url()), ("b", &p2.base_url())]));
+
+    let out = proxy_once(&state, "smart", json!({ "model": "smart", "messages": [] }))
+        .await
+        .unwrap();
+    assert_eq!(out.status, 200);
+    assert_eq!(out.attempts.len(), 2);
+    assert_eq!(out.attempts[0].label, "a#0");
+    assert_eq!(out.attempts[0].outcome, "cooldown");
+    assert_eq!(out.attempts[0].status, Some(429));
+    assert_eq!((p1.hits(), p2.hits()), (1, 1));
+
+    // Inside the retry-after window the cooled key is skipped, not dead:
+    // the very next request must not touch p1 at all.
+    let out = proxy_once(&state, "smart", json!({ "model": "smart", "messages": [] }))
+        .await
+        .unwrap();
+    assert_eq!(out.attempts.len(), 1);
+    assert_eq!(out.attempts[0].label, "b#0");
+    assert_eq!(
+        (p1.hits(), p2.hits()),
+        (1, 2),
+        "429 cooldown must be honored"
+    );
+
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    let out = proxy_once(&state, "smart", json!({ "model": "smart", "messages": [] }))
+        .await
+        .unwrap();
+    assert_eq!(out.attempts.len(), 1);
+    assert_eq!(
+        out.attempts[0].label, "a#0",
+        "recovered provider leads the chain again"
+    );
+    assert_eq!(out.attempts[0].outcome, "success");
+    assert!(
+        String::from_utf8_lossy(&out.body).contains("recovered"),
+        "the recovered provider's own answer must be returned"
+    );
+    assert_eq!((p1.hits(), p2.hits()), (2, 2));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deadline_stops_the_chain_without_an_extra_attempt() {
+    // Total budget (400ms) far below first-byte (5s): the hung first provider
+    // eats the whole deadline, and no second attempt may be billed after it.
+    let p1 = MockProvider::start(vec![Reply::Hang]);
+    let p2 = MockProvider::start(vec![Reply::Ok { body: ok_body() }]);
+    let state = AppState::new(cfg_timed(
+        &[("a", &p1.base_url()), ("b", &p2.base_url())],
+        400,
+        5_000,
+    ));
+
+    let started = std::time::Instant::now();
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        proxy_once(&state, "smart", json!({ "model": "smart", "messages": [] })),
+    )
+    .await
+    .expect("the total deadline must stop the chain well under first_byte_timeout_ms")
+    .unwrap_err();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "deadline overshoot: {:?}",
+        started.elapsed()
+    );
+
+    match err {
+        ProxyError::Exhausted(attempts, status, _) => {
+            assert_eq!(attempts.len(), 1);
+            assert_eq!(attempts[0].outcome, "timeout");
+            assert_eq!(attempts[0].status, None);
+            assert_eq!(status, 502, "no usable upstream error exists to report");
+        }
+        other => panic!("expected Exhausted, got {other:?}"),
+    }
+    assert_eq!(p2.hits(), 0, "no attempt may start after the deadline");
+    assert_eq!(
+        state.selector.snapshot()[0].in_flight,
+        0,
+        "no lease may leak"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_proxy_once_before_headers_releases_the_permit_without_retrying() {
+    let p1 = MockProvider::start(vec![Reply::Hang]);
+    let p2 = MockProvider::start(vec![Reply::Ok { body: ok_body() }]);
+    // Generous first-byte budget so the abort lands while the router is
+    // still waiting on headers, far from any timeout-driven failover.
+    let state = AppState::new(cfg_timed(
+        &[("a", &p1.base_url()), ("b", &p2.base_url())],
+        60_000,
+        5_000,
+    ));
+
+    let request = tokio::spawn({
+        let state = state.clone();
+        async move { proxy_once(&state, "smart", json!({ "model": "smart", "messages": [] })).await }
+    });
+    for _ in 0..200 {
+        if p1.hits() == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(p1.hits(), 1, "request must reach the hung provider first");
+
+    request.abort();
+    let _ = request.await;
+
+    let snap = state.selector.snapshot();
+    assert_eq!(snap[0].in_flight, 0, "permit released on cancellation");
+    assert_eq!(snap[1].in_flight, 0);
+    assert_eq!(p2.hits(), 0, "cancellation must not fail over or rebill");
 }

@@ -37,6 +37,116 @@ pub fn claude_argv(start: &ClaudeStart, settings_path: &Path) -> Vec<String> {
     argv
 }
 
+/// Opt-in tool-selection profile for a Claude launch (M2 experiment).
+/// `Standard` is the production default and keeps [`claude_argv`] output
+/// byte-identical. `Lean` is experimental and private-fixture only: no
+/// production launch path selects it, and native Claude support for the
+/// emitted strict empty MCP config is NOT established — evidence so far
+/// comes from a fake CLI, which alone is insufficient to claim the
+/// installed client enforces the profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToolProfile {
+    #[default]
+    Standard,
+    Lean,
+}
+
+/// Literal inline MCP config for a lean launch: a config naming no
+/// servers, passed as ONE argv element after `--mcp-config` — never via a
+/// shell, a copied credential file, or the user's own MCP file.
+pub const LEAN_MCP_CONFIG: &str = "{\"mcpServers\":{}}";
+
+/// Build claude's argv for `profile`. Lean argv is exactly the standard
+/// argv plus `--strict-mcp-config --mcp-config {"mcpServers":{}}`
+/// appended, so the resume/continue selection, the `--settings` hook
+/// path, and `--dangerously-skip-permissions` are preserved verbatim.
+pub fn claude_argv_for_profile(
+    start: &ClaudeStart,
+    settings_path: &Path,
+    profile: ToolProfile,
+) -> Vec<String> {
+    let mut argv = claude_argv(start, settings_path);
+    if profile == ToolProfile::Lean {
+        argv.push("--strict-mcp-config".to_string());
+        argv.push("--mcp-config".to_string());
+        argv.push(LEAN_MCP_CONFIG.to_string());
+    }
+    argv
+}
+
+/// Verdict of the user-policy gate for a lean launch. Lean is available
+/// only on `Allowed`; `Unknown` (unverifiable CLI/policy) and
+/// `RequiredControl` (a managed server, MCP-backed permission prompt, or
+/// plugin MCP override that the strict empty config would omit) both
+/// mark lean unavailable. Callers must surface that explicitly — never
+/// silently substitute a different tool set or privilege level.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeanPolicyAssessment {
+    Allowed,
+    Unknown,
+    RequiredControl(String),
+}
+
+impl LeanPolicyAssessment {
+    pub fn lean_allowed(&self) -> bool {
+        matches!(self, LeanPolicyAssessment::Allowed)
+    }
+}
+
+/// Caller-observed inputs to [`assess_lean_policy`]. The builder itself
+/// reads no configuration and launches nothing; the caller supplies what
+/// it verified (offline) about the effective policy.
+pub struct LeanPolicyInputs<'a> {
+    /// `Some(true)` only when the target CLI is verified to support
+    /// `--strict-mcp-config`/`--mcp-config`; `Some(false)` is an
+    /// incompatible CLI, `None` is unverified — both assess `Unknown`.
+    pub cli_supports_strict_mcp_config: Option<bool>,
+    /// Managed MCP servers that must stay available on this launch.
+    pub required_managed_servers: &'a [&'a str],
+    pub mcp_backed_permission_prompts: bool,
+    pub plugin_mcp_overrides: bool,
+}
+
+/// Assess whether a lean launch may proceed without omitting a required
+/// control or relying on unverified CLI support.
+pub fn assess_lean_policy(inputs: &LeanPolicyInputs<'_>) -> LeanPolicyAssessment {
+    if !inputs.required_managed_servers.is_empty() {
+        return LeanPolicyAssessment::RequiredControl(format!(
+            "required managed MCP server(s) would be omitted: {}",
+            inputs.required_managed_servers.join(", ")
+        ));
+    }
+    if inputs.mcp_backed_permission_prompts {
+        return LeanPolicyAssessment::RequiredControl(
+            "MCP-backed permission prompt(s) would be omitted".to_string(),
+        );
+    }
+    if inputs.plugin_mcp_overrides {
+        return LeanPolicyAssessment::RequiredControl(
+            "plugin MCP override(s) would be omitted".to_string(),
+        );
+    }
+    if inputs.cli_supports_strict_mcp_config != Some(true) {
+        return LeanPolicyAssessment::Unknown;
+    }
+    LeanPolicyAssessment::Allowed
+}
+
+/// [`claude_argv_for_profile`] gated by [`assess_lean_policy`]: returns
+/// `None` for a lean launch whose policy is not `Allowed` (no fallback
+/// argv is substituted). Standard launches are unaffected by the gate.
+pub fn claude_argv_for_profile_checked(
+    start: &ClaudeStart,
+    settings_path: &Path,
+    profile: ToolProfile,
+    policy: &LeanPolicyAssessment,
+) -> Option<Vec<String>> {
+    if profile == ToolProfile::Lean && !policy.lean_allowed() {
+        return None;
+    }
+    Some(claude_argv_for_profile(start, settings_path, profile))
+}
+
 /// Path of a session's generated claude settings file.
 pub fn settings_path(root: &Path, session_name: &str) -> PathBuf {
     root.join("claude").join(format!("{session_name}.settings.json"))
@@ -485,6 +595,175 @@ mod tests {
         assert!(!argv.iter().any(|a| a == "--continue"));
         assert!(!argv.iter().any(|a| a == "--resume"));
         assert!(argv.iter().any(|a| a == "--settings"));
+    }
+
+    #[test]
+    fn standard_argv_is_unchanged() {
+        // The pre-profile production argv, byte for byte, for every start
+        // mode — ToolProfile::Standard must reproduce it exactly.
+        let settings = Path::new("/s/set.json");
+        let owned = |parts: &[&str]| parts.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            claude_argv(&ClaudeStart::Fresh, settings),
+            owned(&["--dangerously-skip-permissions", "--settings", "/s/set.json"])
+        );
+        assert_eq!(
+            claude_argv(&ClaudeStart::Continue, settings),
+            owned(&["--dangerously-skip-permissions", "--continue", "--settings", "/s/set.json"])
+        );
+        assert_eq!(
+            claude_argv(&ClaudeStart::Resume("sid-123".into()), settings),
+            owned(&[
+                "--dangerously-skip-permissions",
+                "--resume",
+                "sid-123",
+                "--settings",
+                "/s/set.json",
+            ])
+        );
+        for start in [
+            ClaudeStart::Fresh,
+            ClaudeStart::Continue,
+            ClaudeStart::Resume("sid-123".into()),
+        ] {
+            assert_eq!(
+                claude_argv_for_profile(&start, settings, ToolProfile::Standard),
+                claude_argv(&start, settings),
+                "standard profile must not alter argv for {start:?}"
+            );
+            assert_eq!(ToolProfile::default(), ToolProfile::Standard);
+        }
+    }
+
+    #[test]
+    fn lean_argv_preserves_exact_resume_and_hook() {
+        // Same settings path (same cwd) under both profiles: lean is the
+        // standard argv with ONLY the two strict-MCP flags appended. The
+        // path carries a space to prove it stays one argv element, and a
+        // rotated recording must resume the NEW id exactly.
+        let settings = Path::new("/tmp/my dir/set.json");
+        let starts = [
+            ClaudeStart::Fresh,
+            ClaudeStart::Continue,
+            ClaudeStart::Resume("id-before-rotation".into()),
+            ClaudeStart::Resume("id-after-rotation".into()),
+        ];
+        assert_eq!(LEAN_MCP_CONFIG, "{\"mcpServers\":{}}");
+        for start in &starts {
+            let standard = claude_argv(start, settings);
+            let lean = claude_argv_for_profile(start, settings, ToolProfile::Lean);
+            assert_eq!(
+                &lean[..standard.len()],
+                &standard[..],
+                "lean must preserve every standard element verbatim for {start:?}"
+            );
+            assert_eq!(lean.len(), standard.len() + 3, "only the two config flags added");
+            assert_eq!(
+                &lean[standard.len()..],
+                &[
+                    "--strict-mcp-config".to_string(),
+                    "--mcp-config".to_string(),
+                    "{\"mcpServers\":{}}".to_string(),
+                ][..]
+            );
+            assert_eq!(lean[0], "--dangerously-skip-permissions");
+            assert_eq!(lean.iter().filter(|a| *a == "--strict-mcp-config").count(), 1);
+            assert_eq!(lean.iter().filter(|a| *a == "--mcp-config").count(), 1);
+            let settings_at = lean.iter().position(|a| a == "--settings").unwrap();
+            assert_eq!(lean[settings_at + 1], "/tmp/my dir/set.json");
+            // Building lean for one profile leaves the standard argv intact.
+            assert_eq!(claude_argv(start, settings), standard);
+            assert!(!standard.iter().any(|a| a == "--strict-mcp-config" || a == "--mcp-config"));
+        }
+        // Exact resume id: its own element, immediately after --resume,
+        // exactly once — for the rotated recording too.
+        let rotated = claude_argv_for_profile(
+            &ClaudeStart::Resume("id-after-rotation".into()),
+            settings,
+            ToolProfile::Lean,
+        );
+        let resume_at = rotated.iter().position(|a| a == "--resume").unwrap();
+        assert_eq!(rotated[resume_at + 1], "id-after-rotation");
+        assert_eq!(rotated.iter().filter(|a| *a == "id-after-rotation").count(), 1);
+        assert!(!rotated.iter().any(|a| a == "--continue"));
+    }
+
+    #[test]
+    fn lean_unavailable_when_policy_unknown_or_required_without_fallback() {
+        let settings = Path::new("/s/set.json");
+        let start = ClaudeStart::Resume("sid-123".into());
+        let clean = |supports: Option<bool>| LeanPolicyInputs {
+            cli_supports_strict_mcp_config: supports,
+            required_managed_servers: &[],
+            mcp_backed_permission_prompts: false,
+            plugin_mcp_overrides: false,
+        };
+
+        // Verified support + no required controls -> lean allowed, exact argv.
+        let allowed = assess_lean_policy(&clean(Some(true)));
+        assert_eq!(allowed, LeanPolicyAssessment::Allowed);
+        assert!(allowed.lean_allowed());
+        assert_eq!(
+            claude_argv_for_profile_checked(&start, settings, ToolProfile::Lean, &allowed),
+            Some(claude_argv_for_profile(&start, settings, ToolProfile::Lean))
+        );
+
+        // Unverified and incompatible CLIs both assess Unknown -> lean
+        // unavailable. None (not a standard argv) proves no silent fallback
+        // to a different tool set.
+        for supports in [None, Some(false)] {
+            let unknown = assess_lean_policy(&clean(supports));
+            assert_eq!(
+                unknown,
+                LeanPolicyAssessment::Unknown,
+                "supports={supports:?}"
+            );
+            assert!(!unknown.lean_allowed());
+            assert_eq!(
+                claude_argv_for_profile_checked(&start, settings, ToolProfile::Lean, &unknown),
+                None
+            );
+            // Standard launches are unaffected by the gate.
+            assert_eq!(
+                claude_argv_for_profile_checked(&start, settings, ToolProfile::Standard, &unknown),
+                Some(claude_argv(&start, settings))
+            );
+        }
+
+        // Each required control that the strict empty config would omit
+        // blocks lean by name, even on a verified CLI.
+        let managed = assess_lean_policy(&LeanPolicyInputs {
+            required_managed_servers: &["managed-tools"],
+            ..clean(Some(true))
+        });
+        assert!(
+            matches!(&managed, LeanPolicyAssessment::RequiredControl(reason) if reason.contains("managed-tools")),
+            "required managed server must block lean, got {managed:?}"
+        );
+        let prompts = assess_lean_policy(&LeanPolicyInputs {
+            mcp_backed_permission_prompts: true,
+            ..clean(Some(true))
+        });
+        assert!(
+            matches!(&prompts, LeanPolicyAssessment::RequiredControl(reason) if reason.contains("permission")),
+            "MCP-backed permission prompts must block lean, got {prompts:?}"
+        );
+        let plugins = assess_lean_policy(&LeanPolicyInputs {
+            plugin_mcp_overrides: true,
+            ..clean(Some(true))
+        });
+        assert!(
+            matches!(&plugins, LeanPolicyAssessment::RequiredControl(reason) if reason.contains("plugin")),
+            "plugin MCP overrides must block lean, got {plugins:?}"
+        );
+        for blocked in [managed, prompts, plugins] {
+            assert!(!blocked.lean_allowed());
+            assert_eq!(
+                claude_argv_for_profile_checked(&start, settings, ToolProfile::Lean, &blocked),
+                None,
+                "lean must be unavailable (not fall back) when {blocked:?}"
+            );
+        }
     }
 
     #[test]

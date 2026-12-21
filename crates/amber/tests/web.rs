@@ -3,7 +3,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use amber::daemon::{prepare_socket, Daemon};
@@ -1109,4 +1109,288 @@ fn clipboard_image_route_is_authed_and_session_gated_on_the_live_server() {
     let (status, body) = f.request_binary(&head, &png);
     assert!(status.contains("200"), "shell session rejected an image upload: {status} {body}");
     assert!(body.contains("\"ok\":true"), "{body}");
+}
+
+// ---- W1: a second viewer's backlog is private to that viewer -------------
+
+/// Everything one browser WebSocket received, recorded by a reader thread so
+/// a test can assert on markers and binary frames after the fact.
+#[derive(Clone, Default)]
+struct ViewerLog {
+    texts: Arc<Mutex<Vec<String>>>,
+    binaries: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl ViewerLog {
+    fn backlog_markers(&self, name: &str) -> Vec<serde_json::Value> {
+        self.texts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|t| serde_json::from_str::<serde_json::Value>(t).ok())
+            .filter(|v| v["t"] == "backlog" && v["name"] == name)
+            .collect()
+    }
+
+    fn binary_frames(&self) -> Vec<Vec<u8>> {
+        self.binaries.lock().unwrap().clone()
+    }
+
+    fn binary_text(&self) -> String {
+        let mut all = Vec::new();
+        for frame in self.binaries.lock().unwrap().iter() {
+            all.extend_from_slice(frame);
+        }
+        String::from_utf8_lossy(&all).into_owned()
+    }
+
+    fn occurrences(&self, needle: &str) -> usize {
+        self.binary_text().matches(needle).count()
+    }
+}
+
+struct WsViewer {
+    log: ViewerLog,
+    stream: TcpStream,
+    reader: Option<std::thread::JoinHandle<()>>,
+}
+
+impl WsViewer {
+    fn disconnect(mut self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+/// Open one `/ws` viewer, send `open_json`, and record everything it gets.
+fn ws_viewer(f: &Fixture, cookie: &str, open_json: String) -> WsViewer {
+    let stream = TcpStream::connect(f.addr).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let shutdown = stream.try_clone().unwrap();
+    let uri: tungstenite::http::Uri = format!("ws://{}/ws", f.addr).parse().unwrap();
+    let req = tungstenite::ClientRequestBuilder::new(uri).with_header("Cookie", cookie);
+    let (mut ws, _) = tungstenite::client::client(req, stream).unwrap();
+    ws.send(tungstenite::Message::Text(open_json.into())).unwrap();
+    let log = ViewerLog::default();
+    let thread_log = log.clone();
+    let reader = std::thread::spawn(move || loop {
+        match ws.read() {
+            Ok(tungstenite::Message::Text(t)) => {
+                thread_log.texts.lock().unwrap().push(t.to_string())
+            }
+            Ok(tungstenite::Message::Binary(b)) => {
+                thread_log.binaries.lock().unwrap().push(b.to_vec())
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    });
+    WsViewer { log, stream: shutdown, reader: Some(reader) }
+}
+
+fn legacy_open(name: &str) -> String {
+    format!(r#"{{"t":"open","name":"{name}"}}"#)
+}
+
+/// Feed raw input bytes straight to the session's pty on a direct daemon
+/// connection (the same path `amber attach` typing takes).
+fn daemon_input(f: &Fixture, name: &str, text: &str) {
+    let mut s = transport::connect(&f.sock).unwrap();
+    s.write_all(&proto::encode(&Frame::Data {
+        session: name.to_string(),
+        bytes: text.as_bytes().to_vec(),
+    }))
+    .unwrap();
+}
+
+/// One `DumpBacklog` attempt on a fresh direct connection: does the retained
+/// ring's tail already contain `needle`? Callers poll this with `wait_for` —
+/// the deterministic "the shell has produced this" signal, independent of
+/// any web viewer.
+fn dump_tail_contains(f: &Fixture, name: &str, needle: &str) -> bool {
+    let Ok(mut s) = transport::connect(&f.sock) else { return false };
+    if s.write_all(&proto::encode(&Frame::Control(ControlMsg::DumpBacklog {
+        name: name.to_string(),
+    })))
+    .is_err()
+    {
+        return false;
+    }
+    let mut dec = proto::Decoder::new();
+    let mut buf = [0u8; 65536];
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(Frame::Backlog { bytes, .. }) = dec.next_frame().unwrap() {
+            let text = String::from_utf8_lossy(&bytes);
+            // The newest bytes sit at the tail; checking the tail keeps
+            // this O(needle) instead of scanning a full 2 MiB ring.
+            return text.ends_with(needle)
+                || text.rfind(needle).is_some_and(|i| i + needle.len() + 4096 >= text.len());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        match s.read_with_timeout(&mut buf, remaining) {
+            Ok(0) | Err(_) => return false,
+            Ok(n) => dec.feed(&buf[..n]),
+        }
+    }
+}
+
+fn wait_for(bound: Duration, what: &str, mut cond: impl FnMut() -> bool) {
+    assert!(wait_until(bound, &mut cond), "timed out waiting for {what}");
+}
+
+/// W1 regression: viewer A already has the session open when viewer B joins
+/// the SAME session. B must get its own private replay; A must get no second
+/// backlog marker and no duplicate history bytes, while both keep receiving
+/// live output exactly once.
+#[test]
+fn second_viewer_gets_private_backlog() {
+    let f = fixture();
+    let name = f.create_named("amber-1-1-0-ab");
+    let cookie = f.login();
+    wait_for(Duration::from_secs(10), "hub to see the session", || {
+        f.get("/api/sessions", Some(&cookie)).2.contains(&name)
+    });
+    // Silence tty echo so later printf output lands on each viewer exactly
+    // once (the echoed command line would otherwise double the marker).
+    daemon_input(&f, &name, "stty -echo\n");
+    wait_for(Duration::from_secs(10), "stty to take effect", || {
+        dump_tail_contains(&f, &name, "stty -echo")
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    daemon_input(&f, &name, "printf 'HISTORY-MARKER-1\\nHISTORY-MARKER-2\\n'\n");
+    wait_for(Duration::from_secs(10), "history in the ring", || {
+        dump_tail_contains(&f, &name, "HISTORY-MARKER-2")
+    });
+
+    let a = ws_viewer(&f, &cookie, legacy_open(&name));
+    wait_for(Duration::from_secs(10), "A's replay", || {
+        a.log.backlog_markers(&name).len() == 1 && a.log.occurrences("HISTORY-MARKER-1") == 1
+    });
+    // The legacy wire shape is unchanged: a bare marker, no cursor fields.
+    let marker = &a.log.backlog_markers(&name)[0];
+    assert!(marker.get("epoch").is_none(), "legacy marker gained cursor fields: {marker}");
+    assert!(marker.get("endOffset").is_none(), "legacy marker gained cursor fields: {marker}");
+    assert_eq!(a.log.occurrences("HISTORY-MARKER-2"), 1);
+
+    let b = ws_viewer(&f, &cookie, legacy_open(&name));
+    wait_for(Duration::from_secs(10), "B's private replay", || {
+        b.log.backlog_markers(&name).len() == 1 && b.log.occurrences("HISTORY-MARKER-1") == 1
+    });
+    assert_eq!(b.log.occurrences("HISTORY-MARKER-2"), 1);
+    // Grace window for the bug to manifest: on the shared-hub path A's socket
+    // receives a second marker + the whole replay again right about now.
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(a.log.backlog_markers(&name).len(), 1, "A got B's backlog marker");
+    assert_eq!(a.log.occurrences("HISTORY-MARKER-1"), 1, "A got B's history bytes again");
+
+    daemon_input(&f, &name, "printf 'LIVE-SUFFIX-9\\n'\n");
+    wait_for(Duration::from_secs(10), "live suffix on both viewers", || {
+        a.log.occurrences("LIVE-SUFFIX-9") == 1 && b.log.occurrences("LIVE-SUFFIX-9") == 1
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(a.log.occurrences("LIVE-SUFFIX-9"), 1, "A got the live suffix twice");
+    assert_eq!(b.log.occurrences("LIVE-SUFFIX-9"), 1, "B got the live suffix twice");
+
+    b.disconnect();
+    std::thread::sleep(Duration::from_millis(500));
+    daemon_input(&f, &name, "printf 'AFTER-B-LEAVE-7\\n'\n");
+    wait_for(Duration::from_secs(10), "A keeps typing after B leaves", || {
+        a.log.occurrences("AFTER-B-LEAVE-7") == 1
+    });
+    assert_eq!(a.log.backlog_markers(&name).len(), 1, "B leaving re-tagged A's stream");
+
+    // Wrapped ring: flood past the 2 MiB cap while A is attached (A sees the
+    // flood live exactly once), then a fresh viewer C must replay only the
+    // retained tail — and A still must not be re-tagged.
+    daemon_input(
+        &f,
+        &name,
+        "i=0; while [ $i -lt 200000 ]; do printf 'WRAPLINE-%06d\\n' $i; i=$((i+1)); done\n",
+    );
+    wait_for(Duration::from_secs(25), "wrap flood to finish in the ring", || {
+        dump_tail_contains(&f, &name, "WRAPLINE-199999")
+    });
+    wait_for(Duration::from_secs(15), "A to receive the flood live", || {
+        a.log.occurrences("WRAPLINE-199999") == 1
+    });
+    let c = ws_viewer(&f, &cookie, legacy_open(&name));
+    wait_for(Duration::from_secs(10), "C's wrapped-ring replay", || {
+        c.log.backlog_markers(&name).len() == 1 && c.log.occurrences("WRAPLINE-199999") == 1
+    });
+    assert_eq!(c.log.occurrences("WRAPLINE-000001"), 0, "evicted head leaked into C's replay");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(a.log.backlog_markers(&name).len(), 1, "C's join re-tagged A");
+    assert_eq!(a.log.occurrences("WRAPLINE-000001"), 1, "A re-received the flood head");
+    c.disconnect();
+    a.disconnect();
+}
+
+/// Negotiated cursor path (W2 server half): a viewer that opts in with a
+/// cursor gets the daemon's epoch/endOffset/full announcement on its marker,
+/// and a re-attach at the announced offset yields an empty delta frame —
+/// never a second full replay, and never anything on another viewer.
+#[test]
+fn cursor_viewer_reattaches_with_empty_delta() {
+    let f = fixture();
+    let name = f.create_named("amber-1-1-3-cur");
+    let cookie = f.login();
+    wait_for(Duration::from_secs(10), "hub to see the session", || {
+        f.get("/api/sessions", Some(&cookie)).2.contains(&name)
+    });
+    daemon_input(&f, &name, "stty -echo\n");
+    wait_for(Duration::from_secs(10), "stty to take effect", || {
+        dump_tail_contains(&f, &name, "stty -echo")
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    daemon_input(&f, &name, "printf 'CURSOR-HISTORY-1\\n'\n");
+    wait_for(Duration::from_secs(10), "history in the ring", || {
+        dump_tail_contains(&f, &name, "CURSOR-HISTORY-1")
+    });
+    // Let the trailing prompt land in the ring BEFORE the first snapshot so
+    // the announced end offset really is the idle watermark.
+    std::thread::sleep(Duration::from_millis(500));
+
+    let open0 = format!(
+        r#"{{"t":"open","name":"{name}","cursor":{{"epoch":"0","offset":0}}}}"#
+    );
+    let b = ws_viewer(&f, &cookie, open0);
+    wait_for(Duration::from_secs(10), "cursor viewer's full replay", || {
+        b.log.backlog_markers(&name).len() == 1 && b.log.occurrences("CURSOR-HISTORY-1") == 1
+    });
+    let marker = b.log.backlog_markers(&name)[0].clone();
+    assert_eq!(marker["full"], true, "epoch 0 must announce a full replay: {marker}");
+    let epoch = marker["epoch"].as_str().expect("cursor marker epoch").to_string();
+    let end = marker["endOffset"].as_u64().expect("cursor marker endOffset");
+    b.disconnect();
+    std::thread::sleep(Duration::from_millis(400));
+
+    let open1 = format!(
+        r#"{{"t":"open","name":"{name}","cursor":{{"epoch":"{epoch}","offset":{end}}}}}"#
+    );
+    let b2 = ws_viewer(&f, &cookie, open1);
+    wait_for(Duration::from_secs(10), "empty delta announcement", || {
+        b2.log.backlog_markers(&name).len() == 1
+    });
+    let marker2 = b2.log.backlog_markers(&name)[0].clone();
+    assert_eq!(marker2["full"], false, "caught-up cursor must announce a delta: {marker2}");
+    assert_eq!(marker2["epoch"].as_str(), Some(epoch.as_str()), "{marker2}");
+    assert_eq!(marker2["endOffset"].as_u64(), Some(end), "{marker2}");
+    wait_for(Duration::from_secs(10), "the empty delta frame", || {
+        !b2.log.binary_frames().is_empty() && b2.log.binary_frames()[0].is_empty()
+    });
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(b2.log.occurrences("CURSOR-HISTORY-1"), 0, "delta replayed history again");
+
+    daemon_input(&f, &name, "printf 'CURSOR-LIVE-2\\n'\n");
+    wait_for(Duration::from_secs(10), "live output after a delta", || {
+        b2.log.occurrences("CURSOR-LIVE-2") == 1
+    });
+    assert_eq!(b2.log.backlog_markers(&name).len(), 1, "live output arrived re-tagged");
+    b2.disconnect();
 }

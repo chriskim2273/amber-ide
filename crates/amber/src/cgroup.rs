@@ -71,6 +71,36 @@ struct CgroupMount {
     mount_point: PathBuf,
 }
 
+/// Raw explicit-details counters for one session leaf (see
+/// [`CgroupManager::session_memory_sample`]). `stat` holds only the keys
+/// actually present in `memory.stat`, in bytes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionMemorySample {
+    pub current_kib: Option<u64>,
+    pub stat: std::collections::HashMap<String, u64>,
+}
+
+/// Parse a cgroup2 `memory.stat` body by key. Order-independent; unknown
+/// keys are kept (callers pick the ones they understand); malformed lines
+/// (wrong field count, non-numeric value) are skipped — absent, never
+/// zero-filled. Duplicate keys keep the last value.
+pub fn parse_memory_stat_by_key(body: &str) -> std::collections::HashMap<String, u64> {
+    let mut out = std::collections::HashMap::new();
+    for line in body.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(key), Some(value)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        if fields.next().is_some() {
+            continue;
+        }
+        if let Ok(value) = value.parse::<u64>() {
+            out.insert(key.to_string(), value);
+        }
+    }
+    out
+}
+
 #[derive(Debug)]
 struct SessionPaths {
     parent: PathBuf,
@@ -403,6 +433,29 @@ impl CgroupManager {
             }
         }
         Ok(lowest.map(|bytes| bytes / 1024))
+    }
+
+    /// One explicit-details sample of a session leaf: the parent-level
+    /// `memory.current` charge plus the raw `memory.stat` counters (bytes).
+    /// Reads the PARENT only — it already aggregates supervisor + workload,
+    /// so summing children too would double-count. Missing files degrade to
+    /// `None`/empty (absent fields), never to invented zeros.
+    pub fn session_memory_sample(&self, slot: u32) -> io::Result<Option<SessionMemorySample>> {
+        let Some(root) = &self.root else {
+            return Ok(None);
+        };
+        let paths = SessionPaths::new(root, slot)?;
+        let current_kib = match read_u64_control(&paths.parent.join("memory.current")) {
+            Ok(bytes) => Some(bytes / 1024),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let stat = match fs::read_to_string(paths.parent.join("memory.stat")) {
+            Ok(body) => parse_memory_stat_by_key(&body),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Default::default(),
+            Err(error) => return Err(error),
+        };
+        Ok(Some(SessionMemorySample { current_kib, stat }))
     }
 
     pub fn session_current_kb(&self, slot: u32) -> io::Result<Option<u64>> {
@@ -1108,6 +1161,65 @@ mod tests {
 
         manager.remove_session(3).unwrap();
         assert!(!temp.path().join("session-3").exists());
+    }
+
+    #[test]
+    fn parse_memory_stat_by_key_is_order_independent_and_skips_malformed() {
+        // Reordered fields, shared-page keys, a malformed line, a negative
+        // value, and a 3-field line: only well-formed pairs survive, keyed
+        // by name — never positionally, never zero-filled.
+        let body = "\
+swap 2048
+file 1048576
+anon 2097152
+kernel 524288
+malformed-line
+pgfault notanumber
+negative -5
+three fields here
+file_mapped 4096
+";
+        let parsed = parse_memory_stat_by_key(body);
+        assert_eq!(parsed.get("anon"), Some(&2_097_152));
+        assert_eq!(parsed.get("file"), Some(&1_048_576));
+        assert_eq!(parsed.get("kernel"), Some(&524_288));
+        assert_eq!(parsed.get("swap"), Some(&2_048));
+        assert_eq!(parsed.get("file_mapped"), Some(&4_096));
+        assert!(!parsed.contains_key("malformed-line"));
+        assert!(!parsed.contains_key("pgfault"));
+        assert!(!parsed.contains_key("negative"));
+        assert!(!parsed.contains_key("three"));
+        assert!(parse_memory_stat_by_key("").is_empty());
+    }
+
+    #[test]
+    fn session_memory_sample_reads_parent_counters_and_absent_files_stay_absent() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = CgroupManager::test_root(temp.path());
+        manager.prepare_session(3).unwrap();
+        let parent = temp.path().join("session-3");
+        fs::write(parent.join("memory.current"), "3145728\n").unwrap();
+        fs::write(
+            parent.join("memory.stat"),
+            "anon 1048576\nfile 2097152\nkernel 524288\n",
+        )
+        .unwrap();
+
+        let sample = manager.session_memory_sample(3).unwrap().unwrap();
+        assert_eq!(sample.current_kib, Some(3072));
+        assert_eq!(sample.stat.get("anon"), Some(&1_048_576));
+        // `swap` was never written: absent, not zero.
+        assert!(!sample.stat.contains_key("swap"));
+
+        // No files at all: still a sample, with every field absent.
+        manager.prepare_session(4).unwrap();
+        let empty = manager.session_memory_sample(4).unwrap().unwrap();
+        assert_eq!(empty.current_kib, None);
+        assert!(empty.stat.is_empty());
+
+        // Containment disabled entirely: no sample (caller falls back).
+        let disabled = CgroupManager::disabled();
+        assert_eq!(disabled.session_memory_sample(3).unwrap(), None);
     }
 
     #[test]

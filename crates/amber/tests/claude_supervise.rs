@@ -1523,3 +1523,164 @@ fn hook_subcommand_records_id() {
     let meta = store.read_claude("w").unwrap().unwrap();
     assert_eq!(meta.session_id, "H1");
 }
+
+/// M2 private-fixture experiment: a fake `claude` CLI with counted mock
+/// helper starters. A standard launch starts both mock helpers; a lean
+/// launch (strict empty MCP config) starts none but resumes the exact
+/// recorded id through the same `--settings` hook path. Policy guards
+/// (unknown/incompatible CLI, required managed servers, MCP-backed
+/// permission prompts, plugin overrides, and a policy that changes by
+/// resume time) must leave lean unavailable WITHOUT launching anything —
+/// no silent fallback to a different tool set. This proves argv driving
+/// against a fake only; it does not establish native Claude support,
+/// and the production supervisor still launches Standard exclusively.
+#[test]
+fn lean_fake_cli_starts_no_helpers_and_preserves_exact_resume() {
+    use amber::claude::{
+        assess_lean_policy, claude_argv, claude_argv_for_profile_checked, write_settings,
+        ClaudeStart, LeanPolicyInputs, ToolProfile,
+    };
+
+    let _exec_guard = exec_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // Fake CLI: logs argv (one line per startup), starts two counted mock
+    // helpers on a standard launch, and starts none when the strict flag
+    // is present. Helpers are bounded (0.1s) and fully reaped by `wait`.
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let fake = bin_dir.join("claude");
+    fs::write(
+        &fake,
+        "#!/bin/sh\n\
+         echo \"$@\" >> \"$AMBER_STATE_DIR/claude_argv.log\"\n\
+         start_helper() { echo \"$1\" >> \"$AMBER_STATE_DIR/helpers.log\"; sleep 0.1; }\n\
+         case \" $* \" in\n\
+         *\" --strict-mcp-config \"*) ;;\n\
+         *) start_helper mock-mcp-a; start_helper mock-mcp-b ;;\n\
+         esac\n\
+         exit 0\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // The per-session settings file (SessionStart hook) the argv points at.
+    // Building either profile must leave it byte-identical.
+    let settings = write_settings(root, "work", "/fake/amber hook").unwrap();
+    let settings_bytes = fs::read(&settings).unwrap();
+    let settings_arg = settings.to_string_lossy().to_string();
+
+    let resume_id = "11111111-2222-3333-4444-555555555555";
+    let start = ClaudeStart::Resume(resume_id.to_string());
+    let clean = |supports: Option<bool>| LeanPolicyInputs {
+        cli_supports_strict_mcp_config: supports,
+        required_managed_servers: &[],
+        mcp_backed_permission_prompts: false,
+        plugin_mcp_overrides: false,
+    };
+    let allowed = assess_lean_policy(&clean(Some(true)));
+    assert!(allowed.lean_allowed());
+
+    let run_fake = |argv: &[String]| {
+        let output = Command::new(&fake)
+            .args(argv)
+            .env("AMBER_STATE_DIR", root)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "fake claude failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let helper_count = |name: &str| match fs::read_to_string(root.join(name)) {
+        Ok(s) => s.lines().count(),
+        Err(_) => 0,
+    };
+
+    // Lean resume first: exact startup line, zero helpers started.
+    let lean = claude_argv_for_profile_checked(&start, &settings, ToolProfile::Lean, &allowed)
+        .expect("verified-clean policy must allow lean");
+    run_fake(&lean);
+    assert_eq!(helper_count("helpers.log"), 0, "lean must start no mock helpers");
+    assert_eq!(helper_count("claude_argv.log"), 1, "lean startup must be counted once");
+    assert_eq!(
+        log_lines(root),
+        [format!(
+            "--dangerously-skip-permissions --resume {resume_id} --settings {settings_arg} \
+             --strict-mcp-config --mcp-config {{\"mcpServers\":{{}}}}"
+        )],
+        "lean fake-CLI argv must preserve the exact resume id and hook settings"
+    );
+
+    // Standard resume through the same settings file: unchanged argv, and
+    // both counted mock helpers start.
+    let standard = claude_argv(&start, &settings);
+    run_fake(&standard);
+    assert_eq!(helper_count("helpers.log"), 2, "standard must start both mock helpers");
+    assert_eq!(helper_count("claude_argv.log"), 2);
+    assert_eq!(
+        log_lines(root)[1],
+        format!("--dangerously-skip-permissions --resume {resume_id} --settings {settings_arg}"),
+        "standard fake-CLI argv must be unchanged"
+    );
+    assert_eq!(fs::read(&settings).unwrap(), settings_bytes, "hook settings untouched");
+
+    // Fresh lean startup also counts and starts no helpers.
+    let fresh_lean = claude_argv_for_profile_checked(
+        &ClaudeStart::Fresh,
+        &settings,
+        ToolProfile::Lean,
+        &allowed,
+    )
+    .expect("verified-clean policy must allow fresh lean");
+    run_fake(&fresh_lean);
+    assert_eq!(helper_count("helpers.log"), 2, "fresh lean must start no new helpers");
+    assert_eq!(helper_count("claude_argv.log"), 3);
+
+    // Guards: unknown/incompatible CLI, required managed server,
+    // MCP-backed permission prompts, and plugin overrides each leave
+    // lean unavailable, and NOTHING is launched for them (no fallback).
+    let blocked: Vec<amber::claude::LeanPolicyAssessment> = vec![
+        assess_lean_policy(&clean(None)),
+        assess_lean_policy(&clean(Some(false))),
+        assess_lean_policy(&LeanPolicyInputs {
+            required_managed_servers: &["managed-tools"],
+            ..clean(Some(true))
+        }),
+        assess_lean_policy(&LeanPolicyInputs {
+            mcp_backed_permission_prompts: true,
+            ..clean(Some(true))
+        }),
+        assess_lean_policy(&LeanPolicyInputs {
+            plugin_mcp_overrides: true,
+            ..clean(Some(true))
+        }),
+    ];
+    for policy in &blocked {
+        assert!(!policy.lean_allowed(), "policy must block lean: {policy:?}");
+        assert_eq!(
+            claude_argv_for_profile_checked(&start, &settings, ToolProfile::Lean, policy),
+            None,
+            "lean must be unavailable without fallback when {policy:?}"
+        );
+    }
+    // A policy that was Allowed at first launch but is Unknown by resume
+    // time blocks the resume launch the same way.
+    let changed = assess_lean_policy(&clean(None));
+    assert_eq!(
+        claude_argv_for_profile_checked(&start, &settings, ToolProfile::Lean, &changed),
+        None,
+        "policy change on resume must block the lean relaunch"
+    );
+    assert_eq!(
+        helper_count("claude_argv.log"),
+        3,
+        "no guarded launch (or fallback) may reach the fake CLI"
+    );
+    assert_eq!(helper_count("helpers.log"), 2);
+}

@@ -1,16 +1,19 @@
 //! One owned pty + child process, with a reader/batcher thread pair that
-//! coalesces output into ~16 ms frames (spec §9) and fans each frame into a
+//! coalesces output into ~16 ms frames (spec §9) — except that the first
+//! small frame after an idle gap flushes within ~2 ms so interactive echo
+//! is not held for the whole bulk window — and fans each frame into a
 //! capped scrollback [`Ring`] and to any live subscribers.
 
-use std::io::{Read, Write};
+use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
+use crate::input_queue::{InputQueue, TicketOutcome};
 use amber_core::modes::TerminalModes;
-use amber_core::ring::Ring;
+use amber_core::ring::{HistoryStamp, Ring};
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 
 /// Bounded per-subscriber output queue depth (in frames). Memory per
@@ -23,6 +26,39 @@ pub(crate) const SUBSCRIBER_QUEUE_DEPTH: usize = 8;
 /// coalesced into one frame before fan-out — matches the app's render
 /// cadence; never one frame per read. Worst-case added latency per byte.
 const BATCH_WINDOW: std::time::Duration = std::time::Duration::from_millis(16);
+
+/// Idle gap before a frame's first byte at/above which the frame takes the
+/// quiet window instead of [`BATCH_WINDOW`]. Purely timing-based: the
+/// batcher never inspects terminal content to classify output.
+const IDLE_FLUSH_THRESHOLD_MS: u64 = 16;
+
+/// Window for the first small frame after an idle gap (interactive echo):
+/// long enough to coalesce fragments of one keystroke/escape sequence that
+/// arrive as separate pty reads microseconds apart, short enough that a
+/// quiet keypress is not held for the 16 ms bulk window.
+const QUIET_BATCH_WINDOW: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// A quiet-window batch that grows past one raw read (8 KiB) inside its
+/// window is a burst, not echo: its deadline extends to the full bulk
+/// window so floods keep their coalescing efficiency.
+const QUIET_FLUSH_MAX_BYTES: usize = 8 * 1024;
+
+/// Batching window for a frame whose first byte arrived `idle_before_ms`
+/// after the previous frame was flushed. Deterministic in its argument so
+/// the policy is testable without a clock.
+fn batch_window_for_idle(idle_before_ms: u64) -> std::time::Duration {
+    if idle_before_ms >= IDLE_FLUSH_THRESHOLD_MS {
+        QUIET_BATCH_WINDOW
+    } else {
+        BATCH_WINDOW
+    }
+}
+
+/// Whether a batch opened with the quiet window has grown into a burst and
+/// should extend to the bulk window deadline.
+fn quiet_batch_wants_bulk_window(is_quiet: bool, batch_len: usize) -> bool {
+    is_quiet && batch_len > QUIET_FLUSH_MAX_BYTES
+}
 
 /// A batch is flushed early once it reaches this size, so a torrent can't
 /// grow an unbounded frame inside the window.
@@ -113,7 +149,12 @@ pub struct Subscription {
 /// (portable-pty's reader is a blocking `std::io::Read`).
 pub struct PtySession {
     master: Mutex<Box<dyn MasterPty + Send>>,
-    writer: Mutex<Box<dyn Write + Send>>,
+    /// Bounded FIFO owning the pty writer (P1 input isolation). The
+    /// writer lives in the queue's demand-driven worker, so a blocking
+    /// write stalls only that worker — admission never blocks and the
+    /// queue, being per-incarnation, can never deliver to a replacement
+    /// child. See `input_queue`.
+    input_queue: Arc<InputQueue>,
     ring: Arc<Mutex<Ring>>,
     /// The application's live private-mode state (alt screen, mouse reporting,
     /// bracketed paste, cursor visibility), fed the SAME bytes as `ring` in the
@@ -180,14 +221,24 @@ struct ActivityState {
 /// - some subscribers progressing -> the full one is a laggard; after
 ///   [`STALL_ROUND_LIMIT`] rounds it is disconnected so it cannot freeze the
 ///   healthy ones.
-fn deliver_chunk(chunk: &[u8], senders: Subscribers) -> Vec<u64> {
+fn deliver_chunk(chunk: Vec<u8>, senders: Subscribers) -> Vec<u64> {
     use std::sync::mpsc::TrySendError;
 
     let mut dead: Vec<u64> = Vec::new();
-    let mut pending: Vec<(u64, SyncSender<Vec<u8>>, Vec<u8>)> = senders
-        .into_iter()
-        .map(|(id, tx)| (id, tx, chunk.to_vec()))
-        .collect();
+    // Sole consumer (the common single-viewer case): move the batch buffer
+    // into its channel instead of copying the whole frame. With several
+    // subscribers each still gets its own copy, retained against its own
+    // bounded queue exactly as before.
+    let mut senders = senders;
+    let mut pending: Vec<(u64, SyncSender<Vec<u8>>, Vec<u8>)> = if senders.len() == 1 {
+        let (id, tx) = senders.pop().unwrap();
+        vec![(id, tx, chunk)]
+    } else {
+        senders
+            .into_iter()
+            .map(|(id, tx)| (id, tx, chunk.clone()))
+            .collect()
+    };
     let mut delivered_any = false;
     let mut stall_rounds = 0u32;
 
@@ -352,18 +403,38 @@ impl PtySession {
                 use std::sync::mpsc::RecvTimeoutError;
                 use std::time::Instant;
 
+                // Flush time of the previous frame (thread-start until the
+                // first): the gap to the next frame's first byte decides
+                // quiet (interactive echo) vs bulk window below.
+                let mut last_flush_ms = monotonic_ms();
                 'stream: loop {
                     // Idle: block until the first bytes of a new frame.
                     let mut batch = match chunk_rx.recv() {
                         Ok(chunk) => chunk,
                         Err(_) => break 'stream, // EOF, nothing pending
                     };
-                    // First bytes open a <= BATCH_WINDOW coalescing window;
-                    // the frame closes when the window elapses, the size cap
-                    // is hit, or the stream ends (EOF must flush the tail).
-                    let deadline = Instant::now() + BATCH_WINDOW;
+                    // First bytes open a coalescing window; the frame closes
+                    // when the window elapses, the size cap is hit, or the
+                    // stream ends (EOF must flush the tail). After an idle
+                    // gap the window is the short quiet one, so a lone
+                    // keystroke's echo is not held for the bulk window —
+                    // unless the batch grows past one raw read inside the
+                    // window, in which case it extends to the bulk deadline
+                    // and floods keep coalescing as before. Bytes already
+                    // queued behind a still-busy batcher see a ~0 idle gap
+                    // and always take the bulk window.
+                    let batch_start = Instant::now();
+                    let idle_before_ms = monotonic_ms().saturating_sub(last_flush_ms);
+                    let is_quiet = idle_before_ms >= IDLE_FLUSH_THRESHOLD_MS;
+                    let mut deadline = batch_start + batch_window_for_idle(idle_before_ms);
+                    let bulk_deadline = batch_start + BATCH_WINDOW;
                     let mut eof = false;
                     while batch.len() < BATCH_MAX_BYTES {
+                        if quiet_batch_wants_bulk_window(is_quiet, batch.len())
+                            && deadline < bulk_deadline
+                        {
+                            deadline = bulk_deadline;
+                        }
                         let now = Instant::now();
                         if now >= deadline {
                             break;
@@ -395,7 +466,8 @@ impl PtySession {
                         modes.lock().unwrap().feed(&batch);
                         subs.lock().unwrap().clone()
                     };
-                    let dead = deliver_chunk(&batch, senders);
+                    let dead = deliver_chunk(batch, senders);
+                    last_flush_ms = monotonic_ms();
                     if !dead.is_empty() {
                         subs.lock().unwrap().retain(|(id, _)| !dead.contains(id));
                     }
@@ -436,6 +508,11 @@ impl PtySession {
             });
         }
 
+        // The input queue owns the writer from here on; the synchronous
+        // `write` path used to lock it inline (blocking under every
+        // caller-held lock). See `input_queue`.
+        let input_queue = InputQueue::new(writer);
+
         // Waiter thread: terminal child status is authoritative. In
         // particular, ConPTY can retain its output reader after the child has
         // exited, so waiting for reader EOF would leave clients subscribed to
@@ -448,6 +525,7 @@ impl PtySession {
             let subs = Arc::clone(&subs);
             let reader_done = Arc::clone(&reader_done);
             let exit_teardown_done = Arc::clone(&exit_teardown_done);
+            let input_queue = Arc::clone(&input_queue);
             thread::spawn(move || {
                 let result = child.wait().map(|status| status.exit_code() as i32);
                 // Publish terminal status promptly for reaping, but let a
@@ -457,6 +535,16 @@ impl PtySession {
                 match result {
                     Ok(code) => *exit.lock().unwrap() = Some(code),
                     Err(error) => *exit_error.lock().unwrap() = Some(error.to_string()),
+                }
+                // The incarnation is over: cancel queued input instead of
+                // letting it linger against a dead pty (or, worse, appear
+                // deliverable). Report the cancelled amount — never drop
+                // accepted bytes silently.
+                let (cancelled_frames, cancelled_bytes) = input_queue.close();
+                if cancelled_bytes > 0 {
+                    eprintln!(
+                        "amber: child exited with {cancelled_bytes} queued input bytes cancelled ({cancelled_frames} frames)"
+                    );
                 }
                 if !reader_done.load(Ordering::SeqCst) {
                     thread::sleep(EXIT_OUTPUT_DRAIN_GRACE);
@@ -470,7 +558,7 @@ impl PtySession {
 
         Ok(PtySession {
             master: Mutex::new(pair.master),
-            writer: Mutex::new(writer),
+            input_queue,
             ring,
             modes,
             subs,
@@ -745,12 +833,79 @@ impl PtySession {
             .collect()
     }
 
-    /// Write bytes to the child's stdin.
+    /// Admit bytes to this incarnation's input FIFO without blocking on
+    /// the child reading them. Rejection (queue full / closed) is an
+    /// error and guarantees no byte was accepted. The returned ticket
+    /// reports the frame's honest terminal outcome.
+    pub fn enqueue_input(
+        &self,
+        data: &[u8],
+    ) -> anyhow::Result<crate::input_queue::Ticket> {
+        self.input_queue.enqueue(data).map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    /// Cancel everything still queued for this incarnation and reject
+    /// future admission. Called on kill; the waiter closes the queue on
+    /// natural exit. Cancelled amounts are reported, never silent.
+    pub fn cancel_input(&self, reason: &str) {
+        let (frames, bytes) = self.input_queue.close();
+        if bytes > 0 {
+            eprintln!(
+                "amber: cancelled {bytes} queued input bytes ({frames} frames) for pty pid {:?}: {reason}",
+                self.pid
+            );
+        }
+    }
+
+    /// Cancel everything still queued for this incarnation WITHOUT
+    /// closing its input queue. Called at supervisor phase transitions
+    /// (suspended, shell fallback, a replacement child): the queued
+    /// suffix must never cross into the next phase, while future
+    /// input on this same continuing pty stays admitted. Cancelled
+    /// amounts are reported, never silent.
+    pub fn cancel_pending_input(&self, reason: &str) {
+        let (frames, bytes) = self.input_queue.cancel_pending();
+        if bytes > 0 {
+            eprintln!(
+                "amber: cancelled {bytes} queued input bytes ({frames} frames) at phase transition for pty pid {:?}: {reason}",
+                self.pid
+            );
+        }
+    }
+
+    /// Bytes currently queued or in flight for this incarnation.
+    pub fn input_outstanding_bytes(&self) -> usize {
+        self.input_queue.outstanding_bytes()
+    }
+
+    /// Wait (bounded) until this incarnation's input queue is drained.
+    pub fn wait_input_drained(&self, timeout: Duration) -> bool {
+        self.input_queue.wait_drained(timeout)
+    }
+
+    /// Write bytes to the child's stdin, waiting for completion.
+    ///
+    /// Preserves the historical synchronous contract for callers that
+    /// require the write to have landed (manager unit paths, supervisor
+    /// control): admission is non-blocking, but this caller waits on
+    /// the ticket — outside every lock, so a paused child stalls only
+    /// this thread. Partial delivery is an error and is never retried.
     pub fn write(&self, data: &[u8]) -> anyhow::Result<()> {
-        let mut w = self.writer.lock().unwrap();
-        w.write_all(data)?;
-        w.flush()?;
-        Ok(())
+        let ticket = self.enqueue_input(data)?;
+        match ticket.wait() {
+            TicketOutcome::Written => Ok(()),
+            TicketOutcome::Failed(error) => {
+                anyhow::bail!("pty input write failed: {error}")
+            }
+            TicketOutcome::Partial { written, error } => anyhow::bail!(
+                "pty input write partially delivered ({written} of {} bytes): {error}",
+                data.len()
+            ),
+            TicketOutcome::Cancelled => {
+                anyhow::bail!("pty input cancelled before delivery")
+            }
+            TicketOutcome::Pending => unreachable!("wait() returns only terminal outcomes"),
+        }
     }
 
     /// Resize the pty (delivers SIGWINCH to the child).
@@ -787,6 +942,28 @@ impl PtySession {
     /// a copy of the ring.
     pub fn scrollback_written(&self) -> u64 {
         self.ring.lock().unwrap().written()
+    }
+
+    /// This ring's current [`HistoryStamp`] (epoch + byte counter, read
+    /// together under the ring lock). The snapshot records it after a
+    /// durable scrollback write and compares against it next tick.
+    pub fn history_stamp(&self) -> HistoryStamp {
+        self.ring.lock().unwrap().stamp()
+    }
+
+    /// Atomically capture this ring's dirty scrollback for a snapshot:
+    /// counters read and dirty bytes copied under ONE ring lock, so the
+    /// returned stamp describes exactly the returned bytes. `saved` is the
+    /// stamp of the last durably written copy; `None` comes back when it
+    /// still matches (nothing to write). The lock is released before any
+    /// filesystem work — the caller writes `bytes`, then records the
+    /// returned stamp, so output pushed during the write stays dirty and
+    /// is recaptured next tick.
+    pub fn capture_history(
+        &self,
+        saved: Option<HistoryStamp>,
+    ) -> Option<(HistoryStamp, Vec<u8>)> {
+        self.ring.lock().unwrap().capture_history(saved)
     }
 
     /// Seed the ring with persisted history (used on restore, before live output).
@@ -972,6 +1149,9 @@ impl PtySession {
     /// ESRCH (already gone/reaped) is expected, not an error. The direct-child
     /// kill still runs last, as the fallback for a missing pid.
     pub fn kill(&self) -> anyhow::Result<()> {
+        // Pending input dies with this incarnation — it must never be
+        // delivered to a replacement child reusing the session name.
+        self.cancel_input("session killed");
         if let Some(pid) = self.pid {
             kill_process_tree(pid);
         }
@@ -1625,6 +1805,228 @@ mod tests {
             elapsed < Duration::from_secs(5),
             "trickle took {elapsed:?} to drain"
         );
+    }
+
+    #[test]
+    fn idle_first_byte_flushes() {
+        // Deterministic policy (injected idle gap, no clock): a frame whose
+        // first byte lands <16 ms after the previous flush takes the bulk
+        // window; at/after 16 ms idle it takes the 1-2 ms quiet window.
+        assert_eq!(batch_window_for_idle(0), BATCH_WINDOW);
+        assert_eq!(
+            batch_window_for_idle(IDLE_FLUSH_THRESHOLD_MS - 1),
+            BATCH_WINDOW
+        );
+        assert_eq!(
+            batch_window_for_idle(IDLE_FLUSH_THRESHOLD_MS),
+            QUIET_BATCH_WINDOW
+        );
+        assert_eq!(batch_window_for_idle(60_000), QUIET_BATCH_WINDOW);
+        assert!(
+            QUIET_BATCH_WINDOW <= Duration::from_millis(2),
+            "quiet window must stay within the 1-2 ms budget"
+        );
+
+        // Integration: single-byte echoes after a 30 ms idle gap must not
+        // wait out the 16 ms bulk window. Median of 20 samples, so one
+        // loaded-CI scheduling spike cannot flake the assertion; with the
+        // old fixed window every sample would sit at >=16 ms.
+        let cmd = CommandBuilder::new("cat");
+        let sess = PtySession::spawn(cmd, 24, 80, 4096).unwrap();
+        let (_id, _backlog, rx) = sess.subscribe();
+        std::thread::sleep(Duration::from_millis(50));
+        let mut samples: Vec<Duration> = Vec::new();
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(30));
+            let t = Instant::now();
+            sess.write(b"k").unwrap();
+            let chunk = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("quiet echo never arrived");
+            assert_eq!(chunk, b"k", "quiet echo chunk corrupted");
+            samples.push(t.elapsed());
+        }
+        samples.sort();
+        let median = samples[samples.len() / 2];
+        assert!(
+            median < Duration::from_millis(8),
+            "quiet echo median {median:?} held by the batch window \
+             (samples: {samples:?})"
+        );
+    }
+
+    #[test]
+    fn flood_respects_batch_bounds() {
+        // Deterministic policy: a quiet batch that grows past one raw read
+        // extends to the bulk window; a bulk batch never needs extension,
+        // and a quiet batch within one read stays quiet.
+        assert!(!quiet_batch_wants_bulk_window(true, QUIET_FLUSH_MAX_BYTES));
+        assert!(quiet_batch_wants_bulk_window(
+            true,
+            QUIET_FLUSH_MAX_BYTES + 1
+        ));
+        assert!(!quiet_batch_wants_bulk_window(false, usize::MAX));
+
+        // Integration: a ~1.3 MiB flood is delivered byte-exactly, split
+        // into far fewer frames than raw 8 KiB reads, and no frame exceeds
+        // the 256 KiB cap by more than one raw read (the collecting loop
+        // checks the cap before extending by a single chunk).
+        let mut cmd = CommandBuilder::new("sh");
+        cmd.arg("-c");
+        cmd.arg("seq 1 200000");
+        let sess = PtySession::spawn(cmd, 24, 80, 8 * 1024 * 1024).unwrap();
+        let (_id, backlog, rx) = sess.subscribe();
+        let mut acc = backlog;
+        let mut frames = 0usize;
+        while let Ok(chunk) = rx.recv_timeout(Duration::from_secs(30)) {
+            assert!(
+                chunk.len() <= BATCH_MAX_BYTES + 8192,
+                "frame of {} bytes exceeds the batch cap plus one raw read",
+                chunk.len()
+            );
+            frames += 1;
+            acc.extend_from_slice(&chunk);
+        }
+        assert_eq!(acc, sess.scrollback(), "flood bytes lost or reordered");
+        let raw_reads = acc.len() / 8192;
+        assert!(
+            frames >= 2,
+            "1.3 MiB flood arrived in a single frame — cap not enforced"
+        );
+        assert!(
+            frames * 2 < raw_reads,
+            "{frames} frames for {raw_reads} raw reads — flood is not coalescing"
+        );
+    }
+
+    #[test]
+    fn final_bytes_precede_exit() {
+        // Bytes emitted in the child's last instant must reach subscribers
+        // in ordinary frames BEFORE their channel closes (EOF flushes the
+        // tail; close is the exit signal, never a substitute for the data).
+        let mut cmd = CommandBuilder::new("sh");
+        cmd.arg("-c");
+        cmd.arg("sleep 0.1; printf final-marker; printf second-tail");
+        let sess = PtySession::spawn(cmd, 24, 80, 4096).unwrap();
+        let (_id, backlog, rx) = sess.subscribe();
+        // Backlog bytes are also received before the close is observed.
+        let mut saw_final_before_close =
+            backlog.windows(12).any(|w| w == b"final-marker");
+        let mut acc = backlog;
+        loop {
+            match rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(chunk) => {
+                    if chunk.windows(12).any(|w| w == b"final-marker") {
+                        saw_final_before_close = true;
+                    }
+                    acc.extend_from_slice(&chunk);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("channel never closed after child exit")
+                }
+            }
+        }
+        assert!(
+            saw_final_before_close,
+            "final bytes arrived only at/after close, or not at all; got {:?}",
+            String::from_utf8_lossy(&acc)
+        );
+        let final_at = acc.windows(12).position(|w| w == b"final-marker").unwrap();
+        let tail_at = acc.windows(11).position(|w| w == b"second-tail").unwrap();
+        assert!(
+            final_at < tail_at,
+            "final bytes reordered at exit: {acc:?}"
+        );
+    }
+
+    /// Manual benchmark probe (ignored in normal runs): quiet-key echo
+    /// latency after an idle gap, and flood throughput with 1 vs 4
+    /// consumers. Run:
+    /// `cargo test -p amber --lib pty::tests::bench_batching -- --ignored --nocapture`
+    #[test]
+    #[ignore = "manual benchmark probe; run with --ignored --nocapture"]
+    fn bench_batching_quiet_echo_and_flood() {
+        // Quiet echo: 100 single-byte writes, each after 30 ms idle (a human
+        // typing one key at a time). cat's line discipline echoes instantly,
+        // so write->recv isolates reader/batcher latency.
+        let cmd = CommandBuilder::new("cat");
+        let sess = PtySession::spawn(cmd, 24, 80, 4096).unwrap();
+        let (_id, _backlog, rx) = sess.subscribe();
+        std::thread::sleep(Duration::from_millis(50));
+        let mut samples: Vec<Duration> = Vec::new();
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(30));
+            let t = Instant::now();
+            sess.write(b"k").unwrap();
+            let chunk = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("quiet echo never arrived");
+            assert_eq!(chunk, b"k", "unexpected echo chunk");
+            samples.push(t.elapsed());
+        }
+        samples.sort();
+        let med = samples[samples.len() / 2];
+        let p95 = samples[(samples.len() as f64 * 0.95) as usize];
+        eprintln!(
+            "BENCH quiet-echo n=100 median={med:?} p95={p95:?} max={:?}",
+            samples[samples.len() - 1]
+        );
+        let _ = sess.kill();
+
+        // Flood: `seq 1..=200000` with N draining consumers. The pty's
+        // default ONLCR translates every `\n` to `\r\n` (+200_000 CR
+        // bytes), so disable it explicitly and hold EVERY reader to the
+        // exact LF stream, byte-for-byte (backlog + live frames).
+        let mut expected: Vec<u8> = Vec::new();
+        for i in 1..=200_000u32 {
+            expected.extend_from_slice(format!("{i}\n").as_bytes());
+        }
+        for consumers in [1usize, 4usize] {
+            let mut cmd = CommandBuilder::new("sh");
+            cmd.arg("-c");
+            cmd.arg("stty -onlcr; seq 1 200000");
+            let sess = Arc::new(PtySession::spawn(cmd, 24, 80, 8 * 1024 * 1024).unwrap());
+            let t = Instant::now();
+            let mut handles = Vec::new();
+            for _ in 0..consumers {
+                let (_id, backlog, rx) = sess.subscribe();
+                handles.push(std::thread::spawn(move || {
+                    let mut data = backlog;
+                    let mut frames = 0usize;
+                    while let Ok(chunk) = rx.recv_timeout(Duration::from_secs(30)) {
+                        frames += 1;
+                        data.extend_from_slice(&chunk);
+                    }
+                    (data, frames)
+                }));
+            }
+            let mut results = Vec::new();
+            for h in handles {
+                results.push(h.join().unwrap());
+            }
+            let elapsed = t.elapsed();
+            for (idx, (data, frames)) in results.iter().enumerate() {
+                eprintln!(
+                    "BENCH flood consumers={consumers} reader={idx} bytes={} frames={frames}",
+                    data.len()
+                );
+                assert_eq!(
+                    data.len(),
+                    expected.len(),
+                    "flood byte count mismatch for reader {idx} of {consumers}"
+                );
+                assert!(
+                    data[..] == expected[..],
+                    "flood bytes differ for reader {idx} of {consumers}"
+                );
+            }
+            eprintln!(
+                "BENCH flood consumers={consumers} bytes={} expected={} elapsed={elapsed:?} exact=true",
+                results[0].0.len(),
+                expected.len()
+            );
+        }
     }
 
     #[test]

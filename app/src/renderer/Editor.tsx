@@ -1,6 +1,6 @@
 import { memo, useEffect, useRef, useState } from 'react'
 import { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection } from '@codemirror/view'
-import { EditorState, Compartment, type Extension } from '@codemirror/state'
+import { EditorState, Compartment, Text, type Extension } from '@codemirror/state'
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands'
 import { searchKeymap, openSearchPanel, highlightSelectionMatches } from '@codemirror/search'
 import {
@@ -74,6 +74,54 @@ export interface EditorProps {
 const DRAFT_DEBOUNCE_MS = 800
 const PANEL_DEBOUNCE_MS = 250
 
+/** Precise dirty check over immutable CodeMirror documents: reference equality
+ * first, then content equality (undo-to-clean yields a fresh Text with equal
+ * content, so identity alone would report a phantom edit). A length mismatch
+ * short-circuits without walking either rope, and no full string is built. */
+export function docIsDirty(doc: Text, baseline: Text | null): boolean {
+  if (baseline === null) return doc.length !== 0
+  if (doc === baseline) return false
+  if (doc.length !== baseline.length) return true
+  return !doc.eq(baseline)
+}
+
+function textOf(value: string): Text {
+  return Text.of(value.split('\n'))
+}
+
+export interface EditorDraftSink {
+  write: (paneId: string, text: string) => Promise<void>
+  clear: (paneId: string) => Promise<void>
+}
+
+/** Serializes draft writes/clears for one editor pane. Each request supersedes
+ * queued-but-unstarted requests, and a clear always runs after an in-flight
+ * write, so a late write can never resurrect a draft the user just saved,
+ * undid-to-clean, or discarded. Sink failures are swallowed (a lost draft
+ * must never break typing) but never break the chain. */
+export class EditorDraftSync {
+  private seq = 0
+  private chain: Promise<void> = Promise.resolve()
+
+  constructor(private readonly sink: EditorDraftSink) {}
+
+  requestWrite(paneId: string, text: string): void {
+    const mine = ++this.seq
+    this.chain = this.chain.then(async () => {
+      if (mine !== this.seq) return
+      await this.sink.write(paneId, text)
+    }).catch(() => {})
+  }
+
+  requestClear(paneId: string): void {
+    const mine = ++this.seq
+    this.chain = this.chain.then(async () => {
+      if (mine !== this.seq) return
+      await this.sink.clear(paneId)
+    }).catch(() => {})
+  }
+}
+
 export function baseName(path: string | null): string { return path ? path.slice(path.lastIndexOf('/') + 1) : 'untitled' }
 function dirName(path: string | null): string | null {
   if (!path) return null
@@ -133,9 +181,18 @@ export const Editor = memo(function Editor(p: EditorProps): JSX.Element {
 
   const hostRef = useRef<HTMLDivElement>(null)
   const viewRef = useRef<EditorView | null>(null)
-  // Text as last READ from / WRITTEN to disk. Dirty is `doc !== baseline` —
-  // derived from this ref, never from a re-rendered value (spec §3.1).
-  const baselineRef = useRef('')
+  // Immutable document as last READ from / WRITTEN to disk. Dirty is derived
+  // from this ref via docIsDirty — never a re-rendered value, never a full
+  // string built per keystroke (spec §3.1).
+  const baselineDocRef = useRef<Text | null>(null)
+  const draftSyncRef = useRef<EditorDraftSync | null>(null)
+  if (!draftSyncRef.current) {
+    draftSyncRef.current = new EditorDraftSync({
+      write: (paneId, text) => api().editorDraftWrite(paneId, text),
+      clear: (paneId) => api().editorDraftClear(paneId),
+    })
+  }
+  const drafts = (): EditorDraftSync => draftSyncRef.current!
   const mtimeRef = useRef<number | null>(null)
   // The path whose content is in the buffer. Guards the [path] effect from
   // re-reading a file we just wrote via Save As / Open.
@@ -175,7 +232,7 @@ export const Editor = memo(function Editor(p: EditorProps): JSX.Element {
           wrapComp.of(cur.current.wrap ? EditorView.lineWrapping : []),
           fontComp.of(EditorView.theme({ '&': { fontSize: `${cur.current.fontSize}px` } })),
           CM_THEME,
-          EditorView.updateListener.of((u) => { if (u.docChanged) onDoc(u.state.doc.toString()) }),
+          EditorView.updateListener.of((u) => { if (u.docChanged) onDoc(u.state.doc) }),
         ],
       }),
     })
@@ -184,27 +241,42 @@ export const Editor = memo(function Editor(p: EditorProps): JSX.Element {
       if (draftTimer.current) clearTimeout(draftTimer.current)
       if (panelTimer.current) clearTimeout(panelTimer.current)
       // Unmount with unsaved work: persist the draft NOW rather than losing the
-      // pending debounce (spec §3.2 — the buffer exists nowhere else).
-      if (dirtyRef.current && !closingRef.current) void api().editorDraftWrite(cur.current.paneId, view.state.doc.toString())
+      // pending debounce (spec §3.2 — the buffer exists nowhere else). Routed
+      // through the serializer so it lands after any in-flight write/clear.
+      if (dirtyRef.current && !closingRef.current) drafts().requestWrite(cur.current.paneId, view.state.doc.toString())
       view.destroy()
       viewRef.current = null
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [p.paneId])
 
+  // Debounced draft write. The full string is built only when the debounce
+  // fires, from the then-current document — never per keystroke.
+  function scheduleDraftWrite(): void {
+    if (draftTimer.current) clearTimeout(draftTimer.current)
+    draftTimer.current = setTimeout(() => {
+      const doc = viewRef.current?.state.doc
+      if (doc) drafts().requestWrite(cur.current.paneId, doc.toString())
+    }, DRAFT_DEBOUNCE_MS)
+  }
+
   // Every document change: dirty tracking + debounced draft + debounced panels.
-  function onDoc(text: string): void {
-    const isDirty = text !== baselineRef.current
+  // Receives the immutable Text directly; no string is materialized here.
+  function onDoc(doc: Text): void {
+    const isDirty = docIsDirty(doc, baselineDocRef.current)
     dirtyRef.current = isDirty
     setDirty(isDirty)
-    if (draftTimer.current) clearTimeout(draftTimer.current)
     if (isDirty) {
-      draftTimer.current = setTimeout(() => void api().editorDraftWrite(cur.current.paneId, text), DRAFT_DEBOUNCE_MS)
+      scheduleDraftWrite()
     } else {
-      void api().editorDraftClear(cur.current.paneId)
+      if (draftTimer.current) clearTimeout(draftTimer.current)
+      drafts().requestClear(cur.current.paneId)
     }
     if (panelTimer.current) clearTimeout(panelTimer.current)
-    panelTimer.current = setTimeout(() => setDocText(text), PANEL_DEBOUNCE_MS)
+    panelTimer.current = setTimeout(() => {
+      const latest = viewRef.current?.state.doc
+      if (latest) setDocText(latest.toString())
+    }, PANEL_DEBOUNCE_MS)
   }
 
   // Replace the whole document (load / format / md helper). One transaction, so
@@ -220,13 +292,19 @@ export const Editor = memo(function Editor(p: EditorProps): JSX.Element {
     setDocText(text)
   }
 
-  function markClean(text: string, mtimeMs: number | null): void {
+  // `saved` is the exact immutable document that reached disk. If the user
+  // typed while the save was in flight, the live document differs from it:
+  // stay dirty and keep drafting the newer text instead of losing it.
+  function markCleanDoc(saved: Text, mtimeMs: number | null): void {
     if (draftTimer.current) clearTimeout(draftTimer.current) // no stray write after a save
-    baselineRef.current = text
+    baselineDocRef.current = saved
     mtimeRef.current = mtimeMs
-    dirtyRef.current = false
-    setDirty(false)
-    void api().editorDraftClear(cur.current.paneId)
+    const live = viewRef.current?.state.doc
+    const stillDirty = live ? docIsDirty(live, saved) : false
+    dirtyRef.current = stillDirty
+    setDirty(stillDirty)
+    if (stillDirty) scheduleDraftWrite()
+    else drafts().requestClear(cur.current.paneId)
   }
 
   // ---- mount load: file + draft reconciliation (spec §3.2) -------------------
@@ -244,16 +322,17 @@ export const Editor = memo(function Editor(p: EditorProps): JSX.Element {
       }
       if (stale) return
       loadedPathRef.current = path
-      baselineRef.current = fileText
+      const fileDoc = textOf(fileText)
+      baselineDocRef.current = fileDoc
       mtimeRef.current = mtime
       if (draft !== null && draft !== fileText) {
         // The draft wins; the banner offers keep/discard. onDoc (fired by the
-        // dispatch) flips dirty on, because baseline is the FILE's text.
+        // dispatch) flips dirty on, because baseline is the FILE's document.
         replaceDoc(draft)
         setNotice({ kind: 'draft' })
       } else {
         replaceDoc(fileText)
-        markClean(fileText, mtime)
+        markCleanDoc(fileDoc, mtime)
       }
     })()
     return () => { stale = true }
@@ -271,9 +350,10 @@ export const Editor = memo(function Editor(p: EditorProps): JSX.Element {
     void api().editorRead(path).then((r) => {
       if (stale) return
       if ('error' in r) { setNotice({ kind: 'error', msg: `${baseName(path)}: ${r.error}` }); return }
-      baselineRef.current = r.text
+      const loaded = textOf(r.text)
+      baselineDocRef.current = loaded
       replaceDoc(r.text)
-      markClean(r.text, r.mtimeMs)
+      markCleanDoc(loaded, r.mtimeMs)
     })
     return () => { stale = true }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -319,7 +399,7 @@ export const Editor = memo(function Editor(p: EditorProps): JSX.Element {
     handleRef.current = {
       isDirty: () => dirtyRef.current,
       save: () => saveRef.current(),
-      discardDraft: () => { closingRef.current = true; void api().editorDraftClear(cur.current.paneId) },
+      discardDraft: () => { closingRef.current = true; drafts().requestClear(cur.current.paneId) },
     }
   }
   useEffect(() => {
@@ -334,26 +414,31 @@ export const Editor = memo(function Editor(p: EditorProps): JSX.Element {
   // Resolves true only when the bytes reached disk — the parent's close guard
   // uses that to decide whether closing is safe.
   async function doSave(force = false): Promise<boolean> {
-    const body = text()
     if (!path) return doSaveAs()
+    // Capture the immutable document first; the full string is built once,
+    // here at actual save time, and the captured reference becomes the new
+    // baseline only if the write lands.
+    const saved = viewRef.current?.state.doc ?? null
+    const body = saved?.toString() ?? ''
     const r = await api().editorSave(path, body, force ? null : mtimeRef.current)
     if ('error' in r) { setNotice({ kind: 'error', msg: r.error }); return false }
     // Changed underneath us — show overwrite/reload/save-as and DON'T clobber.
     if ('conflict' in r) { setNotice({ kind: 'conflict' }); return false }
-    markClean(body, r.mtimeMs)
+    markCleanDoc(saved ?? textOf(body), r.mtimeMs)
     setNotice(null)
     return true
   }
 
   async function doSaveAs(): Promise<boolean> {
-    const body = text()
+    const saved = viewRef.current?.state.doc ?? null
+    const body = saved?.toString() ?? ''
     const r = await api().editorSaveDialog(baseName(path), body)
     if (!r) return false // dialog cancelled
     // A picked path that failed to write (permissions, bad target): report it
     // and stay dirty — the buffer is still the only copy.
     if ('error' in r) { setNotice({ kind: 'error', msg: `${baseName(r.path)}: ${r.error}` }); return false }
     loadedPathRef.current = r.path
-    markClean(body, r.mtimeMs)
+    markCleanDoc(saved ?? textOf(body), r.mtimeMs)
     setNotice(null)
     p.onChangePath(p.paneId, r.path)
     return true
@@ -367,9 +452,10 @@ export const Editor = memo(function Editor(p: EditorProps): JSX.Element {
     // Rejected by main's guards (too large / binary / not a regular file).
     if ('error' in r) { setNotice({ kind: 'error', msg: `${baseName(r.path)}: ${r.error}` }); return }
     loadedPathRef.current = r.path
-    baselineRef.current = r.text
+    const opened = textOf(r.text)
+    baselineDocRef.current = opened
     replaceDoc(r.text)
-    markClean(r.text, r.mtimeMs)
+    markCleanDoc(opened, r.mtimeMs)
     setNotice(null)
     p.onChangePath(p.paneId, r.path)
   }
@@ -379,9 +465,10 @@ export const Editor = memo(function Editor(p: EditorProps): JSX.Element {
   // buffer has no file to reload — it reverts to empty.
   async function discardRestoredDraft(): Promise<void> {
     if (path) { await doReload(); return }
-    baselineRef.current = ''
+    const empty = textOf('')
+    baselineDocRef.current = empty
     replaceDoc('')
-    markClean('', null) // also clears the draft file
+    markCleanDoc(empty, null) // also clears the draft file
     setNotice(null)
   }
 
@@ -390,9 +477,10 @@ export const Editor = memo(function Editor(p: EditorProps): JSX.Element {
     if (!path) return
     const r = await api().editorRead(path)
     if ('error' in r) { setNotice({ kind: 'error', msg: r.error }); return }
-    baselineRef.current = r.text
+    const loaded = textOf(r.text)
+    baselineDocRef.current = loaded
     replaceDoc(r.text)
-    markClean(r.text, r.mtimeMs)
+    markCleanDoc(loaded, r.mtimeMs)
     setNotice(null)
   }
 

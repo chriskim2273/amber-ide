@@ -14,9 +14,9 @@ import { ResourcePressureBanner, StatusBanners } from './PressureBanners'
 import { sameMemoryBanner, sameResourceBanner, usePressureBanner } from './pressureBannerLatch'
 import { ResourceManager } from './ResourceManager'
 import { ClosedHistory } from './ClosedHistory'
-import { resourceRows } from './resourceManager'
+import { memoryDetailBreakdown, memorySourceLabel, resourceRows } from './resourceManager'
 import { planFreezeRepair, pruneFrozenMap, tabSessionNames } from './freezeSync'
-import type { ClosedSessionInfo, ControlMsg } from '../shared/proto'
+import { FEATURE_MEMORY_DETAILS, hasDaemonCapability, type ClosedSessionInfo, type ControlMsg, type MemoryDetailsReport } from '../shared/proto'
 import { sessionRows } from './sessionRows'
 import { commandCenterModel, type CommandCenterItem } from './commandCenter'
 import { DesktopAttention, attentionNames } from './DesktopAttention'
@@ -54,8 +54,11 @@ import {
   parseWorkspaceFile, serializeWorkspaceFile, assembleSave, requireWorkspaceBrowserSnapshots,
   type WorkspaceDoc, type SaveWorkspace, type LoadPlan,
 } from '../shared/workspaceFile'
-import { collectDumps, matchDumpError } from './dumps'
-import { stageReplay } from './replay'
+import {
+  collectDumps, matchDumpError, recentCeilingBytes, tailBytes, fullProjectionBytes, fullWithinBudget,
+  type DumpResolver,
+} from './dumps'
+import { stageReplay, beginReplayGeneration, cancelReplayGeneration } from './replay'
 import { formatKb, parseBudgetInput, type BudgetView } from '../shared/budget'
 import { appChord, chordLabel, modLabel, CHORD_TABLE } from './keys'
 import { type PaletteEntry } from './commandPalette'
@@ -87,7 +90,8 @@ declare global {
       resumeSession: (name: string) => void
       setSessionProtected: (name: string, protect: boolean) => void
       focusSession: (name: string) => void
-      dumpBacklog: (name: string) => void
+      dumpBacklog: (name: string, requestId?: number) => void
+      cancelDumpBacklog?: (requestId: number) => void
       // Desktop-only; amber-web intentionally does not widen its control whitelist.
       searchScrollback?: (requestId: number, query: string, names: string[], limit: number) => void
       listRecoveryEvents?: (limit: number) => void
@@ -99,6 +103,11 @@ declare global {
       // Memory budget view/change; the BudgetApplied reply arrives via
       // onDaemonEvent. mb is MiB, 0 = auto.
       getMemoryBudget: () => void
+      // B1/M1 desktop-only: capability discovery, then detailed memory. The
+      // `Capabilities` / `MemoryDetails` replies arrive via onDaemonEvent.
+      // Optional so an older bridge simply never asks (legacy fallback).
+      getCapabilities?: () => void
+      getMemoryDetails?: () => void
       // Agent plan quota; the `Usage` reply arrives via onDaemonEvent. Optional
       // because the web build answers it over an authenticated HTTP route.
       getUsage?: (refresh?: boolean) => void
@@ -394,6 +403,14 @@ function App(): JSX.Element {
   // local, dismissible info banner (parse errors, dump-timeout stragglers) kept
   // SEPARATE from the daemon-error banner (state.error) so neither hijacks the other.
   const [saveScopeOpen, setSaveScopeOpen] = useState(false)
+  // Explicit save fidelity: full retained history (the historical behavior and
+  // the default, one click for small workspaces), a recent-tail reduction, or
+  // structure only. A partial capture is never written silently — see doSave.
+  const [saveFidelity, setSaveFidelity] = useState<'full' | 'recent' | 'structure'>('full')
+  const [captureProgress, setCaptureProgress] = useState<{ done: number; total: number } | null>(null)
+  const [partialSave, setPartialSave] = useState<{ scope: 'one' | 'all'; fidelity: 'full' | 'recent' | 'structure'; doc: WorkspaceDoc; missing: string[] } | null>(null)
+  const captureAbort = useRef<AbortController | null>(null)
+  const captureActive = useRef(false)
   const [loadDoc, setLoadDoc] = useState<WorkspaceDoc | null>(null)
   const workspaceSourceTexts = useRef(new WeakMap<WorkspaceDoc, string>())
   const [notice, setNotice] = useState<string | null>(null)
@@ -505,17 +522,57 @@ function App(): JSX.Element {
   const [budget, setBudget] = useState<BudgetView | null>(null)
   const [budgetInput, setBudgetInput] = useState('')
   const [budgetError, setBudgetError] = useState<string | null>(null)
+  // Detailed memory for the open Resource Manager only: requested after a
+  // capability opt-in, dropped on close/disconnect, and matched by name+slot
+  // before display. Null always means "fall back to the streamed readings".
+  const [memoryDetails, setMemoryDetails] = useState<MemoryDetailsReport | null>(null)
+  const [memoryDetailsLoading, setMemoryDetailsLoading] = useState(false)
+  const memoryEpoch = useRef(0)
+  const memoryPendingEpoch = useRef(0)
+  const memoryTimeout = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const resourcesOpenRef = useRef(resourcesOpen)
+  resourcesOpenRef.current = resourcesOpen
   // A load in flight: created sessions not yet all confirmed by the daemon. The
   // sidecar (trees/labels/frozen) + scrollback replay commit ONCE the daemon
   // confirms every created session, every title-bearing create has both Created
   // and TitleSet, AND (replace mode) the killed old panes are gone — the load
   // equivalent of the split `pending` placement pattern.
   const [pendingLoad, setPendingLoad] = useState<
-    { plan: LoadPlan; createNames: string[]; killed: string[]; titleNames: string[] } | null>(null)
+    { plan: LoadPlan; createNames: string[]; killed: string[]; titleNames: string[]; replayGeneration: number } | null>(null)
   // Backlog-reply resolvers, keyed by session name (correlates DumpBacklog
   // requests to their async `Backlog` frames). A ref — mutating it must never
   // re-render. Consumed + cleared by collectDumps via register/unregister.
-  const dumpResolvers = useRef<Map<string, (d: Uint8Array) => void>>(new Map())
+  const dumpResolvers = useRef<Map<string, DumpResolver>>(new Map())
+  // Isolated-dump correlation: every requestDump mints a fresh id and the
+  // client utility process answers on that request's own socket tagged with
+  // it, so a late reply can only settle the exact request that asked — never
+  // a later save reusing the same session name. Retired ids (timeout, abort,
+  // error) are deleted here and cancelled client-side, so their sockets are
+  // destroyed before any late reply could arrive. Refs, like dumpResolvers.
+  const dumpRequestSeq = useRef(0)
+  const dumpByRequestId = useRef<Map<number, { name: string; cb: DumpResolver }>>(new Map())
+  const dumpRequestByResolver = useRef<Map<DumpResolver, number>>(new Map())
+  const registerDump = (name: string, cb: DumpResolver): void => { dumpResolvers.current.set(name, cb) }
+  const requestDump = (name: string): void => {
+    const cb = dumpResolvers.current.get(name)
+    if (!cb) return
+    const requestId = ++dumpRequestSeq.current
+    dumpByRequestId.current.set(requestId, { name, cb })
+    dumpRequestByResolver.current.set(cb, requestId)
+    window.amber.dumpBacklog(name, requestId)
+  }
+  const unregisterDump = (name: string, cb: DumpResolver): void => {
+    if (dumpResolvers.current.get(name) === cb) dumpResolvers.current.delete(name)
+    // Still pending here means collectDumps settled it without a reply
+    // (timeout/abort/error): cancel so the client destroys its socket. A
+    // reply-settled request already removed its id, so nothing is sent.
+    const requestId = dumpRequestByResolver.current.get(cb)
+    if (requestId !== undefined) {
+      dumpRequestByResolver.current.delete(cb)
+      dumpByRequestId.current.delete(requestId)
+      window.amber.cancelDumpBacklog?.(requestId)
+    }
+  }
   // Live OSC-2 pane titles, keyed by session name. Grows with distinct sessions
   // seen (bounded, harmless — paneMeta only reads titles for live panes).
   const [titles, setTitles] = useState<Record<string, string>>({})
@@ -785,8 +842,21 @@ function App(): JSX.Element {
       }
       // Backlog replies are routed to the pending dump resolver by name (not
       // through the store reducer) — a save is waiting on collectDumps for them.
-      const bf = (d as { frame?: { type?: string; msg?: { kind?: string; name?: string; msg?: string; data?: Uint8Array } } }).frame
+      const bf = (d as { frame?: { type?: string; msg?: { kind?: string; name?: string; msg?: string; data?: Uint8Array; requestId?: number } } }).frame
       if (bf?.type === 'control' && bf.msg?.kind === 'Backlog' && typeof bf.msg.name === 'string') {
+        if (typeof bf.msg.requestId === 'number') {
+          // Isolated-dump reply: only the exact pending request it tags may
+          // settle. An unknown id is a stale reply for a settled/cancelled
+          // request — drop it rather than let it complete a reused name.
+          const pending = dumpByRequestId.current.get(bf.msg.requestId)
+          if (pending) {
+            dumpByRequestId.current.delete(bf.msg.requestId)
+            dumpRequestByResolver.current.delete(pending.cb)
+            if (dumpResolvers.current.get(pending.name) === pending.cb) dumpResolvers.current.delete(pending.name)
+            pending.cb(bf.msg.data ?? new Uint8Array())
+          }
+          return
+        }
         const cb = dumpResolvers.current.get(bf.msg.name)
         if (cb) { dumpResolvers.current.delete(bf.msg.name); cb(bf.msg.data ?? new Uint8Array()) }
         return
@@ -861,17 +931,55 @@ function App(): JSX.Element {
         })
         return
       }
+      // Capability opt-in, then detailed memory — only ever for the open
+      // Resource Manager, and only the reply to the current request cycle:
+      // a late reply from a closed dialog or a previous connection (epoch
+      // bumped) is dropped, never shown against reused targets.
+      if (bf?.type === 'control' && bf.msg?.kind === 'Capabilities') {
+        if (!resourcesOpenRef.current || memoryPendingEpoch.current === 0 || memoryPendingEpoch.current !== memoryEpoch.current) return
+        const m = bf.msg as ControlMsg & { kind: 'Capabilities' }
+        if (hasDaemonCapability(m.features, FEATURE_MEMORY_DETAILS)) {
+          setMemoryDetailsLoading(true)
+          window.amber.getMemoryDetails?.()
+        } else {
+          memoryPendingEpoch.current = 0
+          setMemoryDetailsLoading(false)
+        }
+        return
+      }
+      if (bf?.type === 'control' && bf.msg?.kind === 'MemoryDetails') {
+        if (!resourcesOpenRef.current || memoryPendingEpoch.current === 0 || memoryPendingEpoch.current !== memoryEpoch.current) return
+        memoryPendingEpoch.current = 0
+        if (memoryTimeout.current) { clearTimeout(memoryTimeout.current); memoryTimeout.current = null }
+        setMemoryDetailsLoading(false)
+        setMemoryDetails((bf.msg as ControlMsg & { kind: 'MemoryDetails' }).report)
+        return
+      }
       // A pane that died mid-save makes its in-flight DumpBacklog reply come back
       // as an Error ("no such session: <name>"). While dumps are pending, resolve
-      // the matching name as empty scrollback and swallow the Error so it doesn't
-      // ALSO land in the store as a red daemon-error banner (double-surface). Only
-      // while dumps pending, only a name currently awaiting a dump.
+      // the matching name as MISSING (null — a dead pane is not an empty ring, and
+      // a protective checkpoint must refuse to write over it) and swallow the
+      // Error so it doesn't ALSO land in the store as a red daemon-error banner
+      // (double-surface). Only while dumps pending, only a name awaiting a dump.
+      // Tagged isolated-dump errors resolve their exact pending request as
+      // missing and never banner (same contract as the name-matched path
+      // below). An unknown id is a late error for a settled dump: swallow it.
+      if (bf?.type === 'control' && bf.msg?.kind === 'Error' && typeof bf.msg.requestId === 'number') {
+        const pending = dumpByRequestId.current.get(bf.msg.requestId)
+        if (pending) {
+          dumpByRequestId.current.delete(bf.msg.requestId)
+          dumpRequestByResolver.current.delete(pending.cb)
+          if (dumpResolvers.current.get(pending.name) === pending.cb) dumpResolvers.current.delete(pending.name)
+          pending.cb(null)
+        }
+        return
+      }
       if (bf?.type === 'control' && bf.msg?.kind === 'Error' && typeof bf.msg.msg === 'string' && dumpResolvers.current.size > 0) {
         const hit = matchDumpError(bf.msg.msg, dumpResolvers.current.keys())
         if (hit !== null) {
           const cb = dumpResolvers.current.get(hit)
           dumpResolvers.current.delete(hit)
-          cb?.(new Uint8Array())
+          cb?.(null)
           return
         }
       }
@@ -904,6 +1012,13 @@ function App(): JSX.Element {
         connectedRef.current = false
         setUpstreamLost(st === 'upstream-lost')
         setSnapshotState({ kind: 'error' })
+        // Detailed memory is per-connection truth too: drop it (and any
+        // in-flight request cycle) so a late reply cannot land after reconnect.
+        memoryEpoch.current++
+        memoryPendingEpoch.current = 0
+        if (memoryTimeout.current) { clearTimeout(memoryTimeout.current); memoryTimeout.current = null }
+        setMemoryDetails(null)
+        setMemoryDetailsLoading(false)
         // A reconnect to an older daemon may never send either pressure event,
         // so stale host and aggregate-memory warnings cannot cross the socket
         // boundary.
@@ -1601,8 +1716,13 @@ function App(): JSX.Element {
   // (every session confirmed, tree leaves already all live) and a live-set on the
   // timeout backstop, where each non-null tree is reconciled down to its live
   // leaves so a dead pane never persists as a dangling leaf.
-  const commitLoad = useCallback((pl: { plan: LoadPlan }, liveForFix: Set<string> | null): void => {
+  const commitLoad = useCallback((pl: { plan: LoadPlan; replayGeneration?: number }, liveForFix: Set<string> | null): void => {
     const plan = pl.plan
+    // Timeout backstop with no created session live: no pane will ever mount to
+    // consume this import's staged history, so release it now instead of
+    // holding it until the next import supersedes it.
+    if (liveForFix && pl.replayGeneration !== undefined
+      && !plan.creates.some((c) => liveForFix.has(c.name))) cancelReplayGeneration(pl.replayGeneration)
     setLayout((l) => {
       let wsEntries = plan.workspaces
       if (liveForFix) {
@@ -1690,6 +1810,33 @@ function App(): JSX.Element {
   useEffect(() => {
     if (budgetOpen && nativeTools) window.amber.getMemoryBudget()
   }, [budgetOpen, nativeTools])
+
+  // Opening the Resource Manager (and reconnecting while it is open) starts
+  // one capability request cycle; the Capabilities reply decides whether
+  // detailed memory is asked for. Closing or disconnecting bumps the epoch,
+  // so a late reply is dropped. A legacy daemon never replies — the timeout
+  // just stops the loading note and the streamed readings stand.
+  useEffect(() => {
+    if (!resourcesOpen || !connected || !nativeTools) return
+    const epoch = ++memoryEpoch.current
+    memoryPendingEpoch.current = epoch
+    setMemoryDetails(null)
+    setMemoryDetailsLoading(true)
+    window.amber.getCapabilities?.()
+    const timer = setTimeout(() => {
+      if (memoryTimeout.current === timer) memoryTimeout.current = null
+      if (memoryPendingEpoch.current === epoch) setMemoryDetailsLoading(false)
+    }, 4000)
+    memoryTimeout.current = timer
+    return () => {
+      if (memoryTimeout.current === timer) memoryTimeout.current = null
+      clearTimeout(timer)
+      if (memoryPendingEpoch.current === epoch) memoryPendingEpoch.current = 0
+      memoryEpoch.current++
+      setMemoryDetails(null)
+      setMemoryDetailsLoading(false)
+    }
+  }, [resourcesOpen, connected, nativeTools])
 
   // Conversation labels for the cleanup dialog. Fetched when it opens (and on
   // the session list changing while it is open) rather than kept live: it is a
@@ -1965,16 +2112,60 @@ function App(): JSX.Element {
     })), ...(rail && snapshot ? { browser: { ...snapshot, viewportMode: snapshot.viewportMode, width: rail.width, collapsed: rail.collapsed } } : {}) }
     }),
   }))
-  const captureWorkspace = async (scope: 'one' | 'all', withScrollback: boolean): Promise<{ doc: WorkspaceDoc; stragglers: string[] }> => {
+  const captureWorkspace = async (
+    scope: 'one' | 'all',
+    fidelity: 'full' | 'recent' | 'structure' = 'full',
+    opts?: { signal?: AbortSignal; onProgress?: (done: number, total: number) => void },
+  ): Promise<{ doc: WorkspaceDoc; stragglers: string[]; cancelled?: boolean; blocked?: boolean; overBudget?: boolean }> => {
     const wsList = scope === 'one' ? workspaces.filter((w) => w.ws === currentWs) : workspaces
-    const names = withScrollback
-      ? wsList.flatMap((w) => w.tabs.flatMap((t) => t.panes.filter((p) => p.kind === 'shell' || isAgentKind(p.kind)).map((p) => p.name)))
-      : []
+    const names = fidelity === 'structure'
+      ? []
+      : wsList.flatMap((w) => w.tabs.flatMap((t) => t.panes.filter((p) => p.kind === 'shell' || isAgentKind(p.kind)).map((p) => p.name)))
+    // Identity snapshot before any request goes out: name + daemon slot (the
+    // stable per-session number, when the daemon reports one) + cwd, keyed by
+    // session name. Verified again after the capture below.
+    const identityBefore = new Map<string, { slot: number | undefined; cwd: string }>()
+    for (const s of sessionsRef.current) {
+      if (names.includes(s.name)) identityBefore.set(s.name, { slot: s.slot, cwd: s.cwd })
+    }
+    // Recent exports keep only an equal per-pane tail (256 KiB, shrunk to fit
+    // the portable budget for many panes) — applied as each reply lands so the
+    // full ring is released immediately, never held until assembly. All
+    // fidelities share the cumulative ingress budget in collectDumps: a full
+    // capture stops at the first reply over the portable decoded limit
+    // instead of retaining every ring until assembly rejects it.
+    const ceiling = fidelity === 'recent' ? recentCeilingBytes(names.length) : null
     const captured = names.length === 0 ? { dumps: {}, stragglers: [] } : await collectDumps(
-      names, (n) => window.amber.dumpBacklog(n),
-      (n, cb) => { dumpResolvers.current.set(n, cb) },
-      (n) => { dumpResolvers.current.delete(n) },
+      names, requestDump, registerDump, unregisterDump,
+      5000,
+      {
+        signal: opts?.signal,
+        onProgress: opts?.onProgress,
+        ...(ceiling !== null ? { transform: (_n: string, d: Uint8Array) => tailBytes(d, ceiling) } : {}),
+      },
     )
+    // Identity verification, renderer-side: name-only replies cannot prove the
+    // pane that answered is still the pane that was asked (close + name reuse
+    // is indistinguishable on the wire), so a captured dump is kept only when
+    // the live session still matches the pre-capture identity — same slot
+    // when both sides report one, otherwise same cwd. (Kind is deliberately
+    // not compared: live agent recapture flips a pane's kind without
+    // recreating the session.) Anything else is discarded as missing rather
+    // than assembled as history.
+    const liveByName = new Map(sessionsRef.current.map((s) => [s.name, s]))
+    const dumps: Record<string, Uint8Array> = {}
+    const missing = [...captured.stragglers]
+    for (const [name, data] of Object.entries(captured.dumps)) {
+      const before = identityBefore.get(name)
+      const live = liveByName.get(name)
+      const sameIdentity = live !== undefined && (before === undefined
+        || (before.slot !== undefined && live.slot !== undefined
+          ? before.slot === live.slot
+          : before.cwd === live.cwd))
+      if (sameIdentity) dumps[name] = data
+      else missing.push(name)
+    }
+    const stragglers = names.filter((n) => missing.includes(n))
     const expectedBrowserIds = wsList.flatMap((workspace) => workspace.tabs.flatMap((tab) => {
       const browser = layoutRef.current.workspaces[String(workspace.ws)]?.tabs[String(tab.tab)]?.browser
       return browser ? [browser.id] : []
@@ -1986,21 +2177,69 @@ function App(): JSX.Element {
         : { ok: false }
       : { ok: true, result: {} }
     const browserSnapshots = requireWorkspaceBrowserSnapshots(snapshotReply, expectedBrowserIds)
-    return { doc: assembleSave(scope, saveModel(wsList, browserSnapshots), layoutRef.current, captured.dumps), stragglers: captured.stragglers }
+    return {
+      doc: assembleSave(scope, saveModel(wsList, browserSnapshots), layoutRef.current, dumps),
+      stragglers,
+      ...('cancelled' in captured && captured.cancelled ? { cancelled: true } : {}),
+      ...('blocked' in captured && captured.blocked ? { blocked: true } : {}),
+      ...('overBudget' in captured && captured.overBudget ? { overBudget: true } : {}),
+    }
   }
 
-  // Save: dump each target pane's scrollback (name-correlated, per-pane timeout),
-  // assemble the file from live grouping + sidecar + dumps, write via native dialog.
-  const doSave = async (scope: 'one' | 'all'): Promise<void> => {
-    setSaveScopeOpen(false)
+  const writeSaveFile = async (scope: 'one' | 'all', doc: WorkspaceDoc): Promise<boolean> => {
+    const base = scope === 'one'
+      ? (layoutRef.current.workspaces[String(currentWs)]?.label ?? `workspace-${currentWs}`)
+      : 'workspaces'
+    return window.amber.saveWorkspaceFile(serializeWorkspaceFile(doc), `${base}.amberws`)
+  }
+
+  const paneLabel = (name: string): string => {
+    const s = sessionsRef.current.find((entry) => entry.name === name)
+    return s?.title || (s?.slot ? `#${s.slot}` : name)
+  }
+
+  const closeSaveDialog = (): void => {
+    // Closing mid-capture cancels the capture; the save flow reports it.
+    if (captureActive.current) captureAbort.current?.abort()
+    else { setSaveScopeOpen(false); setPartialSave(null) }
+  }
+
+  // Save: bounded capture (at most two dumps outstanding, 5 s per pane, 60 s
+  // operation) at the chosen fidelity, with progress and cancellation in the
+  // dialog. A partial capture is never written silently: the missing panes are
+  // listed and the user explicitly saves anyway, retries, or cancels. An
+  // over-budget full capture stops at ingress (no partial retained) and is
+  // declined here — the user is told to choose Recent or Structure, and no
+  // file dialog opens and nothing is written.
+  const doSave = async (scope: 'one' | 'all', fidelity: 'full' | 'recent' | 'structure' = saveFidelity): Promise<void> => {
+    if (captureActive.current) { setNotice('A capture is already in progress — cancel it before starting another.'); return }
+    const ctrl = new AbortController()
+    captureAbort.current = ctrl
+    captureActive.current = true
+    setPartialSave(null)
+    setCaptureProgress({ done: 0, total: 0 })
     try {
-      const { doc, stragglers } = await captureWorkspace(scope, true)
-      const base = scope === 'one'
-        ? (layoutRef.current.workspaces[String(currentWs)]?.label ?? `workspace-${currentWs}`)
-        : 'workspaces'
-      const ok = await window.amber.saveWorkspaceFile(serializeWorkspaceFile(doc), `${base}.amberws`)
-      if (ok && stragglers.length > 0) setNotice(`Saved with empty history for ${stragglers.length} pane(s) whose capture timed out.`)
-    } catch (error) { setNotice(`Workspace save cancelled — ${error instanceof Error ? error.message : String(error)}.`) }
+      const { doc, stragglers, cancelled, blocked, overBudget } = await captureWorkspace(scope, fidelity, {
+        signal: ctrl.signal,
+        onProgress: (done, total) => setCaptureProgress({ done, total }),
+      })
+      if (cancelled) { setNotice('Workspace save cancelled — nothing was written.'); setSaveScopeOpen(false); return }
+      if (blocked) { setNotice('Another capture is already in progress — try again when it finishes.'); return }
+      if (overBudget) {
+        setNotice('Full history exceeds the 16 MiB save limit — nothing was written. Choose Recent history or Structure only and save again.')
+        return
+      }
+      if (stragglers.length > 0) { setPartialSave({ scope, fidelity, doc, missing: stragglers }); return }
+      await writeSaveFile(scope, doc)
+      setSaveScopeOpen(false)
+    } catch (error) {
+      setSaveScopeOpen(false)
+      setNotice(`Workspace save cancelled — ${error instanceof Error ? error.message : String(error)}.`)
+    } finally {
+      captureActive.current = false
+      captureAbort.current = null
+      setCaptureProgress(null)
+    }
   }
 
   // Load step 1: pick + read + parse the file. Parse errors surface in the notice
@@ -2049,7 +2288,8 @@ function App(): JSX.Element {
     // pending-load window, before commitLoad runs), mounting each Pane — and a
     // Pane's mount effect (child) runs before App's commit effect (parent), so
     // takeReplay must find its bytes already staged or the replay is lost.
-    stageReplay(plan.scrollback)
+    const replayGeneration = beginReplayGeneration()
+    stageReplay(plan.scrollback, replayGeneration)
     const titleNames = plan.creates
       .filter((create) => create.title !== undefined)
       .map((create) => create.name)
@@ -2057,23 +2297,51 @@ function App(): JSX.Element {
       if (c.title !== undefined) trackTitleCreate(c.name, c.title)
       window.amber.createSession(c.name, c.cwd, c.kind, c.title)
     }
-    setPendingLoad({ plan, createNames: plan.creates.map((c) => c.name), killed, titleNames })
+    setPendingLoad({ plan, createNames: plan.creates.map((c) => c.name), killed, titleNames, replayGeneration })
   }
+  // Protective checkpoints (automatic=true: before replace, restore-replace, or
+  // bulk kill) fail CLOSED: capture is always full-history, and any missing,
+  // cancelled, blocked, or over-budget capture refuses the write entirely —
+  // the gated action then does not proceed. Never silently truncate or skip
+  // scrollback here.
+  // Manual checkpoints take the same closed path so a restore point never
+  // quietly contains empty history for a pane whose capture failed.
   const createCheckpoint = async (name: string, automatic = false, scope: 'one' | 'all' = 'one'): Promise<boolean> => {
     if (!window.amber.writeCheckpoint) return false
+    if (captureActive.current) { setNotice('Restore point not created: a capture is already in progress.'); return false }
+    const ctrl = new AbortController()
+    captureAbort.current = ctrl
+    captureActive.current = true
     try {
-      const { doc, stragglers } = await captureWorkspace(scope, true)
+      const { doc, stragglers, cancelled, blocked, overBudget } = await captureWorkspace(scope, 'full', { signal: ctrl.signal })
+      if (cancelled || blocked) {
+        setNotice(automatic
+          ? 'Protected action cancelled: the restore-point capture was interrupted.'
+          : 'Restore point not created: the capture was interrupted.')
+        return false
+      }
+      if (overBudget) {
+        setNotice(automatic
+          ? 'Protected action cancelled: restore point not created — full scrollback exceeds the 16 MiB checkpoint limit.'
+          : 'Restore point not created — full scrollback exceeds the 16 MiB checkpoint limit.')
+        return false
+      }
+      if (stragglers.length) {
+        const missing = stragglers.map(paneLabel).join(', ')
+        setNotice(automatic
+          ? `Protected action cancelled: restore point not created — no scrollback arrived for ${missing}.`
+          : `Restore point not created — no scrollback arrived for ${missing}. Try again.`)
+        return false
+      }
       const id = `checkpoint-${makeId().toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 40)}`
       await window.amber.writeCheckpoint(id, serializeCheckpoint(doc, { id, name: name.slice(0, 80), createdAt: Date.now(), scope, automatic }))
       setCheckpoints(await window.amber.listCheckpoints?.() ?? [])
-      if (stragglers.length) {
-        setNotice(automatic
-          ? `Protected action cancelled: the restore point has ${stragglers.length} incomplete scrollback capture(s).`
-          : `Restore point created with ${stragglers.length} empty scrollback capture(s).`)
-        if (automatic) return false
-      }
       return true
     } catch (error) { setNotice(`Restore point failed — ${String(error)}`); return false }
+    finally {
+      captureActive.current = false
+      captureAbort.current = null
+    }
   }
   const applyLoad = (mode: 'new' | 'replace'): void => {
     const doc = loadDoc
@@ -2190,7 +2458,7 @@ function App(): JSX.Element {
     setToolbarMenu(null); setPresetTarget(paneId); setProductivityOverlay('presets')
   }
   const captureTemplate = (name: string): void => {
-    void captureWorkspace('one', false).then(({ doc }) => updateProductivity((file) => ({ ...file, templates: [
+    void captureWorkspace('one', 'structure').then(({ doc }) => updateProductivity((file) => ({ ...file, templates: [
       ...file.templates, { id: `template-${makeId().toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 40)}`, name, createdAt: Date.now(), doc },
     ] })))
   }
@@ -2202,8 +2470,10 @@ function App(): JSX.Element {
   const exportHandoff = (session: string): void => {
     const info = sessions.find((entry) => entry.name === session)
     if (!info || !window.amber.saveHandoffFile) return
-    void collectDumps([session], (name) => window.amber.dumpBacklog(name),
-      (name, cb) => { dumpResolvers.current.set(name, cb) }, (name) => { dumpResolvers.current.delete(name) })
+    // Same single-flight rule as workspace capture: two operations must never
+    // register dump resolvers for the same name in the shared map.
+    if (captureActive.current) { setNotice('Wait for the current capture to finish, then export the handoff.'); return }
+    void collectDumps([session], requestDump, registerDump, unregisterDump)
       .then(({ dumps }) => {
         const bytes = dumps[session] ?? new Uint8Array()
         let binary = ''; for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
@@ -3018,7 +3288,7 @@ function App(): JSX.Element {
         setShowHelp(false); setEnhancerOpen(false); setRouterOpen(false); setRemoteOpen(false)
         setUsageOpen(false); setBudgetOpen(false); setSessionsOpen(false); setClosedOpen(false)
         setResourcesOpen(false); setProductivityOverlay(null); setTitleEditPane(null)
-        setSaveScopeOpen(false); setLoadDoc(null); setKillAsk(null); setCloseAsk(null)
+        closeSaveDialog(); setLoadDoc(null); setKillAsk(null); setCloseAsk(null)
         setBrowserRecoveryOpen(false); setFolderOpen(false)
         if (pocketSheetOpen) closePocketSheet()
       }}>
@@ -3203,6 +3473,7 @@ function App(): JSX.Element {
       {resourcesOpen && (
         <ResourceManager
           readOnly={!connected} rows={resourceRows(sessions, state.mem, frozenSet, titles)}
+          memoryDetails={memoryDetails} memoryDetailsLoading={memoryDetailsLoading}
           onClose={() => setResourcesOpen(false)}
           onFreeze={(name) => freezePane(name, '')}
           onUnfreeze={unfreezePane}
@@ -3411,6 +3682,9 @@ function App(): JSX.Element {
         }
         const clamped = budget !== null && budget.effectiveKb > 0 &&
           budget.cgroupLimitKb > 0 && budget.effectiveKb === budget.cgroupLimitKb
+        // Aggregate counters from the Resource Manager's last detailed
+        // snapshot, when one is in hand — displayed, never requested here.
+        const detailTotals = memoryDetails ? memoryDetailBreakdown(memoryDetails) : []
         return (
           <div className="help-overlay" onClick={() => setBudgetOpen(false)}>
             <div className="help-card dialog-card" role="dialog" aria-modal="true" aria-label="Memory budget"
@@ -3449,6 +3723,13 @@ function App(): JSX.Element {
                     <code>amber ctl budget &lt;size&gt; --systemd</code>.
                   </p>
                 )}
+                {memoryDetails && detailTotals.length > 0 && (
+                  <p className="dialog-text">
+                    Detailed ({memorySourceLabel(memoryDetails.source)}
+                    {memoryDetails.partial ? ', partial' : ''}):{' '}
+                    {detailTotals.map((entry) => `${entry.label} ${formatKb(entry.kib)}`).join(' · ')}
+                  </p>
+                )}
                 <div className="dialog-actions" style={{ gap: 8 }}>
                   <input
                     aria-label="new budget"
@@ -3467,24 +3748,59 @@ function App(): JSX.Element {
           </div>
         )
       })()}
-      {saveScopeOpen && (
-        <div className="help-overlay" onClick={() => setSaveScopeOpen(false)}>
+      {saveScopeOpen && (() => {
+        const countPanes = (wsList: typeof workspaces) => wsList.reduce((m, w) => m
+          + w.tabs.reduce((n, t) => n + t.panes.filter((p) => p.kind === 'shell' || isAgentKind(p.kind)).length, 0), 0)
+        const oneCount = countPanes(workspaces.filter((w) => w.ws === currentWs))
+        const allCount = countPanes(workspaces)
+        const kib = (b: number) => `${Math.round(b / 1024)} KiB`
+        const fidelityNote = saveFidelity === 'full'
+          ? `Full retained history per pane. Worst case if every ring is full: ${Math.round(fullProjectionBytes(oneCount) / (1024 * 1024))} MiB decoded for this workspace (${fullWithinBudget(oneCount) ? 'fits' : 'over the limit'}), ${Math.round(fullProjectionBytes(allCount) / (1024 * 1024))} MiB for all (${fullWithinBudget(allCount) ? 'fits' : 'over the limit'}). Portable limit is 16 MiB decoded in total — an over-budget save is declined before writing, never truncated; choose Recent only for large workspaces.`
+          : saveFidelity === 'recent'
+            ? `Only the recent tail of each pane: up to ${kib(recentCeilingBytes(oneCount))} per pane for this workspace, ${kib(recentCeilingBytes(allCount))} per pane for all workspaces (equal ceiling, sized to the 16 MiB portable limit). Older history is left out — choose Full for everything.`
+            : 'Structure only: layout, labels and folders, with no scrollback.'
+        return (
+        <div className="help-overlay" onClick={() => closeSaveDialog()}>
           <div className="help-card dialog-card" role="dialog" aria-modal="true" aria-label="Save workspace"
             onClick={(e) => e.stopPropagation()}>
             <div className="help-head">
               <span className="help-title">Save workspace</span>
-              <button className="icon-btn" aria-label="close" title="close" onClick={() => setSaveScopeOpen(false)}><Icon name="close" /></button>
+              <button className="icon-btn" aria-label="close" title="close" onClick={() => closeSaveDialog()}><Icon name="close" /></button>
             </div>
             <div className="dialog-body">
-              <p className="dialog-text">Save structure and scrollback to a portable <code>.amberws</code> file.</p>
-              <div className="dialog-actions">
-                <button className="btn btn-accent" onClick={() => void doSave('one')}>This workspace</button>
-                <button className="btn" onClick={() => void doSave('all')}>All workspaces</button>
-              </div>
+              {partialSave ? <>
+                <p className="dialog-text">
+                  {partialSave.missing.length} pane{partialSave.missing.length === 1 ? '' : 's'} returned no scrollback, so this file would save without their history:
+                </p>
+                <p className="dialog-text"><code>{partialSave.missing.map(paneLabel).join(', ')}</code></p>
+                <div className="dialog-actions">
+                  <button className="btn btn-accent" onClick={() => { const p = partialSave; setPartialSave(null); setSaveScopeOpen(false); void writeSaveFile(p.scope, p.doc).catch((e) => setNotice(`Workspace save cancelled — ${e instanceof Error ? e.message : String(e)}.`)) }}>Save anyway</button>
+                  <button className="btn" onClick={() => void doSave(partialSave.scope, partialSave.fidelity)}>Retry capture</button>
+                  <button className="btn btn-ghost" onClick={() => closeSaveDialog()}>Cancel</button>
+                </div>
+              </> : captureProgress ? <>
+                <p className="dialog-text">Capturing scrollback… {captureProgress.done}/{captureProgress.total} panes. Nothing is written until capture completes.</p>
+                <div className="dialog-actions">
+                  <button className="btn btn-ghost" onClick={() => captureAbort.current?.abort()}>Cancel save</button>
+                </div>
+              </> : <>
+                <p className="dialog-text">Save to a portable <code>.amberws</code> file. This workspace has {oneCount} terminal pane{oneCount === 1 ? '' : 's'}; all workspaces have {allCount}.</p>
+                <div className="dialog-actions" role="group" aria-label="Scrollback included">
+                  <button className={saveFidelity === 'full' ? 'btn btn-accent' : 'btn'} onClick={() => setSaveFidelity('full')}>Full history</button>
+                  <button className={saveFidelity === 'recent' ? 'btn btn-accent' : 'btn'} onClick={() => setSaveFidelity('recent')}>Recent only</button>
+                  <button className={saveFidelity === 'structure' ? 'btn btn-accent' : 'btn'} onClick={() => setSaveFidelity('structure')}>Structure only</button>
+                </div>
+                <p className="dialog-text">{fidelityNote}</p>
+                <div className="dialog-actions">
+                  <button className="btn btn-accent" onClick={() => void doSave('one')}>This workspace</button>
+                  <button className="btn" onClick={() => void doSave('all')}>All workspaces</button>
+                </div>
+              </>}
             </div>
           </div>
         </div>
-      )}
+        )
+      })()}
       {browserRecoveryOpen && (
         <div className="help-overlay" onClick={() => setBrowserRecoveryOpen(false)}>
           <div className="help-card dialog-card" role="dialog" aria-modal="true" aria-label="Browser recovery" onClick={(event) => event.stopPropagation()}>

@@ -3,6 +3,7 @@
 //! the ancestor-walk logic is shared and pure. Every primitive degrades to
 //! None/empty on failure — it never panics (matches the daemon's contract).
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
 /// One process as seen by the OS process table.
@@ -16,40 +17,199 @@ pub struct ProcEntry {
     pub rss_kb: u64,
 }
 
+/// A read-only index over one process-table snapshot: PID lookup plus
+/// parent-to-child edges, built ONCE and reused for every traversal of
+/// that snapshot.
+///
+/// The free functions ([`subtree_rss_kb`], [`descendants_of`], …) rebuild
+/// these maps on every call, so a pass asking several questions about
+/// the same table paid O(table) map construction per question. One
+/// index per pass keeps that at a single build while every traversal
+/// keeps its historical semantics exactly:
+///
+/// - a self-parented entry (`pid == ppid`) is never its own child;
+/// - duplicate PIDs resolve last-entry-wins for point lookups, while
+///   walks dedupe by PID, so a recycled PID in a racy snapshot can
+///   neither loop nor double-count;
+/// - a missing root still yields its recorded children for descendant
+///   walks, but has no RSS, no parent, and no ancestors.
+pub struct ProcessIndex<'a> {
+    by_pid: HashMap<u32, &'a ProcEntry>,
+    children: HashMap<u32, Vec<&'a ProcEntry>>,
+}
+
+impl<'a> ProcessIndex<'a> {
+    /// Index `table` without modifying it. O(table).
+    pub fn new(table: &'a [ProcEntry]) -> Self {
+        let mut by_pid = HashMap::with_capacity(table.len());
+        let mut children: HashMap<u32, Vec<&'a ProcEntry>> = HashMap::new();
+        for entry in table {
+            by_pid.insert(entry.pid, entry);
+            if entry.pid != entry.ppid {
+                children.entry(entry.ppid).or_default().push(entry);
+            }
+        }
+        Self { by_pid, children }
+    }
+
+    /// The entry for `pid` (last duplicate wins), or `None` when absent.
+    pub fn get(&self, pid: u32) -> Option<&'a ProcEntry> {
+        self.by_pid.get(&pid).copied()
+    }
+
+    /// Whether `pid` is present in the snapshot.
+    pub fn contains(&self, pid: u32) -> bool {
+        self.by_pid.contains_key(&pid)
+    }
+
+    /// Number of distinct PIDs in the snapshot.
+    pub fn len(&self) -> usize {
+        self.by_pid.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_pid.is_empty()
+    }
+
+    /// Direct-child PIDs of `pid`, in table order, duplicates removed (a
+    /// recycled PID recorded twice keeps its first position).
+    pub fn children_of(&self, pid: u32) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for child in self.children.get(&pid).map(Vec::as_slice).unwrap_or(&[]) {
+            if seen.insert(child.pid) {
+                out.push(child.pid);
+            }
+        }
+        out
+    }
+
+    /// Recorded parent of `pid`, or `None` when `pid` is absent.
+    pub fn parent_of(&self, pid: u32) -> Option<u32> {
+        self.get(pid).map(|entry| entry.ppid)
+    }
+
+    /// Ancestors of `pid`, nearest first, following recorded `ppid` links
+    /// while they stay in the snapshot. The last recorded parent is
+    /// included once even when it has already vanished from the table;
+    /// the walk stops there, at a self-parent, or when a PID repeats
+    /// (malformed cycle). An absent `pid` has no ancestors.
+    pub fn ancestors_of(&self, pid: u32) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::from([pid]);
+        let mut current = pid;
+        while let Some(entry) = self.get(current) {
+            let parent = entry.ppid;
+            if parent == current || !seen.insert(parent) {
+                break;
+            }
+            out.push(parent);
+            current = parent;
+        }
+        out
+    }
+
+    /// Every descendant of `root`, deepest-last, EXCLUDING `root`.
+    /// Same walk (and missing-root behaviour) as [`descendants_of`].
+    pub fn descendants_of(&self, root: u32) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut seen: HashSet<u32> = HashSet::from([root]);
+        let mut queue = VecDeque::from([root]);
+        while let Some(pid) = queue.pop_front() {
+            for child in self.children.get(&pid).map(Vec::as_slice).unwrap_or(&[]) {
+                if seen.insert(child.pid) {
+                    out.push(child.pid);
+                    queue.push_back(child.pid);
+                }
+            }
+        }
+        out
+    }
+
+    /// Total RSS (KiB) of `root` plus every descendant. Same semantics
+    /// as [`subtree_rss_kb`]; 0 when `root` is absent.
+    pub fn subtree_rss_kb(&self, root: u32) -> u64 {
+        if !self.contains(root) {
+            return 0;
+        }
+        let mut total = 0u64;
+        for pid in std::iter::once(root).chain(self.descendants_of(root)) {
+            total = total.saturating_add(self.get(pid).map_or(0, |entry| entry.rss_kb));
+        }
+        total
+    }
+
+    /// Nearest named descendant of `root`. Same semantics as
+    /// [`nearest_named_descendant`].
+    pub fn nearest_named_descendant(
+        &self,
+        root: u32,
+        names: &[&str],
+    ) -> Option<(u32, String)> {
+        self.nearest_matching_descendant(root, |comm| names.contains(&comm))
+    }
+
+    /// Nearest descendant matching a predicate. Same semantics as
+    /// [`nearest_matching_descendant`]: the historical 64-depth cap and
+    /// equal-depth ambiguity rule are preserved.
+    pub fn nearest_matching_descendant(
+        &self,
+        root: u32,
+        matches: impl Fn(&str) -> bool,
+    ) -> Option<(u32, String)> {
+        let mut seen = HashSet::from([root]);
+        let mut queue = VecDeque::from([(root, 0usize)]);
+        let mut nearest_depth = None;
+        let mut nearest: Option<(u32, String)> = None;
+        let mut conflict = false;
+
+        while let Some((pid, depth)) = queue.pop_front() {
+            if nearest_depth.is_some_and(|found| depth >= found) {
+                continue;
+            }
+            for child in self.children.get(&pid).map(Vec::as_slice).unwrap_or(&[]) {
+                if !seen.insert(child.pid) {
+                    continue;
+                }
+                let child_depth = depth + 1;
+                if child_depth > 64 {
+                    continue;
+                }
+                if matches(&child.comm) {
+                    match nearest_depth {
+                        None => {
+                            nearest_depth = Some(child_depth);
+                            nearest = Some((child.pid, child.comm.clone()));
+                            conflict = false;
+                        }
+                        Some(found) if child_depth < found => {
+                            nearest_depth = Some(child_depth);
+                            nearest = Some((child.pid, child.comm.clone()));
+                            conflict = false;
+                        }
+                        Some(found) if child_depth == found => {
+                            conflict = true;
+                        }
+                        Some(_) => {}
+                    }
+                }
+                if nearest_depth.is_none_or(|found| child_depth < found) {
+                    queue.push_back((child.pid, child_depth));
+                }
+            }
+        }
+
+        (!conflict).then_some(nearest).flatten()
+    }
+}
+
 /// Total RSS (KiB) of `root` plus every descendant in `table`. Pure over the
 /// table — no syscalls. A `seen` set bounds it so a malformed ppid cycle can't
 /// loop, and self-parented / unknown roots are handled. Returns 0 if `root` is
 /// absent. This is the per-session figure the monitor broadcasts: a pane's
 /// child pty runs one process which may fork a whole tree (shell → claude → …).
 pub fn subtree_rss_kb(table: &[ProcEntry], root: u32) -> u64 {
-    use std::collections::{HashMap, HashSet, VecDeque};
-    let mut rss_of: HashMap<u32, u64> = HashMap::with_capacity(table.len());
-    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-    for e in table {
-        rss_of.insert(e.pid, e.rss_kb);
-        if e.pid != e.ppid {
-            children.entry(e.ppid).or_default().push(e.pid);
-        }
-    }
-    if !rss_of.contains_key(&root) {
-        return 0;
-    }
-    let mut total = 0u64;
-    let mut seen: HashSet<u32> = HashSet::new();
-    let mut q: VecDeque<u32> = VecDeque::new();
-    seen.insert(root);
-    q.push_back(root);
-    while let Some(pid) = q.pop_front() {
-        total = total.saturating_add(*rss_of.get(&pid).unwrap_or(&0));
-        if let Some(kids) = children.get(&pid) {
-            for &kid in kids {
-                if seen.insert(kid) {
-                    q.push_back(kid);
-                }
-            }
-        }
-    }
-    total
+    ProcessIndex::new(table).subtree_rss_kb(root)
 }
 
 /// Return the nearest named descendant of `root`, together with its pid.
@@ -65,7 +225,7 @@ pub fn nearest_named_descendant(
     root: u32,
     names: &[&str],
 ) -> Option<(u32, String)> {
-    nearest_matching_descendant(table, root, |comm| names.contains(&comm))
+    ProcessIndex::new(table).nearest_named_descendant(root, names)
 }
 
 /// Same walk as [`nearest_named_descendant`] but matching on a predicate
@@ -77,58 +237,7 @@ pub fn nearest_matching_descendant(
     root: u32,
     matches: impl Fn(&str) -> bool,
 ) -> Option<(u32, String)> {
-    use std::collections::{HashMap, HashSet, VecDeque};
-
-    let mut children: HashMap<u32, Vec<&ProcEntry>> = HashMap::with_capacity(table.len());
-    for entry in table {
-        if entry.pid != entry.ppid {
-            children.entry(entry.ppid).or_default().push(entry);
-        }
-    }
-
-    let mut seen = HashSet::from([root]);
-    let mut queue = VecDeque::from([(root, 0usize)]);
-    let mut nearest_depth = None;
-    let mut nearest: Option<(u32, String)> = None;
-    let mut conflict = false;
-
-    while let Some((pid, depth)) = queue.pop_front() {
-        if nearest_depth.is_some_and(|found| depth >= found) {
-            continue;
-        }
-        for child in children.get(&pid).map(Vec::as_slice).unwrap_or(&[]) {
-            if !seen.insert(child.pid) {
-                continue;
-            }
-            let child_depth = depth + 1;
-            if child_depth > 64 {
-                continue;
-            }
-            if matches(&child.comm) {
-                match nearest_depth {
-                    None => {
-                        nearest_depth = Some(child_depth);
-                        nearest = Some((child.pid, child.comm.clone()));
-                        conflict = false;
-                    }
-                    Some(found) if child_depth < found => {
-                        nearest_depth = Some(child_depth);
-                        nearest = Some((child.pid, child.comm.clone()));
-                        conflict = false;
-                    }
-                    Some(found) if child_depth == found => {
-                        conflict = true;
-                    }
-                    Some(_) => {}
-                }
-            }
-            if nearest_depth.is_none_or(|found| child_depth < found) {
-                queue.push_back((child.pid, child_depth));
-            }
-        }
-    }
-
-    (!conflict).then_some(nearest).flatten()
+    ProcessIndex::new(table).nearest_matching_descendant(root, matches)
 }
 
 /// Is any process named `claude` a descendant of `root` within `table`?
@@ -149,25 +258,7 @@ pub fn claude_descends_from_table(table: &[ProcEntry], root: u32) -> bool {
 /// that snapshot. A `seen` set bounds the walk against a malformed ppid cycle,
 /// and a self-parented entry is skipped so `root`'s own subtree can't loop.
 pub fn descendants_of(table: &[ProcEntry], root: u32) -> Vec<u32> {
-    use std::collections::{HashMap, HashSet, VecDeque};
-    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-    for e in table {
-        if e.pid != e.ppid {
-            children.entry(e.ppid).or_default().push(e.pid);
-        }
-    }
-    let mut out = Vec::new();
-    let mut seen: HashSet<u32> = HashSet::from([root]);
-    let mut q = VecDeque::from([root]);
-    while let Some(pid) = q.pop_front() {
-        for &kid in children.get(&pid).map(|v| v.as_slice()).unwrap_or(&[]) {
-            if seen.insert(kid) {
-                out.push(kid);
-                q.push_back(kid);
-            }
-        }
-    }
-    out
+    ProcessIndex::new(table).descendants_of(root)
 }
 
 /// Sustained-growth (leak) detector over `samples` (oldest→newest RSS KiB).
@@ -254,11 +345,25 @@ fn process_table_inner(with_rss: bool) -> Vec<ProcEntry> {
 /// (very old kernel / permissions). 0 when nothing is readable (dead/denied).
 #[cfg(target_os = "linux")]
 fn read_rss_kb_linux(pid: u32) -> u64 {
+    read_rss_kb_linux_opt(pid).unwrap_or(0)
+}
+
+/// Resident set size (KiB) of one `pid`, distinguishing a measured value
+/// from an unreadable/dead/denied process: `None` means unknown, never a
+/// fabricated 0. Lets bounded callers pay the `/proc/<pid>/smaps_rollup`
+/// walk only for pids they actually inspect.
+#[cfg(target_os = "linux")]
+pub fn process_rss_kb(pid: u32) -> Option<u64> {
+    read_rss_kb_linux_opt(pid)
+}
+
+#[cfg(target_os = "linux")]
+fn read_rss_kb_linux_opt(pid: u32) -> Option<u64> {
     if let Ok(s) = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) {
         for line in s.lines() {
             if let Some(rest) = line.strip_prefix("Rss:") {
                 if let Some(kb) = rest.split_whitespace().next().and_then(|n| n.parse::<u64>().ok()) {
-                    return kb;
+                    return Some(kb);
                 }
             }
         }
@@ -268,7 +373,6 @@ fn read_rss_kb_linux(pid: u32) -> u64 {
         .ok()
         .and_then(|s| s.split_whitespace().nth(1).and_then(|f| f.parse::<u64>().ok()))
         .map(|pages| pages.saturating_mul(4))
-        .unwrap_or(0)
 }
 
 /// Parse ppid from `/proc/<pid>/stat`: after the last ')', ppid is the second
@@ -410,6 +514,18 @@ pub fn process_table() -> Vec<ProcEntry> {
 /// `pti_resident_size` (bytes). 0 on failure (dead/denied).
 #[cfg(target_os = "macos")]
 fn read_rss_kb_macos(pid: u32) -> u64 {
+    read_rss_kb_macos_opt(pid).unwrap_or(0)
+}
+
+/// Resident set size (KiB) of one `pid`: `None` when unreadable/dead/denied
+/// (unknown, never a fabricated 0). See the Linux `process_rss_kb`.
+#[cfg(target_os = "macos")]
+pub fn process_rss_kb(pid: u32) -> Option<u64> {
+    read_rss_kb_macos_opt(pid)
+}
+
+#[cfg(target_os = "macos")]
+fn read_rss_kb_macos_opt(pid: u32) -> Option<u64> {
     let mut ti: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
     let sz = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
     let r = unsafe {
@@ -422,9 +538,9 @@ fn read_rss_kb_macos(pid: u32) -> u64 {
         )
     };
     if r == sz {
-        ti.pti_resident_size / 1024
+        Some(ti.pti_resident_size / 1024)
     } else {
-        0
+        None
     }
 }
 
@@ -500,6 +616,11 @@ pub fn process_start_time(_pid: u32) -> Option<u64> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn process_rss_kb(_pid: u32) -> Option<u64> {
+    None
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn cwd_of(_pid: u32) -> Option<PathBuf> {
     None
 }
@@ -520,6 +641,15 @@ mod tests {
     /// Like `e` but with an RSS (KiB) — for subtree_rss_kb tests.
     fn er(pid: u32, ppid: u32, rss_kb: u64) -> ProcEntry {
         ProcEntry { pid, ppid, comm: String::new(), rss_kb }
+    }
+
+    /// `process_rss_kb` distinguishes a measured RSS from an unreadable
+    /// process: the test process itself measures, pid 0 never exists.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn process_rss_kb_measures_self_and_marks_missing_pid_unknown() {
+        assert!(process_rss_kb(std::process::id()).is_some());
+        assert_eq!(process_rss_kb(0), None);
     }
 
     #[test]
@@ -734,6 +864,130 @@ mod tests {
         ];
         let root = 5003;
         assert!(claude_descends_from_table(&t, root));
+    }
+
+    #[test]
+    fn one_table_per_pass_matches_free_functions() {
+        // One index, every question: each traversal must reproduce the
+        // free-function result on the same table, including for roots
+        // that are missing, leaves, and vanished parents.
+        let t = vec![
+            ProcEntry { pid: 100, ppid: 1, comm: "bash".into(), rss_kb: 10 },
+            ProcEntry { pid: 101, ppid: 100, comm: "sh".into(), rss_kb: 20 },
+            ProcEntry { pid: 102, ppid: 101, comm: "claude".into(), rss_kb: 30 },
+            ProcEntry { pid: 103, ppid: 100, comm: "pi".into(), rss_kb: 40 },
+            // Parent 999 has vanished from the table.
+            ProcEntry { pid: 200, ppid: 999, comm: "claude".into(), rss_kb: 50 },
+            ProcEntry { pid: 201, ppid: 200, comm: "node".into(), rss_kb: 60 },
+            // Self-parented: never its own child.
+            ProcEntry { pid: 300, ppid: 300, comm: "claude".into(), rss_kb: 70 },
+        ];
+        let index = ProcessIndex::new(&t);
+        for root in [100, 101, 102, 200, 300, 999, 555] {
+            assert_eq!(index.descendants_of(root), descendants_of(&t, root), "descendants of {root}");
+            assert_eq!(index.subtree_rss_kb(root), subtree_rss_kb(&t, root), "rss of {root}");
+            assert_eq!(
+                index.nearest_named_descendant(root, &["claude", "pi"]),
+                nearest_named_descendant(&t, root, &["claude", "pi"]),
+                "nearest of {root}",
+            );
+            assert_eq!(
+                index.nearest_matching_descendant(root, |c| c == "claude"),
+                nearest_matching_descendant(&t, root, |c| c == "claude"),
+                "nearest-matching of {root}",
+            );
+        }
+        // The absolute values, so equivalence cannot pass on a shared bug
+        // in a case the free functions already pin down elsewhere.
+        assert_eq!(index.subtree_rss_kb(100), 100); // 10+20+30+40
+        assert_eq!(
+            index.nearest_named_descendant(100, &["claude", "pi"]),
+            Some((103, "pi".to_string())),
+            "pi at depth 1 beats the deeper foreground-grandchild claude",
+        );
+        assert_eq!(
+            index.nearest_named_descendant(100, &["claude"]),
+            Some((102, "claude".to_string())),
+            "foreground grandchild claude under sh",
+        );
+        assert_eq!(index.subtree_rss_kb(300), 70, "self-parented root counts once");
+        assert_eq!(index.subtree_rss_kb(999), 0, "absent root has no RSS");
+        // ...but an absent root's recorded children are still its descendants.
+        assert_eq!(index.descendants_of(999), vec![200, 201]);
+    }
+
+    #[test]
+    fn index_lookups_report_missing_and_vanished_processes() {
+        let t = vec![e(100, 1, "bash"), e(101, 100, "sh"), e(102, 101, "claude")];
+        let index = ProcessIndex::new(&t);
+        assert_eq!(index.len(), 3);
+        assert!(!index.is_empty());
+        assert!(index.contains(101));
+        assert!(!index.contains(999));
+        assert_eq!(index.get(102).map(|entry| entry.comm.as_str()), Some("claude"));
+        assert!(index.get(999).is_none());
+        assert_eq!(index.parent_of(102), Some(101));
+        assert_eq!(index.parent_of(999), None);
+        assert_eq!(index.children_of(100), vec![101]);
+        assert_eq!(index.children_of(102), Vec::<u32>::new());
+        assert_eq!(index.children_of(999), Vec::<u32>::new());
+        // init (1) is absent from the table: recorded once as the terminal
+        // parent, then the walk stops.
+        assert_eq!(index.ancestors_of(102), vec![101, 100, 1]);
+        assert_eq!(index.ancestors_of(999), Vec::<u32>::new());
+        assert!(ProcessIndex::new(&[]).is_empty());
+    }
+
+    #[test]
+    fn index_duplicate_and_recycled_pids_terminate_and_count_once() {
+        // A recycled PID recorded twice (racy snapshot) plus a ppid cycle:
+        // point lookups take the last entry, walks visit each PID once.
+        let t = vec![
+            ProcEntry { pid: 100, ppid: 1, comm: "bash".into(), rss_kb: 10 },
+            ProcEntry { pid: 200, ppid: 100, comm: "old".into(), rss_kb: 20 },
+            ProcEntry { pid: 200, ppid: 300, comm: "new".into(), rss_kb: 30 },
+            ProcEntry { pid: 300, ppid: 200, comm: "link".into(), rss_kb: 40 },
+        ];
+        let index = ProcessIndex::new(&t);
+        assert_eq!(index.len(), 3, "distinct PIDs, not entries");
+        assert_eq!(index.get(200).map(|entry| entry.comm.as_str()), Some("new"));
+        assert_eq!(index.parent_of(200), Some(300));
+        assert_eq!(index.children_of(100), vec![200]);
+        let mut descendants = index.descendants_of(100);
+        descendants.sort_unstable();
+        assert_eq!(descendants, vec![200, 300]);
+        // RSS uses the last record for the recycled PID: 10 + 30 + 40.
+        assert_eq!(index.subtree_rss_kb(100), 80);
+        assert_eq!(index.subtree_rss_kb(100), subtree_rss_kb(&t, 100));
+        // Ancestry stops when a PID repeats instead of looping the cycle.
+        assert_eq!(index.ancestors_of(300), vec![200]);
+    }
+
+    #[test]
+    fn index_preserves_depth_cap_and_ambiguity() {
+        // Foreground grandchild: bash -> sh -> claude is found at depth 2.
+        let t = vec![e(100, 1, "bash"), e(101, 100, "sh"), e(102, 101, "claude")];
+        let index = ProcessIndex::new(&t);
+        assert_eq!(
+            index.nearest_named_descendant(100, &["claude"]),
+            Some((102, "claude".to_string())),
+        );
+        // Two different agents at the same nearest depth stay ambiguous.
+        let t = vec![e(100, 1, "bash"), e(101, 100, "pi"), e(102, 100, "claude")];
+        let index = ProcessIndex::new(&t);
+        assert_eq!(index.nearest_named_descendant(100, &["pi", "claude"]), None);
+        // The 64-depth cap survives indexing: claude 70 hops below the root
+        // is not falsely matched.
+        let mut t = vec![e(5000, 5001, "claude")];
+        for i in 1..=69 {
+            t.push(e(5000 + i, 5000 + i + 1, "link"));
+        }
+        let index = ProcessIndex::new(&t);
+        assert_eq!(index.nearest_named_descendant(5070, &["claude"]), None);
+        assert_eq!(
+            index.nearest_named_descendant(5070, &["claude"]),
+            nearest_named_descendant(&t, 5070, &["claude"]),
+        );
     }
 
     #[cfg(target_os = "linux")]

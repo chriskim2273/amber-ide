@@ -38,8 +38,12 @@ contextBridge.exposeInMainWorld('amber', {
   setSessionProtected: (name: string, protect: boolean) => ipcRenderer.send('daemon-command', { cmd: 'setProtected', name, protected: protect }),
   focusSession: (name: string) => ipcRenderer.send('daemon-command', { cmd: 'focus', name }),
   // Request the daemon dump a session's scrollback ring; the reply arrives as a
-  // `Backlog` control frame via onDaemonEvent (correlated by name renderer-side).
-  dumpBacklog: (name: string) => ipcRenderer.send('daemon-command', { cmd: 'dumpBacklog', name }),
+  // `Backlog` control frame via onDaemonEvent. With a requestId it runs on an
+  // isolated per-request socket in the client utility process and the reply is
+  // correlated by that id; cancelDumpBacklog destroys the request's socket.
+  dumpBacklog: (name: string, requestId?: number) =>
+    ipcRenderer.send('daemon-command', { cmd: 'dumpBacklog', name, ...(requestId === undefined ? {} : { requestId }) }),
+  cancelDumpBacklog: (requestId: number) => ipcRenderer.send('daemon-command', { cmd: 'cancelDump', requestId }),
   searchScrollback: (requestId: number, query: string, names: string[], limit: number) =>
     ipcRenderer.send('daemon-command', { cmd: 'searchScrollback', requestId, query, names, limit }),
   listRecoveryEvents: (limit: number) => ipcRenderer.send('daemon-command', { cmd: 'listRecoveryEvents', limit }),
@@ -50,6 +54,11 @@ contextBridge.exposeInMainWorld('amber', {
   // Memory budget: view (`getMemoryBudget`) / change (`setMemoryBudget`, MiB;
   // 0 = auto). The `BudgetApplied` reply arrives via onDaemonEvent.
   getMemoryBudget: () => ipcRenderer.send('daemon-command', { cmd: 'getMemoryBudget' }),
+  // B1/M1 (desktop only): capability discovery, then detailed memory. Both
+  // are solicited — the `Capabilities` / `MemoryDetails` replies arrive via
+  // onDaemonEvent; nothing is sent until the caller asks.
+  getCapabilities: () => ipcRenderer.send('daemon-command', { cmd: 'getCapabilities' }),
+  getMemoryDetails: () => ipcRenderer.send('daemon-command', { cmd: 'getMemoryDetails' }),
   // Agent plan quota (design 2026-09-01). The `Usage` reply arrives via
   // onDaemonEvent, like BudgetApplied — this is a request, not a promise.
   getUsage: (refresh = false) => ipcRenderer.send('daemon-command', { cmd: 'getUsage', refresh }),

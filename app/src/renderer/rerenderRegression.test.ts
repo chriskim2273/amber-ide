@@ -54,4 +54,40 @@ describe('amber web re-render regression', () => {
     })
     expect(state).toBe(settled)
   })
+
+  it('replays a 45-pane burst touching only the changed pane', () => {
+    const sessions: SessionInfo[] = Array.from({ length: 45 }, (_, i) => ({
+      name: `amber-1-1-${i}-s${i}`, cwd: '/w', kind: 'shell', alive: true, slot: i + 1,
+    }))
+    let state = reduce(initialState(), { kind: 'Sessions', sessions })
+    for (const session of sessions) {
+      state = reduce(state, { kind: 'Memory', name: session.name, rssKb: 100_000, growing: false })
+    }
+    const settled = state
+    // Same-label jitter for every pane: no new state at all.
+    for (const session of sessions) {
+      state = reduce(state, { kind: 'Memory', name: session.name, rssKb: 100_100, growing: false })
+    }
+    expect(state).toBe(settled)
+    // One pane crosses its label: only its entry is replaced, so readers
+    // memoized per pane keep skipping the other 44.
+    const target = sessions[20]!
+    const crossed = reduce(settled, { kind: 'Memory', name: target.name, rssKb: 200_000, growing: false })
+    expect(crossed).not.toBe(settled)
+    expect(crossed.mem[target.name]).toEqual({ rssKb: 200_000, growing: false })
+    for (const session of sessions) {
+      if (session.name !== target.name) expect(crossed.mem[session.name]).toBe(settled.mem[session.name])
+    }
+    // Rename + close + reuse inside the same burst.
+    const renamed = reduce(crossed, { kind: 'TitleSet', name: target.name, title: 'Hot' })
+    expect(renamed.sessions[0]).toBe(crossed.sessions[0])
+    expect(renamed.sessions[44]).toBe(crossed.sessions[44])
+    expect(renamed.sessions.find((session) => session.name === target.name)?.title).toBe('Hot')
+    let reused = reduce(renamed, { kind: 'SessionsChanged', added: [], removed: [target.name] })
+    reused = reduce(reused, { kind: 'Memory', name: target.name, rssKb: 900_000, growing: true })
+    reused = reduce(reused, { kind: 'SessionsChanged', added: [{ ...target }], removed: [] })
+    expect(reused.sessions).toHaveLength(45)
+    expect(reused.mem[target.name]).toBeUndefined()
+    expect(reused.mem[sessions[0]!.name]).toBe(crossed.mem[sessions[0]!.name])
+  })
 })

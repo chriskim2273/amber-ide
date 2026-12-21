@@ -30,11 +30,19 @@ export class KeyboardInputModeTracker {
   }
 
   feed(data: Uint8Array): void {
-    for (const byte of data) {
+    let i = 0
+    while (i < data.length) {
       if (!this.candidate) {
-        if (byte === 0x1b) this.candidate = '\x1b'
+        // Skip ordinary spans wholesale: only ESC can open a candidate, and
+        // a multi-megabyte replay is almost entirely ordinary bytes.
+        const esc = data.indexOf(0x1b, i)
+        if (esc === -1) return
+        this.candidate = '\x1b'
+        i = esc + 1
         continue
       }
+      const byte = data[i] as number
+      i += 1
       this.candidate += String.fromCharCode(byte)
       if (this.applyComplete(this.candidate)) {
         this.candidate = ''

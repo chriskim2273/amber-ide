@@ -17,6 +17,7 @@ use signal_hook::iterator::Signals;
 pub mod attach;
 pub mod browser_host_ctl;
 pub mod browser_ops;
+pub mod capture_queue;
 pub mod cgroup;
 pub mod claude;
 pub mod codex;
@@ -26,9 +27,11 @@ pub mod daemon;
 pub mod grok;
 pub mod host_pressure;
 pub mod hermes;
+pub mod input_queue;
 pub mod layout_cas;
 pub mod layout_file;
 pub mod manager;
+pub mod memory_details;
 pub mod memory_guardian;
 pub mod mosaic;
 pub mod muse;
@@ -117,7 +120,11 @@ pub fn daemon_main(root: Option<PathBuf>, socket: Option<PathBuf>) -> anyhow::Re
     if let Ok(exe) = manager::resolve_command_exe() {
         let hook = manager::hook_command(&exe);
         claude::ensure_global_claude_hook(&hook);
-        codex::ensure_global_codex_hook(&hook);
+        // A failed Codex hook install used to reach only stderr; journal it
+        // (bounded, category-only) so `ctl doctor`/recovery views can surface
+        // it after the daemon log line is gone. Boot behavior is unchanged.
+        let codex_outcome = codex::ensure_global_codex_hook_checked(&hook);
+        codex::record_hook_install_failure(&StateStore::new(&root), codex_outcome, None);
         opencode::ensure_global_opencode_plugin();
         if let Some(path) = hermes::resolve_hermes() {
             hermes::ensure_global_hermes_plugin(&path);
@@ -170,11 +177,15 @@ pub fn daemon_main(root: Option<PathBuf>, socket: Option<PathBuf>) -> anyhow::Re
         let mut signals = Signals::new([SIGTERM, SIGINT])?;
         thread::spawn(move || {
             if signals.forever().next().is_some() {
-                if let Err(e) = manager.snapshot_final() {
-                    eprintln!("amber daemon: final snapshot failed: {e}");
-                }
-                if let Err(e) = manager.mark_clean_shutdown() {
-                    eprintln!("amber daemon: could not mark clean shutdown: {e}");
+                // Clean marker ONLY after a successful final capture: a
+                // partial final snapshot must leave the next boot seeing
+                // an incomplete shutdown (crash reporting armed), never a
+                // stale-file restore vouched as clean.
+                if let Err(e) = manager.shutdown_after_final_snapshot() {
+                    eprintln!(
+                        "amber daemon: final snapshot did not fully succeed; \
+                         not marking clean shutdown: {e}"
+                    );
                 }
                 std::process::exit(0);
             }

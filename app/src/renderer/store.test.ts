@@ -296,6 +296,75 @@ describe('reduce Memory', () => {
   })
 })
 
+describe('stale telemetry and name reuse', () => {
+  it('a late sample for a gone incarnation does not attach to a replacement', () => {
+    const name = 'amber-1-1-0-a'
+    let st = reduce(initialState(), { kind: 'Sessions', sessions: [s(name)] })
+    st = reduce(st, { kind: 'Memory', name, rssKb: 100_000, growing: false })
+    st = reduce(st, { kind: 'Activity', name })
+    st = reduce(st, { kind: 'SessionsChanged', added: [], removed: [name] })
+    expect(st.mem[name]).toBeUndefined()
+    // Late-arriving samples for the removed incarnation, then name reuse.
+    st = reduce(st, { kind: 'Memory', name, rssKb: 900_000, growing: true })
+    st = reduce(st, { kind: 'Activity', name })
+    st = reduce(st, { kind: 'SessionsChanged', added: [s(name)], removed: [] })
+    expect(st.sessions.map((x) => x.name)).toEqual([name])
+    expect(st.mem[name]).toBeUndefined()
+    expect(st.lastActivity[name]).toBeUndefined()
+    expect(hasActivity(st, groupSessions(st)[0]!.tabs[0]!.panes)).toBe(false)
+    // A fresh sample for the replacement lands normally.
+    const fresh = reduce(st, { kind: 'Memory', name, rssKb: 50_000, growing: false })
+    expect(fresh.mem[name]).toEqual({ rssKb: 50_000, growing: false })
+  })
+
+  it('a stale sample does not survive a snapshot that reuses the name', () => {
+    const name = 'amber-1-1-0-a'
+    let st = reduce(initialState(), { kind: 'Sessions', sessions: [s(name)] })
+    st = reduce(st, { kind: 'Memory', name, rssKb: 100_000, growing: false })
+    st = reduce(st, { kind: 'Sessions', sessions: [] })
+    st = reduce(st, { kind: 'Memory', name, rssKb: 900_000, growing: false })
+    st = reduce(st, { kind: 'Sessions', sessions: [s(name)] })
+    expect(st.mem[name]).toBeUndefined()
+  })
+
+  it('an upsert of a listed name keeps its readings', () => {
+    const name = 'amber-1-1-0-a'
+    let st = reduce(initialState(), { kind: 'Sessions', sessions: [s(name)] })
+    st = reduce(st, { kind: 'Memory', name, rssKb: 100_000, growing: false })
+    st = reduce(st, { kind: 'SessionsChanged', added: [claude(name, 'claude-retrying')], removed: [] })
+    expect(st.mem[name]).toEqual({ rssKb: 100_000, growing: false })
+  })
+
+  it('keeps per-session map identity when a delta prunes nothing, without mutating prior state', () => {
+    let st = reduce(initialState(), { kind: 'Sessions', sessions: [s('a'), s('b')] })
+    st = reduce(st, { kind: 'Memory', name: 'a', rssKb: 100_000, growing: false })
+    st = reduce(st, { kind: 'Activity', name: 'a' })
+    const before = st
+    st = reduce(st, { kind: 'SessionsChanged', added: [s('c')], removed: [] })
+    expect(st.mem).toBe(before.mem)
+    expect(st.lastActivity).toBe(before.lastActivity)
+    expect(st.lastSeen).toBe(before.lastSeen)
+    const pruned = reduce(st, { kind: 'SessionsChanged', added: [], removed: ['a'] })
+    expect(pruned.mem['a']).toBeUndefined()
+    expect(pruned.lastActivity['a']).toBeUndefined()
+    // The state before pruning is untouched.
+    expect(st.mem['a']).toEqual({ rssKb: 100_000, growing: false })
+    expect(st.lastActivity['a']).toBeDefined()
+  })
+
+  it('no-ops duplicate TitleSet and Exit events', () => {
+    const name = 'amber-1-1-0-pi'
+    const st = reduce(initialState(), {
+      kind: 'Sessions', sessions: [{ ...s(name), kind: 'pi', title: 'Auth' }],
+    })
+    expect(reduce(st, { kind: 'TitleSet', name, title: 'Auth' })).toBe(st)
+    expect(reduce(st, { kind: 'TitleSet', name: 'ghost', title: 'X' })).toBe(st)
+    const dead = reduce(st, { kind: 'Exit', name, code: 1 })
+    expect(reduce(dead, { kind: 'Exit', name, code: 1 })).toBe(dead)
+    expect(reduce(dead, { kind: 'Exit', name, code: 2 }).dead[name]).toBe(2)
+  })
+})
+
 describe('reduce MemoryPressure', () => {
   it('stores aggregate pressure and no-ops identical refreshes', () => {
     const first = reduce(initialState(), {

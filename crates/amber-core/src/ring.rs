@@ -42,6 +42,18 @@ pub struct Ring {
     epoch: u64,
 }
 
+/// Identity + position of one ring's byte stream at a moment in time: which
+/// ring incarnation (`epoch`) and how many bytes it had ever pushed
+/// (`written`). A scrollback file on disk is "this ring, up to here" only
+/// when BOTH halves match — the byte count alone cannot tell a recreated
+/// session that happens to have pushed the same number of bytes from the
+/// session whose bytes are actually saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HistoryStamp {
+    pub epoch: u64,
+    pub written: u64,
+}
+
 /// Process-wide epoch allocator. Starts at 1 (0 is reserved: an epoch of 0
 /// must never be handed out, because clients use it to mean "no watermark").
 fn next_epoch() -> u64 {
@@ -188,6 +200,40 @@ impl Ring {
     /// The identity of this ring's byte stream — see [`Ring::since`].
     pub fn epoch(&self) -> u64 {
         self.epoch
+    }
+
+    /// This ring's current [`HistoryStamp`]: epoch + monotonic byte counter,
+    /// read together so a stamp can never pair one incarnation's identity
+    /// with another's counter.
+    pub fn stamp(&self) -> HistoryStamp {
+        HistoryStamp {
+            epoch: self.epoch,
+            written: self.written,
+        }
+    }
+
+    /// Capture the bytes a snapshot must write, atomically with the stamp
+    /// that describes them. `saved` is the stamp of the last durably written
+    /// copy; when it equals the current stamp the ring has not changed since
+    /// and `None` comes back (nothing to write). Any mismatch — different
+    /// incarnation (epoch), more bytes pushed (`written`), or no saved copy
+    /// at all (`None`) — returns the stamp to record after a successful
+    /// write together with the exact bytes that stamp covers.
+    ///
+    /// Reading the counters and copying the dirty bytes under this one lock
+    /// is the whole point: a push that lands after the capture advances
+    /// `written` past the returned stamp, so the next capture sees the
+    /// mismatch and rewrites — dirtiness is never lost, and a stamp is never
+    /// recorded ahead of the bytes actually written.
+    pub fn capture_history(
+        &self,
+        saved: Option<HistoryStamp>,
+    ) -> Option<(HistoryStamp, Vec<u8>)> {
+        let stamp = self.stamp();
+        if saved == Some(stamp) {
+            return None;
+        }
+        Some((stamp, self.snapshot()))
     }
 
     /// The bytes pushed after absolute stream offset `offset`, if this ring
@@ -528,6 +574,54 @@ mod tests {
         let mut r = Ring::new(64);
         r.push(b"abc");
         assert_eq!(r.since(r.written() + 1), None);
+    }
+
+    #[test]
+    fn capture_history_is_none_only_for_the_exact_saved_stamp() {
+        use super::HistoryStamp;
+        let mut r = Ring::new(64);
+        r.push(b"abc");
+        let (stamp, bytes) = r.capture_history(None).expect("no saved copy is dirty");
+        assert_eq!(bytes, b"abc");
+        assert_eq!(stamp.epoch, r.epoch());
+        assert_eq!(stamp.written, 3);
+        // The exact stamp just saved: clean, nothing to write.
+        assert_eq!(r.capture_history(Some(stamp)), None);
+        // Same byte count, different incarnation: NOT clean. This is the
+        // recreated-session-with-a-reused-name case — `written` alone would
+        // call it saved and keep the old session's bytes on disk.
+        let foreign = HistoryStamp { epoch: stamp.epoch + 1, written: stamp.written };
+        let (stamp2, bytes2) = r
+            .capture_history(Some(foreign))
+            .expect("a foreign epoch must recapture");
+        assert_eq!(bytes2, b"abc");
+        assert_eq!(stamp2, stamp);
+        // More bytes pushed after the save: dirty again, and the new stamp
+        // covers the new bytes.
+        r.push(b"de");
+        let (stamp3, bytes3) = r
+            .capture_history(Some(stamp))
+            .expect("new output must recapture");
+        assert_eq!(bytes3, b"abcde");
+        assert_eq!(stamp3.written, 5);
+        assert_eq!(stamp3.epoch, stamp.epoch);
+    }
+
+    #[test]
+    fn capture_history_stamp_never_runs_ahead_of_its_bytes() {
+        // A push during the (unlocked) disk write must stay dirty: the stamp
+        // recorded for the bytes written is the capture-time stamp, so the
+        // next capture still sees a mismatch. Simulate by capturing, pushing
+        // "during sync", then comparing against the captured stamp.
+        let mut r = Ring::new(64);
+        r.push(b"abc");
+        let (stamp, bytes) = r.capture_history(None).unwrap();
+        assert_eq!(bytes, b"abc");
+        r.push(b"xyz"); // arrives while the captured bytes are being written
+        assert!(
+            r.capture_history(Some(stamp)).is_some(),
+            "bytes pushed during the write were silently marked saved"
+        );
     }
 
     #[test]

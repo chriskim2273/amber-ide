@@ -15,8 +15,9 @@ export interface AppState {
   lastActivity: Record<string, number>
   lastSeen: Record<string, number>
   seq: number
-  // Per-session child-tree memory from the daemon monitor (Slice 1): resident
-  // KiB + a sustained-growth flag. Keyed by session name; pruned with the live
+  // Per-session memory from the daemon monitor (Slice 1): KiB + a
+  // sustained-growth flag. The KiB source varies by host (see memoryLabel)
+  // and is not identified here. Keyed by session name; pruned with the live
   // set. Display-only — never affects lifecycle.
   mem: Record<string, { rssKb: number; growing: boolean }>
   pressure: null | {
@@ -86,6 +87,12 @@ function incomingFriendlyTitle(session: SessionInfo): string | undefined {
   return typeof session.title === 'string' && session.title.trim() !== '' ? session.title : undefined
 }
 
+function withoutTitle(session: SessionInfo): SessionInfo {
+  const rest = { ...session }
+  delete rest.title
+  return rest
+}
+
 /** A metadata-only SessionsChanged (run_state, geometry) may omit `title`.
  *  That must not erase a rename the user already landed. TitleSet is how a
  *  title is cleared. */
@@ -94,8 +101,7 @@ function keepFriendlyTitle(prev: SessionInfo | undefined, next: SessionInfo): Se
   if (incoming !== undefined) return { ...next, title: incoming }
   if (prev?.title) return { ...next, title: prev.title }
   if (!('title' in next) || next.title) return next
-  const { title: _title, ...rest } = next
-  return rest
+  return withoutTitle(next)
 }
 
 function sameSessionChrome(state: AppState, next: SessionInfo[]): boolean {
@@ -119,8 +125,26 @@ function sameSessionChrome(state: AppState, next: SessionInfo[]): boolean {
 }
 
 function keepLive<T>(map: Record<string, T>, live: Set<string>): Record<string, T> {
-  const out: Record<string, T> = {}
-  for (const [n, v] of Object.entries(map)) if (live.has(n)) out[n] = v
+  // Copy-on-write: a delta that prunes nothing keeps the previous map's
+  // identity, so memoized readers keyed on it do not re-render.
+  let out = map
+  for (const n of Object.keys(map)) {
+    if (live.has(n)) continue
+    if (out === map) out = { ...map }
+    delete out[n]
+  }
+  return out
+}
+
+/** Drop `names` from a per-session map, copying only if something is
+ *  present, so previous states stay immutable. */
+function dropKeys<T>(map: Record<string, T>, names: Iterable<string>): Record<string, T> {
+  let out = map
+  for (const n of names) {
+    if (!(n in out)) continue
+    if (out === map) out = { ...map }
+    delete out[n]
+  }
   return out
 }
 
@@ -135,40 +159,62 @@ export function reduce(state: AppState, ev: DaemonEvent): AppState {
       // not repaint the workspace.
       if (sameSessionChrome(state, ev.sessions)) return state
       const names = new Set(ev.sessions.map((x) => x.name))
+      const prevNames = new Set(state.sessions.map((x) => x.name))
+      // A name absent from the previous snapshot is a new incarnation (or a
+      // reuse after close): telemetry recorded for an earlier session of the
+      // same name — e.g. a late sample that arrived while it was gone — must
+      // not attach to it. Readings repeat every few seconds, so dropping a
+      // stale entry costs at most one sample interval.
+      const fresh = ev.sessions.filter((x) => !prevNames.has(x.name)).map((x) => x.name)
       // Exit is delivered before the next authoritative session snapshot. A
       // restored/live session with the same name clears that transient code;
       // otherwise a stale Exit would hide the Pi Chat toggle forever after a
       // daemon reconnect.
-      const dead = keepLive(state.dead, names)
-      for (const session of ev.sessions) if (session.alive) delete dead[session.name]
+      let dead = keepLive(state.dead, names)
+      for (const session of ev.sessions) {
+        if (session.alive && dead[session.name] !== undefined) {
+          if (dead === state.dead) dead = { ...dead }
+          delete dead[session.name]
+        }
+      }
       return {
         ...state,
         sessions: [...ev.sessions],
         dead,
         error: null,
-        lastActivity: keepLive(state.lastActivity, names),
-        lastSeen: keepLive(state.lastSeen, names),
-        mem: keepLive(state.mem, names),
+        lastActivity: dropKeys(keepLive(state.lastActivity, names), fresh),
+        lastSeen: dropKeys(keepLive(state.lastSeen, names), fresh),
+        mem: dropKeys(keepLive(state.mem, names), fresh),
       }
     }
     case 'SessionsChanged': {
       const removed = new Set(ev.removed)
+      const prevNames = new Set(state.sessions.map((x) => x.name))
       const byName = new Map<string, SessionInfo>()
       for (const x of state.sessions) if (!removed.has(x.name)) byName.set(x.name, x)
       for (const x of ev.added) byName.set(x.name, keepFriendlyTitle(byName.get(x.name), x))
       const live = new Set(byName.keys())
-      const dead = keepLive(state.dead, live)
+      // Names not in the previous session set are new incarnations; drop any
+      // telemetry a previous session of the same name left behind (see the
+      // `Sessions` case). Upserts of a listed name keep their readings.
+      const fresh = ev.added.filter((x) => !prevNames.has(x.name)).map((x) => x.name)
+      let dead = keepLive(state.dead, live)
       // SessionsChanged is a delta. Cached entries are still authoritative
       // until a matching added record arrives; otherwise an unrelated create
       // could erase an Exit marker before the daemon re-sends that session.
-      for (const session of ev.added) if (session.alive) delete dead[session.name]
+      for (const session of ev.added) {
+        if (session.alive && dead[session.name] !== undefined) {
+          if (dead === state.dead) dead = { ...dead }
+          delete dead[session.name]
+        }
+      }
       return {
         ...state,
         sessions: [...byName.values()],
         dead,
-        lastActivity: keepLive(state.lastActivity, live),
-        lastSeen: keepLive(state.lastSeen, live),
-        mem: keepLive(state.mem, live),
+        lastActivity: dropKeys(keepLive(state.lastActivity, live), fresh),
+        lastSeen: dropKeys(keepLive(state.lastSeen, live), fresh),
+        mem: dropKeys(keepLive(state.mem, live), fresh),
       }
     }
     case 'Activity': {
@@ -217,25 +263,26 @@ export function reduce(state: AppState, ev: DaemonEvent): AppState {
       return changed ? { ...state, lastSeen } : state
     }
     case 'Exit':
-      return { ...state, dead: { ...state.dead, [ev.name]: ev.code } }
+      return state.dead[ev.name] === ev.code
+        ? state
+        : { ...state, dead: { ...state.dead, [ev.name]: ev.code } }
     case 'Error':
       return { ...state, error: ev.msg }
     case 'ClearError':
       return state.error === null ? state : { ...state, error: null }
     case 'TitleSet': {
-      let changed = false
-      const sessions = state.sessions.map((session) => {
-        if (session.name !== ev.name) return session
-        const nextTitle = ev.title ?? undefined
-        if (session.title === nextTitle) return session
-        changed = true
-        if (nextTitle === undefined) {
-          const { title: _title, ...rest } = session
-          return rest
-        }
-        return { ...session, title: nextTitle }
-      })
-      return changed ? { ...state, sessions } : state
+      const at = state.sessions.findIndex((session) => session.name === ev.name)
+      if (at < 0) return state
+      const session = state.sessions[at]!
+      const nextTitle = ev.title ?? undefined
+      if (session.title === nextTitle) return state
+      const sessions = state.sessions.slice()
+      if (nextTitle === undefined) {
+        sessions[at] = withoutTitle(session)
+      } else {
+        sessions[at] = { ...session, title: nextTitle }
+      }
+      return { ...state, sessions }
     }
   }
 }

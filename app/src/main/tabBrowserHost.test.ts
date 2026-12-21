@@ -515,6 +515,55 @@ describe('TabBrowserHost', () => {
     ])
   })
 
+  it('refuses to capture a hidden page without invoking the page capture', async () => {
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47])
+    const capture = vi.fn(async () => ({ mediaType: 'image/png' as const, data: png, width: 10, height: 10 }))
+    const localFactory: TabBrowserPageFactory = { create: () => { const page = new FakePage(); page.captureFrame = capture; return page } }
+    const host = new TabBrowserHost(emptyBrowserState(1), localFactory)
+    const opened = await host.open({ visible: false })
+    await expect(host.captureFrame(opened.status.id)).rejects.toThrow('BROWSER_FROZEN')
+    expect(capture).not.toHaveBeenCalled()
+    host.show(opened.status.id)
+    await expect(host.captureFrame(opened.status.id)).resolves.toMatchObject({ mediaType: 'image/png' })
+    expect(capture).toHaveBeenCalledTimes(1)
+    host.hide(opened.status.id)
+    await expect(host.captureFrame(opened.status.id)).rejects.toThrow('BROWSER_FROZEN')
+    expect(capture).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not repeat native hide work across repeated hide cycles', async () => {
+    const localFactory: TabBrowserPageFactory = { create: () => new FakePage() }
+    const host = new TabBrowserHost(emptyBrowserState(1), localFactory)
+    const opened = await host.open({ visible: true })
+    const page = opened.page as FakePage
+    const hideNative = vi.fn(() => { page.visible = false })
+    page.hide = hideNative
+    for (let i = 0; i < 100; i += 1) host.hide(opened.status.id)
+    expect(hideNative).toHaveBeenCalledTimes(1)
+    expect(host.status(opened.status.id)).toMatchObject({ visible: false })
+    host.show(opened.status.id)
+    host.hide(opened.status.id)
+    expect(hideNative).toHaveBeenCalledTimes(2)
+  })
+
+  it('close tombstones the runtime, invalidates automation, and ignores late page events', async () => {
+    const onStateChange = vi.fn()
+    const localFactory: TabBrowserPageFactory = { create: (id, _onUserInput, onPageEvent) => { pageEvents.set(id, onPageEvent); return new FakePage() } }
+    const host = new TabBrowserHost(emptyBrowserState(1), localFactory, Date.now, undefined, onStateChange)
+    const opened = await host.open({ visible: true })
+    const page = opened.page as FakePage
+    const invalidate = vi.fn()
+    page.automation = { invalidate } as unknown as BrowserAutomation
+    host.close(opened.status.id)
+    expect(invalidate).toHaveBeenCalledTimes(1)
+    expect(page.destroyed).toBe(true)
+    expect(() => host.status(opened.status.id)).toThrow('NO_BROWSER_FOR_TAB')
+    onStateChange.mockClear()
+    pageEvents.get(opened.status.id)?.({ type: 'title', title: 'late' })
+    pageEvents.get(opened.status.id)?.({ type: 'navigation-committed', url: 'https://late.example/' })
+    expect(onStateChange).not.toHaveBeenCalled()
+  })
+
   it('reapplies the exact minimum persisted viewport after parse, restart, and thaw', async () => {
     const id = 'browser-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' as const
     const raw = emptyBrowserState(1); raw.records[id] = { id, profileId: 'global', mode: 'browse', safeRestoreUrl: 'about:blank', title: '', viewport: { width: 200, height: 200 }, viewportMode: 'fixed', lifecycle: 'live', stateRevision: 1, lastUsedAt: 1, lastFocusedAt: 1 }

@@ -218,3 +218,122 @@ fn codex_skill_ancestor_file_conflicts_exit_cleanly() {
         assert_eq!(std::fs::read_to_string(agents).unwrap(), "user-owned ancestor\n");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn ctl_status_offline_shows_advisory_snapshot_health_and_leftover_temps() {
+    // No daemon on the socket: status must still surface last-known on-disk
+    // snapshot health, labelled advisory, plus leftover-temp aggregates —
+    // without deleting anything or leaking temp names/contents.
+    let xdg = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let root = xdg.path().join("amber-ide");
+    let sessions = root.join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let health = format!(
+        r#"{{"updated":{},"failures":4,"sessions":{{"amber-1-1-0-a":{}}},"components":{{"amber-1-1-0-a":{{"metadata":{},"history":{},"recording":0,"error":"history: No space left on device (os error 28)"}}}},"health_write_failures":1,"last_pass_failed_sessions":["amber-1-1-0-a"]}}"#,
+        now - 5,
+        now - 5,
+        now - 6,
+        now - 3_600
+    );
+    std::fs::write(root.join("snapshot-health.json"), health).unwrap();
+    let tmp = sessions.join("secret-marker.json.999.1.tmp");
+    std::fs::write(&tmp, "secret-contents").unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_amber"))
+        .args(["ctl", "status", "--socket"])
+        .arg(xdg.path().join("missing.sock"))
+        .env("XDG_STATE_HOME", xdg.path())
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "offline status exits 1");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("daemon: unreachable"), "{stdout}");
+    assert!(stdout.contains("currently failing to persist: amber-1-1-0-a"), "{stdout}");
+    assert!(stdout.contains("(failing: history)"), "{stdout}");
+    assert!(stdout.contains("on-disk advisory only"), "{stdout}");
+    assert!(stdout.contains("history: 4 session write failure(s)"), "{stdout}");
+    assert!(stdout.contains("leftover temp files: 1"), "{stdout}");
+    assert!(stdout.contains("never deleted"), "{stdout}");
+    assert!(stdout.contains("volume:") && stdout.contains("available"), "{stdout}");
+    assert!(stdout.contains("amber ctl snapshot-now"), "retry guidance: {stdout}");
+    assert!(!stdout.contains("secret-marker"), "temp names must not leak: {stdout}");
+    assert!(!stdout.contains("secret-contents"), "temp contents must not leak: {stdout}");
+    assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "secret-contents", "doctor/status never delete leftovers");
+}
+
+#[cfg(unix)]
+#[test]
+fn ctl_doctor_reports_codex_hook_without_mutating_it() {
+    use std::os::unix::fs::symlink;
+
+    // A failing login shell stands in for resolver outages: every agent is
+    // "not found", claude's absence still exits 1, but the read-only Codex
+    // hook diagnostic must still be printed — without installing anything,
+    // following the symlinked hooks file, or leaking its contents.
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let codex_home = home.join(".codex");
+    std::fs::create_dir_all(&codex_home).unwrap();
+    let target = codex_home.join("real-hooks.json");
+    let seed = r#"{"secret":"do-not-print","hooks":{"SessionStart":[]}}"#;
+    std::fs::write(&target, seed).unwrap();
+    let modified = std::fs::metadata(&target).unwrap().modified().unwrap();
+    let hooks = codex_home.join("hooks.json");
+    symlink(&target, &hooks).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_amber"))
+        .args(["ctl", "doctor", "--root"])
+        .arg(root.path().join("state"))
+        .env("HOME", &home)
+        .env("SHELL", "/bin/false")
+        .env_remove("CODEX_HOME")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "missing claude still fails doctor");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("codex-hook: ⚠ unsafe or conflicting"),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("do-not-print"),
+        "hooks contents must not leak: {stdout}"
+    );
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), seed);
+    assert_eq!(std::fs::metadata(&target).unwrap().modified().unwrap(), modified);
+    assert_eq!(std::fs::read_link(&hooks).unwrap(), target);
+    assert!(
+        !codex_home.join("hooks.json.lock").exists(),
+        "doctor must not create the install lock"
+    );
+
+    // An invalid (non-symlink) hooks file is reported too, byte-identical.
+    std::fs::remove_file(&hooks).unwrap();
+    let invalid = br#"{"secret":"do-not-print","hooks":["#.to_vec();
+    std::fs::write(&hooks, &invalid).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_amber"))
+        .args(["ctl", "doctor", "--root"])
+        .arg(root.path().join("state"))
+        .env("HOME", &home)
+        .env("SHELL", "/bin/false")
+        .env_remove("CODEX_HOME")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("codex-hook: ⚠ not a valid Codex hooks object"),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("do-not-print"),
+        "hooks contents must not leak: {stdout}"
+    );
+    assert_eq!(std::fs::read(&hooks).unwrap(), invalid);
+}

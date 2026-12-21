@@ -16,7 +16,11 @@ export type DaemonCommand =
   | { cmd: 'kill'; name: string }
   | { cmd: 'rename'; from: string; to: string }
   | { cmd: 'setTitle'; name: string; title: string | null }
-  | { cmd: 'dumpBacklog'; name: string }
+  // With a requestId the dump runs on an isolated per-request socket (see
+  // dumpBacklog.ts) and its reply comes back tagged with that id; without one
+  // it keeps the legacy shared-connection, name-correlated path.
+  | { cmd: 'dumpBacklog'; name: string; requestId?: number }
+  | { cmd: 'cancelDump'; requestId: number }
   | { cmd: 'searchScrollback'; requestId: number; query: string; names: string[]; limit: number }
   | { cmd: 'listRecoveryEvents'; limit: number }
   | { cmd: 'clearRecoveryEvents' }
@@ -29,6 +33,10 @@ export type DaemonCommand =
   | { cmd: 'focus'; name: string }
   | { cmd: 'getMemoryBudget' }
   | { cmd: 'setMemoryBudget'; mb: number }
+  // B1 capability discovery + M1 detailed memory (solicited replies only:
+  // `Capabilities` / `MemoryDetails` arrive via onDaemonEvent).
+  | { cmd: 'getCapabilities' }
+  | { cmd: 'getMemoryDetails' }
   | { cmd: 'snapshot' }
   // Agent plan quota; the daemon answers from its poller cache with `Usage`.
   | { cmd: 'getUsage'; refresh?: boolean }
@@ -38,7 +46,11 @@ export type DaemonCommand =
  * the port handler so the mapping is testable without a live socket — this is
  * the one place a gesture becomes a daemon message.
  */
-export function handleDaemonCommand(conn: { send: (f: Frame) => void }, cmd: DaemonCommand): void {
+export function handleDaemonCommand(
+  conn: { send: (f: Frame) => void },
+  cmd: DaemonCommand,
+  dumps?: { request: (requestId: number, name: string) => void; cancel: (requestId: number) => void },
+): void {
   if (cmd.cmd === 'create') {
     conn.send({ type: 'control', msg: { kind: 'Create', name: cmd.name, cwd: cmd.cwd, sessionKind: cmd.sessionKind, ...(cmd.title === undefined ? {} : { title: cmd.title }) } })
   } else if (cmd.cmd === 'kill') {
@@ -48,7 +60,10 @@ export function handleDaemonCommand(conn: { send: (f: Frame) => void }, cmd: Dae
   } else if (cmd.cmd === 'setTitle') {
     conn.send({ type: 'control', msg: { kind: 'SetTitle', name: cmd.name, title: cmd.title } })
   } else if (cmd.cmd === 'dumpBacklog') {
-    conn.send({ type: 'control', msg: { kind: 'DumpBacklog', name: cmd.name } })
+    if (dumps && cmd.requestId !== undefined) dumps.request(cmd.requestId, cmd.name)
+    else conn.send({ type: 'control', msg: { kind: 'DumpBacklog', name: cmd.name } })
+  } else if (cmd.cmd === 'cancelDump') {
+    dumps?.cancel(cmd.requestId)
   } else if (cmd.cmd === 'searchScrollback') {
     conn.send({
       type: 'control',
@@ -79,6 +94,10 @@ export function handleDaemonCommand(conn: { send: (f: Frame) => void }, cmd: Dae
     conn.send({ type: 'control', msg: { kind: 'GetMemoryBudget' } })
   } else if (cmd.cmd === 'setMemoryBudget') {
     conn.send({ type: 'control', msg: { kind: 'SetMemoryBudget', mb: cmd.mb } })
+  } else if (cmd.cmd === 'getCapabilities') {
+    conn.send({ type: 'control', msg: { kind: 'GetCapabilities' } })
+  } else if (cmd.cmd === 'getMemoryDetails') {
+    conn.send({ type: 'control', msg: { kind: 'GetMemoryDetails' } })
   } else if (cmd.cmd === 'snapshot') {
     conn.send({ type: 'control', msg: { kind: 'Snapshot' } })
   } else if (cmd.cmd === 'getUsage') {

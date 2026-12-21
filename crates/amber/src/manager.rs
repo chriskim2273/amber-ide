@@ -11,12 +11,20 @@ use std::sync::{Arc, Mutex, Weak};
 use std::sync::mpsc::SyncSender;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use amber_core::proto::{ClosedSessionInfo, ControlMsg, RecoveryEvent, SearchResult, SessionInfo};
-use amber_core::state::{ClaudeMeta, ClosedSession, Config, SessionKind, SessionMeta, StateStore};
+use amber_core::proto::{
+    ClosedSessionInfo, ControlMsg, MemoryDetailsReport, RecoveryEvent, SearchResult, SessionInfo,
+};
+use amber_core::ring::HistoryStamp;
+use amber_core::state::{
+    ClaudeMeta, ClosedSession, Config, SessionComponentHealth, SessionKind, SessionMeta,
+    StateStore,
+};
 use portable_pty::CommandBuilder;
 
 use crate::cgroup::{CgroupManager, CgroupRole};
-use crate::memory_guardian::{Candidate, HostPressureCandidate, RECENT_USE_MS};
+use crate::memory_guardian::{
+    BoundCandidate, Candidate, HostPressureCandidate, ShadowCandidate, RECENT_USE_MS,
+};
 use crate::pty::{PtySession, SuspendOrigin};
 use crate::watchers::Watchers;
 
@@ -176,7 +184,10 @@ fn terminal_env(slot: u32) -> [(&'static str, String); 4] {
 /// Read per spawn and deliberately NOT cached: at boot restore the manager env
 /// is still empty, and a cache would freeze that for the daemon's whole life.
 /// This way a pane created after login gets the live values, and an X restart
-/// self-heals for panes created after it. No systemd / non-zero exit / missing
+/// self-heals for panes created after it. The one sharing exception is the
+/// boot restore wave, which resolves once and hands the same snapshot to
+/// every worker instead of forking this probe per pane (see `restore_wave`).
+/// No systemd / non-zero exit / missing
 /// key degrades to exactly today's behaviour (nothing is set — never an empty
 /// `DISPLAY=`, which fails differently and worse than absent).
 #[cfg(target_os = "linux")]
@@ -189,6 +200,19 @@ fn display_env() -> Vec<(String, String)> {
         Ok(out) if out.status.success() => pick_env(&String::from_utf8_lossy(&out.stdout), &KEYS),
         _ => Vec::new(),
     }
+}
+
+/// One fresh display-env resolution for a spawn. Linux reads the systemd
+/// user manager (see [`display_env`]); every other platform has no
+/// graphical-session import to do, so it resolves to nothing.
+#[cfg(target_os = "linux")]
+fn fresh_display_env() -> Vec<(String, String)> {
+    display_env()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn fresh_display_env() -> Vec<(String, String)> {
+    Vec::new()
 }
 
 /// Pull an allowlist of `KEY=VALUE` lines out of an environment block. systemd
@@ -224,6 +248,13 @@ struct BranchEntry {
 /// How long a "not a repository" answer is trusted before the parent-directory
 /// walk is retried.
 const BRANCH_NEGATIVE_TTL: Duration = Duration::from_secs(30);
+
+/// Distinct-session identity and enrollment payload for the manager's
+/// capture queue: `(name, incarnation)` anchors one pane incarnation.
+type CaptureDistinctKey = (String, u64);
+type CapturePayload = (String, Arc<PtySession>, u64);
+type SessionCaptureQueue =
+    crate::capture_queue::CaptureQueue<CaptureDistinctKey, CapturePayload, ()>;
 
 pub struct SessionManager {
     store: StateStore,
@@ -281,19 +312,31 @@ pub struct SessionManager {
     muse_absent: Mutex<HashMap<String, u32>>,
     /// Independent absence streak for hand-started Codex recovery.
     codex_absent: Mutex<HashMap<String, u32>>,
-    /// Per-session ring write-counter as of the last scrollback we successfully
-    /// persisted. A session whose counter is unchanged has an unchanged
-    /// scrollback, so the next snapshot skips it entirely — no 2 MiB clone, no
-    /// atomic file rewrite. Measured before this: 18 full rings meant 36 MiB
-    /// cloned AND 36 MiB written every 10 s, almost all of it identical bytes.
-    /// Pruned alongside `claude_absent` so a removed session leaves nothing.
-    persisted_scrollback: Mutex<HashMap<String, u64>>,
+    /// Per-session stamp (ring epoch + byte counter) of the last scrollback
+    /// we successfully persisted. Keyed by incarnation, not just byte count:
+    /// a recreated session reusing a name with the same byte count must NOT
+    /// inherit the old session's stamp. Cleared on every lifecycle
+    /// transition that changes which ring a name refers to (create, reap,
+    /// remove, rename, rollback) so a name never carries a dead ring's
+    /// stamp. Measured before stamping existed: 18 full rings meant 36 MiB
+    /// cloned AND 36 MiB written every 10 s, almost all identical bytes.
+    persisted_scrollback: Mutex<HashMap<String, HistoryStamp>>,
     /// Per-session unix time of the last SUCCESSFUL persist (full or
     /// per-session snapshot). Written out to `snapshot-health.json` so a
     /// stale on-disk record is visible instead of assumed fresh.
     last_snapshot: Mutex<HashMap<String, u64>>,
+    /// Per-session per-component clocks + outstanding error, advanced by
+    /// each component independently as it succeeds (see
+    /// `SessionComponentHealth`). Published into `snapshot-health.json`.
+    component_snapshot: Mutex<HashMap<String, SessionComponentHealth>>,
+    /// Sessions that failed in the most recent full snapshot pass.
+    last_pass_failed: Mutex<Vec<String>>,
     /// Per-session persist failures since daemon start (see `SnapshotHealth`).
     snapshot_failures: Mutex<u64>,
+    /// Snapshot-health file write failures since daemon start. The health
+    /// file is advisory and cannot attest to its own failed update, so the
+    /// count lives here and is carried into every later successful write.
+    health_write_failures: Mutex<u64>,
     cgroups: CgroupManager,
     #[cfg(test)]
     test_shell: Option<OsString>,
@@ -304,6 +347,12 @@ pub struct SessionManager {
     /// agents, and it is per manager so parallel tests do not share an env var.
     #[cfg(test)]
     reopen_probe: bool,
+    /// Leader-coalesced queue for event-driven captures (see
+    /// `crate::capture_queue`): `snapshot_session` enrollments anchor the
+    /// current incarnation here and one leader executes a bounded batch
+    /// under `maintenance` — one process scan, one persist per distinct
+    /// pane, one health publish — instead of one full capture per hook.
+    capture_queue: SessionCaptureQueue,
     /// Serialises snapshot against the operations that MOVE a session's stored
     /// artifacts (remove/rename). The snapshot deliberately writes to disk with
     /// `sessions` released — holding it there is what froze typing — so without
@@ -428,6 +477,57 @@ fn alloc_slot(used: &BTreeSet<u32>) -> u32 {
         .expect("session slots exhausted")
 }
 
+/// Outcome of one required part of a per-session persist. `Saved` =
+/// written durably this pass; `Unchanged` = already durable, verified
+/// no-op; `NotApplicable` = this pane kind/state has no such part (never a
+/// failure); `Failed` = the part could not be read or written durably.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ComponentOutcome {
+    Saved,
+    Unchanged,
+    NotApplicable,
+    Failed(String),
+}
+
+/// The full result of persisting one session: every independent component
+/// is attempted even when another fails, so a pane whose history write
+/// failed still gets its cwd saved (and vice versa). The pane counts as
+/// successfully captured only when NO component failed — a partial capture
+/// must never read as `SnapshotOk` to a hook waiter, and must block
+/// automatic suspension just like a total failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PersistOutcome {
+    metadata: ComponentOutcome,
+    recording: ComponentOutcome,
+    history: ComponentOutcome,
+}
+
+impl PersistOutcome {
+    fn is_success(&self) -> bool {
+        self.error().is_none()
+    }
+
+    /// Combined message of every failed component, or `None` when the
+    /// capture fully succeeded.
+    fn error(&self) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        for (label, outcome) in [
+            ("metadata", &self.metadata),
+            ("recording", &self.recording),
+            ("history", &self.history),
+        ] {
+            if let ComponentOutcome::Failed(message) = outcome {
+                parts.push(format!("{label}: {message}"));
+            }
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("; "))
+        }
+    }
+}
+
 fn require_cgroup_aggregate(current_kb: Option<u64>) -> anyhow::Result<u64> {
     current_kb.ok_or_else(|| {
         anyhow::anyhow!("cgroup containment is enabled but aggregate memory.current is unavailable")
@@ -517,12 +617,16 @@ impl SessionManager {
             codex_absent: Mutex::new(HashMap::new()),
             persisted_scrollback: Mutex::new(HashMap::new()),
             last_snapshot: Mutex::new(HashMap::new()),
+            component_snapshot: Mutex::new(HashMap::new()),
+            last_pass_failed: Mutex::new(Vec::new()),
             snapshot_failures: Mutex::new(0),
+            health_write_failures: Mutex::new(0),
             cgroups,
             #[cfg(test)]
             test_shell: None,
             #[cfg(test)]
             reopen_probe: false,
+            capture_queue: crate::capture_queue::CaptureQueue::new(),
             maintenance: Mutex::new(()),
         })
     }
@@ -771,6 +875,26 @@ impl SessionManager {
         slot: u32,
         start_suspended: bool,
     ) -> anyhow::Result<Arc<PtySession>> {
+        // Ordinary creates (and single-session respawns) resolve the
+        // graphical session fresh, so a login or X restart since boot is
+        // picked up by the next pane. The boot restore wave is the one
+        // exception: it resolves once and shares the snapshot across
+        // every worker (see `restore_wave`).
+        let display = fresh_display_env();
+        self.spawn_with_display_env(kind, name, cwd, slot, start_suspended, &display)
+    }
+
+    /// Spawn with a caller-supplied graphical-session env snapshot
+    /// instead of resolving one inside the spawn.
+    fn spawn_with_display_env(
+        &self,
+        kind: SessionKind,
+        name: &str,
+        cwd: &Path,
+        slot: u32,
+        start_suspended: bool,
+        display: &[(String, String)],
+    ) -> anyhow::Result<Arc<PtySession>> {
         let cwd = Self::resolve_cwd(cwd);
         let mut cmd = self.command_for(kind, name, &cwd, slot, start_suspended)?;
         // The daemon may run under systemd, which has no TERM — without a
@@ -786,9 +910,9 @@ impl SessionManager {
         }
         // Give panes the graphical session's display vars — a pane's clipboard
         // tools (claude's image paste: `xclip`/`wl-paste`) are unreachable
-        // without them. See `display_env`.
-        #[cfg(target_os = "linux")]
-        for (k, v) in display_env() {
+        // without them. See `display_env`. The snapshot is the caller's:
+        // fresh per ordinary spawn, shared across one restore wave.
+        for (k, v) in display {
             cmd.env(k, v);
         }
         let sess = Arc::new(PtySession::spawn(
@@ -935,6 +1059,10 @@ impl SessionManager {
             }
             return Err(error);
         }
+        // A fresh incarnation under a reused name starts with NO saved
+        // stamp: nothing on disk describes this ring yet, whatever a
+        // previous session with this name once persisted.
+        self.clear_persist_state(name);
         self.sessions
             .lock()
             .unwrap()
@@ -1064,6 +1192,11 @@ impl SessionManager {
         suspension: Option<(SuspendOrigin, u64)>,
         store_moved: bool,
     ) -> anyhow::Result<()> {
+        // The pre-rename handle is gone; neither name may keep its stamp.
+        // The rollback restore below re-seeds `from` from the durable
+        // scrollback it actually loads (when exact), nothing else.
+        self.clear_persist_state(from);
+        self.clear_persist_state(to);
         let cleanup_error = self.stop_session(old_meta.slot, None).err();
         if store_moved {
             self.finish_pending_rename()?;
@@ -1133,6 +1266,10 @@ impl SessionManager {
                 .lock()
                 .unwrap()
                 .retain(|k, _| sessions.contains_key(k));
+            self.component_snapshot
+                .lock()
+                .unwrap()
+                .retain(|k, _| sessions.contains_key(k));
             sessions
                 .iter()
                 .map(|(n, s)| (n.clone(), Arc::clone(s)))
@@ -1150,23 +1287,27 @@ impl SessionManager {
 
         // One pane's write failure must not starve the rest: log it, count
         // it, keep going, and only then report the aggregate. A reboot after
-        // a partial snapshot restores every pane that did persist.
+        // a partial snapshot restores every pane that did persist. Within a
+        // pane, components are isolated too (see `persist_one`): a failed
+        // history write still saves that pane's cwd, and its component
+        // clocks show exactly which part is stale.
         let mut failures: Vec<String> = Vec::new();
         for (name, sess) in &handles {
-            match self.persist_one(name, sess, is_final, &table) {
-                Ok(()) => {
-                    self.last_snapshot
-                        .lock()
-                        .unwrap()
-                        .insert(name.clone(), Self::now());
-                }
-                Err(error) => {
-                    *self.snapshot_failures.lock().unwrap() += 1;
-                    eprintln!("amber daemon: snapshot failed for {name}: {error}");
-                    failures.push(name.clone());
-                }
+            let outcome = self.persist_one(name, sess, is_final, &table);
+            self.record_persist_outcome(name, &outcome);
+            if outcome.is_success() {
+                self.last_snapshot
+                    .lock()
+                    .unwrap()
+                    .insert(name.clone(), Self::now());
+            } else {
+                let error = outcome.error().unwrap_or_else(|| "persist failed".into());
+                *self.snapshot_failures.lock().unwrap() += 1;
+                eprintln!("amber daemon: snapshot failed for {name}: {error}");
+                failures.push(name.clone());
             }
         }
+        *self.last_pass_failed.lock().unwrap() = failures.clone();
         self.write_snapshot_health();
         if failures.is_empty() {
             Ok(())
@@ -1179,20 +1320,115 @@ impl SessionManager {
         }
     }
 
+    /// Forget every identity-bound persist record for `name`: the saved
+    /// scrollback stamp, the last-success clock, the component clocks, and
+    /// the agent-absence streaks. Called on every transition that changes
+    /// which ring/process a name refers to — create, reap, remove, rename
+    /// (both names), and rename rollback — inside the `maintenance`
+    /// ordering that also serializes snapshots, so a stamp can never
+    /// outlive the incarnation it describes and silently suppress the new
+    /// incarnation's first write. (Restore re-seeds the stamp from the
+    /// exact durable bytes when it legitimately carries a ring over.)
+    fn clear_persist_state(&self, name: &str) {
+        self.persisted_scrollback.lock().unwrap().remove(name);
+        self.last_snapshot.lock().unwrap().remove(name);
+        self.component_snapshot.lock().unwrap().remove(name);
+        self.claude_absent.lock().unwrap().remove(name);
+        self.muse_absent.lock().unwrap().remove(name);
+        self.codex_absent.lock().unwrap().remove(name);
+    }
+
+    /// Advance the per-component health clocks from one persist outcome:
+    /// each `Saved` component stamps its own clock (a later retry that
+    /// repairs only the dirty part moves only that part's clock), and the
+    /// outstanding error mirrors whether ANY component is failing — while
+    /// the whole-pane `last_snapshot` clock (handled by callers) advances
+    /// only on a fully successful capture.
+    fn record_persist_outcome(&self, name: &str, outcome: &PersistOutcome) {
+        let now = Self::now();
+        let mut components = self.component_snapshot.lock().unwrap();
+        let entry = components.entry(name.to_string()).or_default();
+        if outcome.metadata == ComponentOutcome::Saved {
+            entry.metadata = now;
+        }
+        if outcome.history == ComponentOutcome::Saved {
+            entry.history = now;
+        }
+        if outcome.recording == ComponentOutcome::Saved {
+            entry.recording = now;
+        }
+        entry.error = outcome.error();
+    }
+
     /// Persist one session: scrollback, live cwd/agent recapture, and any
     /// Muse recording. The unit shared by the periodic snapshot, the final
     /// snapshot, and the event-driven [`Self::snapshot_session`].
+    ///
+    /// Components are independent: history is attempted first and stands
+    /// alone; metadata and recording share the one authoritative meta read
+    /// (recording depends on it, so a failed/missing meta fails both —
+    /// never overwritten with defaults, never guessed). A failure in one
+    /// component never skips the others, and the returned [`PersistOutcome`]
+    /// reports each part separately so callers can refuse `SnapshotOk` and
+    /// block automatic suspension on any partial capture. The recording
+    /// scan binds by the cwd captured by the metadata component in THIS
+    /// pass (returned alongside its outcome, computed before its write
+    /// attempt), so a `cd` plus a hand-started Muse in the same tick land
+    /// coherently — and a failed metadata write still leaves the recording
+    /// attempt its correct scan cwd.
     fn persist_one(
         &self,
         name: &str,
-        sess: &PtySession,
+        sess: &Arc<PtySession>,
         is_final: bool,
         table: &[crate::procinfo::ProcEntry],
-    ) -> anyhow::Result<()> {
-        self.persist_scrollback_if_changed(name, sess)?;
-        self.try_persist_live_cwd(name, sess, is_final, table)?;
-        self.persist_muse_recording(name, sess, is_final, table);
-        Ok(())
+    ) -> PersistOutcome {
+        let history = match self.persist_scrollback_if_changed(name, sess) {
+            Ok(true) => ComponentOutcome::Saved,
+            Ok(false) => ComponentOutcome::Unchanged,
+            Err(error) => ComponentOutcome::Failed(error.to_string()),
+        };
+        let meta = match self.effective_meta_for(name, sess) {
+            Ok(Some(meta)) => meta,
+            Ok(None) => {
+                // A live session with no stored record has lost required
+                // state (deleted store). Fail loudly; writing a default
+                // record over it would silently change what a reboot
+                // resurrects.
+                let message = format!("no stored session metadata for {name}");
+                return PersistOutcome {
+                    metadata: ComponentOutcome::Failed(message.clone()),
+                    recording: ComponentOutcome::Failed(message),
+                    history,
+                };
+            }
+            Err(error) => {
+                let message = format!("could not read session metadata for {name}: {error}");
+                return PersistOutcome {
+                    metadata: ComponentOutcome::Failed(message.clone()),
+                    recording: ComponentOutcome::Failed(message),
+                    history,
+                };
+            }
+        };
+        let (metadata, scan_cwd) =
+            self.persist_live_cwd_component(name, sess, is_final, table, &meta);
+        let recording = match self.persist_muse_recording_component(
+            name,
+            sess,
+            is_final,
+            table,
+            &meta,
+            &scan_cwd,
+        ) {
+            Ok(outcome) => outcome,
+            Err(error) => ComponentOutcome::Failed(error.to_string()),
+        };
+        PersistOutcome {
+            metadata,
+            recording,
+            history,
+        }
     }
 
     /// Capture ONE session right now, without waiting for the periodic
@@ -1202,74 +1438,250 @@ impl SessionManager {
     /// validated Pi hook. Re-detects against a fresh process table, so it is
     /// only meaningful on a healthy daemon — never a final snapshot.
     pub fn snapshot_session(&self, name: &str) -> anyhow::Result<()> {
-        let _maint = self.maintenance.lock().unwrap();
-        self.finish_pending_rename()?;
+        use crate::capture_queue::{Enroll, WaitOutcome};
+        // Anchor the CURRENT incarnation before queueing (sessions lock
+        // only, released immediately): the batch executes against this
+        // exact handle, so a rotation, rename, or replacement landing
+        // after enrollment can never be acked by this capture. A miss
+        // here is the old under-maintenance "no such session" outcome.
         let sess = self
             .session(name)
             .ok_or_else(|| anyhow::anyhow!("no such session: {name}"))?;
-        let table = if sess.pid().is_some() {
-            crate::procinfo::process_table_lite()
-        } else {
-            Vec::new()
-        };
-        match self.persist_one(name, &sess, false, &table) {
-            Ok(()) => {
-                self.last_snapshot
-                    .lock()
-                    .unwrap()
-                    .insert(name.to_string(), Self::now());
-                self.write_snapshot_health();
-                Ok(())
+        let incarnation = sess.scrollback_epoch();
+        let enrolled = self
+            .capture_queue
+            .enroll(
+                (name.to_string(), incarnation),
+                incarnation,
+                (name.to_string(), Arc::clone(&sess), incarnation),
+            )
+            .map_err(|busy| anyhow::anyhow!("{busy}"))?;
+        let (mut batch, handle) = match enrolled {
+            Enroll::Leader(batch) => {
+                let handle = batch.leader_waiter();
+                (Some(batch), handle)
             }
-            Err(error) => {
-                *self.snapshot_failures.lock().unwrap() += 1;
-                self.write_snapshot_health();
-                Err(error)
+            Enroll::Waiter(handle) => (None, handle),
+        };
+        // Synchronous API: waiters block holding no lock; a leader (the
+        // first caller, or a waiter leadership transferred to) collects
+        // up to MAX_BATCH_COLLECT and executes the batch on its own
+        // thread under `maintenance` — the same serialization periodic
+        // and final snapshots use, so a batch never runs concurrently
+        // with them and a final snapshot waits for an executing batch.
+        // Requests enrolled after a batch's cutoff lead or wait for the
+        // NEXT batch and capture again there.
+        loop {
+            if let Some(batch) = batch.take() {
+                let _maint = self.maintenance.lock().unwrap();
+                let items = batch.collect_window(crate::capture_queue::MAX_BATCH_COLLECT);
+                let results = self.execute_capture_batch(&items);
+                batch.finish(results);
+            } else {
+                match handle.wait() {
+                    WaitOutcome::Done(result) => {
+                        return result.map_err(|error| anyhow::anyhow!("{error}"))
+                    }
+                    WaitOutcome::Lead(new_batch) => batch = Some(new_batch),
+                }
             }
         }
     }
 
-    /// Current snapshot health (per-session last successful persist plus the
-    /// failure count), for `snapshot-health.json` and status reporting.
+    /// Execute one coalesced capture batch. `maintenance` is already
+    /// held (see `create_with_title_locked`); the queue lock is NOT
+    /// held. One rename recovery, one fresh process scan shared by the
+    /// whole batch, one persist per distinct anchored pane (duplicate
+    /// waiters for a pane share its single execution — and its single
+    /// absence-hysteresis observation), and one health publish.
+    /// Per-item errors: a pane whose anchored handle is no longer the
+    /// session installed under its name fails for its waiters only and
+    /// persists nothing; a persist failure likewise resolves only that
+    /// pane's waiters as failed, never as SnapshotOk.
+    fn execute_capture_batch(
+        &self,
+        items: &[crate::capture_queue::CapturedItem<CaptureDistinctKey, CapturePayload>],
+    ) -> HashMap<u64, Result<(), String>> {
+        let mut distinct: Vec<&CapturePayload> = Vec::new();
+        let mut index_of: HashMap<(String, u64), usize> = HashMap::new();
+        for item in items {
+            if !index_of.contains_key(&item.distinct) {
+                index_of.insert(item.distinct.clone(), distinct.len());
+                distinct.push(&item.payload);
+            }
+        }
+        let mut per_distinct: Vec<Result<(), String>> = Vec::with_capacity(distinct.len());
+        if let Err(error) = self.finish_pending_rename() {
+            // Parity with the pre-queue path: nothing is captured while
+            // rename recovery is incomplete, and no health is published.
+            let message = error.to_string();
+            return items
+                .iter()
+                .map(|i| (i.key.generation, Err(message.clone())))
+                .collect();
+        }
+        let table = if distinct.iter().any(|(_, sess, _)| sess.pid().is_some()) {
+            crate::procinfo::process_table_lite()
+        } else {
+            Vec::new()
+        };
+        let mut attempted = false;
+        for (name, sess, incarnation) in &distinct {
+            let current = self.session(name);
+            let stale = current.as_ref().is_none_or(|live| {
+                !Arc::ptr_eq(live, sess) || live.scrollback_epoch() != *incarnation
+            });
+            if stale {
+                per_distinct.push(Err(format!(
+                    "session {name} changed incarnation before capture"
+                )));
+                continue;
+            }
+            attempted = true;
+            let outcome = self.persist_one(name, sess, false, &table);
+            self.record_persist_outcome(name, &outcome);
+            if outcome.is_success() {
+                self.last_snapshot
+                    .lock()
+                    .unwrap()
+                    .insert(name.to_string(), Self::now());
+                per_distinct.push(Ok(()));
+            } else {
+                // A partial capture is NOT a SnapshotOk: this pane's
+                // waiters learn the capture did not fully land.
+                *self.snapshot_failures.lock().unwrap() += 1;
+                per_distinct.push(Err(
+                    outcome.error().unwrap_or_else(|| "persist failed".into()),
+                ));
+            }
+        }
+        if attempted {
+            self.write_snapshot_health();
+        }
+        items
+            .iter()
+            .map(|i| (i.key.generation, per_distinct[index_of[&i.distinct]].clone()))
+            .collect()
+    }
+
+    /// Current snapshot health (per-session last successful persist,
+    /// per-component clocks + outstanding errors, and failure counts), for
+    /// `snapshot-health.json` and status reporting. Counts are read live
+    /// from memory, so this also surfaces health-write failures that the
+    /// advisory file itself could not record.
     pub fn snapshot_health(&self) -> amber_core::state::SnapshotHealth {
         amber_core::state::SnapshotHealth {
             updated: Self::now(),
             failures: *self.snapshot_failures.lock().unwrap(),
             sessions: self.last_snapshot.lock().unwrap().clone(),
+            components: self.component_snapshot.lock().unwrap().clone(),
+            health_write_failures: *self.health_write_failures.lock().unwrap(),
+            last_pass_failed_sessions: self.last_pass_failed.lock().unwrap().clone(),
         }
     }
 
     /// Best-effort health write: the health file is advisory proof, so its
-    /// own failure is logged, never a snapshot failure.
+    /// own failure never fails the snapshot it describes — but it is never
+    /// silent either: counted (see `health_write_failures`, carried into
+    /// the next successful write and visible via [`Self::snapshot_health`])
+    /// and logged. The on-disk copy stays stale until writes work again;
+    /// readers must treat it as such, never as fresh proof.
     fn write_snapshot_health(&self) {
         if let Err(error) = self.store.write_snapshot_health(&self.snapshot_health()) {
-            eprintln!("amber daemon: could not write snapshot health: {error}");
+            *self.health_write_failures.lock().unwrap() += 1;
+            eprintln!(
+                "amber daemon: could not write snapshot health (advisory only; \
+                 on-disk health is stale): {error}"
+            );
         }
     }
 
-    /// Write `name`'s scrollback — unless nothing has been pushed into its ring
-    /// since the last time we wrote it.
-    ///
-    /// The ring's `written()` counter is monotonic and counts PUSHED bytes, so
-    /// an unchanged counter means byte-identical contents; skipping is a pure
-    /// no-op on what ends up on disk, and reboot survival (core rule #6) is
-    /// untouched. What it removes is the per-tick 2 MiB clone + atomic rewrite
-    /// for a pane that printed nothing — which, on the measured box, was
-    /// essentially all of them.
-    ///
-    /// The counter is recorded only on a SUCCESSFUL write, so a failed snapshot
-    /// is retried on the next tick rather than silently skipped forever.
-    fn persist_scrollback_if_changed(&self, name: &str, sess: &PtySession) -> anyhow::Result<()> {
-        let written = sess.scrollback_written();
-        if self.persisted_scrollback.lock().unwrap().get(name) == Some(&written) {
-            return Ok(());
+    /// Capture the scrollback for one persist pass, re-validating a skip
+    /// verdict against the filesystem. `capture_history` answering `None`
+    /// means the saved stamp still matches the ring — the caller may skip
+    /// the rewrite ONLY if the file that stamp describes still exists at
+    /// recheck time (`exists`); a file deleted after the caller's first
+    /// existence check (i.e. during the capture) must instead recapture
+    /// unconditionally, or the snapshot would report success with the
+    /// history gone. `exists` runs after the ring lock is released and
+    /// never under the persisted-stamp mutex.
+    fn capture_history_rechecking_existence(
+        sess: &PtySession,
+        saved: Option<HistoryStamp>,
+        exists: impl FnOnce() -> bool,
+    ) -> Option<(HistoryStamp, Vec<u8>)> {
+        match sess.capture_history(saved) {
+            Some(capture) => Some(capture),
+            None if exists() => None,
+            None => sess.capture_history(None),
         }
-        self.store.write_scrollback(name, &sess.scrollback())?;
-        self.persisted_scrollback
+    }
+
+    /// Write `name`'s scrollback — unless the file on disk already holds
+    /// exactly this ring incarnation's bytes up to its current counter.
+    /// Returns `true` when bytes were written, `false` when verified
+    /// unchanged.
+    ///
+    /// The skip is keyed on the full [`HistoryStamp`] (epoch + monotonic
+    /// pushed-byte counter), captured atomically with the bytes under the
+    /// ring lock — so output pushed DURING the disk write advances the
+    /// counter past the recorded stamp and stays dirty for the next tick,
+    /// and a recreated session reusing the name (new epoch, same byte
+    /// count) can never inherit the old session's "saved" verdict. A stamp
+    /// is trusted only while the scrollback file it describes still
+    /// exists; a missing file forces a recapture even for a quiet ring.
+    /// Skipping is a pure no-op on what ends up on disk (reboot survival,
+    /// core rule #6, untouched) and removes the per-tick 2 MiB clone +
+    /// atomic rewrite for panes that printed nothing.
+    ///
+    /// The stamp is recorded only after a SUCCESSFUL durable write and
+    /// after validating that `name` still maps to this exact session
+    /// handle — a failed write is retried next tick, and a handle replaced
+    /// underneath us (rename/respawn races) leaves no stamp behind for the
+    /// new incarnation to inherit.
+    ///
+    /// The stamp mutex is never held across the filesystem: the saved
+    /// stamp is copied out under the lock, all existence checks run after
+    /// it is dropped, and a skip verdict is re-validated after the capture
+    /// — the file the stamp describes may have been deleted between the
+    /// first existence check and the capture, and trusting the stamp then
+    /// would report success with the history gone. A vanished file forces
+    /// an unconditional recapture instead.
+    fn persist_scrollback_if_changed(
+        &self,
+        name: &str,
+        sess: &Arc<PtySession>,
+    ) -> anyhow::Result<bool> {
+        let saved_stamp = self
+            .persisted_scrollback
             .lock()
             .unwrap()
-            .insert(name.to_string(), written);
-        Ok(())
+            .get(name)
+            .copied();
+        let saved = saved_stamp.filter(|_| self.store.scrollback_exists(name));
+        let capture = Self::capture_history_rechecking_existence(sess, saved, || {
+            self.store.scrollback_exists(name)
+        });
+        let Some((stamp, bytes)) = capture else {
+            return Ok(false);
+        };
+        self.store.write_scrollback(name, &bytes)?;
+        // Validate handle identity before recording the stamp (never hold
+        // `persisted_scrollback` across the `sessions` lock — the snapshot
+        // retain path takes them in that order).
+        let still_current = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(name)
+            .is_some_and(|current| Arc::ptr_eq(current, sess));
+        let mut persisted = self.persisted_scrollback.lock().unwrap();
+        if still_current {
+            persisted.insert(name.to_string(), stamp);
+        } else {
+            persisted.remove(name);
+        }
+        Ok(true)
     }
 
     /// Persist a shell's live working directory so an in-shell `cd` survives
@@ -1282,7 +1694,9 @@ impl SessionManager {
     /// recaptured exactly like one in a shell pane; otherwise a reboot
     /// resurrects the quit agent's old recording. `is_final` preserves the
     /// stored flags (see `snapshot_final`).
-    /// Test-facing wrapper: the fallible body is `try_persist_live_cwd`.
+    /// Test-facing wrapper around `persist_live_cwd_component`. Like the
+    /// old `try_persist_live_cwd` it discards the outcome — production
+    /// paths use the component directly and report it.
     #[cfg(test)]
     fn persist_live_cwd(
         &self,
@@ -1291,23 +1705,40 @@ impl SessionManager {
         is_final: bool,
         table: &[crate::procinfo::ProcEntry],
     ) {
-        let _ = self.try_persist_live_cwd(name, sess, is_final, table);
+        if let Ok(Some(meta)) = self.store.read_session(name) {
+            let _ = self.persist_live_cwd_component(name, sess, is_final, table, &meta);
+        }
     }
 
-    fn try_persist_live_cwd(
+    /// Metadata component of `persist_one`: recapture a shell (or a
+    /// shell-fallback agent pane's) live cwd + hand-started-agent flags
+    /// into the stored record. Takes the already-read authoritative
+    /// `meta` (a read failure upstream fails the component — corrupt
+    /// required state is never overwritten with defaults). A failed
+    /// write is reported as the outcome, not propagated: the recording
+    /// component is independent and must still run. `NotApplicable` for
+    /// supervised panes, `Unchanged` when nothing moved, `Saved` after a
+    /// durable rewrite.
+    ///
+    /// Returns the outcome together with this pass's effective cwd: the
+    /// live cwd just captured for applicable panes (computed before the
+    /// write attempt, so it stays correct even when that write fails),
+    /// or `meta.cwd` when the component does not govern the pane. The
+    /// recording scan binds by this cwd — never by the pre-update
+    /// `meta.cwd` — so a `cd` and a hand-started Muse in the same tick
+    /// are recorded against the folder Muse actually started in.
+    fn persist_live_cwd_component(
         &self,
         name: &str,
         sess: &PtySession,
         is_final: bool,
         table: &[crate::procinfo::ProcEntry],
-    ) -> anyhow::Result<()> {
-        let Ok(Some(meta)) = self.store.read_session(name) else {
-            return Ok(());
-        };
+        meta: &SessionMeta,
+    ) -> (ComponentOutcome, PathBuf) {
         let in_fallback = meta.kind.is_agent()
             && sess.run_state().as_deref() == Some("shell-fallback");
         if meta.kind != SessionKind::Shell && !in_fallback {
-            return Ok(());
+            return (ComponentOutcome::NotApplicable, meta.cwd.clone());
         }
         let new_cwd = sess
             .live_cwd()
@@ -1345,70 +1776,94 @@ impl SessionManager {
             || new_resume_codex != meta.resume_as_codex
         {
             let updated = SessionMeta {
-                cwd: new_cwd,
+                cwd: new_cwd.clone(),
                 resume_as_claude: new_resume,
                 resume_as_muse: new_resume_muse,
                 resume_as_codex: new_resume_codex,
                 updated: Self::now(),
-                ..meta
+                ..meta.clone()
             };
-            self.store.write_session(&updated)?;
+            let outcome = match self.store.write_session(&updated) {
+                Ok(()) => ComponentOutcome::Saved,
+                Err(error) => ComponentOutcome::Failed(error.to_string()),
+            };
+            return (outcome, new_cwd);
         }
-        Ok(())
+        (ComponentOutcome::Unchanged, new_cwd)
     }
 
-    /// Record the Muse conversation id for a pane running `muse`, so a later
-    /// crash or reboot can `muse resume <id>` it.
+    /// Recording component of `persist_one`: record the Muse conversation
+    /// id for a pane running `muse`, so a later crash or reboot can
+    /// `muse resume <id>` it.
     ///
     /// Muse offers no hook, so the id is discovered from Muse's own session
     /// store, bound by (CLI pid, pane cwd) — see
-    /// [`crate::muse::find_session_for_pids`]. Runs for supervised
-    /// `Muse`-kind panes (whose fresh TUI mints its id after launch) and for
+    /// [`crate::muse::find_session_for_pids`]. `scan_cwd` is the cwd the
+    /// metadata component captured in this same pass (see
+    /// `persist_live_cwd_component`), NOT `meta.cwd`: the meta read at the
+    /// top of `persist_one` predates this pass's live-cwd update, and a
+    /// Muse started right after a `cd` records its workspace as the new
+    /// folder — scanning under the stale cwd misses it until a later tick
+    /// that a shutdown may pre-empt (final snapshots do not scan). Runs for
+    /// supervised `Muse`-kind panes (whose fresh TUI mints its id after
+    /// launch; there `scan_cwd` is `meta.cwd`, the creation folder) and for
     /// `Shell` panes with a hand-started muse (whose promotion flag
-    /// [`Self::persist_live_cwd`] sets would otherwise resume Fresh). Skipped
-    /// when a usable recording already exists, when no Muse process is under
-    /// the pane, and on final snapshots (mid-shutdown detection is
-    /// unreliable — the last periodic snapshot holds the truth).
-    fn persist_muse_recording(
+    /// [`Self::persist_live_cwd`] sets would otherwise resume Fresh).
+    ///
+    /// Absent optional state is `NotApplicable`, never a failure: final
+    /// snapshots, panes with no muse process, and a muse store with no
+    /// entry for this pane yet. Required-state problems propagate as
+    /// errors: a corrupt existing recording (never overwritten on
+    /// uncertain evidence) and a failed recording write.
+    fn persist_muse_recording_component(
         &self,
         name: &str,
         sess: &PtySession,
         is_final: bool,
         table: &[crate::procinfo::ProcEntry],
-    ) {
+        meta: &SessionMeta,
+        scan_cwd: &Path,
+    ) -> anyhow::Result<ComponentOutcome> {
         if is_final {
-            return;
+            return Ok(ComponentOutcome::NotApplicable);
         }
-        let Ok(Some(meta)) = self.store.read_session(name) else {
-            return;
-        };
         let in_fallback = meta.kind.is_agent()
             && sess.run_state().as_deref() == Some("shell-fallback");
         if !matches!(meta.kind, SessionKind::Shell | SessionKind::Muse) && !in_fallback {
-            return;
+            return Ok(ComponentOutcome::NotApplicable);
         }
         if meta.kind != SessionKind::Muse && !sess.is_running_muse_in(table) {
-            return;
+            return Ok(ComponentOutcome::NotApplicable);
         }
-        if let Ok(Some(recording)) = self.store.read_claude(name) {
-            // A usable MUSE recording already exists. A UUID-shaped recording
-            // from another agent (a claude run earlier in this shell — both
-            // ids are UUIDs) must NOT stop the scan: only the muse tag proves
-            // this recording names a Muse conversation.
-            if recording.agent_kind == Some(SessionKind::Muse)
-                && crate::muse::is_session_id(&recording.session_id)
+        // `?` on purpose: an unreadable recording is corrupt required
+        // state for a pane we are about to (re)record — fail the component
+        // instead of silently overwriting it with whatever the scan finds.
+        match self.store.read_claude(name)? {
+            Some(recording)
+                if recording.agent_kind == Some(SessionKind::Muse)
+                    && crate::muse::is_session_id(&recording.session_id) =>
             {
-                return;
+                // A usable MUSE recording already exists. A UUID-shaped
+                // recording from another agent (a claude run earlier in
+                // this shell — both ids are UUIDs) must NOT stop the scan:
+                // only the muse tag proves this recording names a Muse
+                // conversation. Absent/unusable-tagged falls through.
+                return Ok(ComponentOutcome::Unchanged);
             }
+            _ => {}
         }
         let pids = sess.muse_descendant_pids(table);
         if pids.is_empty() {
-            return;
+            return Ok(ComponentOutcome::NotApplicable);
         }
-        if let Some(found) = crate::muse::find_session_for_pids(&meta.cwd, &pids) {
-            if let Err(error) = crate::muse::record_session(&self.store, name, &found) {
-                eprintln!("amber daemon: could not record muse session for {name}: {error}");
+        match crate::muse::find_session_for_pids(scan_cwd, &pids) {
+            Some(found) => {
+                crate::muse::record_session(&self.store, name, &found)?;
+                Ok(ComponentOutcome::Saved)
             }
+            // No store entry bound to this pane yet — absent optional
+            // state, retried next tick, not a capture failure.
+            None => Ok(ComponentOutcome::NotApplicable),
         }
     }
 
@@ -1424,6 +1879,16 @@ impl SessionManager {
     /// reassigned lowest-free. Restore order is by name, so the repair is
     /// deterministic; a failure to persist a repair is logged, never fatal.
     pub fn restore(&self) -> anyhow::Result<()> {
+        // One display-env resolution for the whole wave: resolving per
+        // spawn forked `systemctl --user show-environment` once per pane
+        // (concurrently, up to the worker cap) at the busiest boot moment,
+        // for a value that cannot change mid-wave. Creates after restore
+        // resolve fresh again (`spawn`).
+        let wave_display = fresh_display_env();
+        self.restore_wave(&wave_display)
+    }
+
+    fn restore_wave(&self, wave_display: &[(String, String)]) -> anyhow::Result<()> {
         let _maint = self.maintenance.lock().unwrap();
         let recovery_complete = self.store.recover_pending_rename()?;
         if !recovery_complete {
@@ -1431,12 +1896,29 @@ impl SessionManager {
                 "amber daemon: restored authoritative rename while orphan cleanup remains pending"
             );
         }
-        // Written on a clean SIGTERM/SIGINT exit (main.rs), consumed here.
-        // Still present at startup means this boot follows an unclean death
-        // (SIGKILL, oomd, power loss) rather than a normal restart/reinstall.
+        // Consume the previous boot's clean-shutdown marker, if any. It is
+        // written ONLY after a successful final snapshot (see
+        // `shutdown_after_final_snapshot`), so its presence means the last
+        // shutdown captured everything it promised; its absence at startup
+        // means this boot follows an unclean death (SIGKILL, oomd, power
+        // loss, or a failed final snapshot). Single-use: removing it here
+        // keeps a stale marker from vouching for THIS boot at the next one.
+        // A failed removal is logged + journaled, never fatal to restore —
+        // and unrelated recovery events below are never suppressed by it.
         let marker = self.root.join("clean-shutdown");
         let clean_shutdown = marker.exists();
-        let _ = std::fs::remove_file(&marker);
+        if clean_shutdown {
+            if let Err(error) = std::fs::remove_file(&marker) {
+                eprintln!("amber daemon: could not consume clean-shutdown marker: {error}");
+                self.record_recovery_event(
+                    "warning",
+                    "daemon.clean_marker_not_consumed",
+                    None,
+                    format!("could not remove clean-shutdown marker: {error}"),
+                    None,
+                );
+            }
+        }
 
         let mut metas = self.store.list_sessions()?;
         metas.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1516,35 +1998,82 @@ impl SessionManager {
             .min(std::thread::available_parallelism().map_or(1, |n| n.get()))
             .max(1);
         let chunk_len = ready.len().div_ceil(workers).max(1);
+        // Assignment is retained so a dead worker's sessions can be
+        // accounted by name below instead of vanishing with it.
+        let assigned: Vec<Vec<SessionMeta>> =
+            ready.chunks(chunk_len).map(|chunk| chunk.to_vec()).collect();
+        let wave_ref = wave_display;
         let outcomes: Vec<(SessionMeta, anyhow::Result<Arc<PtySession>>)> =
             std::thread::scope(|scope| {
-                let handles: Vec<_> = ready
-                    .chunks(chunk_len)
+                let handles: Vec<_> = assigned
+                    .iter()
+                    .cloned()
                     .map(|chunk| {
-                        let chunk = chunk.to_vec();
+                        let wave_display = wave_ref;
                         scope.spawn(move || {
                             chunk
                                 .into_iter()
                                 .map(|meta| {
-                                    let res = self.restore_one(&meta);
+                                    let res =
+                                        self.restore_one_with_display(&meta, wave_display);
                                     (meta, res)
                                 })
                                 .collect::<Vec<_>>()
                         })
                     })
                     .collect();
-                handles
-                    .into_iter()
-                    .flat_map(|h| h.join().unwrap_or_default())
-                    .collect()
+                // A panicked worker must never silently drop its assigned
+                // sessions — `unwrap_or_default` did exactly that: no
+                // restore, no `lost` entry, no recovery event, wrong
+                // counts. Every assigned session is accounted here: a
+                // dead worker's whole chunk becomes per-session failures,
+                // which Phase C reports and cleans up by slot (killing
+                // any child the worker spawned before dying), so nothing
+                // is retried and nothing can double-spawn.
+                let mut outcomes = Vec::with_capacity(assigned.iter().map(Vec::len).sum());
+                for (chunk_idx, handle) in handles.into_iter().enumerate() {
+                    match handle.join() {
+                        Ok(results) => outcomes.extend(results),
+                        Err(panic) => {
+                            let detail = panic
+                                .downcast_ref::<&str>()
+                                .map(|s| (*s).to_string())
+                                .or_else(|| panic.downcast_ref::<String>().cloned())
+                                .unwrap_or_else(|| "unknown panic".to_string());
+                            let names: Vec<&str> = assigned[chunk_idx]
+                                .iter()
+                                .map(|meta| meta.name.as_str())
+                                .collect();
+                            eprintln!(
+                                "amber daemon: restore worker panicked ({detail}); \
+                                 accounting its {} assigned session(s) as failed: {names:?}",
+                                names.len()
+                            );
+                            for meta in &assigned[chunk_idx] {
+                                outcomes.push((
+                                    meta.clone(),
+                                    Err(anyhow::anyhow!(
+                                        "restore worker panicked before completing {}: {detail}",
+                                        meta.name
+                                    )),
+                                ));
+                            }
+                        }
+                    }
+                }
+                outcomes
             });
 
         // Phase C — SERIAL commit: register under the live-table lock, apply
         // deferred overrides, clean up failures — in the original name order.
         let mut restored_count = 0usize;
+        let mut parked_count = 0usize;
         for (meta, result) in outcomes {
             match result {
                 Ok(sess) => {
+                    if Self::manual_restore_suspension(&meta).is_some() {
+                        parked_count += 1;
+                    }
                     let mut sessions = self.sessions.lock().unwrap();
                     if !recovery_complete {
                         self.deferred_meta.lock().unwrap().insert(
@@ -1583,12 +2112,24 @@ impl SessionManager {
                 let _ = std::fs::write(self.root.join("last-crash-report.json"), body);
             }
         }
+        // Every seeded session lands in exactly one bucket: restored
+        // (parked is the manually-frozen subset), failed (`lost`), or —
+        // by construction unreachable today, since restore is synchronous
+        // and panicked workers are accounted above — pending. Computing
+        // it arithmetically keeps a future async path honest.
+        let pending_count = restore_total
+            .saturating_sub(restored_count)
+            .saturating_sub(lost.len());
         self.record_recovery_event(
-            if lost.is_empty() { "info" } else { "warning" },
+            if lost.is_empty() && pending_count == 0 {
+                "info"
+            } else {
+                "warning"
+            },
             "daemon.restore",
             None,
             format!(
-                "restored {restored_count} of {restore_total} sessions; skipped {}",
+                "restored {restored_count} of {restore_total} sessions; parked {parked_count}; failed {}; pending {pending_count}",
                 lost.len()
             ),
             None,
@@ -1722,18 +2263,48 @@ impl SessionManager {
         Ok(meta)
     }
 
-    /// Called on a clean SIGTERM/SIGINT exit, right after the final snapshot
-    /// — arms the next boot's clean/unclean detection in [`Self::restore`].
+    /// Arm the next boot's clean/unclean detection in [`Self::restore`].
+    /// Written atomically (same-directory temp + rename + dir sync via
+    /// [`StateStore::atomic_write`]) so a crash mid-write can never leave a
+    /// torn marker that reads as "clean" for a shutdown that wasn't.
+    ///
+    /// Callers must invoke this ONLY after a successful final snapshot —
+    /// prefer [`Self::shutdown_after_final_snapshot`], which enforces
+    /// exactly that ordering. A marker written after a partial capture
+    /// would tell the next boot "nothing was lost" while panes restore
+    /// from stale files.
     pub fn mark_clean_shutdown(&self) -> anyhow::Result<()> {
-        std::fs::write(self.root.join("clean-shutdown"), Self::now().to_string())?;
-        Ok(())
+        StateStore::atomic_write(
+            &self.root.join("clean-shutdown"),
+            Self::now().to_string().as_bytes(),
+        )
+    }
+
+    /// The shutdown sequence for SIGTERM/SIGINT: final snapshot first, and
+    /// the clean marker ONLY when that capture fully succeeded. A failed
+    /// final snapshot returns its error and leaves NO marker, so the next
+    /// boot correctly treats the previous shutdown as incomplete (crash
+    /// reporting stays armed) instead of trusting stale files as fresh.
+    pub fn shutdown_after_final_snapshot(&self) -> anyhow::Result<()> {
+        self.snapshot_final()?;
+        self.mark_clean_shutdown()
     }
 
     /// Restore a single persisted session. The scrollback is read BEFORE the
     /// child is spawned so a read failure cannot leak a freshly-spawned
     /// process.
-    fn restore_one(&self, meta: &SessionMeta) -> anyhow::Result<Arc<PtySession>> {
-        self.restore_one_with_suspension(meta, Self::manual_restore_suspension(meta))
+    /// Restore one session with a caller-supplied display-env snapshot
+    /// (the boot wave shares one resolution across all its workers).
+    fn restore_one_with_display(
+        &self,
+        meta: &SessionMeta,
+        display: &[(String, String)],
+    ) -> anyhow::Result<Arc<PtySession>> {
+        self.restore_one_with_suspension_and_display(
+            meta,
+            Self::manual_restore_suspension(meta),
+            display,
+        )
     }
 
     /// A user freeze is the only persisted suspend. Pressure parks stay
@@ -1775,6 +2346,18 @@ impl SessionManager {
         meta: &SessionMeta,
         suspension: Option<(SuspendOrigin, u64)>,
     ) -> anyhow::Result<Arc<PtySession>> {
+        // Single-session respawns (rename rollback, session respawn)
+        // resolve the graphical session fresh, like ordinary creates.
+        let display = fresh_display_env();
+        self.restore_one_with_suspension_and_display(meta, suspension, &display)
+    }
+
+    fn restore_one_with_suspension_and_display(
+        &self,
+        meta: &SessionMeta,
+        suspension: Option<(SuspendOrigin, u64)>,
+        display: &[(String, String)],
+    ) -> anyhow::Result<Arc<PtySession>> {
         #[cfg(test)]
         {
             let fail = self.root.join(".fail-restore");
@@ -1782,17 +2365,45 @@ impl SessionManager {
                 std::fs::remove_file(fail)?;
                 anyhow::bail!("injected restore failure");
             }
+            let panic_hook = self.root.join(".panic-restore");
+            if panic_hook.exists() {
+                std::fs::remove_file(panic_hook)?;
+                panic!("injected restore worker panic");
+            }
         }
         let scrollback = self.store.read_scrollback(&meta.name)?;
-        let sess = self.spawn(
+        let sess = self.spawn_with_display_env(
             meta.kind,
             &meta.name,
             &meta.cwd,
             meta.slot,
             suspension.is_some(),
+            display,
         )?;
         if let Some(bytes) = scrollback {
             sess.preload(&bytes);
+            // Seed the saved stamp from the EXACT durable bytes just
+            // loaded, before any new output can land: a quiet restored
+            // pane then correctly skips its first rewrite, while the
+            // first real output advances the counter past the stamp and
+            // recaptures. Seeding is withheld when the file exceeds the
+            // ring cap (the ring holds only its tail, so file != ring and
+            // the first snapshot must rewrite the truncated truth).
+            if bytes.len() <= self.cfg.scrollback_bytes {
+                let stamp = sess.history_stamp();
+                // `written == bytes.len()` proves the preload push is the
+                // ONLY thing this fresh ring ever received: any live output
+                // that beat the preload to the ring would have advanced the
+                // counter past it, and seeding then would falsely claim
+                // bytes the file does not hold. Such a pane simply starts
+                // dirty and recaptures on the first snapshot.
+                if stamp.written == bytes.len() as u64 {
+                    self.persisted_scrollback
+                        .lock()
+                        .unwrap()
+                        .insert(meta.name.clone(), stamp);
+                }
+            }
         }
         if let Some((origin, started)) = suspension {
             debug_assert_ne!(origin, SuspendOrigin::None);
@@ -1977,6 +2588,7 @@ impl SessionManager {
     /// Session handles are cloned first so state and cgroup reads never hold
     /// the live-table lock.
     pub fn memory_candidates(&self, per_session_kb: &HashMap<String, u64>) -> Vec<Candidate> {
+        let foreground_slot = self.foreground_slot();
         let sessions: Vec<(String, Arc<PtySession>)> = self
             .sessions
             .lock()
@@ -2014,6 +2626,13 @@ impl SessionManager {
                     has_resume_id,
                     suspended: session.suspend_origin() != SuspendOrigin::None,
                     protected: meta.protected,
+                    slot: meta.slot,
+                    incarnation: session.scrollback_epoch(),
+                    pid: session.pid(),
+                    pid_start_time: session
+                        .pid()
+                        .and_then(crate::procinfo::process_start_time),
+                    foreground: meta.slot != 0 && meta.slot == foreground_slot,
                     name,
                 })
             })
@@ -2123,6 +2742,13 @@ impl SessionManager {
                     memory_kb: per_session_kb.get(&name).copied().unwrap_or(0),
                     last_user_ms: session.last_user_ms(),
                     protected: meta.protected,
+                    slot: meta.slot,
+                    incarnation: session.scrollback_epoch(),
+                    pid: session.pid(),
+                    pid_start_time: session
+                        .pid()
+                        .and_then(crate::procinfo::process_start_time),
+                    foreground: false,
                     name,
                 })
             })
@@ -2136,11 +2762,94 @@ impl SessionManager {
         candidates
     }
 
+    /// Snapshot candidates for the advisory shadow policy. This only feeds
+    /// the pure `memory_guardian::recommend`; it never signals a session.
+    /// Facts the daemon cannot prove fail closed: there is no trustworthy
+    /// agent-idleness signal and no per-pane outstanding-child-work signal
+    /// today, so both stay blocking until one exists. `snapshot_ok` is the
+    /// caller's attestation that a snapshot succeeded before this sample.
+    pub fn shadow_candidates(
+        &self,
+        per_session_kb: &HashMap<String, u64>,
+        snapshot_ok: bool,
+    ) -> Vec<ShadowCandidate> {
+        let foreground_slot = self.foreground_slot();
+        let sessions: Vec<(String, Arc<PtySession>)> = self
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, session)| (name.clone(), Arc::clone(session)))
+            .collect();
+        sessions
+            .into_iter()
+            .filter_map(|(name, session)| {
+                let meta = match self.effective_meta_for(&name, &session) {
+                    Ok(Some(meta)) => meta,
+                    Ok(None) => return None,
+                    Err(error) => {
+                        eprintln!("amber daemon: shadow candidate {name} metadata failed: {error}");
+                        return None;
+                    }
+                };
+                let recording_valid = match self.store.read_claude(&name) {
+                    Ok(recorded) => {
+                        recorded.is_some_and(|recorded| !recorded.session_id.is_empty())
+                    }
+                    Err(error) => {
+                        eprintln!("amber daemon: shadow candidate {name} recording failed: {error}");
+                        false
+                    }
+                };
+                let reading_complete = per_session_kb.contains_key(&name);
+                Some(ShadowCandidate {
+                    memory_kb: per_session_kb.get(&name).copied().unwrap_or(0),
+                    anon_kb: None,
+                    last_user_ms: session.last_user_ms(),
+                    last_used_ms: session.last_used_ms(),
+                    is_agent: meta.kind.is_agent(),
+                    shell_fallback: session.run_state().as_deref() == Some("shell-fallback"),
+                    foreground: meta.slot != 0 && meta.slot == foreground_slot,
+                    viewed: session.subscriber_count() > 0,
+                    protected: meta.protected,
+                    manually_frozen: session.suspend_origin() == SuspendOrigin::Manual,
+                    pending_transition: session.suspend_origin() == SuspendOrigin::Pressure,
+                    reading_complete,
+                    snapshot_ok,
+                    recording_valid,
+                    agent_idle_verified: false,
+                    child_work_outstanding: true,
+                    slot: meta.slot,
+                    incarnation: session.scrollback_epoch(),
+                    name,
+                })
+            })
+            .collect()
+    }
+
     /// Preserve the aggregate-memory path's conservative output-recency check.
     pub fn suspend_for_memory(&self, name: &str, now_ms: u64) -> anyhow::Result<()> {
         self.suspend_for_automatic_with_clock(
             name,
             AutomaticSuspendRecency::Memory,
+            None,
+            || now_ms,
+        )
+        .map(|_| ())
+    }
+
+    /// Memory-budget suspend bound to the incarnation captured at selection.
+    /// The snapshot runs before this call; any rename, replacement, manual
+    /// freeze, protection or focus change since selection fails the recheck.
+    pub fn suspend_for_memory_bound(
+        &self,
+        bound: &BoundCandidate,
+        now_ms: u64,
+    ) -> anyhow::Result<()> {
+        self.suspend_for_automatic_with_clock(
+            &bound.name,
+            AutomaticSuspendRecency::Memory,
+            Some(bound),
             || now_ms,
         )
         .map(|_| ())
@@ -2154,6 +2863,17 @@ impl SessionManager {
         self.suspend_for_automatic_with_clock(
             name,
             AutomaticSuspendRecency::Host,
+            None,
+            crate::pty::monotonic_ms,
+        )
+    }
+
+    /// Host-PSI suspend bound to the incarnation captured at selection.
+    pub fn suspend_for_pressure_bound(&self, bound: &BoundCandidate) -> anyhow::Result<u64> {
+        self.suspend_for_automatic_with_clock(
+            &bound.name,
+            AutomaticSuspendRecency::Host,
+            Some(bound),
             crate::pty::monotonic_ms,
         )
     }
@@ -2164,13 +2884,55 @@ impl SessionManager {
         name: &str,
         now_ms: impl FnMut() -> u64,
     ) -> anyhow::Result<u64> {
-        self.suspend_for_automatic_with_clock(name, AutomaticSuspendRecency::Host, now_ms)
+        self.suspend_for_automatic_with_clock(name, AutomaticSuspendRecency::Host, None, now_ms)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn suspend_for_pressure_bound_with_clock(
+        &self,
+        bound: &BoundCandidate,
+        now_ms: impl FnMut() -> u64,
+    ) -> anyhow::Result<u64> {
+        self.suspend_for_automatic_with_clock(
+            &bound.name,
+            AutomaticSuspendRecency::Host,
+            Some(bound),
+            now_ms,
+        )
+    }
+
+    /// Fail-closed incarnation recheck for a bound automatic-suspend
+    /// selection, run under the transition lock immediately before the
+    /// final eligibility gates. The scrollback epoch is unique per
+    /// session ring for the life of the process, so a recreated session
+    /// reusing the name, slot and even the child pid still mismatches;
+    /// a captured pid start time additionally refuses a recycled pid
+    /// under the same incarnation. An unbound (`incarnation == 0`)
+    /// selection never parks anything.
+    fn revalidate_bound_candidate(
+        name: &str,
+        session: &Arc<PtySession>,
+        meta: &SessionMeta,
+        bound: &BoundCandidate,
+    ) -> anyhow::Result<()> {
+        let pid = session.pid();
+        let pid_start_time = pid.and_then(crate::procinfo::process_start_time);
+        if bound.slot != meta.slot
+            || bound.incarnation == 0
+            || bound.incarnation != session.scrollback_epoch()
+            || bound.pid != pid
+            || (bound.pid_start_time.is_some() && bound.pid_start_time != pid_start_time)
+        {
+            anyhow::bail!("session {name} changed incarnation since selection");
+        }
+        Ok(())
     }
 
     fn suspend_for_automatic_with_clock(
         &self,
         name: &str,
         recency: AutomaticSuspendRecency,
+        bound: Option<&BoundCandidate>,
         mut now_ms: impl FnMut() -> u64,
     ) -> anyhow::Result<u64> {
         let session = self
@@ -2181,6 +2943,13 @@ impl SessionManager {
         let meta = self
             .effective_meta_for(name, &session)?
             .ok_or_else(|| anyhow::anyhow!("session {name} vanished from the store"))?;
+        // Bound selections must still name the exact incarnation captured at
+        // selection time. A rename, a kill+recreate reusing the name, or a
+        // recycled child pid all fail here instead of parking a replacement
+        // the user may just have created or focused.
+        if let Some(bound) = bound {
+            Self::revalidate_bound_candidate(name, &session, &meta, bound)?;
+        }
         if !meta.kind.is_agent() {
             anyhow::bail!("automatic pressure suspend applies only to agent sessions: {name}");
         }
@@ -2200,7 +2969,11 @@ impl SessionManager {
         if session.suspend_origin() != SuspendOrigin::None {
             anyhow::bail!("session {name} is already suspended");
         }
-        if recency == AutomaticSuspendRecency::Host && meta.slot == self.foreground_slot() {
+        // Both automatic policies preserve the foreground pane, at selection
+        // and again here under the transition lock: focusing a pane while a
+        // snapshot runs must rescue it from either policy. Manual suspend
+        // uses a separate path and is unaffected.
+        if meta.slot != 0 && meta.slot == self.foreground_slot() {
             anyhow::bail!("session {name} is the foreground session");
         }
         let last_activity_ms = match recency {
@@ -2216,10 +2989,25 @@ impl SessionManager {
         }
         // This is deliberately the final check before claiming the automatic
         // origin: a selected process may have exited while snapshotting or
-        // while the preceding metadata/recency checks ran.
+        // while the preceding metadata/recency checks ran. Capture the
+        // signal identity at the same moment so the pre-signal recheck
+        // below can refuse a pid recycled in between.
         if !session.is_alive() {
             anyhow::bail!("session {name} no longer has a running agent");
         }
+        let signal_pid = session.pid();
+        let signal_pid_start = signal_pid.and_then(crate::procinfo::process_start_time);
+        // Fail-fast drain gate (P1), before the claim and before any
+        // write: while bytes accepted before this transition are still
+        // queued or in flight, refuse without waiting under the
+        // transition guard. Waiting here was the race this fixes —
+        // the child could exit (and its pid be recycled) during the
+        // wait, after every eligibility check above had passed, and
+        // the stale pid was signalled anyway. Admission is closed
+        // while the guard is held, so a zero here stays zero until
+        // the signal; the recheck below re-proves it at the boundary.
+        // Future input keeps flowing to the live agent on refusal.
+        self.ensure_input_drained_for_suspend(name, &session)?;
 
         session
             .claim_suspend(SuspendOrigin::Pressure)
@@ -2228,6 +3016,70 @@ impl SessionManager {
             })?;
         let previous_started = session.memory_suspend_started_ms();
         session.set_memory_suspend_started_ms(pending_started_ms);
+        // Pre-signal revalidation: the claim, the started-stamp write
+        // and any storage latency above are a delay after the final
+        // eligibility check, so re-prove — immediately before the
+        // signal — the live identity, the current effective
+        // protection, eligibility/activity and foreground. Volatile
+        // liveness/identity checks run last, directly before the
+        // signal, so the remaining window is the kill itself. Any
+        // failure restores the claim and the started stamp: no stale
+        // signal, no claim left behind.
+        let revalidated = (|| -> anyhow::Result<()> {
+            self.ensure_current_session(name, &session)?;
+            let meta = self
+                .effective_meta_for(name, &session)?
+                .ok_or_else(|| anyhow::anyhow!("session {name} vanished from the store"))?;
+            if !meta.kind.is_agent() {
+                anyhow::bail!("automatic pressure suspend applies only to agent sessions: {name}");
+            }
+            if meta.protected {
+                anyhow::bail!("session {name} is protected from automatic suspend");
+            }
+            if meta.slot != 0 && meta.slot == self.foreground_slot() {
+                anyhow::bail!("session {name} is the foreground session");
+            }
+            if let Some(bound) = bound {
+                Self::revalidate_bound_candidate(name, &session, &meta, bound)?;
+            }
+            if session.run_state().as_deref() != Some("claude") {
+                anyhow::bail!("session {name} no longer has a running agent");
+            }
+            if session.suspend_origin() != SuspendOrigin::Pressure {
+                anyhow::bail!("session {name} is already suspended");
+            }
+            let has_resume_id = self
+                .store
+                .read_claude(name)?
+                .is_some_and(|recorded| !recorded.session_id.is_empty());
+            if !has_resume_id {
+                anyhow::bail!("session {name} has no recorded resume id");
+            }
+            let last_activity_ms = match recency {
+                AutomaticSuspendRecency::Memory => session.last_used_ms(),
+                AutomaticSuspendRecency::Host => session.last_user_ms(),
+            };
+            if now_ms().max(1).saturating_sub(last_activity_ms) < RECENT_USE_MS {
+                anyhow::bail!("session {name} received recent activity");
+            }
+            self.ensure_input_drained_for_suspend(name, &session)?;
+            if !session.is_alive() {
+                anyhow::bail!("session {name} no longer has a running agent");
+            }
+            let pid = session.pid();
+            if pid != signal_pid
+                || (signal_pid_start.is_some()
+                    && signal_pid_start != pid.and_then(crate::procinfo::process_start_time))
+            {
+                anyhow::bail!("session {name} changed incarnation since selection");
+            }
+            Ok(())
+        })();
+        if let Err(error) = revalidated {
+            session.restore_suspend_origin(SuspendOrigin::Pressure, SuspendOrigin::None);
+            session.set_memory_suspend_started_ms(previous_started);
+            return Err(error);
+        }
         if let Err(error) = self.suspend_supervisor(name, &session) {
             session.restore_suspend_origin(SuspendOrigin::Pressure, SuspendOrigin::None);
             session.set_memory_suspend_started_ms(previous_started);
@@ -2285,6 +3137,72 @@ impl SessionManager {
 
     pub(crate) fn cgroup_memory_enabled(&self) -> bool {
         self.cgroups.is_enabled()
+    }
+
+    /// Explicit, read-only detailed memory snapshot for
+    /// `ControlMsg::GetMemoryDetails` (see `memory_details`): snapshots
+    /// live-session identities under the table lock, then drops the lock
+    /// before any filesystem/process reads. Each row is re-validated
+    /// against live state after its counters were read, so a reused slot
+    /// or recycled pid discards the stale sample instead of misattributing
+    /// it. Collection is single-flight + 10 s cached in `memory_details`,
+    /// scoped to this manager's state root so another instance's sample
+    /// is never served here; cache hits re-validate against the snapshot
+    /// above (kill/rename/recreation drops the stale row).
+    pub fn memory_details(&self) -> anyhow::Result<MemoryDetailsReport> {
+        use crate::memory_details::{LiveSession, ObservationKey};
+        let snapshot: Vec<(String, Arc<PtySession>)> = self
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, session)| (name.clone(), Arc::clone(session)))
+            .collect();
+        let mut live: Vec<LiveSession> = Vec::with_capacity(snapshot.len());
+        for (name, session) in snapshot {
+            if !session.is_alive() {
+                continue;
+            }
+            let Some(meta) = self.effective_meta_for(&name, &session)? else {
+                continue;
+            };
+            let pid = session.pid();
+            live.push(LiveSession {
+                key: ObservationKey {
+                    name: name.clone(),
+                    slot: meta.slot,
+                    incarnation: session.scrollback_epoch(),
+                    pid,
+                    pid_start_time: pid.and_then(crate::procinfo::process_start_time),
+                },
+                session,
+            });
+        }
+        Ok(crate::memory_details::collect_cached(
+            &self.root,
+            &self.cgroups,
+            live,
+            &|key| self.memory_observation_current(key),
+        ))
+    }
+
+    /// Whether `key` still describes the live session incarnation it was
+    /// captured from (same slot, ring epoch, child pid + start identity).
+    fn memory_observation_current(&self, key: &crate::memory_details::ObservationKey) -> bool {
+        let Some(session) = self.session(&key.name) else {
+            return false;
+        };
+        if session.scrollback_epoch() != key.incarnation {
+            return false;
+        }
+        let Ok(Some(meta)) = self.effective_meta_for(&key.name, &session) else {
+            return false;
+        };
+        if meta.slot != key.slot {
+            return false;
+        }
+        let pid = session.pid();
+        pid == key.pid && pid.and_then(crate::procinfo::process_start_time) == key.pid_start_time
     }
 
     /// Seed the guardian's live budget handle (startup). `None` = no usable
@@ -2477,7 +3395,24 @@ impl SessionManager {
         } else {
             state
         };
+        let previous_state = sess.run_state();
         sess.set_run_state(Some(projected_state.to_string()));
+        // Phase boundary (P1): the child phase behind this pty just
+        // changed (agent parked, fallback shell spawned, replacement
+        // agent starting). Bytes still queued for the OLD phase must
+        // not cross into the new reader — cancel the suffix in place.
+        // The queue stays open, so future input on the continuing pty
+        // (fallback shell, resumed agent) flows normally. The first
+        // report of a fresh spawn (no previous phase) cancels nothing:
+        // there is no established phase whose suffix could leak, and
+        // input typed at spawn must not be eaten by its own report.
+        // `suspend-failed` projects to the same `claude` phase, so a
+        // failed park (child never stopped) cancels nothing either.
+        if previous_state.is_some()
+            && previous_state.as_deref() != Some(projected_state)
+        {
+            sess.cancel_pending_input("supervisor phase changed");
+        }
         if seq > 0 {
             sess.set_run_state_seq(seq);
         }
@@ -2526,6 +3461,34 @@ impl SessionManager {
             );
         }
         Ok(())
+    }
+
+    /// Fail-fast drain gate for every suspend path (P1). Callers hold
+    /// the session transition guard, so admission is closed for the
+    /// whole check: bytes admitted before the guard was taken are
+    /// either already in the child (outstanding is zero) or the
+    /// suspend is refused here — visibly, and before any claim or
+    /// persisted write — instead of letting its queued suffix cross
+    /// the freeze into a replacement child. This never waits: waiting
+    /// under the transition guard would reopen the window between the
+    /// final liveness/foreground/recency/protection check and the
+    /// supervisor signal in which the child can exit (and its pid be
+    /// recycled) while the stale pid is signalled anyway. Callers
+    /// re-run this gate immediately before signalling as well, so a
+    /// queue that could not have grown in between is still proved
+    /// empty at the signal boundary.
+    fn ensure_input_drained_for_suspend(
+        &self,
+        name: &str,
+        session: &PtySession,
+    ) -> anyhow::Result<()> {
+        let outstanding = session.input_outstanding_bytes();
+        if outstanding == 0 {
+            return Ok(());
+        }
+        anyhow::bail!(
+            "cannot suspend session {name}: {outstanding} queued input bytes have not drained"
+        )
     }
 
     fn suspend_supervisor(&self, name: &str, session: &PtySession) -> anyhow::Result<()> {
@@ -2585,11 +3548,59 @@ impl SessionManager {
         }
 
         let current = session.suspend_origin();
+        // Signal identity captured while the session is proved current
+        // and alive above. The pre-signal recheck compares against it
+        // so a child that exits (and whose pid is recycled) during the
+        // claim/persist delay is refused instead of signalling the
+        // stale pid.
+        let signal_pid = session.pid();
+        let signal_pid_start = signal_pid.and_then(crate::procinfo::process_start_time);
+        // Pre-signal revalidation for the manual path: live identity,
+        // agent kind, running phase, this call's origin claim and an
+        // empty input queue, with volatile liveness/identity checks
+        // last, directly before the signal. Manual suspend keeps its
+        // own semantics — protection, foreground and recency do not
+        // gate an explicit user freeze — so they are not rechecked
+        // here. Any failure leaves the pre-call origin untouched
+        // (callers restore their claim and persisted flag).
+        let revalidate_before_signal = |expected_origin: SuspendOrigin| -> anyhow::Result<()> {
+            self.ensure_current_session(name, &session)?;
+            let meta = self
+                .effective_meta_for(name, &session)?
+                .ok_or_else(|| anyhow::anyhow!("session {name} vanished from the store"))?;
+            if !meta.kind.is_agent() {
+                anyhow::bail!("suspend applies only to agent sessions: {name}");
+            }
+            if session.run_state().as_deref() != Some("claude") {
+                anyhow::bail!("session {name} no longer has a running agent");
+            }
+            if session.suspend_origin() != expected_origin {
+                anyhow::bail!("session {name} is already suspended by {:?}", session.suspend_origin());
+            }
+            self.ensure_input_drained_for_suspend(name, &session)?;
+            if !session.is_alive() {
+                anyhow::bail!("session {name} no longer has a running agent");
+            }
+            let pid = session.pid();
+            if pid != signal_pid
+                || (signal_pid_start.is_some()
+                    && signal_pid_start != pid.and_then(crate::procinfo::process_start_time))
+            {
+                anyhow::bail!("session {name} changed incarnation since selection");
+            }
+            Ok(())
+        };
         if current == SuspendOrigin::Manual && origin == SuspendOrigin::Manual {
             if state.as_deref() == Some("suspended") {
                 self.persist_user_suspended(name, true);
                 return Ok(());
             }
+            // Re-signalling an in-flight manual freeze obeys the same
+            // fail-fast drain gate and pre-signal revalidation as the
+            // initial claim (P1): refuse before signalling while bytes
+            // are queued, with the existing Manual origin untouched.
+            self.ensure_input_drained_for_suspend(name, &session)?;
+            revalidate_before_signal(SuspendOrigin::Manual)?;
             return self.suspend_supervisor(name, &session);
         }
         if current != SuspendOrigin::None
@@ -2599,6 +3610,20 @@ impl SessionManager {
         }
         if current == SuspendOrigin::None && state.as_deref() != Some("claude") {
             anyhow::bail!("cannot newly suspend session {name} while it is suspended");
+        }
+        // Taking over an already-parked pressure suspend needs no
+        // drain gate: admission was closed by the Pressure claim and
+        // the supervisor has confirmed the parked phase, so no byte
+        // can be queued awaiting this transition. Every other path
+        // fails fast here — before the claim and before any persisted
+        // write — while accepted bytes are still queued or in flight.
+        // The queue is untouched on refusal, so future input still
+        // flows to the live agent.
+        let takeover_suspended = current == SuspendOrigin::Pressure
+            && origin == SuspendOrigin::Manual
+            && state.as_deref() == Some("suspended");
+        if !takeover_suspended {
+            self.ensure_input_drained_for_suspend(name, &session)?;
         }
 
         let previous = session.claim_suspend(origin).map_err(|existing| {
@@ -2618,6 +3643,19 @@ impl SessionManager {
         }
         if previous == SuspendOrigin::Pressure && state.as_deref() == Some("suspended") {
             return Ok(());
+        }
+        // The claim and the persisted write above are a delay after
+        // the entry checks: re-prove live identity and eligibility
+        // immediately before signalling. On failure restore the
+        // claim, the started stamp and the persisted flag — no stale
+        // signal, no claim or write left behind.
+        if let Err(error) = revalidate_before_signal(origin) {
+            session.restore_suspend_origin(origin, previous);
+            session.set_memory_suspend_started_ms(previous_started);
+            if origin == SuspendOrigin::Manual {
+                self.persist_user_suspended(name, false);
+            }
+            return Err(error);
         }
         if let Err(error) = self.suspend_supervisor(name, &session) {
             session.restore_suspend_origin(origin, previous);
@@ -2708,9 +3746,11 @@ impl SessionManager {
         v
     }
 
-    /// Search point-in-time copies of retained rings. The session-table lock is
-    /// held only while cloning Arcs; each ring is copied with that lock released,
-    /// and text processing occurs after every daemon-wide lock is gone.
+    /// Search retained rings one pane at a time. The session-table lock is
+    /// held only while cloning Arcs; each ring is copied with that lock
+    /// released, scanned, and dropped before the next ring is captured, so a
+    /// search over many panes holds one ring (plus its sanitized text) in
+    /// memory instead of every ring at once.
     pub fn search_scrollback(
         &self,
         query: &str,
@@ -2727,10 +3767,15 @@ impl SessionManager {
         limit: u16,
         cancelled: &dyn Fn() -> bool,
     ) -> anyhow::Result<Option<Vec<SearchResult>>> {
-        // Reject bad requests before copying a single retained ring.
-        crate::search::validate_query(query)?;
+        // Reject bad requests and normalize the needle/limit exactly once,
+        // before copying a single retained ring.
+        let prepared = crate::search::prepare_search(query, limit)?;
         let wanted: HashSet<&str> = names.iter().map(String::as_str).collect();
-        let handles: Vec<(String, Arc<PtySession>)> = self
+        // Cheap snapshot of matching handles, sorted by name: only Arcs are
+        // cloned here, never ring bytes. Results therefore come back in name
+        // order regardless of the session table's iteration order or the
+        // order of `names`.
+        let mut handles: Vec<(String, Arc<PtySession>)> = self
             .sessions
             .lock()
             .unwrap()
@@ -2738,12 +3783,36 @@ impl SessionManager {
             .filter(|(name, _)| wanted.is_empty() || wanted.contains(name.as_str()))
             .map(|(name, session)| (name.clone(), Arc::clone(session)))
             .collect();
-        let mut snapshots = Vec::with_capacity(handles.len());
-        for (name, session) in handles {
-            if cancelled() { return Ok(None) }
-            snapshots.push((name, session.scrollback()));
+        handles.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut results = Vec::new();
+        for (name, session) in &handles {
+            // Stop at the limit without capturing later rings, and check
+            // cancellation between rings before capturing the next one.
+            if results.len() >= prepared.limit() {
+                break;
+            }
+            if cancelled() {
+                return Ok(None);
+            }
+            // Per-pane snapshot semantics: this pane's ring is captured only
+            // when its turn arrives, so output appended while earlier panes
+            // were scanning is visible here, while earlier panes never see
+            // later writes. The copy and its sanitized scratch are released
+            // before the next pane is captured.
+            let bytes = session.scrollback();
+            let cancelled_ring = crate::search::search_ring_cancellable(
+                name,
+                &bytes,
+                &prepared,
+                cancelled,
+                &mut results,
+            );
+            drop(bytes);
+            if cancelled_ring {
+                return Ok(None);
+            }
         }
-        crate::search::search_snapshots_cancellable(query, &snapshots, names, limit, cancelled)
+        Ok(Some(results))
     }
 
     /// Branch of `cwd`, cached and revalidated by a single `stat`. Display
@@ -2841,7 +3910,39 @@ impl SessionManager {
         Ok(infos)
     }
 
-    pub fn write(&self, name: &str, bytes: &[u8]) -> anyhow::Result<()> {
+    /// Bind `bytes` to the exact current incarnation of `name` and admit
+    /// them to its bounded input FIFO (P1). The transition guard is held
+    /// only for validation + admission — the blocking pty write happens
+    /// on the queue's own worker, outside every shared lock, so a child
+    /// that stops reading stalls neither this caller nor freeze /
+    /// rename / kill contending for the transition afterwards.
+    ///
+    /// Ordering against lifecycle transitions is structural:
+    /// - freeze (`suspend`) claims its origin under the same transition
+    ///   guard and drains-or-refuses before signalling, so bytes
+    ///   admitted before the claim land in the current phase or the
+    ///   freeze is refused; admission after the claim rejects here
+    ///   (manual always, pressure until a focus-resume clears it),
+    ///   before any byte is accepted;
+    /// - a supervisor phase change (suspended / shell fallback /
+    ///   replacement child) cancels the queued suffix in place via
+    ///   `cancel_pending_input`, keeping the queue open for future
+    ///   input on the continuing pty;
+    /// - agent rename / remove / reap kill this incarnation under the
+    ///   transition guard, which closes its FIFO; bytes admitted just
+    ///   before die with it (pending cancelled and reported) and can
+    ///   never cross into the fresh session that reuses the name;
+    /// - shell rename keeps the same incarnation, so its FIFO correctly
+    ///   keeps delivering to the same child.
+    ///
+    /// Rejection (no such session, manually suspended, queue full,
+    /// queue closed) is an explicit error and guarantees no byte of the
+    /// frame was accepted.
+    pub fn admit_input(
+        &self,
+        name: &str,
+        bytes: &[u8],
+    ) -> anyhow::Result<crate::input_queue::Ticket> {
         let session = self
             .session(name)
             .ok_or_else(|| anyhow::anyhow!("no such session: {name}"))?;
@@ -2854,10 +3955,24 @@ impl SessionManager {
             session.mark_user_activity();
             result = (|| {
                 self.resume_for_focus_locked(name, &session)?;
-                if session.suspend_origin() == SuspendOrigin::Manual {
-                    anyhow::bail!("session is manually suspended: {name}");
+                // Admission gate (P1): after the focus-resume attempt
+                // above, ANY remaining suspend origin refuses input
+                // explicitly. Manual never admits. Pressure admits
+                // only by resuming first (origin cleared inside
+                // `resume_for_focus_locked`); while a pressure park
+                // is still pending — supervisor has not confirmed
+                // `suspended` yet, or the initial suspend is not
+                // ready — the bytes would cross the freeze into the
+                // next phase, so they are refused whole, never queued.
+                match session.suspend_origin() {
+                    SuspendOrigin::Manual => {
+                        anyhow::bail!("session is manually suspended: {name}")
+                    }
+                    SuspendOrigin::Pressure => anyhow::bail!(
+                        "session {name} is suspended; input refused during suspend transition"
+                    ),
+                    SuspendOrigin::None => session.enqueue_input(bytes),
                 }
-                session.write(bytes)
             })();
         }
         if foreground_changed {
@@ -2866,10 +3981,44 @@ impl SessionManager {
         result
     }
 
+    /// Synchronous write: admit, then wait for the frame's honest
+    /// outcome. Preserves the historical completed-write contract for
+    /// callers that require it; the wait happens with no lock held, on
+    /// this thread only. Partial/cancelled delivery is an explicit
+    /// error — never a silent retry.
+    pub fn write(&self, name: &str, bytes: &[u8]) -> anyhow::Result<()> {
+        let ticket = self.admit_input(name, bytes)?;
+        use crate::input_queue::TicketOutcome;
+        match ticket.wait() {
+            TicketOutcome::Written => Ok(()),
+            TicketOutcome::Failed(error) => {
+                anyhow::bail!("input write failed for session {name}: {error}")
+            }
+            TicketOutcome::Partial { written, error } => anyhow::bail!(
+                "input write for session {name} partially delivered ({written} of {} bytes): {error}",
+                bytes.len()
+            ),
+            TicketOutcome::Cancelled => {
+                anyhow::bail!("input for session {name} cancelled before delivery")
+            }
+            TicketOutcome::Pending => {
+                unreachable!("wait() returns only terminal outcomes")
+            }
+        }
+    }
+
     pub fn resize(&self, name: &str, rows: u16, cols: u16) -> anyhow::Result<()> {
         let sess = self
             .session(name)
             .ok_or_else(|| anyhow::anyhow!("no such session: {name}"))?;
+        // Serialize against admission and lifecycle transitions (P1):
+        // the resize lands on the exact incarnation current under the
+        // transition guard, never on a handle a rename/kill is about
+        // to swap out from under the name. The ioctl itself is short;
+        // queued input is NOT drained for a resize (the queue worker
+        // owns ordering of the byte stream, a resize is not bytes).
+        let _transition = sess.lock_suspend_transition();
+        self.ensure_current_session(name, &sess)?;
         sess.resize(rows, cols)
     }
 
@@ -2903,6 +4052,7 @@ impl SessionManager {
             })();
             match result {
                 Ok(()) => {
+                    self.clear_persist_state(&name);
                     self.record_recovery_event(
                         "warning", "session.exited", Some(&name),
                         "session child exited and was reaped", exit_code,
@@ -2983,6 +4133,11 @@ impl SessionManager {
             ..old_meta.clone()
         };
         let sess = if meta.kind.is_agent() {
+            // The respawned handle is a new incarnation: drop both names'
+            // saved stamps BEFORE the restore, which re-seeds `to` from
+            // the exact durable scrollback it loads (when it can).
+            self.clear_persist_state(from);
+            self.clear_persist_state(to);
             let fresh = match self
                 .cgroups
                 .prepare_session(meta.slot)
@@ -3021,7 +4176,15 @@ impl SessionManager {
             sessions.remove(from);
             sessions.insert(to.to_string(), Arc::clone(&sess));
         }
-        self.claude_absent.lock().unwrap().remove(from);
+        // Identity-bound persist state followed the OLD name/handle. For a
+        // shell rename the ring survives but the stamp is keyed to the old
+        // name (the moved file will be rewritten once under `to` — safe);
+        // for an agent rename the restore already re-seeded `to` from the
+        // durable bytes it loaded, so only `from` is cleared here.
+        self.clear_persist_state(from);
+        if !meta.kind.is_agent() {
+            self.clear_persist_state(to);
+        }
         drop(_transition);
         self.reconcile_cpu_weights();
         let title = Self::safe_title(&meta);
@@ -3087,6 +4250,11 @@ impl SessionManager {
                 self.clear_foreground_slot(meta.slot);
             }
         }
+        // Removal succeeded: discard the dead incarnation's stamp/clocks so
+        // a later session reusing this name cannot inherit its saved
+        // verdict (the epoch in the stamp would not match anyway — this
+        // keeps the maps from carrying a corpse either way).
+        self.clear_persist_state(name);
         self.reconcile_cpu_weights();
         Ok(())
     }
@@ -3313,6 +4481,160 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn search_manager(dir: &Path) -> SessionManager {
+        let shell = dir.join("search-shell.sh");
+        std::fs::write(&shell, "#!/bin/sh\nprintf READY\\n\nsleep 60\n").unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        SessionManager::new(dir).unwrap().with_test_shell(shell.into_os_string())
+    }
+
+    #[cfg(unix)]
+    fn search_session(mgr: &SessionManager, name: &str, preload: &[u8]) -> Arc<PtySession> {
+        let sess = mgr.create(name, "/tmp", SessionKind::Shell).unwrap();
+        wait_for_output(&sess, b"READY");
+        // Start on a fresh line: the READY newline may not have landed in the
+        // ring yet when the wait above returns.
+        let mut bytes = b"\n".to_vec();
+        bytes.extend_from_slice(preload);
+        sess.preload(&bytes);
+        sess
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn early_limit_copies_one_ring() {
+        // The alphabetically-first pane alone fills the limit. A marker
+        // written into the later pane's live ring *during* the first pane's
+        // scan must not appear in the results: once the limit is reached the
+        // later ring is never captured at all.
+        let dir = tempdir().unwrap();
+        let mgr = search_manager(dir.path());
+        search_session(&mgr, "aaa", b"needle a1\nneedle a2\nneedle a3\n");
+        let zzz = search_session(&mgr, "zzz", b"needle z1\n");
+
+        let calls = std::cell::Cell::new(0);
+        let wrote = std::cell::Cell::new(false);
+        let cancelled = || {
+            calls.set(calls.get() + 1);
+            if calls.get() >= 2 && !wrote.replace(true) {
+                zzz.preload(b"needle LATE\n");
+            }
+            false
+        };
+        let hits = mgr
+            .search_scrollback_cancellable("needle", &[], 2, &cancelled)
+            .unwrap()
+            .expect("not cancelled");
+        assert_eq!(
+            hits.iter().map(|h| h.preview.as_str()).collect::<Vec<_>>(),
+            ["needle a1", "needle a2"],
+        );
+        assert!(hits.iter().all(|h| h.name == "aaa"));
+        // The marker really landed in the live ring; it was simply never copied.
+        assert!(zzz.scrollback().windows(11).any(|w| w == b"needle LATE"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn search_captures_each_ring_when_its_turn_comes() {
+        // Per-pane snapshot semantics, made explicit: a pane's ring is
+        // captured when its turn arrives, so output appended while earlier
+        // panes were scanning IS visible in the later pane's snapshot. (The
+        // old copy-everything-first flow could not see it.)
+        let dir = tempdir().unwrap();
+        let mgr = search_manager(dir.path());
+        search_session(&mgr, "aaa", b"needle a1\nneedle a2\n");
+        let zzz = search_session(&mgr, "zzz", b"needle z1\n");
+
+        let calls = std::cell::Cell::new(0);
+        let wrote = std::cell::Cell::new(false);
+        let cancelled = || {
+            calls.set(calls.get() + 1);
+            if calls.get() >= 2 && !wrote.replace(true) {
+                zzz.preload(b"needle LATE\n");
+            }
+            false
+        };
+        let hits = mgr
+            .search_scrollback_cancellable("needle", &[], 10, &cancelled)
+            .unwrap()
+            .expect("not cancelled");
+        assert!(
+            hits.iter().any(|h| h.name == "zzz" && h.preview == "needle LATE"),
+            "late-appended output missing from later pane snapshot: {hits:?}",
+        );
+        assert_eq!(hits.iter().filter(|h| h.name == "aaa").count(), 2);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn cancellation_releases_scratch() {
+        let dir = tempdir().unwrap();
+        let mgr = search_manager(dir.path());
+        search_session(&mgr, "aaa", b"needle a1\nneedle a2\n");
+        search_session(&mgr, "zzz", b"needle z1\n");
+
+        let calls = std::cell::Cell::new(0);
+        let cancelled = || {
+            calls.set(calls.get() + 1);
+            calls.get() >= 2
+        };
+        let result = mgr.search_scrollback_cancellable("needle", &[], 10, &cancelled).unwrap();
+        assert_eq!(result, None);
+        // No partial results and no retained scratch leak into the next search.
+        let hits = mgr.search_scrollback("needle", &[], 10).unwrap();
+        assert_eq!(
+            hits.iter().map(|h| (h.name.as_str(), h.preview.as_str())).collect::<Vec<_>>(),
+            [("aaa", "needle a1"), ("aaa", "needle a2"), ("zzz", "needle z1")],
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn search_rejects_bad_query_before_copying_any_ring() {
+        let dir = tempdir().unwrap();
+        let mgr = search_manager(dir.path());
+        search_session(&mgr, "aaa", b"needle a1\n");
+        let calls = std::cell::Cell::new(0);
+        let cancelled = || {
+            calls.set(calls.get() + 1);
+            false
+        };
+        assert!(mgr.search_scrollback_cancellable("   ", &[], 10, &cancelled).is_err());
+        assert!(mgr.search_scrollback_cancellable(&"x".repeat(257), &[], 10, &cancelled).is_err());
+        assert_eq!(calls.get(), 0, "cancellation must not be consulted for a rejected query");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn search_equivalence_for_inverted_scope() {
+        let dir = tempdir().unwrap();
+        let mgr = search_manager(dir.path());
+        search_session(&mgr, "aaa", b"needle a1\nplain\nNEEDLE a2\n");
+        search_session(&mgr, "zzz", b"other\nneedle z1\n");
+
+        let snapshots: Vec<(String, Vec<u8>)> = ["aaa", "zzz"]
+            .iter()
+            .map(|name| (name.to_string(), mgr.session(name).unwrap().scrollback()))
+            .collect();
+        for names in [vec!["zzz".to_string()], vec!["aaa".to_string()], Vec::new()] {
+            assert_eq!(
+                mgr.search_scrollback("needle", &names, 10).unwrap(),
+                crate::search::search_snapshots("needle", &snapshots, &names, 10).unwrap(),
+                "scope {names:?}",
+            );
+        }
+        // Unsorted scope order changes nothing; the two singletons partition the full set.
+        let both = mgr.search_scrollback("needle", &["zzz".into(), "aaa".into()], 10).unwrap();
+        let all = mgr.search_scrollback("needle", &[], 10).unwrap();
+        assert_eq!(both, all);
+        let only_a = mgr.search_scrollback("needle", &["aaa".into()], 10).unwrap();
+        let only_z = mgr.search_scrollback("needle", &["zzz".into()], 10).unwrap();
+        assert_eq!(only_a.len() + only_z.len(), all.len());
+        assert!(all.windows(2).all(|pair| pair[0].name <= pair[1].name), "results name-sorted: {all:?}");
+    }
+
+    #[cfg(unix)]
     fn fake_agent(mgr: &SessionManager, name: &str) -> Arc<PtySession> {
         fake_agent_with_slot(mgr, name, 1)
     }
@@ -3422,7 +4744,7 @@ mod tests {
     }
 
     /// Persist a shell session's metadata directly (no live spawn) with an
-    /// unreadable scrollback file, so `restore_one` fails on the read step —
+    /// unreadable scrollback file, so the restore worker fails on the read step —
     /// a real, spawn-independent way to force a restore loss.
     #[cfg(unix)]
     fn seed_unrestorable_session(root: &Path, name: &str) {
@@ -3474,6 +4796,107 @@ mod tests {
 
         // A loss right after a CLEAN shutdown isn't a crash — don't cry wolf.
         assert!(!dir.path().join("last-crash-report.json").exists());
+    }
+
+    /// A shell that prints its `DISPLAY` once, so tests can observe which
+    /// display-env snapshot a spawn received.
+    #[cfg(unix)]
+    fn display_echo_shell(dir: &Path) -> PathBuf {
+        let shell = dir.join("display-shell.sh");
+        std::fs::write(
+            &shell,
+            "#!/bin/sh\nprintf 'DISPLAY=%s READY\\n' \"$DISPLAY\"\nsleep 60\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        shell
+    }
+
+    /// Seed restorable shell sessions through a real create+snapshot on a
+    /// throwaway manager, returning a fresh manager on the same root to
+    /// restore them with.
+    #[cfg(unix)]
+    fn seeded_restore_manager(dir: &Path, shell: &Path, names: &[&str]) -> SessionManager {
+        let mgr = SessionManager::new(dir)
+            .unwrap()
+            .with_test_shell(shell.as_os_str().to_os_string());
+        for name in names {
+            mgr.create(name, "/tmp", SessionKind::Shell).unwrap();
+        }
+        mgr.snapshot().unwrap();
+        drop(mgr);
+        SessionManager::new(dir)
+            .unwrap()
+            .with_test_shell(shell.as_os_str().to_os_string())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn restore_accounts_for_panicked_worker() {
+        let dir = tempdir().unwrap();
+        let shell = display_echo_shell(dir.path());
+        let names = ["panic-a", "panic-b", "panic-c"];
+        let mgr = seeded_restore_manager(dir.path(), &shell, &names);
+        // One worker panics on its first session (test hook in the restore
+        // path). Every assigned session must still be accounted exactly
+        // once — restored live, or lost and reported — never silently
+        // dropped with the dead worker, and never spawned twice.
+        std::fs::write(dir.path().join(".panic-restore"), "").unwrap();
+        mgr.restore().unwrap();
+
+        let live = mgr.names();
+        let mut deduped = live.clone();
+        deduped.sort();
+        deduped.dedup();
+        assert_eq!(live.len(), deduped.len(), "duplicate restored sessions: {live:?}");
+        let lost: Vec<&str> = names.iter().copied().filter(|n| !live.iter().any(|l| l == n)).collect();
+        assert_eq!(
+            live.len() + lost.len(),
+            names.len(),
+            "every seeded session accounted for exactly once: live={live:?} lost={lost:?}",
+        );
+        assert!(!lost.is_empty(), "the panicked worker's sessions must be reported lost");
+        let report = std::fs::read_to_string(dir.path().join("last-crash-report.json"))
+            .expect("crash report written for panicked-worker losses");
+        for name in &lost {
+            assert!(report.contains(name), "crash report missing {name}: {report}");
+        }
+        for name in &live {
+            mgr.remove(name).unwrap();
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn display_env_scoped_to_restore_wave() {
+        let dir = tempdir().unwrap();
+        let shell = display_echo_shell(dir.path());
+        let names = ["wave-a", "wave-b"];
+        let mgr = seeded_restore_manager(dir.path(), &shell, &names);
+        // The wave's one shared snapshot reaches every restored pane...
+        let wave = vec![
+            ("DISPLAY".to_string(), ":99-wave".to_string()),
+            ("WAYLAND_DISPLAY".to_string(), "wayland-wave".to_string()),
+        ];
+        mgr.restore_wave(&wave).unwrap();
+        for name in names {
+            let sess = mgr.session(name).expect("restored with the wave snapshot");
+            wait_for_output(&sess, b"DISPLAY=:99-wave READY");
+        }
+        // ...but a create after the wave resolves current values again and
+        // must not inherit the wave's snapshot.
+        let later = mgr.create("later-one", "/tmp", SessionKind::Shell).unwrap();
+        wait_for_output(&later, b"READY");
+        let sentinel: &[u8] = b":99-wave";
+        assert!(
+            !later.scrollback().windows(sentinel.len()).any(|w| w == sentinel),
+            "later create inherited the restore wave's display env: {:?}",
+            String::from_utf8_lossy(&later.scrollback()),
+        );
+        for name in names {
+            mgr.remove(name).unwrap();
+        }
+        mgr.remove("later-one").unwrap();
     }
 
     #[test]
@@ -3982,8 +5405,10 @@ mod tests {
         // forever) for panes that were idle. An unchanged ring must cost nothing.
         //
         // Observed directly rather than via mtime (too coarse to be non-flaky):
-        // delete the file after the first snapshot; if the second snapshot skips
-        // the write, it stays deleted.
+        // an atomic rewrite replaces the file (new inode), so an unchanged
+        // inode after a quiet snapshot proves the skip. A DELETED file, by
+        // contrast, must be rewritten even though the ring did not change —
+        // the old counter-only cache reported success with the file missing.
         let dir = tempdir().unwrap();
         let shell = dir.path().join("quiet-shell");
         std::fs::write(&shell, "#!/bin/sh\nprintf READY\\n\nsleep 60\n").unwrap();
@@ -4017,20 +5442,45 @@ mod tests {
         mgr.snapshot().unwrap();
         let path = dir.path().join("scrollback").join("idle.bin");
         assert!(path.exists(), "first snapshot must write the scrollback");
-        std::fs::remove_file(&path).unwrap();
+        let inode = |p: &Path| {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(p).unwrap().ino()
+        };
+        let first_inode = inode(&path);
 
+        // Quiet ring + existing file: the snapshot must SKIP the rewrite
+        // (same inode). Precondition checked explicitly so a late byte
+        // reports itself instead of masquerading as a failure of the skip.
         let before = sess.scrollback_written();
         mgr.snapshot().unwrap();
-        // Precondition, checked explicitly so a late byte reports itself instead
-        // of masquerading as a failure of the skip.
         assert_eq!(
             before,
             sess.scrollback_written(),
             "the session emitted output between the two snapshots — not an idle window"
         );
-        assert!(
-            !path.exists(),
+        assert_eq!(
+            inode(&path),
+            first_inode,
             "an idle session's unchanged scrollback was rewritten"
+        );
+
+        // Missing file + unchanged ring: the stamp describes a file that
+        // is no longer there, so the snapshot must recapture and rewrite.
+        std::fs::remove_file(&path).unwrap();
+        mgr.snapshot().unwrap();
+        assert_eq!(
+            before,
+            sess.scrollback_written(),
+            "the session emitted output during the missing-file snapshot"
+        );
+        assert!(
+            path.exists(),
+            "a deleted scrollback file was not rewritten for a quiet ring"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            sess.scrollback(),
+            "the recreated scrollback does not hold the quiet ring's bytes"
         );
 
         // ...and real output must still be persisted: the skip is keyed on the
@@ -4050,6 +5500,358 @@ mod tests {
             path.exists(),
             "a changed scrollback must still be persisted"
         );
+    }
+
+    /// Quiet-shell fixture shared by the stamp/component tests below: a
+    /// script that prints READY once and sleeps, so ring contents are
+    /// exactly `"READY\n"` plus anything a test preloads, and the write
+    /// counter holds still once startup output lands.
+    #[cfg(unix)]
+    fn quiet_shell_manager(dir: &Path) -> SessionManager {
+        let shell = dir.join("quiet-shell");
+        std::fs::write(&shell, "#!/bin/sh\nprintf READY\\n\nsleep 60\n").unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        SessionManager::new(dir).unwrap().with_test_shell(shell.into_os_string())
+    }
+
+    #[cfg(unix)]
+    fn wait_ring_quiet(sess: &PtySession) {
+        wait_for_output(sess, b"READY");
+        let mut last = sess.scrollback_written();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let now = sess.scrollback_written();
+            if now == last {
+                return;
+            }
+            last = now;
+            assert!(
+                std::time::Instant::now() < deadline,
+                "shell never went quiet"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn skipped_history_stamp_is_rechecked_when_the_file_vanishes_during_the_skip() {
+        // The skip verdict is only as good as the file it describes: if
+        // the scrollback file is deleted after the persist pass's first
+        // existence check but before `capture_history` answers "unchanged",
+        // trusting the stamp would report a successful snapshot with the
+        // history gone. The recheck after the skip verdict must force a
+        // recapture instead.
+        let dir = tempdir().unwrap();
+        let mgr = quiet_shell_manager(dir.path());
+        let sess = mgr.create("sh", "/tmp", SessionKind::Shell).unwrap();
+        wait_ring_quiet(&sess);
+        mgr.snapshot().unwrap();
+        let path = dir.path().join("scrollback").join("sh.bin");
+        assert!(path.exists(), "precondition: first snapshot wrote the scrollback");
+        let saved = sess.history_stamp();
+
+        // File still present at recheck: the skip verdict is trusted.
+        assert!(
+            SessionManager::capture_history_rechecking_existence(&sess, Some(saved), || true)
+                .is_none(),
+            "an unchanged ring with its file present must still skip"
+        );
+
+        // File deleted during the skip: recapture unconditionally.
+        let gone = path.clone();
+        let capture = SessionManager::capture_history_rechecking_existence(
+            &sess,
+            Some(saved),
+            move || {
+                std::fs::remove_file(&gone).unwrap();
+                false
+            },
+        )
+        .expect("a file vanishing during the skip must force a recapture");
+        assert_eq!(capture.0, saved);
+        assert_eq!(capture.1, sess.scrollback());
+        mgr.remove("sh").unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn same_name_same_length_new_epoch_persists() {
+        // The reused-name trap: incarnation A pushes N bytes and is saved;
+        // A is removed; incarnation B reuses the name and pushes a
+        // DIFFERENT N bytes. A byte-count-only cache calls B "unchanged"
+        // and never writes — leaving A's file (or, after remove deleted
+        // it, nothing) in place. The epoch in the stamp must force B's
+        // first write, and B's own second snapshot must then skip.
+        let dir = tempdir().unwrap();
+        let mgr = quiet_shell_manager(dir.path());
+        let scrollback_path = dir.path().join("scrollback").join("dup.bin");
+
+        let sess_a = mgr.create("dup", "/tmp", SessionKind::Shell).unwrap();
+        wait_ring_quiet(&sess_a);
+        sess_a.preload(b"aaa");
+        let expected_a = sess_a.scrollback();
+        assert!(expected_a.ends_with(b"aaa"), "precondition: preload landed");
+        mgr.snapshot().unwrap();
+        assert_eq!(std::fs::read(&scrollback_path).unwrap(), expected_a);
+        let stamp_a = sess_a.history_stamp();
+        mgr.remove("dup").unwrap();
+        assert!(!scrollback_path.exists(), "remove must delete the old file");
+
+        let sess_b = mgr.create("dup", "/tmp", SessionKind::Shell).unwrap();
+        wait_ring_quiet(&sess_b);
+        sess_b.preload(b"xyz"); // same total pushed bytes as A, new epoch
+        let expected_b = sess_b.scrollback();
+        assert!(expected_b.ends_with(b"xyz"), "precondition: preload landed");
+        assert_eq!(expected_a.len(), expected_b.len(), "precondition: same length");
+        assert_ne!(expected_a, expected_b, "precondition: different bytes");
+        assert_eq!(sess_b.scrollback_written(), stamp_a.written);
+        assert_ne!(sess_b.history_stamp().epoch, stamp_a.epoch);
+        mgr.snapshot().unwrap();
+        assert_eq!(
+            std::fs::read(&scrollback_path).unwrap(),
+            expected_b,
+            "the new incarnation's same-length scrollback was never written"
+        );
+        assert_eq!(
+            mgr.persisted_scrollback.lock().unwrap().get("dup").copied(),
+            Some(sess_b.history_stamp()),
+            "the saved stamp must describe incarnation B, not A"
+        );
+
+        // Second snapshot of the quiet incarnation: verified skip (the
+        // atomic replacement would have changed the inode).
+        use std::os::unix::fs::MetadataExt;
+        let inode = std::fs::metadata(&scrollback_path).unwrap().ino();
+        mgr.snapshot().unwrap();
+        assert_eq!(
+            std::fs::metadata(&scrollback_path).unwrap().ino(),
+            inode,
+            "a quiet re-snapshot rewrote the scrollback"
+        );
+        mgr.remove("dup").unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn failed_history_still_saves_cwd() {
+        // Component isolation inside one pane: when the scrollback write
+        // fails, the live-cwd metadata must STILL persist (the old code
+        // aborted the pane at the first `?`), the snapshot must report
+        // failure overall, and a later retry must repair the history.
+        let dir = tempdir().unwrap();
+        let mgr = SessionManager::new(dir.path()).unwrap();
+        mgr.create("sh", "/tmp", SessionKind::Shell).unwrap();
+        let sess = mgr.session("sh").unwrap();
+        let target = std::fs::canonicalize(dir.path()).unwrap();
+        sess.write(format!("cd '{}'\n", target.display()).as_bytes())
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while sess.live_cwd() != Some(target.clone()) {
+            assert!(std::time::Instant::now() < deadline, "shell never cd'd");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        mgr.snapshot().unwrap();
+        assert_eq!(mgr.store.read_session("sh").unwrap().unwrap().cwd, target);
+
+        // Break ONLY the history write: a directory squatting on the
+        // scrollback path makes the atomic rename fail deterministically.
+        let scrollback_path = dir.path().join("scrollback").join("sh.bin");
+        std::fs::remove_file(&scrollback_path).unwrap();
+        std::fs::create_dir(&scrollback_path).unwrap();
+        let other = std::fs::canonicalize("/tmp").unwrap();
+        sess.write(format!("cd '{}'\n", other.display()).as_bytes())
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while sess.live_cwd() != Some(other.clone()) {
+            assert!(std::time::Instant::now() < deadline, "shell never cd'd back");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        let err = mgr.snapshot().unwrap_err();
+        assert!(err.to_string().contains("sh"), "aggregate must name the pane: {err}");
+        assert_eq!(
+            mgr.store.read_session("sh").unwrap().unwrap().cwd,
+            other,
+            "cwd was not saved when the history write failed"
+        );
+        // Component health: metadata clock advanced, history did not, and
+        // the outstanding error explains the pane's state.
+        let health = mgr.snapshot_health();
+        let comp = &health.components["sh"];
+        assert!(comp.metadata > 0, "metadata component clock must advance");
+        assert!(comp.error.is_some(), "outstanding error must be recorded: {comp:?}");
+        assert_eq!(health.last_pass_failed_sessions, vec!["sh".to_string()]);
+        // No temp file leaked by the failed history attempt.
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path().join("scrollback"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "failed history write left temps: {leftovers:?}");
+
+        // Repair + retry: history lands now, cwd untouched (only the dirty
+        // component is rewritten — then a quiet snapshot skips history).
+        std::fs::remove_dir(&scrollback_path).unwrap();
+        mgr.snapshot().unwrap();
+        assert!(scrollback_path.exists(), "retry did not repair the history");
+        assert_eq!(
+            mgr.store.read_session("sh").unwrap().unwrap().cwd,
+            other,
+            "retry clobbered the saved cwd"
+        );
+        let health = mgr.snapshot_health();
+        let comp = &health.components["sh"];
+        assert!(comp.history > 0, "history clock must advance after repair");
+        assert!(comp.error.is_none(), "error must clear after a full success");
+        mgr.remove("sh").unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn corrupt_live_meta_fails_snapshot() {
+        // A live session whose stored metadata no longer parses is corrupt
+        // REQUIRED state: the snapshot must fail for that pane (never
+        // overwrite the corrupt record with defaults, never trust a
+        // guessed identity) — while still attempting its history.
+        let dir = tempdir().unwrap();
+        let mgr = quiet_shell_manager(dir.path());
+        mgr.create("victim", "/tmp", SessionKind::Shell).unwrap();
+        let sess = mgr.session("victim").unwrap();
+        wait_ring_quiet(&sess);
+        mgr.snapshot().unwrap();
+
+        let meta_path = dir.path().join("sessions").join("victim.json");
+        let garbage = b"{ this is not session metadata at all, deliberately long";
+        std::fs::write(&meta_path, garbage).unwrap();
+        let scrollback_path = dir.path().join("scrollback").join("victim.bin");
+        std::fs::remove_file(&scrollback_path).unwrap();
+
+        let err = mgr.snapshot().unwrap_err();
+        assert!(err.to_string().contains("victim"), "aggregate must name the pane: {err}");
+        assert_eq!(
+            std::fs::read(&meta_path).unwrap(),
+            garbage,
+            "corrupt metadata was overwritten with defaults"
+        );
+        assert!(
+            scrollback_path.exists(),
+            "history was not attempted despite the corrupt metadata"
+        );
+        let health = mgr.snapshot_health();
+        assert!(
+            health.components["victim"].error.is_some(),
+            "the corrupt-metadata failure must be visible in health"
+        );
+        assert!(
+            !health.sessions.contains_key("victim")
+                || health.last_pass_failed_sessions.contains(&"victim".to_string()),
+            "a corrupt-meta pane must not read as cleanly persisted"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn one_bad_pane_does_not_block_siblings() {
+        // Per-pane isolation across the pass: one pane's corrupt metadata
+        // fails that pane (counted + named), while its sibling persists
+        // fully and shows fresh in health.
+        let dir = tempdir().unwrap();
+        let mgr = quiet_shell_manager(dir.path());
+        mgr.create("bad", "/tmp", SessionKind::Shell).unwrap();
+        mgr.create("good", "/tmp", SessionKind::Shell).unwrap();
+        let good = mgr.session("good").unwrap();
+        wait_ring_quiet(&good);
+        let bad_sess = mgr.session("bad").unwrap();
+        wait_ring_quiet(&bad_sess);
+
+        std::fs::write(
+            dir.path().join("sessions").join("bad.json"),
+            b"{ nope, corrupt metadata, definitely seventeen bytes longer than valid",
+        )
+        .unwrap();
+
+        let err = mgr.snapshot().unwrap_err();
+        assert!(err.to_string().contains("bad"), "aggregate must name the bad pane: {err}");
+        let good_path = dir.path().join("scrollback").join("good.bin");
+        assert_eq!(
+            std::fs::read(&good_path).unwrap(),
+            good.scrollback(),
+            "the healthy sibling was not persisted"
+        );
+        let health = mgr.snapshot_health();
+        assert!(health.sessions.contains_key("good"), "good pane must be fresh in health");
+        assert_eq!(health.last_pass_failed_sessions, vec!["bad".to_string()]);
+        assert!(health.components["good"].error.is_none());
+        assert!(health.components["bad"].error.is_some());
+        mgr.remove("bad").ok();
+        mgr.remove("good").ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn partial_final_snapshot_has_no_clean_marker() {
+        // Marker semantics end-to-end (manager half): a final snapshot with
+        // a failing pane must NOT arm the clean marker; the next boot then
+        // treats the shutdown as incomplete. A repaired retry marks clean.
+        let dir = tempdir().unwrap();
+        let mgr = quiet_shell_manager(dir.path());
+        mgr.create("pane", "/tmp", SessionKind::Shell).unwrap();
+        let sess = mgr.session("pane").unwrap();
+        wait_ring_quiet(&sess);
+        mgr.snapshot().unwrap();
+
+        let scrollback_path = dir.path().join("scrollback").join("pane.bin");
+        std::fs::remove_file(&scrollback_path).unwrap();
+        std::fs::create_dir(&scrollback_path).unwrap();
+        sess.preload(b"zz"); // dirty the ring so the write is truly attempted
+        let marker = dir.path().join("clean-shutdown");
+        assert!(
+            mgr.shutdown_after_final_snapshot().is_err(),
+            "a partial final snapshot must fail"
+        );
+        assert!(
+            !marker.exists(),
+            "clean marker written after a partial final snapshot"
+        );
+        std::fs::remove_dir(&scrollback_path).unwrap();
+        mgr.shutdown_after_final_snapshot().unwrap();
+        assert!(marker.exists(), "a successful final snapshot must mark clean");
+        mgr.remove("pane").unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn advisory_health_write_failure_is_visible() {
+        // The health file is advisory: its write failure must not fail the
+        // snapshot, but it must be COUNTED (live + carried into the next
+        // successful write) — the file cannot attest to its own failure.
+        let dir = tempdir().unwrap();
+        let mgr = quiet_shell_manager(dir.path());
+        mgr.create("pane", "/tmp", SessionKind::Shell).unwrap();
+        let sess = mgr.session("pane").unwrap();
+        wait_ring_quiet(&sess);
+
+        let health_path = dir.path().join("snapshot-health.json");
+        std::fs::create_dir(&health_path).unwrap();
+        mgr.snapshot().unwrap();
+        assert!(
+            mgr.snapshot_health().health_write_failures >= 1,
+            "health write failure was swallowed without a trace"
+        );
+        assert!(
+            mgr.store.read_snapshot_health().is_none(),
+            "no readable health file may appear while its path is a directory"
+        );
+
+        std::fs::remove_dir(&health_path).unwrap();
+        mgr.snapshot().unwrap();
+        let on_disk = mgr.store.read_snapshot_health().expect("health must land after repair");
+        assert!(
+            on_disk.health_write_failures >= 1,
+            "the next successful health write must carry the failure count"
+        );
+        mgr.remove("pane").unwrap();
     }
 
     #[test]
@@ -4965,6 +6767,109 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_session_coalesces_a_concurrent_hook_burst() {
+        // Real concurrent hook callers (duplicate rotations of one pane
+        // included): every caller gets its own truthful result, each
+        // pane is captured, and one shared health publish names them all.
+        let dir = tempdir().unwrap();
+        let mgr = Arc::new(SessionManager::new(dir.path()).unwrap());
+        for name in ["burst-a", "burst-b", "burst-c"] {
+            mgr.create(name, dir.path(), SessionKind::Shell).unwrap();
+        }
+        let barrier = Arc::new(Barrier::new(6));
+        let mut threads = Vec::new();
+        for name in ["burst-a", "burst-b", "burst-c", "burst-a", "burst-a", "burst-b"] {
+            let mgr = Arc::clone(&mgr);
+            let barrier = Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                mgr.snapshot_session(name)
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap().unwrap();
+        }
+        let health = mgr.store.read_snapshot_health().expect("health must be written");
+        assert_eq!(health.failures, 0);
+        for name in ["burst-a", "burst-b", "burst-c"] {
+            assert!(health.sessions.contains_key(name), "health must name {name}");
+            assert!(mgr.store.scrollback_exists(name), "scrollback must land for {name}");
+            mgr.remove(name).unwrap();
+        }
+    }
+
+    #[test]
+    fn coalesced_capture_isolates_one_failing_pane() {
+        // One pane's write failure inside a coalesced batch fails only
+        // its own waiters; the sibling capture still lands and acks.
+        let dir = tempdir().unwrap();
+        let mgr = Arc::new(SessionManager::new(dir.path()).unwrap());
+        mgr.create("good", dir.path(), SessionKind::Shell).unwrap();
+        mgr.create("bad", dir.path(), SessionKind::Shell).unwrap();
+        std::fs::create_dir_all(dir.path().join("scrollback/bad.bin")).unwrap();
+        let barrier = Arc::new(Barrier::new(2));
+        let mut threads = Vec::new();
+        for name in ["good", "bad"] {
+            let mgr = Arc::clone(&mgr);
+            let barrier = Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                (name, mgr.snapshot_session(name))
+            }));
+        }
+        let mut results: HashMap<&str, anyhow::Result<()>> = HashMap::new();
+        for thread in threads {
+            let (name, result) = thread.join().unwrap();
+            results.insert(name, result);
+        }
+        assert!(results["good"].is_ok(), "good pane must ack: {:?}", results["good"]);
+        assert!(results["bad"].is_err(), "bad pane must not ack a partial capture");
+        let health = mgr.store.read_snapshot_health().expect("health must be written");
+        assert!(health.sessions.contains_key("good"), "good pane must persist despite bad");
+        assert!(!health.sessions.contains_key("bad"));
+        assert!(health.failures >= 1, "the failure must be counted");
+        mgr.remove("good").unwrap();
+        std::fs::remove_dir_all(dir.path().join("scrollback/bad.bin")).unwrap();
+        mgr.remove("bad").unwrap();
+    }
+
+    #[test]
+    fn coalesced_capture_refuses_a_replaced_incarnation() {
+        // A batch anchored to a dead incarnation must reject before
+        // publishing anything: it cannot ack, and it must not persist
+        // the replacement session that reused the name.
+        let dir = tempdir().unwrap();
+        let mgr = SessionManager::new(dir.path()).unwrap();
+        let old = mgr.create("dup", dir.path(), SessionKind::Shell).unwrap();
+        let old_epoch = old.scrollback_epoch();
+        mgr.remove("dup").unwrap();
+        let new = mgr.create("dup", dir.path(), SessionKind::Shell).unwrap();
+        assert_ne!(new.scrollback_epoch(), old_epoch);
+        let stale = crate::capture_queue::CapturedItem {
+            key: crate::capture_queue::CaptureKey {
+                incarnation: old_epoch,
+                generation: 1,
+            },
+            distinct: ("dup".to_string(), old_epoch),
+            payload: ("dup".to_string(), Arc::clone(&old), old_epoch),
+        };
+        let results = {
+            let _maint = mgr.maintenance.lock().unwrap();
+            mgr.execute_capture_batch(&[stale])
+        };
+        let error = results[&1].clone().unwrap_err();
+        assert!(error.contains("incarnation"), "stale batch must refuse: {error}");
+        assert!(
+            !mgr.store.scrollback_exists("dup"),
+            "stale batch must not persist the replacement incarnation"
+        );
+        // The live incarnation captures normally afterwards.
+        mgr.snapshot_session("dup").unwrap();
+        assert!(mgr.store.scrollback_exists("dup"));
+        mgr.remove("dup").unwrap();
+    }
+
+    #[test]
     fn a_failing_session_does_not_block_the_rest_of_a_snapshot() {
         let dir = tempdir().unwrap();
         let mgr = SessionManager::new(dir.path()).unwrap();
@@ -5064,6 +6969,206 @@ mod tests {
         mgr.persist_live_cwd("shell-with-muse", &sess, false, &gone);
         let meta = mgr.store.read_session("shell-with-muse").unwrap().unwrap();
         assert!(!meta.resume_as_muse, "sustained absence downgrades");
+    }
+
+    /// Serializes the `XDG_DATA_HOME`-pointing Muse tests below: the env
+    /// var is process-wide, so two of them running in parallel would scan
+    /// each other's synthetic stores.
+    #[cfg(unix)]
+    static MUSE_STORE_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Point Muse's session-store discovery (`XDG_DATA_HOME`) at a
+    /// synthetic fixture for one test, restoring the previous value on
+    /// drop — including on panic.
+    #[cfg(unix)]
+    struct MuseStoreEnv(Option<OsString>);
+
+    #[cfg(unix)]
+    impl MuseStoreEnv {
+        fn point_at(path: &Path) -> Self {
+            let previous = std::env::var_os("XDG_DATA_HOME");
+            std::env::set_var("XDG_DATA_HOME", path);
+            Self(previous)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for MuseStoreEnv {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(value) => std::env::set_var("XDG_DATA_HOME", value),
+                None => std::env::remove_var("XDG_DATA_HOME"),
+            }
+        }
+    }
+
+    /// Write one synthetic Muse store entry under
+    /// `$XDG_DATA_HOME/muse/sessions/YYYY/MM/DD/<id>/session.jsonl`, bound
+    /// to `workspace_root` and the CLI `pid` — the two facts the recording
+    /// scan matches on (see `crate::muse::find_session_for_pids`).
+    #[cfg(unix)]
+    fn write_muse_store_session(xdg: &Path, workspace_root: &Path, pid: u32, id: &str) {
+        let day = xdg
+            .join("muse")
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("20");
+        let session_dir = day.join(id);
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let root = workspace_root.to_string_lossy().into_owned();
+        let lines = [
+            serde_json::json!({
+                "schema_version": 1,
+                "stream": {"kind": "session", "id": id},
+                "sequence": 3,
+                "recorded_at": 1000,
+                "payload_type": "runtime.session.metadata",
+                "payload": {"kind": "metadata", "record": {"workspace_root": root}},
+            }),
+            serde_json::json!({
+                "schema_version": 1,
+                "stream": {"kind": "session", "id": id},
+                "sequence": 4,
+                "recorded_at": 1001,
+                "payload_type": "runtime.session.route_facts",
+                "payload": {"kind": "route_facts", "record": {"pid": pid}},
+            }),
+        ];
+        let body = lines
+            .iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(session_dir.join("session.jsonl"), body).unwrap();
+    }
+
+    /// A shell pane that has just `cd`ed to `target` (canonical), plus the
+    /// fake process table of a hand-started Muse under it. The Muse pid
+    /// is absurd on purpose: discovery runs against the synthetic table
+    /// and store, so no real Muse process can collide.
+    #[cfg(unix)]
+    fn shell_after_cd_with_fake_muse(
+        mgr: &SessionManager,
+        name: &str,
+        target: &Path,
+    ) -> (Arc<PtySession>, Vec<crate::procinfo::ProcEntry>, u32) {
+        use crate::procinfo::ProcEntry;
+
+        let sess = mgr.create(name, "/tmp", SessionKind::Shell).unwrap();
+        sess.write(format!("cd '{}'\n", target.display()).as_bytes())
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while sess.live_cwd() != Some(target.to_path_buf()) {
+            assert!(std::time::Instant::now() < deadline, "shell never cd'd");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let root = sess.pid().expect("a live shell has a pid");
+        let muse_pid = u32::MAX - 1;
+        let table = vec![
+            ProcEntry { pid: root, ppid: 1, comm: "bash".into(), rss_kb: 0 },
+            ProcEntry {
+                pid: muse_pid,
+                ppid: root,
+                comm: "muse-bin-1.1.1-R2514.1".into(),
+                rss_kb: 0,
+            },
+        ];
+        (sess, table, muse_pid)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn muse_recording_uses_the_cwd_captured_in_the_same_pass() {
+        // The same-tick trap: the user `cd`s and hand-starts Muse inside
+        // one snapshot interval. The metadata component updates the stored
+        // cwd in this pass, but the meta it started from still names the
+        // old folder — a recording scan bound to that stale cwd misses the
+        // conversation (bound to the new folder) and, because final
+        // snapshots never scan, a shutdown right after loses the id for
+        // good. The scan must use the cwd captured in this pass.
+        let dir = tempdir().unwrap();
+        let mgr = SessionManager::new(dir.path()).unwrap();
+        let name = "shell-with-muse-same-pass";
+        let target = std::fs::canonicalize(dir.path()).unwrap();
+        let (sess, table, muse_pid) = shell_after_cd_with_fake_muse(&mgr, name, &target);
+
+        let xdg = tempdir().unwrap();
+        let session_id = "01a08f86-013a-7a13-9a1f-6298f3efe1d1";
+        write_muse_store_session(xdg.path(), &target, muse_pid, session_id);
+        let _lock = MUSE_STORE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = MuseStoreEnv::point_at(xdg.path());
+
+        let outcome = mgr.persist_one(name, &sess, false, &table);
+        assert_eq!(outcome.metadata, ComponentOutcome::Saved);
+        assert_eq!(
+            outcome.recording,
+            ComponentOutcome::Saved,
+            "cd + hand-started Muse in one tick must record in that tick: {outcome:?}"
+        );
+        let recording = mgr
+            .store
+            .read_claude(name)
+            .unwrap()
+            .expect("the recording must land in the same pass");
+        assert_eq!(recording.session_id, session_id);
+        assert_eq!(recording.agent_kind, Some(SessionKind::Muse));
+        assert_eq!(recording.cwd, target);
+        let meta = mgr.store.read_session(name).unwrap().unwrap();
+        assert_eq!(meta.cwd, target);
+        assert!(meta.resume_as_muse);
+        mgr.remove(name).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn muse_recording_survives_a_failed_metadata_write_in_the_same_pass() {
+        // Component independence with the coherent cwd: when the metadata
+        // write itself fails, the recording component must still run —
+        // and still bind by the cwd captured in this pass, not the stale
+        // pre-update `meta.cwd`. The failure is the outcome; it neither
+        // skips nor mis-binds the recording.
+        let dir = tempdir().unwrap();
+        let mgr = SessionManager::new(dir.path()).unwrap();
+        let name = "shell-with-muse-metadata-fails";
+        let target = std::fs::canonicalize(dir.path()).unwrap();
+        let (sess, table, muse_pid) = shell_after_cd_with_fake_muse(&mgr, name, &target);
+
+        let xdg = tempdir().unwrap();
+        let session_id = "01a08f86-013a-7a13-9a1f-6298f3efe1d1";
+        write_muse_store_session(xdg.path(), &target, muse_pid, session_id);
+        let _lock = MUSE_STORE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = MuseStoreEnv::point_at(xdg.path());
+
+        // Break ONLY the metadata write: the sessions dir goes read-only
+        // (reads still work; the atomic temp creation cannot).
+        let sessions_dir = dir.path().join("sessions");
+        std::fs::set_permissions(&sessions_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let outcome = mgr.persist_one(name, &sess, false, &table);
+        std::fs::set_permissions(&sessions_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(
+            matches!(outcome.metadata, ComponentOutcome::Failed(_)),
+            "the metadata write must fail: {outcome:?}"
+        );
+        assert_eq!(
+            outcome.recording,
+            ComponentOutcome::Saved,
+            "a failed metadata write must not skip or mis-bind the recording: {outcome:?}"
+        );
+        let recording = mgr
+            .store
+            .read_claude(name)
+            .unwrap()
+            .expect("the recording must land despite the metadata failure");
+        assert_eq!(recording.session_id, session_id);
+        assert_eq!(recording.agent_kind, Some(SessionKind::Muse));
+        assert_eq!(recording.cwd, target);
+        mgr.remove(name).unwrap();
     }
 
     #[test]
@@ -5417,6 +7522,171 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn memory_policy_preserves_the_foreground_at_selection_and_recheck() {
+        // The host policy already preserved the foreground slot; the memory
+        // policy must too, both when candidates are snapshot and when the
+        // final recheck runs after any snapshot delay.
+        let dir = tempdir().unwrap();
+        let mgr = SessionManager::new(dir.path()).unwrap();
+        let session = fake_agent(&mgr, "agent");
+        record_resume_id(&mgr, "agent", dir.path());
+
+        mgr.focus_session("agent").unwrap();
+        let eligible_at = session.last_used_ms() + RECENT_USE_MS;
+        let candidates = mgr.memory_candidates(&HashMap::from([("agent".to_string(), 10)]));
+        assert!(candidates[0].foreground, "the focused slot is reported");
+        assert!(
+            crate::memory_guardian::select_candidate(eligible_at, &candidates).is_none(),
+            "selection must skip the foreground pane",
+        );
+
+        let error = mgr.suspend_for_memory("agent", eligible_at).unwrap_err();
+        assert!(error.to_string().contains("foreground"), "{error}");
+        assert_eq!(session.suspend_origin(), SuspendOrigin::None);
+
+        // Manual freeze of the foreground pane is a different path and
+        // stays available.
+        mgr.suspend("agent", SuspendOrigin::Manual).unwrap();
+        assert_eq!(session.suspend_origin(), SuspendOrigin::Manual);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn bound_suspend_rejects_a_replaced_incarnation() {
+        let dir = tempdir().unwrap();
+        let mgr = SessionManager::new(dir.path()).unwrap();
+        let session = fake_agent(&mgr, "agent");
+        record_resume_id(&mgr, "agent", dir.path());
+        let eligible_at = session.last_used_ms() + RECENT_USE_MS;
+
+        let selected = mgr.memory_candidates(&HashMap::from([("agent".to_string(), 10)]));
+        let bound = BoundCandidate {
+            name: selected[0].name.clone(),
+            slot: selected[0].slot,
+            incarnation: selected[0].incarnation,
+            pid: selected[0].pid,
+            pid_start_time: selected[0].pid_start_time,
+        };
+
+        // A new live session reusing the same name and slot is a different
+        // incarnation: the stale bound selection must not park it.
+        let replacement = fake_agent_with_slot(&mgr, "agent", 1);
+        let error = mgr.suspend_for_memory_bound(&bound, eligible_at).unwrap_err();
+        assert!(error.to_string().contains("incarnation"), "{error}");
+        assert_eq!(replacement.suspend_origin(), SuspendOrigin::None);
+        assert_eq!(session.suspend_origin(), SuspendOrigin::None);
+
+        // Even a forged bound matching the replacement's name, slot and
+        // child pid must fail on the incarnation alone: a recreated
+        // session can reuse all three (and the freed allocation address
+        // a raw-pointer identity would have compared).
+        let forged = BoundCandidate {
+            pid: replacement.pid(),
+            ..bound.clone()
+        };
+        let error = mgr.suspend_for_memory_bound(&forged, eligible_at).unwrap_err();
+        assert!(error.to_string().contains("incarnation"), "{error}");
+        assert_eq!(replacement.suspend_origin(), SuspendOrigin::None);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn bound_suspend_parks_the_unchanged_incarnation() {
+        let dir = tempdir().unwrap();
+        let mgr = SessionManager::new(dir.path()).unwrap();
+        let session = fake_agent(&mgr, "agent");
+        record_resume_id(&mgr, "agent", dir.path());
+        let eligible_at = session.last_used_ms() + RECENT_USE_MS;
+
+        let selected = mgr.memory_candidates(&HashMap::from([("agent".to_string(), 10)]));
+        let bound = BoundCandidate {
+            name: selected[0].name.clone(),
+            slot: selected[0].slot,
+            incarnation: selected[0].incarnation,
+            pid: selected[0].pid,
+            pid_start_time: selected[0].pid_start_time,
+        };
+        mgr.suspend_for_memory_bound(&bound, eligible_at).unwrap();
+        assert_eq!(session.suspend_origin(), SuspendOrigin::Pressure);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn bound_suspend_refuses_unbound_and_stale_pid_start_identity() {
+        let dir = tempdir().unwrap();
+        let mgr = SessionManager::new(dir.path()).unwrap();
+        let session = fake_agent(&mgr, "agent");
+        record_resume_id(&mgr, "agent", dir.path());
+        let eligible_at = session.last_used_ms() + RECENT_USE_MS;
+
+        let selected = mgr.memory_candidates(&HashMap::from([("agent".to_string(), 10)]));
+        let bound = BoundCandidate {
+            name: selected[0].name.clone(),
+            slot: selected[0].slot,
+            incarnation: selected[0].incarnation,
+            pid: selected[0].pid,
+            pid_start_time: selected[0].pid_start_time,
+        };
+
+        // An unbound selection (no proved incarnation) never parks, even
+        // when every other field matches the live session.
+        let unbound = BoundCandidate {
+            incarnation: 0,
+            ..bound.clone()
+        };
+        let error = mgr.suspend_for_memory_bound(&unbound, eligible_at).unwrap_err();
+        assert!(error.to_string().contains("incarnation"), "{error}");
+        assert_eq!(session.suspend_origin(), SuspendOrigin::None);
+
+        // A pid start identity from a previous holder of the pid number
+        // refuses the park under the same incarnation.
+        let stale_pid = BoundCandidate {
+            pid_start_time: Some(u64::MAX),
+            ..bound.clone()
+        };
+        let error = mgr.suspend_for_memory_bound(&stale_pid, eligible_at).unwrap_err();
+        assert!(error.to_string().contains("incarnation"), "{error}");
+        assert_eq!(session.suspend_origin(), SuspendOrigin::None);
+
+        // Control: the unchanged bound selection still parks, so both
+        // refusals above were the identity recheck, not a broken setup.
+        mgr.suspend_for_memory_bound(&bound, eligible_at).unwrap();
+        assert_eq!(session.suspend_origin(), SuspendOrigin::Pressure);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn shadow_candidates_fail_closed_without_an_idleness_signal() {
+        let dir = tempdir().unwrap();
+        let mgr = SessionManager::new(dir.path()).unwrap();
+        let session = fake_agent(&mgr, "agent");
+        record_resume_id(&mgr, "agent", dir.path());
+
+        let candidates = mgr.shadow_candidates(
+            &HashMap::from([("agent".to_string(), 10)]),
+            true,
+        );
+        assert_eq!(candidates.len(), 1);
+        assert!(!candidates[0].agent_idle_verified);
+        assert!(candidates[0].child_work_outstanding);
+        assert!(candidates[0].reading_complete);
+        assert!(candidates[0].recording_valid);
+
+        // Even hours later the advisory policy names nothing: silence is
+        // not verified idleness, and shadow computation never signals.
+        let recommendations = crate::memory_guardian::recommend(
+            session.last_used_ms() + 2 * 60 * 60 * 1000,
+            9_000,
+            1_000,
+            &candidates,
+            &crate::memory_guardian::ShadowHistory::default(),
+        );
+        assert!(recommendations.is_empty());
+        assert_eq!(session.suspend_origin(), SuspendOrigin::None);
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn output_waiting_on_a_saturated_subscriber_blocks_memory_suspend() {
         let dir = tempdir().unwrap();
         let mgr = SessionManager::new(dir.path()).unwrap();
@@ -5502,6 +7772,19 @@ mod tests {
     }
 
     #[test]
+    fn memory_details_on_empty_manager_is_unavailable_not_zeroed() {
+        let dir = tempdir().unwrap();
+        let mgr = SessionManager::new(dir.path()).unwrap();
+        let report = mgr.memory_details().unwrap();
+        assert_eq!(report.source, amber_core::proto::MEMORY_SOURCE_UNAVAILABLE);
+        assert_eq!(report.sessions_total, 0);
+        assert!(report.sessions.is_empty());
+        assert_eq!(report.charged_kib, None);
+        assert_eq!(report.anon_kib, None);
+        assert!(report.sampled_at_ms > 0);
+    }
+
+    #[test]
     fn enabled_cgroup_requires_an_aggregate_memory_sample() {
         let error = require_cgroup_aggregate(None).unwrap_err();
         assert!(error.to_string().contains("aggregate memory.current"));
@@ -5546,6 +7829,456 @@ mod tests {
             .scrollback()
             .windows(b"forbidden-input".len())
             .any(|bytes| bytes == b"forbidden-input"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn pressure_pending_rejects_input_instead_of_crossing_the_freeze() {
+        let dir = tempdir().unwrap();
+        let mgr = SessionManager::new(dir.path()).unwrap();
+        let session = fake_agent(&mgr, "agent");
+        // A pressure park has been claimed but the supervisor has not
+        // reported `suspended` yet (run_state is still `claude`): the
+        // phase is in flight, so admission must refuse whole rather
+        // than queue bytes for the next phase.
+        session.claim_suspend(SuspendOrigin::Pressure).unwrap();
+
+        let error = mgr.admit_input("agent", b"too-early\n").unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("suspended"), "unexpected error: {message}");
+        assert!(!message.contains("manually"), "pressure refusal mislabelled: {message}");
+        assert!(session.input_outstanding_bytes() == 0, "refused bytes were queued anyway");
+    }
+
+    /// A `fake_agent` whose pty slave the child itself switches to raw
+    /// mode (`stty raw -echo`) before announcing READY. A canonical
+    /// ldisc silently discards overlong input, so master writes
+    /// complete against any reader, stopped or not — no wedge. In raw
+    /// mode a stopped reader leaves the master's blocking `write`
+    /// parked mid-chunk, which is the deterministic queue wedge these
+    /// tests need. Running `stty` inside the pane (rather than flipping
+    /// termios through `/proc/<pid>/fd/0`) keeps the fixture portable
+    /// to macOS, and READY is printed only after `stty` succeeds, so
+    /// waiting for it proves raw mode is live; a `stty` failure
+    /// surfaces as a loud wait timeout, never a silent skip.
+    #[cfg(all(test, unix))]
+    fn fake_raw_agent(mgr: &SessionManager, name: &str) -> Arc<PtySession> {
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg("-c");
+        cmd.arg(
+            "stty raw -echo || exit 99; \
+             trap 'printf RESUME_SIGNAL\\n' USR2; \
+             trap 'printf SUSPEND_SIGNAL\\n' USR1; \
+             printf READY\\n; \
+             while :; do \
+               if IFS= read -r line; then printf 'INPUT:%s\\n' \"$line\"; \
+               else sleep 0.05; fi; \
+             done",
+        );
+        let session = Arc::new(PtySession::spawn(cmd, 24, 80, 4096).unwrap());
+        wait_for_output(&session, b"READY");
+        mgr.store
+            .write_session(&SessionMeta {
+                name: name.to_string(),
+                cwd: PathBuf::from("/tmp"),
+                kind: SessionKind::Claude,
+                updated: 1,
+                title: None,
+                resume_as_claude: false,
+                resume_as_muse: false,
+                resume_as_codex: false,
+                run_state: None,
+                slot: 1,
+                protected: false,
+            })
+            .unwrap();
+        session.set_run_state(Some("claude".into()));
+        mgr.sessions
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), Arc::clone(&session));
+        session
+    }
+
+    /// The one-letter process state of `pid` (Linux `/proc` first, then
+    /// `ps` so macOS needs no procfs). `None` only when the state cannot
+    /// be read at all — callers assert on that instead of skipping.
+    #[cfg(all(test, unix))]
+    fn process_state(pid: u32) -> Option<String> {
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            let state = stat
+                .rsplit_once(") ")
+                .map(|(_, rest)| rest.split_whitespace().next().unwrap_or_default().to_string());
+            if state.as_deref().is_some_and(|s| !s.is_empty()) {
+                return state;
+            }
+        }
+        let out = std::process::Command::new("ps")
+            .args(["-o", "state=", "-p", &pid.to_string()])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .chars()
+            .next()
+            .map(|c| c.to_string())
+    }
+
+    /// Stop `pid` and wait until the stop has actually taken effect.
+    /// `kill(SIGSTOP)` only queues the signal: admitting immediately
+    /// can race a still-running reader, whose canonical line discipline
+    /// happily discards overlong input and lets the queue "drain" into
+    /// the void. Polling process state makes the wedge deterministic
+    /// on Linux and macOS alike; an unreadable state is a loud failure,
+    /// never a silent pass.
+    #[cfg(all(test, unix))]
+    fn stop_and_wait_stopped(pid: u32) {
+        let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGSTOP) };
+        assert_eq!(rc, 0, "SIGSTOP failed for pid {pid}");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match process_state(pid) {
+                Some(state) if state.starts_with('T') || state.starts_with('t') => return,
+                Some(_) => {}
+                None => panic!("cannot read the state of pid {pid} to confirm SIGSTOP"),
+            }
+            assert!(std::time::Instant::now() < deadline, "child {pid} never stopped");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Prove the wedge is real before a test asks for a freeze or a
+    /// phase change: every admitted frame stays `Pending` and every
+    /// admitted byte stays outstanding for a bounded settle window
+    /// while the child is stopped. Polling (not one fixed sleep) so a
+    /// late-starting queue worker cannot masquerade as wedged, and a
+    /// frame that completes against the stopped child fails here at
+    /// once — the `Pending` half of the `Partial`-vs-`Pending` proof
+    /// in `phase_change_cancels_queued_suffix_but_keeps_queue_open`.
+    #[cfg(all(test, unix))]
+    fn assert_wedged_pending(
+        session: &PtySession,
+        expected_outstanding: usize,
+        tickets: &[crate::input_queue::Ticket],
+    ) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let settle_until = std::time::Instant::now() + Duration::from_millis(300);
+        loop {
+            for ticket in tickets {
+                assert_eq!(
+                    ticket.outcome(),
+                    crate::input_queue::TicketOutcome::Pending,
+                    "frame completed against a stopped child: {ticket:?}"
+                );
+            }
+            assert_eq!(
+                session.input_outstanding_bytes(),
+                expected_outstanding,
+                "queued bytes drained against a stopped child"
+            );
+            if std::time::Instant::now() >= settle_until {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "input queue never settled into a wedge"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn suspend_refuses_while_input_queued_and_preserves_future_input() {
+        let dir = tempdir().unwrap();
+        let mgr = SessionManager::new(dir.path()).unwrap();
+        let session = fake_raw_agent(&mgr, "agent");
+        let pid = session.pid().expect("fake agent pid");
+        // READY (waited for inside `fake_raw_agent`, printed only after
+        // `stty raw -echo` succeeded) proves the slave is raw. Stop the
+        // reader, then queue a frame that cannot drain: in raw mode a
+        // stopped reader leaves the master write parked mid-chunk, so
+        // the frame stays queued/in-flight indefinitely — no platform
+        // skip, on Linux or macOS.
+        stop_and_wait_stopped(pid);
+        let mut big = vec![b'x'; 128 * 1024];
+        big.push(b'\n');
+        let ticket = mgr.admit_input("agent", &big).unwrap();
+        assert_eq!(session.input_outstanding_bytes(), big.len());
+        // Let the worker reach its blocked write, then prove the wedge
+        // is real (frame still Pending, nothing drained) before asking
+        // for the freeze.
+        assert_wedged_pending(&session, big.len(), std::slice::from_ref(&ticket));
+
+        // The freeze must refuse atomically and visibly…
+        let error = mgr.suspend("agent", SuspendOrigin::Manual).unwrap_err();
+        assert!(
+            error.to_string().contains("queued input"),
+            "unexpected suspend error: {error}"
+        );
+        assert_eq!(session.suspend_origin(), SuspendOrigin::None);
+        assert_eq!(session.run_state().as_deref(), Some("claude"));
+
+        // …the queued frame still lands in the phase it was admitted
+        // to once the reader resumes…
+        let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGCONT) };
+        assert_eq!(rc, 0, "SIGCONT to fake agent failed");
+        assert_eq!(ticket.wait(), crate::input_queue::TicketOutcome::Written);
+
+        // …and with the queue drained the same freeze now succeeds,
+        // after which resume reopens future input on the same pty.
+        mgr.suspend("agent", SuspendOrigin::Manual).unwrap();
+        wait_for_output(&session, b"SUSPEND_SIGNAL");
+        assert_eq!(session.suspend_origin(), SuspendOrigin::Manual);
+        // The real supervisor confirms the park before a resume can
+        // signal it back.
+        assert!(mgr.set_run_state_report("agent", "suspended", 1).unwrap());
+        assert!(mgr.resume("agent", ResumeCause::Manual).unwrap());
+        wait_for_output(&session, b"RESUME_SIGNAL");
+        mgr.write("agent", b"after-resume\n").unwrap();
+        wait_for_output(&session, b"INPUT:after-resume");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn manual_suspend_refuses_fast_while_input_busy_without_claim_or_write() {
+        let dir = tempdir().unwrap();
+        let mgr = SessionManager::new(dir.path()).unwrap();
+        let session = fake_agent(&mgr, "agent");
+        // A frame far larger than the pty buffer: the queue worker
+        // cannot have written it all before the freeze is requested,
+        // so the queue is honestly busy without wedging the child.
+        let mut big = vec![b'x'; 512 * 1024 - 1];
+        big.push(b'\n');
+        let ticket = mgr.admit_input("agent", &big).unwrap();
+        assert!(
+            session.input_outstanding_bytes() > 0,
+            "frame already drained; busy-case setup invalid"
+        );
+
+        // The freeze must fail fast — never wait under the transition
+        // guard for the queue to drain — and refuse before any claim
+        // or persisted write, so nothing is left behind to signal a
+        // stale pid or resurrect as a durable freeze.
+        let started = std::time::Instant::now();
+        let error = mgr.suspend("agent", SuspendOrigin::Manual).unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            error.to_string().contains("queued input"),
+            "unexpected suspend error: {error}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "busy freeze waited under the transition guard: {elapsed:?}"
+        );
+        assert_eq!(session.suspend_origin(), SuspendOrigin::None);
+        assert_eq!(session.memory_suspend_started_ms(), 0);
+        assert_eq!(
+            mgr.store.read_session("agent").unwrap().unwrap().run_state,
+            None,
+            "busy refusal must not persist a manual freeze"
+        );
+        assert!(
+            !session
+                .scrollback()
+                .windows(b"SUSPEND_SIGNAL".len())
+                .any(|bytes| bytes == b"SUSPEND_SIGNAL"),
+            "busy refusal must not signal the supervisor"
+        );
+
+        // The queued frame still lands in its own phase…
+        assert_eq!(ticket.wait(), crate::input_queue::TicketOutcome::Written);
+        // …and the same freeze now succeeds on the drained queue. Success
+        // here means kill(2) reached the live pid; the trap banner itself
+        // is not asserted because the frame's echo flood can evict it
+        // from the finite ring before a poll could see it.
+        mgr.suspend("agent", SuspendOrigin::Manual).unwrap();
+        assert_eq!(session.suspend_origin(), SuspendOrigin::Manual);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn automatic_suspend_refuses_fast_while_input_busy_without_claim() {
+        let dir = tempdir().unwrap();
+        let mgr = SessionManager::new(dir.path()).unwrap();
+        let session = fake_agent(&mgr, "agent");
+        record_resume_id(&mgr, "agent", dir.path());
+        // Move the foreground away first; admission re-focuses this pane,
+        // so focus is restored to the shell right after the frame lands
+        // (a fast lock-only handoff, no spawn in the busy window).
+        mgr.create("shell", dir.path(), SessionKind::Shell).unwrap();
+        mgr.focus_session("shell").unwrap();
+        let mut big = vec![b'x'; 512 * 1024 - 1];
+        big.push(b'\n');
+        let ticket = mgr.admit_input("agent", &big).unwrap();
+        assert!(
+            session.input_outstanding_bytes() > 0,
+            "frame already drained; busy-case setup invalid"
+        );
+        // Admission focused this pane; move the foreground elsewhere
+        // so the refusal below is the busy queue, not the foreground
+        // gate.
+        mgr.focus_session("shell").unwrap();
+        let eligible_at = session.last_user_ms() + RECENT_USE_MS;
+
+        let started = std::time::Instant::now();
+        let error = mgr
+            .suspend_for_pressure_with_clock("agent", || eligible_at)
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            error.to_string().contains("queued input"),
+            "unexpected automatic suspend error: {error}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "busy automatic freeze waited under the transition guard: {elapsed:?}"
+        );
+        assert_eq!(session.suspend_origin(), SuspendOrigin::None);
+        assert_eq!(session.memory_suspend_started_ms(), 0);
+        assert!(
+            !session
+                .scrollback()
+                .windows(b"SUSPEND_SIGNAL".len())
+                .any(|bytes| bytes == b"SUSPEND_SIGNAL"),
+            "busy refusal must not signal the supervisor"
+        );
+
+        assert_eq!(ticket.wait(), crate::input_queue::TicketOutcome::Written);
+        // Success means kill(2) reached the live pid; the trap banner
+        // itself is not asserted because the frame's echo flood can
+        // evict it from the finite ring before a poll could see it.
+        mgr.suspend_for_pressure_with_clock("agent", || eligible_at)
+            .unwrap();
+        assert_eq!(session.suspend_origin(), SuspendOrigin::Pressure);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn host_candidate_identity_binds_incarnation_and_pid_start() {
+        let dir = tempdir().unwrap();
+        let mgr = SessionManager::new(dir.path()).unwrap();
+        let session = fake_agent(&mgr, "agent");
+        record_resume_id(&mgr, "agent", dir.path());
+        let eligible_at = session.last_user_ms() + RECENT_USE_MS;
+
+        let candidates = mgr.host_pressure_candidates(
+            eligible_at,
+            &HashMap::from([("agent".to_string(), 10)]),
+        );
+        assert_eq!(candidates.len(), 1);
+        let candidate = &candidates[0];
+        // Explicit epoch + pid/start identity, captured exactly like
+        // the memory candidate — no address cast anywhere.
+        assert_eq!(candidate.incarnation, session.scrollback_epoch());
+        assert_ne!(candidate.incarnation, 0);
+        assert_eq!(candidate.pid, session.pid());
+        assert_eq!(
+            candidate.pid_start_time,
+            session.pid().and_then(crate::procinfo::process_start_time),
+        );
+
+        let bound = BoundCandidate {
+            name: candidate.name.clone(),
+            slot: candidate.slot,
+            incarnation: candidate.incarnation,
+            pid: candidate.pid,
+            pid_start_time: candidate.pid_start_time,
+        };
+        // A stale pid start identity (previous holder of the pid)
+        // refuses the host-bound park under the same incarnation.
+        let stale_pid_start = match candidate.pid_start_time {
+            Some(start) => Some(start.wrapping_add(1)),
+            None => Some(1),
+        };
+        let stale = BoundCandidate {
+            pid_start_time: stale_pid_start,
+            ..bound.clone()
+        };
+        let error = mgr
+            .suspend_for_pressure_bound_with_clock(&stale, || eligible_at)
+            .unwrap_err();
+        assert!(error.to_string().contains("incarnation"), "{error}");
+        assert_eq!(session.suspend_origin(), SuspendOrigin::None);
+
+        // An unbound host selection (no proved incarnation) refuses too.
+        let unbound = BoundCandidate {
+            incarnation: 0,
+            ..bound.clone()
+        };
+        let error = mgr
+            .suspend_for_pressure_bound_with_clock(&unbound, || eligible_at)
+            .unwrap_err();
+        assert!(error.to_string().contains("incarnation"), "{error}");
+        assert_eq!(session.suspend_origin(), SuspendOrigin::None);
+
+        // Control: the unchanged bound selection still parks, so both
+        // refusals above were the identity recheck, not a broken setup.
+        mgr.suspend_for_pressure_bound_with_clock(&bound, || eligible_at)
+            .unwrap();
+        assert_eq!(session.suspend_origin(), SuspendOrigin::Pressure);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn phase_change_cancels_queued_suffix_but_keeps_queue_open() {
+        let dir = tempdir().unwrap();
+        let mgr = SessionManager::new(dir.path()).unwrap();
+        let session = fake_raw_agent(&mgr, "agent");
+        assert!(mgr.set_run_state_report("agent", "claude", 1).unwrap());
+        let pid = session.pid().expect("fake agent pid");
+        // Raw mode is proven by the READY wait inside `fake_raw_agent`;
+        // there is no platform skip on Linux or macOS.
+        stop_and_wait_stopped(pid);
+        let mut big = vec![b'y'; 256 * 1024];
+        big.push(b'\n');
+        let inflight = mgr.admit_input("agent", &big).unwrap();
+        let pending = mgr.admit_input("agent", b"pending-suffix\n").unwrap();
+        // Let the worker take the big frame in flight and block against
+        // the stopped child, leaving the small frame behind it. Both
+        // frames must still be Pending with every byte outstanding:
+        // this is the Pending half of the proof — the phase change
+        // below then aborts the in-flight frame between chunks
+        // (`Partial`, some but not all bytes written) while the queued
+        // frame is cancelled outright, never delivered.
+        assert_wedged_pending(
+            &session,
+            big.len() + b"pending-suffix\n".len(),
+            &[inflight.clone(), pending.clone()],
+        );
+
+        // The supervisor reports a phase change: the pending frame is
+        // cancelled outright and the in-flight frame is aborted
+        // between chunks — neither suffix crosses into the new phase.
+        assert!(mgr.set_run_state_report("agent", "shell-fallback", 2).unwrap());
+        assert_eq!(pending.wait(), crate::input_queue::TicketOutcome::Cancelled);
+
+        let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGCONT) };
+        assert_eq!(rc, 0, "SIGCONT to fake agent failed");
+        match inflight.wait() {
+            crate::input_queue::TicketOutcome::Partial { written, .. } => {
+                // Partial, not Pending and not Written: the worker had
+                // parked mid-write against the wedge (some chunks were
+                // accepted by the pty) and the abort landed between
+                // chunks, so the unwritten suffix never crossed.
+                assert!(written > 0, "aborted frame wrote nothing before the phase change");
+                assert!(written < big.len(), "suffix was fully delivered across the phase change");
+            }
+            other => panic!("expected Partial for the aborted frame, got {other:?}"),
+        }
+
+        // Future input on the continuing pty still flows (glued to
+        // the aborted frame's raw residue, hence the loose needle),
+        // and the cancelled pending frame never reached the child.
+        mgr.write("agent", b"phase-after\n").unwrap();
+        wait_for_output(&session, b"phase-after");
+        assert!(!session
+            .scrollback()
+            .windows(b"pending-suffix".len())
+            .any(|bytes| bytes == b"pending-suffix"));
     }
 
     #[test]

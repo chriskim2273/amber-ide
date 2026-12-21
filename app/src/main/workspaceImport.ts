@@ -1,4 +1,4 @@
-import { planLoad, type WorkspaceDoc, type LoadPlan } from '../shared/workspaceFile'
+import { planLoad, validateWorkspaceDoc, WORKSPACE_SCROLLBACK_MAX_BYTES, WORKSPACE_TOTAL_SCROLLBACK_MAX_BYTES, type WorkspaceDoc, type LoadPlan } from '../shared/workspaceFile'
 import { serializeLayout, type LayoutFile } from '../shared/layoutFile'
 import { createRecoveryId, type BrowserStateFile } from '../shared/tabBrowserState'
 import type { WorkspaceBrowserImport } from './tabBrowserService'
@@ -25,6 +25,15 @@ export async function commitPreparedWorkspaceImport(input: {
   browserHost: { importWorkspaceBrowsersCommitted: (input: WorkspaceBrowserImport) => Promise<void>; destroyForAssociation: (id: string) => Promise<void> } | null
 }): Promise<{ version: string | null }> {
   const { prepared } = input
+  // Defense in depth at the commit boundary: even a hand-built prepared
+  // import must obey the decoded-history budgets before anything replaces
+  // the live layout (prepareWorkspaceImport already validates the source doc).
+  let decodedTotal = 0
+  for (const bytes of Object.values(prepared.plan.scrollback)) {
+    if (bytes.byteLength > WORKSPACE_SCROLLBACK_MAX_BYTES) throw new Error('WORKSPACE_SCROLLBACK_LIMIT')
+    decodedTotal += bytes.byteLength
+    if (!Number.isSafeInteger(decodedTotal) || decodedTotal > WORKSPACE_TOTAL_SCROLLBACK_MAX_BYTES) throw new Error('WORKSPACE_SCROLLBACK_LIMIT')
+  }
   let saved
   if (prepared.needsBrowserHost) {
     if (!input.browserStore || !input.browserHost) throw new Error('BROWSER_HOST_UNAVAILABLE')
@@ -56,7 +65,10 @@ export function prepareWorkspaceImport(input: {
     ...Object.keys(input.browserState?.records ?? {}),
     ...Object.values(input.current.workspaces).flatMap((workspace) => Object.values(workspace.tabs).flatMap((tab) => tab.browser ? [tab.browser.id] : [])),
   ])
-  const plan = planLoad(input.doc, {
+  // Same structural + decoded-budget checks as parse/serialize: a doc that
+  // the workspace reader would reject must never reach import planning.
+  const doc = validateWorkspaceDoc(input.doc)
+  const plan = planLoad(doc, {
     mode: input.mode,
     currentWs: input.activeWorkspace,
     liveWs: Object.keys(input.current.workspaces).map(Number),

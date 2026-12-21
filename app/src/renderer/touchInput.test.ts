@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import {
-  arrowSeq, keyBytes, KEY_BAR, takeWholeLines, altScrollKeys, MAX_ALT_KEYS,
+  arrowSeq, keyBytes, KEY_BAR, takeWholeLines, altScrollKeys, MAX_ALT_KEYS, touchAxisLock,
 } from './touchInput'
 
 describe('arrowSeq', () => {
@@ -85,6 +85,28 @@ describe('takeWholeLines', () => {
   it('rounds towards zero in both directions', () => {
     expect(takeWholeLines(-1.4).whole).toBe(-1)
     expect(takeWholeLines(-0.4).whole).toBe(0)
+  })
+})
+
+describe('touchAxisLock', () => {
+  it('stays undecided within the lock threshold in either axis', () => {
+    expect(touchAxisLock(0, 0)).toBeNull()
+    expect(touchAxisLock(6, 0)).toBeNull()
+    expect(touchAxisLock(0, -6)).toBeNull()
+    expect(touchAxisLock(-6, 6)).toBeNull()
+  })
+
+  it('locks vertical for a mostly-vertical drag past the threshold', () => {
+    expect(touchAxisLock(0, 7)).toBe('y')
+    expect(touchAxisLock(3, -7)).toBe('y')
+    expect(touchAxisLock(-2, 100)).toBe('y')
+  })
+
+  it('locks horizontal for a mostly-horizontal drag, ties included', () => {
+    // A tie must not scroll the terminal: horizontal stays a native pan.
+    expect(touchAxisLock(7, 0)).toBe('x')
+    expect(touchAxisLock(7, 7)).toBe('x')
+    expect(touchAxisLock(-100, 2)).toBe('x')
   })
 })
 

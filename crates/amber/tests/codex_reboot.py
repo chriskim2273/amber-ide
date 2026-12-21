@@ -10,6 +10,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 
@@ -192,8 +193,218 @@ def proof(binary):
             log.close()
 
 
+def hook_race(binary):
+    """45 concurrent daemon bootstraps + a continuous reader + an external
+    editor race the Codex hook install on one private CODEX_HOME. The reader
+    must never observe an empty/partial hooks.json (the old in-place write
+    truncated it), exactly one Amber registration must survive with every
+    foreign registration and the restrictive mode intact, and sequential
+    malformed / symlink / read-only configs must come through a real daemon
+    bootstrap byte-identical."""
+    with tempfile.TemporaryDirectory(prefix='amber-hook-race-') as tmp:
+        root = Path(tmp)
+        home = root / 'home'
+        home.mkdir()
+        codex_home = home / '.codex'
+        codex_home.mkdir(parents=True)
+        hooks_path = codex_home / 'hooks.json'
+        seed = {
+            'description': 'user hooks',
+            'hooks': {
+                'PreToolUse': [{'hooks': [{'type': 'command', 'command': 'echo pre'}]}],
+                'SessionStart': [{'hooks': [{'type': 'command', 'command': 'foreign hook'}]}],
+            },
+        }
+        hooks_path.write_text(json.dumps(seed))
+        hooks_path.chmod(0o600)
+
+        def is_amber_command(command):
+            unquoted = command[:-5].strip('"') if command.endswith(' hook') else command
+            return unquoted == binary or Path(unquoted).name == 'amber'
+
+        def run_daemon(label, daemon_codex_home):
+            work = root / label
+            (work / 'root').mkdir(parents=True, exist_ok=True)
+            (work / 'xdg-runtime').mkdir(parents=True, exist_ok=True)
+            log_path = work / 'daemon.log'
+            log = log_path.open('w+')
+            env = {'HOME': str(home), 'PATH': '/usr/bin:/bin', 'SHELL': '/bin/bash',
+                   'TERM': 'xterm-256color', 'CODEX_HOME': str(daemon_codex_home),
+                   'XDG_STATE_HOME': str(work / 'xdg'),
+                   'XDG_CONFIG_HOME': str(work / 'xdgconfig'),
+                   'XDG_RUNTIME_DIR': str(work / 'xdg-runtime')}
+            proc = subprocess.Popen(
+                [binary, 'daemon', '--root', str(work / 'root'),
+                 '--socket', str(work / 'd.sock')],
+                env=env, stdout=log, stderr=log)
+            # Read the log through fresh fds so polling cannot move the
+            # offset the child writes at.
+            log.close()
+            return proc, log_path
+
+        def log_text(log_path):
+            try:
+                return log_path.read_text(errors='replace')
+            except (OSError, ValueError):
+                return ''
+
+        def wait_listening(proc, log, label, timeout=30):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    raise AssertionError(
+                        f'{label} exited rc={proc.returncode} before listening:\n{log_text(log)}')
+                if 'listening on' in log_text(log):
+                    return
+                time.sleep(.05)
+            raise AssertionError(f'timeout waiting for {label} to listen:\n{log_text(log)}')
+
+        def stop_daemon(proc, log_path):
+            text = log_text(log_path)
+            if proc.poll() is None:
+                proc.send_signal(signal.SIGTERM)
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+            return text
+
+        def commands(parsed):
+            return [hook['command']
+                    for group in parsed['hooks']['SessionStart']
+                    for hook in group['hooks']]
+
+        # --- storm: 45 bootstraps, continuous reader, external editor ---
+        failures = []
+        stop = threading.Event()
+        editor_edits = []
+
+        def reader():
+            while not stop.is_set():
+                try:
+                    data = hooks_path.read_bytes()
+                except FileNotFoundError:
+                    continue
+                except OSError as error:
+                    failures.append(f'read error: {error}')
+                    continue
+                if not data:
+                    failures.append('observed empty hooks.json')
+                    continue
+                try:
+                    parsed = json.loads(data)
+                    assert isinstance(parsed, dict)
+                    assert isinstance(parsed.get('hooks'), dict)
+                except (AssertionError, ValueError) as error:
+                    failures.append(f'unparseable hooks.json: {error}')
+                time.sleep(.001)
+
+        def editor():
+            for index in range(8):
+                try:
+                    parsed = json.loads(hooks_path.read_bytes())
+                    parsed['hooks'].setdefault('SessionStart', []).append(
+                        {'hooks': [{'type': 'command', 'command': f'external-edit-{index}'}]})
+                    tmpfile = codex_home / f'.external-{os.getpid()}-{index}.tmp'
+                    tmpfile.write_text(json.dumps(parsed))
+                    tmpfile.chmod(0o600)
+                    os.replace(tmpfile, hooks_path)
+                    editor_edits.append(index)
+                except (FileNotFoundError, json.JSONDecodeError, KeyError,
+                        TypeError, AttributeError, OSError):
+                    pass
+                time.sleep(.01)
+
+        reader_thread = threading.Thread(target=reader, daemon=True)
+        editor_thread = threading.Thread(target=editor, daemon=True)
+        workers = []
+        try:
+            reader_thread.start()
+            editor_thread.start()
+            for index in range(45):
+                workers.append(run_daemon(f'w{index:02d}', codex_home))
+            for index, (proc, log) in enumerate(workers):
+                wait_listening(proc, log, f'worker {index}')
+                stop_daemon(proc, log)
+            workers = []
+        finally:
+            for proc, _log_path in workers:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+            editor_thread.join(timeout=10)
+            stop.set()
+            reader_thread.join(timeout=10)
+        assert not failures, failures[:5]
+        assert editor_edits, 'external editor never landed an edit during the race'
+
+        # A final external edit after the storm must survive intact.
+        parsed = json.loads(hooks_path.read_bytes())
+        parsed['hooks']['SessionStart'].append(
+            {'hooks': [{'type': 'command', 'command': 'external-final'}]})
+        final_tmp = codex_home / '.external-final.tmp'
+        final_tmp.write_text(json.dumps(parsed))
+        final_tmp.chmod(0o600)
+        os.replace(final_tmp, hooks_path)
+
+        parsed = json.loads(hooks_path.read_bytes())
+        found = commands(parsed)
+        assert sum(1 for command in found if is_amber_command(command)) == 1, found
+        assert 'foreign hook' in found and 'external-final' in found, found
+        assert parsed['description'] == 'user hooks', parsed
+        assert parsed['hooks']['PreToolUse'][0]['hooks'][0]['command'] == 'echo pre', parsed
+        assert hooks_path.stat().st_mode & 0o777 == 0o600, oct(hooks_path.stat().st_mode)
+        leftovers = [p.name for p in codex_home.iterdir() if 'amber-tmp' in p.name]
+        assert not leftovers, leftovers
+
+        # --- sequential hazards through a real daemon bootstrap ---
+        def scenario(label, setup):
+            scenario_home = root / f'scen-{label}' / '.codex'
+            scenario_home.mkdir(parents=True)
+            setup(scenario_home)
+            proc, log = run_daemon(f'scen-{label}', scenario_home)
+            try:
+                wait_listening(proc, log, label)
+            finally:
+                stop_daemon(proc, log)
+            return scenario_home
+
+        for label, payload in (('malformed', b'{"hooks":{"SessionStart":[{'),
+                               ('nonutf8', b'\xff\xfe\x00binary')):
+            def setup(scenario_home, payload=payload):
+                (scenario_home / 'hooks.json').write_bytes(payload)
+            scenario_home = scenario(label, setup)
+            assert (scenario_home / 'hooks.json').read_bytes() == payload, label
+
+        elsewhere = root / 'elsewhere.json'
+        elsewhere_seed = '{"hooks":{"SessionStart":[]}}'
+        elsewhere.write_text(elsewhere_seed)
+
+        def setup_symlink(scenario_home):
+            (scenario_home / 'hooks.json').symlink_to(elsewhere)
+        scenario_home = scenario('symlink', setup_symlink)
+        assert elsewhere.read_text() == elsewhere_seed
+        assert (scenario_home / 'hooks.json').is_symlink()
+        assert os.readlink(scenario_home / 'hooks.json') == str(elsewhere)
+
+        def setup_readonly(scenario_home):
+            path = scenario_home / 'hooks.json'
+            path.write_text('{"hooks":{"SessionStart":[]}}')
+            path.chmod(0o400)
+        scenario_home = scenario('readonly', setup_readonly)
+        readonly_path = scenario_home / 'hooks.json'
+        assert readonly_path.read_text() == '{"hooks":{"SessionStart":[]}}'
+        assert readonly_path.stat().st_mode & 0o777 == 0o400
+
+        print('PASS: 45-daemon hook race keeps valid JSON, one Amber hook, '
+              'foreign hooks and mode; malformed/symlink/read-only intact')
+
+
 if __name__ == '__main__':
     if sys.argv[1] == '--fake':
         fake_codex()
+    elif sys.argv[1] == '--hook-race':
+        hook_race(str(Path(sys.argv[2]).resolve()))
     else:
         proof(str(Path(sys.argv[1]).resolve()))

@@ -1,7 +1,7 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { markdownBlocks, PiTranscript, SafeMarkdown, safeMarkdownHref } from './PiTranscript'
+import { cachedMarkdownBlocks, markdownBlocks, PiTranscript, SafeMarkdown, safeMarkdownHref } from './PiTranscript'
 import { mergePiTimeline, normalizeSubagentStatus, reducePiView, initialPiViewState } from './piModel'
 
 describe('Pi transcript presentation', () => {
@@ -86,6 +86,37 @@ describe('Pi transcript presentation', () => {
       event: { kind: 'message_update', message: { role: 'assistant', content: 'still streaming' } },
     })
     expect(next.error).toBe('not controllable')
+  })
+
+  it('caches completed markdown blocks by value so streaming does not re-parse them', () => {
+    const value = '# Done\n\n- one\n- two'
+    expect(cachedMarkdownBlocks(value)).toBe(cachedMarkdownBlocks(value))
+    expect(cachedMarkdownBlocks(value)).toEqual(markdownBlocks(value))
+    expect(cachedMarkdownBlocks(`${value}!`)).not.toBe(cachedMarkdownBlocks(value))
+  })
+
+  it('bounds the block cache and never retains oversized values', () => {
+    const first = cachedMarkdownBlocks('cache-bound-first')
+    for (let i = 0; i < 300; i += 1) cachedMarkdownBlocks(`cache-bound-${i}`)
+    expect(cachedMarkdownBlocks('cache-bound-first')).not.toBe(first)
+    const oversized = 'x'.repeat(300_000)
+    expect(cachedMarkdownBlocks(oversized)).not.toBe(cachedMarkdownBlocks(oversized))
+  })
+
+  it('renders the full completed history while only the live tail changes', () => {
+    const messages = Array.from({ length: 200 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: `message ${i}` }))
+    const render = (live: string): string => renderToStaticMarkup(createElement(PiTranscript, {
+      messages, liveMessage: { role: 'assistant', content: live }, tools: {}, follow: true, onFollowChange: () => {},
+    }))
+    const before = render('streaming')
+    const after = render('streaming more')
+    for (const html of [before, after]) {
+      expect(html).toContain('message 0')
+      expect(html).toContain('message 199')
+      expect(html).toContain('pi-stream-caret')
+    }
+    expect(after).toContain('streaming more')
+    expect(before).not.toContain('streaming more')
   })
 
   it('normalizes only top-level async IDs as controllable', () => {

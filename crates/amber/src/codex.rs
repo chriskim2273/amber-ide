@@ -8,7 +8,10 @@
 //! `~/.codex/hooks.json`) that runs `amber hook`, reusing the same recorder
 //! path as claude (`claude/<name>.json` + `AMBER_SESSION`).
 
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 /// How to start `codex`: reopen a recorded conversation, or begin a new one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,6 +183,38 @@ fn merge_project_trust(original: &str, header: &str) -> Option<String> {
     Some(s)
 }
 
+/// Outcome of ensuring the global Codex `SessionStart` hook. Reported
+/// without file contents or the hook command so callers can log it safely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookInstallOutcome {
+    /// The hook was already registered and no cleanup was needed; the file
+    /// was not rewritten (bytes and mtime unchanged).
+    Unchanged,
+    /// The hook was registered by an atomic same-directory replacement.
+    Installed,
+    /// An existing config is malformed (not UTF-8, not JSON, or the wrong
+    /// shape); it was left byte-identical.
+    Invalid,
+    /// The config is a symlink/non-regular file, is owned by another user,
+    /// or kept changing under us; it was left intact.
+    Conflict,
+    /// The install could not complete (e.g. permission or IO error); any
+    /// pre-existing config was left intact.
+    Failed,
+}
+
+/// Refuse to read/merge an implausibly large hooks file; leave it intact.
+const MAX_HOOKS_BYTES: u64 = 16 * 1024 * 1024;
+/// Bounded retries when an uncooperative external writer changes the file
+/// between our read and the replace.
+const MAX_INSTALL_ATTEMPTS: usize = 8;
+/// How long an install may wait for the cooperating-process lock before
+/// reporting `Conflict` instead of blocking startup forever, and how often
+/// it retries meanwhile.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+const LOCK_POLL: Duration = Duration::from_millis(5);
+static HOOK_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Ensure a global Codex `SessionStart` hook running `hook_command` exists in
 /// the Codex hooks file. Idempotent and merge-preserving. Shape (Codex rejects
 /// root-level event keys):
@@ -188,36 +223,350 @@ fn merge_project_trust(original: &str, header: &str) -> Option<String> {
 /// { "hooks": { "SessionStart": [{ "hooks": [{ "type": "command", "command": "…" }] }] } }
 /// ```
 pub fn ensure_global_codex_hook(hook_command: &str) {
-    if let Some(path) = hooks_path() {
-        add_global_hook_in(&path, hook_command);
+    let _ = ensure_global_codex_hook_checked(hook_command);
+}
+
+/// [`ensure_global_codex_hook`] with the typed outcome for callers (doctor,
+/// supervision) that surface installation failures without erasing a working
+/// recording. A failure here never modifies a malformed/symlinked config.
+pub fn ensure_global_codex_hook_checked(hook_command: &str) -> HookInstallOutcome {
+    let Some(path) = hooks_path() else {
+        eprintln!(
+            "amber: could not locate Codex hooks file; skipping Codex SessionStart hook install"
+        );
+        return HookInstallOutcome::Failed;
+    };
+    let outcome = add_global_hook_in(&path, hook_command);
+    match outcome {
+        HookInstallOutcome::Unchanged | HookInstallOutcome::Installed => {}
+        HookInstallOutcome::Invalid => eprintln!(
+            "amber: {} is not a valid Codex hooks object; leaving it unchanged and skipping Codex SessionStart hook install",
+            path.display()
+        ),
+        HookInstallOutcome::Conflict => eprintln!(
+            "amber: Codex SessionStart hook install conflicts with the current state of {}; leaving it unchanged",
+            path.display()
+        ),
+        HookInstallOutcome::Failed => eprintln!(
+            "amber: failed to install Codex SessionStart hook in {}",
+            path.display()
+        ),
+    }
+    outcome
+}
+
+/// Read-only classification of the global Codex `SessionStart` hook for
+/// `amber ctl doctor`. Unlike installation this never creates the parent
+/// directory, a lock file, or a temp file, never follows a symlinked hooks
+/// file, and only ever reads the hooks file itself (never credentials).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookDiagnostic {
+    /// A `command` SessionStart hook for amber is registered.
+    Present,
+    /// No hooks file, or a valid hooks file with no amber hook: Codex
+    /// session ids will not be recorded until the hook is installed.
+    Missing,
+    /// The hooks file is malformed (not UTF-8/JSON, wrong shape, oversized).
+    Invalid,
+    /// The hooks file is a symlink/non-regular file, foreign-owned, or kept
+    /// changing while being checked; installation would leave it intact.
+    Conflict,
+    /// The hooks file could not be checked for installation (read-only, or
+    /// an IO/permission error); installation would leave it intact.
+    Failed,
+}
+
+impl HookDiagnostic {
+    /// Concise, redacted one-line summary: no file contents, no hook
+    /// command, no owner/inode identity.
+    pub fn summary(self) -> &'static str {
+        match self {
+            HookDiagnostic::Present => "SessionStart hook registered",
+            HookDiagnostic::Missing => {
+                "no SessionStart hook registered; Codex resume ids will not be recorded until the daemon installs it"
+            }
+            HookDiagnostic::Invalid => {
+                "not a valid Codex hooks object; it is left unchanged"
+            }
+            HookDiagnostic::Conflict => {
+                "unsafe or conflicting hooks file (symlink, non-regular, foreign-owned, or changing); it is left unchanged"
+            }
+            HookDiagnostic::Failed => {
+                "hooks file cannot be checked for installation (read-only or I/O error); it is left unchanged"
+            }
+        }
     }
 }
 
-/// Testable core of [`ensure_global_codex_hook`].
-pub fn add_global_hook_in(config: &Path, hook_command: &str) {
-    let parsed = std::fs::read_to_string(config)
-        .ok()
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
-    let mut root = match parsed {
-        Some(v) if v.is_object() => v,
-        Some(_) => {
-            eprintln!(
-                "amber: {} has a non-object root; skipping Codex SessionStart hook install",
-                config.display()
-            );
-            return;
+/// Diagnose the configured global Codex hooks file (see
+/// [`diagnose_global_codex_hook_in`]). `expected` is the exact hook command
+/// the running binary would install, when known; a different amber hook
+/// command also counts as registered.
+pub fn diagnose_global_codex_hook(expected: Option<&str>) -> Option<HookDiagnostic> {
+    hooks_path().map(|path| diagnose_global_codex_hook_in(&path, expected))
+}
+
+/// Testable, strictly read-only core of [`diagnose_global_codex_hook`]:
+/// reuses the installer's no-follow snapshot, so a symlinked, non-regular,
+/// or oversized hooks file is classified without being opened through the
+/// link or read past the size cap. Bounded retries while the file changes
+/// under the read; a still-changing file is `Conflict`, never a guess.
+pub fn diagnose_global_codex_hook_in(config: &Path, expected: Option<&str>) -> HookDiagnostic {
+    for _ in 0..3 {
+        let snap = match snapshot(config) {
+            Ok(snap) => snap,
+            Err(SnapFail::Changed) => continue,
+            Err(SnapFail::Outcome(outcome)) => {
+                return match outcome {
+                    HookInstallOutcome::Invalid => HookDiagnostic::Invalid,
+                    HookInstallOutcome::Conflict => HookDiagnostic::Conflict,
+                    _ => HookDiagnostic::Failed,
+                };
+            }
+        };
+        let Some(bytes) = &snap.bytes else {
+            return HookDiagnostic::Missing;
+        };
+        return match hook_registered(bytes, expected) {
+            Ok(true) => HookDiagnostic::Present,
+            Ok(false) => {
+                #[cfg(unix)]
+                {
+                    // Registering the hook is the write the installer would
+                    // refuse here: a foreign-owned file is a Conflict and a
+                    // read-only file a Failed install, not a plain Missing.
+                    if snap.uid != unsafe { libc::geteuid() } {
+                        return HookDiagnostic::Conflict;
+                    }
+                    if snap.mode & 0o200 == 0 {
+                        return HookDiagnostic::Failed;
+                    }
+                }
+                let _ = &snap;
+                HookDiagnostic::Missing
+            }
+            Err(diagnostic) => diagnostic,
+        };
+    }
+    HookDiagnostic::Conflict
+}
+
+/// Whether a parsed hooks file registers an amber `SessionStart` command
+/// hook. Wrong-shaped structures are `Invalid`, mirroring the installer's
+/// merge checks; absent `hooks`/`SessionStart` keys are simply unregistered.
+fn hook_registered(bytes: &[u8], expected: Option<&str>) -> Result<bool, HookDiagnostic> {
+    let text = std::str::from_utf8(bytes).map_err(|_| HookDiagnostic::Invalid)?;
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|_| HookDiagnostic::Invalid)?;
+    let Some(obj) = value.as_object() else {
+        return Err(HookDiagnostic::Invalid);
+    };
+    let Some(hooks) = obj.get("hooks") else {
+        return Ok(false);
+    };
+    let Some(hooks) = hooks.as_object() else {
+        return Err(HookDiagnostic::Invalid);
+    };
+    let Some(session_start) = hooks.get("SessionStart") else {
+        return Ok(false);
+    };
+    let Some(groups) = session_start.as_array() else {
+        return Err(HookDiagnostic::Invalid);
+    };
+    for group in groups {
+        let Some(commands) = group.get("hooks").and_then(|h| h.as_array()) else {
+            continue;
+        };
+        for hook in commands {
+            if hook.get("type").and_then(|t| t.as_str()) != Some("command") {
+                continue;
+            }
+            let Some(command) = hook.get("command").and_then(|c| c.as_str()) else {
+                continue;
+            };
+            if expected == Some(command) || is_amber_hook_command(command) {
+                return Ok(true);
+            }
         }
-        None => serde_json::json!({}),
+    }
+    Ok(false)
+}
+
+/// String-only twin of the dangling-hook check in `claude`: `"<path> hook"`
+/// whose file name is `amber`/`amber.exe`. No filesystem probe, so doctor
+/// can classify a registered hook without touching the path it names.
+fn is_amber_hook_command(command: &str) -> bool {
+    let Some(raw_path) = command.strip_suffix(" hook") else {
+        return false;
+    };
+    let path = match raw_path.strip_prefix('"').and_then(|p| p.strip_suffix('"')) {
+        Some(path) if !path.is_empty() && !path.contains('"') => path,
+        Some(_) => return false,
+        None if !raw_path.chars().any(char::is_whitespace) => raw_path,
+        None => return false,
+    };
+    Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("amber") || name.eq_ignore_ascii_case("amber.exe")
+        })
+}
+
+/// Journal a failed Codex hook installation to the bounded recovery journal
+/// so the failure outlives the stderr line it already produced. Success
+/// outcomes record nothing. The detail carries only the outcome category —
+/// never the hooks path, file contents, hook command, or file identity.
+pub fn record_hook_install_failure(
+    store: &amber_core::state::StateStore,
+    outcome: HookInstallOutcome,
+    session: Option<&str>,
+) {
+    let detail = match outcome {
+        HookInstallOutcome::Unchanged | HookInstallOutcome::Installed => return,
+        HookInstallOutcome::Invalid => {
+            "Codex SessionStart hook install failed: hooks file is not a valid Codex hooks object; left unchanged"
+        }
+        HookInstallOutcome::Conflict => {
+            "Codex SessionStart hook install failed: hooks file is unsafe or conflicting; left unchanged"
+        }
+        HookInstallOutcome::Failed => {
+            "Codex SessionStart hook install failed: I/O or permission error; left unchanged"
+        }
+    };
+    let event = amber_core::proto::RecoveryEvent {
+        at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+        sequence: 0,
+        level: "warning".to_string(),
+        event: "codex.hook_install_failed".to_string(),
+        session: session.map(str::to_string),
+        detail: detail.to_string(),
+        code: None,
+    };
+    if let Err(error) = store.append_recovery_event(event) {
+        eprintln!("amber: could not journal Codex hook install failure: {error}");
+    }
+}
+
+/// Testable core of [`ensure_global_codex_hook`]. Cooperating processes are
+/// serialized on a stable sibling lock file (`<config>.lock`, never the inode
+/// being replaced); the new config is published by same-directory atomic
+/// replacement only after re-checking that the source is unchanged. A
+/// semantic no-op performs no write. Only a genuinely missing config is
+/// treated as new — malformed, symlinked, read-only, or foreign-owned files
+/// are left intact and reported via the outcome.
+pub fn add_global_hook_in(config: &Path, hook_command: &str) -> HookInstallOutcome {
+    add_global_hook_in_with_probe(config, hook_command, &mut || {}, LOCK_WAIT)
+}
+
+fn add_global_hook_in_with_probe(
+    config: &Path,
+    hook_command: &str,
+    after_read: &mut dyn FnMut(),
+    lock_wait: Duration,
+) -> HookInstallOutcome {
+    let Some(file_name) = config
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+    else {
+        return HookInstallOutcome::Failed;
+    };
+    if let Some(parent) = config.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if std::fs::create_dir_all(parent).is_err() {
+            return HookInstallOutcome::Failed;
+        }
+    }
+    let lock_path = sibling_path(config, &file_name, ".lock");
+    let _lock = match acquire_hook_lock(&lock_path, lock_wait) {
+        Ok(guard) => guard,
+        Err(outcome) => return outcome,
     };
 
-    let obj = root.as_object_mut().expect("root is an object here");
+    for _attempt in 0..MAX_INSTALL_ATTEMPTS {
+        let snap = match snapshot(config) {
+            Ok(snap) => snap,
+            Err(SnapFail::Changed) => continue,
+            Err(SnapFail::Outcome(outcome)) => return outcome,
+        };
+        after_read();
+        let bytes = match merge_hook_bytes(snap.bytes.as_deref(), hook_command) {
+            Ok(Merge::Unchanged) => return HookInstallOutcome::Unchanged,
+            Ok(Merge::Ready(bytes)) => bytes,
+            Err(outcome) => return outcome,
+        };
+        // A write is required below; refuse to clobber a read-only file
+        // (rename would otherwise bypass its mode) or change its owner.
+        #[cfg(unix)]
+        if snap.bytes.is_some() {
+            if snap.mode & 0o200 == 0 {
+                return HookInstallOutcome::Failed;
+            }
+            if snap.uid != unsafe { libc::geteuid() } {
+                return HookInstallOutcome::Conflict;
+            }
+        }
+        if !snapshot_unchanged(config, &snap) {
+            continue;
+        }
+        let tmp = match write_tmp_file(config, &file_name, &bytes, target_mode(&snap)) {
+            Ok(path) => path,
+            Err(outcome) => return outcome,
+        };
+        // Final revision check immediately before replacement; an
+        // uncooperative external edit in the meantime retries the merge
+        // against the newest content instead of being overwritten.
+        if !snapshot_unchanged(config, &snap) {
+            let _ = std::fs::remove_file(&tmp);
+            continue;
+        }
+        if rename_replace(&tmp, config).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return HookInstallOutcome::Failed;
+        }
+        if sync_parent_dir(config).is_err() {
+            // The replacement is visible but its durability is uncertain;
+            // never delete the visible target to hide that.
+            return HookInstallOutcome::Failed;
+        }
+        return HookInstallOutcome::Installed;
+    }
+    HookInstallOutcome::Conflict
+}
+
+enum Merge {
+    Unchanged,
+    Ready(Vec<u8>),
+}
+
+/// Merge the hook into the parsed config. `None` means genuinely missing.
+/// Anything malformed is `Invalid` so the caller leaves the file untouched.
+fn merge_hook_bytes(
+    existing: Option<&[u8]>,
+    hook_command: &str,
+) -> Result<Merge, HookInstallOutcome> {
+    let mut root = match existing {
+        None => serde_json::json!({}),
+        Some(bytes) => {
+            let text = std::str::from_utf8(bytes).map_err(|_| HookInstallOutcome::Invalid)?;
+            let value: serde_json::Value =
+                serde_json::from_str(text).map_err(|_| HookInstallOutcome::Invalid)?;
+            if !value.is_object() {
+                return Err(HookInstallOutcome::Invalid);
+            }
+            value
+        }
+    };
+
+    let Some(obj) = root.as_object_mut() else {
+        return Err(HookInstallOutcome::Invalid);
+    };
     let hooks = obj.entry("hooks").or_insert_with(|| serde_json::json!({}));
     if !hooks.is_object() {
-        eprintln!(
-            "amber: {} key `hooks` is not an object; skipping Codex SessionStart hook install",
-            config.display()
-        );
-        return;
+        return Err(HookInstallOutcome::Invalid);
     }
     let ss = hooks
         .as_object_mut()
@@ -225,26 +574,26 @@ pub fn add_global_hook_in(config: &Path, hook_command: &str) {
         .entry("SessionStart")
         .or_insert_with(|| serde_json::json!([]));
     if !ss.is_array() {
-        eprintln!(
-            "amber: {} key `hooks.SessionStart` is not an array; skipping Codex SessionStart hook install",
-            config.display()
-        );
-        return;
+        return Err(HookInstallOutcome::Invalid);
     }
     let arr = ss.as_array_mut().expect("SessionStart is an array here");
 
     // GC dangling amber hooks first (same class as claude's global settings).
+    let mut gc_changed = false;
     for group in arr.iter_mut() {
-        let Some(hooks) = group.get_mut("hooks").and_then(|h| h.as_array_mut()) else {
+        let Some(group_hooks) = group.get_mut("hooks").and_then(|h| h.as_array_mut()) else {
             continue;
         };
-        hooks.retain(|h| {
+        let before = group_hooks.len();
+        group_hooks.retain(|h| {
             let Some(cmd) = h.get("command").and_then(|c| c.as_str()) else {
                 return true;
             };
             !crate::claude::is_dangling_amber_hook(cmd)
         });
+        gc_changed |= group_hooks.len() != before;
     }
+    let before = arr.len();
     arr.retain(|group| {
         group
             .get("hooks")
@@ -252,6 +601,7 @@ pub fn add_global_hook_in(config: &Path, hook_command: &str) {
             .map(|hs| !hs.is_empty())
             .unwrap_or(true)
     });
+    gc_changed |= arr.len() != before;
 
     let already = arr.iter().any(|group| {
         group
@@ -264,34 +614,411 @@ pub fn add_global_hook_in(config: &Path, hook_command: &str) {
                 })
             })
     });
-    if already {
-        // Still rewrite if GC removed anything, so the file stays clean.
-        // Fall through only when we need to append; if nothing changed, write
-        // is still fine (idempotent).
-    } else {
+    if already && !gc_changed {
+        return Ok(Merge::Unchanged);
+    }
+    if !already {
         arr.push(serde_json::json!({
             "hooks": [{ "type": "command", "command": hook_command }]
         }));
     }
+    serde_json::to_vec_pretty(&root)
+        .map(Merge::Ready)
+        .map_err(|_| HookInstallOutcome::Failed)
+}
 
-    if let Some(parent) = config.parent() {
-        let _ = std::fs::create_dir_all(parent);
+#[derive(PartialEq, Eq)]
+struct HookSnapshot {
+    bytes: Option<Vec<u8>>,
+    fingerprint: Option<String>,
+    #[cfg(unix)]
+    mode: u32,
+    #[cfg(unix)]
+    uid: u32,
+}
+
+enum SnapFail {
+    Outcome(HookInstallOutcome),
+    /// The file was replaced while being read; retry the snapshot.
+    Changed,
+}
+
+fn metadata_fingerprint(metadata: &std::fs::Metadata) -> String {
+    use std::time::UNIX_EPOCH;
+    let (secs, nanos) = metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!(
+            "{}:{}:{}:{}:{}:{}:{}",
+            metadata.len(),
+            secs,
+            nanos,
+            metadata.dev(),
+            metadata.ino(),
+            metadata.ctime(),
+            metadata.ctime_nsec()
+        )
     }
-    match serde_json::to_vec_pretty(&root) {
-        Ok(bytes) => {
-            if let Err(e) = std::fs::write(config, bytes) {
-                eprintln!(
-                    "amber: failed to write Codex hooks {}: {e}",
-                    config.display()
-                );
+    #[cfg(not(unix))]
+    {
+        format!("{}:{}:{}", metadata.len(), secs, nanos)
+    }
+}
+
+fn snapshot(config: &Path) -> Result<HookSnapshot, SnapFail> {
+    let meta = match std::fs::symlink_metadata(config) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Ok(HookSnapshot {
+                bytes: None,
+                fingerprint: None,
+                #[cfg(unix)]
+                mode: 0,
+                #[cfg(unix)]
+                uid: 0,
+            });
+        }
+        Err(_) => return Err(SnapFail::Outcome(HookInstallOutcome::Failed)),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(SnapFail::Outcome(HookInstallOutcome::Conflict));
+    }
+    if meta.len() > MAX_HOOKS_BYTES {
+        return Err(SnapFail::Outcome(HookInstallOutcome::Invalid));
+    }
+    let fingerprint = metadata_fingerprint(&meta);
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let mut file = match options.open(config) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Err(SnapFail::Changed),
+        Err(e) if e.kind() == ErrorKind::Interrupted => return Err(SnapFail::Changed),
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err(SnapFail::Changed),
+        Err(_) => return Err(SnapFail::Outcome(HookInstallOutcome::Failed)),
+    };
+    let opened = match file.metadata() {
+        Ok(opened) => opened,
+        Err(_) => return Err(SnapFail::Outcome(HookInstallOutcome::Failed)),
+    };
+    if !opened.is_file() || metadata_fingerprint(&opened) != fingerprint {
+        return Err(SnapFail::Changed);
+    }
+    let mut bytes = Vec::new();
+    // Cap the read even if the file grows after the metadata check.
+    let read = std::io::Read::by_ref(&mut file)
+        .take(MAX_HOOKS_BYTES + 1)
+        .read_to_end(&mut bytes);
+    match read {
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::Interrupted => return Err(SnapFail::Changed),
+        Err(_) => return Err(SnapFail::Outcome(HookInstallOutcome::Failed)),
+    }
+    if bytes.len() as u64 > MAX_HOOKS_BYTES {
+        return Err(SnapFail::Outcome(HookInstallOutcome::Invalid));
+    }
+    match std::fs::symlink_metadata(config) {
+        Ok(after) if metadata_fingerprint(&after) == fingerprint => {}
+        _ => return Err(SnapFail::Changed),
+    }
+    Ok(HookSnapshot {
+        bytes: Some(bytes),
+        fingerprint: Some(fingerprint),
+        #[cfg(unix)]
+        mode: {
+            use std::os::unix::fs::MetadataExt;
+            opened.mode()
+        },
+        #[cfg(unix)]
+        uid: {
+            use std::os::unix::fs::MetadataExt;
+            opened.uid()
+        },
+    })
+}
+
+fn snapshot_unchanged(config: &Path, snap: &HookSnapshot) -> bool {
+    matches!(snapshot(config), Ok(current) if &current == snap)
+}
+
+#[cfg(unix)]
+fn target_mode(snap: &HookSnapshot) -> u32 {
+    // Preserve the existing file's (restrictive) mode on its replacement;
+    // a brand-new file starts owner-only.
+    if snap.bytes.is_some() {
+        snap.mode & 0o777
+    } else {
+        0o600
+    }
+}
+
+#[cfg(not(unix))]
+fn target_mode(_snap: &HookSnapshot) -> u32 {
+    0o600
+}
+
+fn sibling_path(config: &Path, file_name: &str, suffix: &str) -> PathBuf {
+    let name = format!("{file_name}{suffix}");
+    match config.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => parent.join(name),
+        None => PathBuf::from(name),
+    }
+}
+
+/// Write `bytes` to a fresh same-directory temp file (exclusive create, so a
+/// stranger's temp is never removed) with `mode` applied before any rename.
+fn write_tmp_file(
+    config: &Path,
+    file_name: &str,
+    bytes: &[u8],
+    _mode: u32,
+) -> Result<PathBuf, HookInstallOutcome> {
+    for _ in 0..8 {
+        let seq = HOOK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!("{file_name}.amber-tmp-{}-{seq}", std::process::id());
+        let tmp = match config.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(parent) => parent.join(&tmp_name),
+            None => PathBuf::from(&tmp_name),
+        };
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(_mode & 0o777);
+        }
+        match options.open(&tmp) {
+            Ok(mut file) => {
+                // Creation mode is masked by the umask; set the exact mode
+                // (the existing file's, or owner-only for a new file) before
+                // writing content so the rename never widens/tightens it.
+                #[cfg(unix)]
+                let written = {
+                    use std::os::unix::fs::PermissionsExt;
+                    file.set_permissions(std::fs::Permissions::from_mode(_mode & 0o777))
+                        .and_then(|()| file.write_all(bytes))
+                        .and_then(|()| file.sync_all())
+                };
+                #[cfg(not(unix))]
+                let written = file.write_all(bytes).and_then(|()| file.sync_all());
+                drop(file);
+                if written.is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(HookInstallOutcome::Failed);
+                }
+                return Ok(tmp);
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err(HookInstallOutcome::Failed),
+        }
+    }
+    Err(HookInstallOutcome::Failed)
+}
+
+#[cfg(not(windows))]
+fn rename_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::rename(from, to)
+}
+
+#[cfg(windows)]
+fn rename_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+    let from_wide = wide(from);
+    let to_wide = wide(to);
+    if unsafe {
+        MoveFileExW(
+            from_wide.as_ptr(),
+            to_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    } == 0
+    {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn sync_parent_dir(config: &Path) -> Result<(), HookInstallOutcome> {
+    #[cfg(unix)]
+    {
+        let dir = config
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let dir = std::fs::File::open(&dir).map_err(|_| HookInstallOutcome::Failed)?;
+        dir.sync_all().map_err(|_| HookInstallOutcome::Failed)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = config;
+        Ok(())
+    }
+}
+
+/// Guard for the cooperating-process hook-install lock; dropping it
+/// (closing the file) releases the lock.
+struct HookLock {
+    _file: std::fs::File,
+}
+
+/// Open the stable sibling lock file for locking, creating it owner-only
+/// on first use. `Ok(None)` means the path raced us (created or swapped
+/// between checks) and the caller should retry within its bound. A
+/// symlinked/non-regular lock path is a `Conflict` and is never followed:
+/// on unix the file is opened with `O_NOFOLLOW` and its identity is
+/// verified against the path before use.
+#[cfg(unix)]
+fn open_hook_lock_file(lock_path: &Path) -> Result<Option<std::fs::File>, HookInstallOutcome> {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    match std::fs::symlink_metadata(lock_path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(HookInstallOutcome::Conflict);
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(lock_path)
+            {
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                Err(_) => return Err(HookInstallOutcome::Failed),
             }
         }
-        Err(e) => {
-            eprintln!(
-                "amber: failed to serialize Codex hooks {}: {e}",
-                config.display()
-            );
+        Err(_) => return Err(HookInstallOutcome::Failed),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let file = match options.open(lock_path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(HookInstallOutcome::Conflict);
         }
+        Err(_) => return Err(HookInstallOutcome::Failed),
+    };
+    let (Ok(opened), Ok(path_meta)) = (file.metadata(), std::fs::symlink_metadata(lock_path))
+    else {
+        return Ok(None);
+    };
+    if !opened.is_file()
+        || path_meta.file_type().is_symlink()
+        || opened.dev() != path_meta.dev()
+        || opened.ino() != path_meta.ino()
+    {
+        return Ok(None);
+    }
+    Ok(Some(file))
+}
+
+#[cfg(not(unix))]
+fn open_hook_lock_file(lock_path: &Path) -> Result<Option<std::fs::File>, HookInstallOutcome> {
+    match std::fs::symlink_metadata(lock_path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(HookInstallOutcome::Conflict);
+        }
+        _ => {}
+    }
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)
+    {
+        Ok(file) => Ok(Some(file)),
+        Err(_) => Err(HookInstallOutcome::Failed),
+    }
+}
+
+/// Whether `file` is still the inode named by `lock_path`. A lock taken on
+/// a swapped path would not contend with other cooperating processes, so
+/// the caller retries instead of proceeding.
+#[cfg(unix)]
+fn lock_path_current(file: &std::fs::File, lock_path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(opened), Ok(path_meta)) = (file.metadata(), std::fs::symlink_metadata(lock_path))
+    else {
+        return false;
+    };
+    opened.is_file()
+        && !path_meta.file_type().is_symlink()
+        && opened.dev() == path_meta.dev()
+        && opened.ino() == path_meta.ino()
+}
+
+#[cfg(not(unix))]
+fn lock_path_current(_file: &std::fs::File, lock_path: &Path) -> bool {
+    matches!(
+        std::fs::symlink_metadata(lock_path),
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file()
+    )
+}
+
+/// Acquire the cooperating-process lock on the stable sibling lock file,
+/// waiting at most `wait` by polling `File::try_lock` so a holder that
+/// never finishes cannot block startup forever. The lock file is created
+/// once and never replaced, so every cooperating process locks the same
+/// inode even while the config inode is swapped by atomic renames.
+/// Contention past the bound is a `Conflict` and the config is left
+/// intact; the caller's revision check still protects against
+/// uncooperative external writers.
+fn acquire_hook_lock(lock_path: &Path, wait: Duration) -> Result<HookLock, HookInstallOutcome> {
+    use std::fs::TryLockError;
+
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        match open_hook_lock_file(lock_path) {
+            Err(outcome) => return Err(outcome),
+            Ok(Some(file)) => match file.try_lock() {
+                Ok(()) => {
+                    if lock_path_current(&file, lock_path) {
+                        return Ok(HookLock { _file: file });
+                    }
+                }
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Error(e)) if e.kind() == ErrorKind::Interrupted => {}
+                Err(TryLockError::Error(_)) => {
+                    return Err(HookInstallOutcome::Failed);
+                }
+            },
+            Ok(None) => {}
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(HookInstallOutcome::Conflict);
+        }
+        std::thread::sleep(LOCK_POLL.min(remaining));
     }
 }
 
@@ -541,6 +1268,356 @@ mod tests {
         assert!(cmds.iter().any(|c| c == "/opt/amber hook"));
     }
 
+    /// A hook command whose binary exists, so the dangling-hook GC (which
+    /// drops `<missing>/amber hook` entries) leaves it alone.
+    fn existing_amber_hook(dir: &Path) -> String {
+        let exe = dir.join("amber");
+        fs::write(&exe, b"").unwrap();
+        format!("{} hook", exe.display())
+    }
+
+    fn session_start_commands(config: &Path) -> Vec<String> {
+        let v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(config).unwrap()).unwrap();
+        v["hooks"]["SessionStart"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|g| g["hooks"].as_array().unwrap().iter())
+            .filter_map(|h| h["command"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    #[test]
+    fn concurrent_hook_install_preserves_valid_json() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("hooks.json");
+        let hook = existing_amber_hook(dir.path());
+        fs::write(
+            &config,
+            serde_json::json!({
+                "hooks": {
+                    "PreToolUse": [{ "hooks": [{ "type": "command", "command": "echo pre" }] }],
+                    "SessionStart": [{ "hooks": [{ "type": "command", "command": "foreign hook" }] }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let stop = AtomicBool::new(false);
+        let reader_failures = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    match fs::read(&config) {
+                        Ok(bytes) => {
+                            // A continuous reader must never observe the
+                            // empty/truncated file the old in-place write
+                            // exposed mid-install.
+                            if bytes.is_empty()
+                                || serde_json::from_slice::<serde_json::Value>(&bytes).is_err()
+                            {
+                                reader_failures.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(_) => {
+                            reader_failures.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    std::thread::yield_now();
+                }
+            });
+            let mut installers = Vec::new();
+            for _ in 0..8 {
+                let config = &config;
+                let hook = &hook;
+                installers.push(scope.spawn(move || {
+                    for _ in 0..25 {
+                        assert!(matches!(
+                            add_global_hook_in(config, hook),
+                            HookInstallOutcome::Installed | HookInstallOutcome::Unchanged
+                        ));
+                    }
+                }));
+            }
+            for installer in installers {
+                installer.join().unwrap();
+            }
+            stop.store(true, Ordering::Relaxed);
+            reader.join().unwrap();
+        });
+        assert_eq!(reader_failures.load(Ordering::Relaxed), 0);
+
+        let cmds = session_start_commands(&config);
+        assert_eq!(cmds.iter().filter(|c| *c == &hook).count(), 1, "{cmds:?}");
+        assert!(cmds.iter().any(|c| c == "foreign hook"), "{cmds:?}");
+        let v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            v["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+            "echo pre"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&config).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "restrictive mode must survive atomic replacement"
+            );
+        }
+        for entry in fs::read_dir(dir.path()).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!name.contains("amber-tmp"), "leftover temp file: {name}");
+        }
+    }
+
+    #[test]
+    fn malformed_config_stays_byte_identical() {
+        let cases: Vec<Vec<u8>> = vec![
+            br#"{"hooks": {"SessionStart": ["#.to_vec(),
+            Vec::new(),
+            vec![0xff, 0xfe, 0x00, 0x7f],
+            br#"["not","an","object"]"#.to_vec(),
+            br#"{"hooks": []}"#.to_vec(),
+            br#"{"hooks":{"SessionStart":{}}}"#.to_vec(),
+        ];
+        for case in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let config = dir.path().join("hooks.json");
+            fs::write(&config, &case).unwrap();
+            assert_eq!(
+                add_global_hook_in(&config, "/opt/amber hook"),
+                HookInstallOutcome::Invalid
+            );
+            assert_eq!(fs::read(&config).unwrap(), case);
+        }
+    }
+
+    #[test]
+    fn unchanged_second_install_does_not_rewrite_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("hooks.json");
+        let hook = existing_amber_hook(dir.path());
+
+        assert_eq!(
+            add_global_hook_in(&config, &hook),
+            HookInstallOutcome::Installed
+        );
+        let bytes = fs::read(&config).unwrap();
+        let modified = fs::metadata(&config).unwrap().modified().unwrap();
+        assert_eq!(
+            add_global_hook_in(&config, &hook),
+            HookInstallOutcome::Unchanged
+        );
+        assert_eq!(fs::read(&config).unwrap(), bytes);
+        assert_eq!(
+            fs::metadata(&config).unwrap().modified().unwrap(),
+            modified,
+            "a semantic no-op must not touch mtime"
+        );
+
+        // A compact (hand-formatted) file that already has the hook is also
+        // a no-op: no reformatting rewrite.
+        let compact =
+            serde_json::to_string(&serde_json::from_slice::<serde_json::Value>(&bytes).unwrap())
+                .unwrap();
+        fs::write(&config, &compact).unwrap();
+        let modified = fs::metadata(&config).unwrap().modified().unwrap();
+        assert_eq!(
+            add_global_hook_in(&config, &hook),
+            HookInstallOutcome::Unchanged
+        );
+        assert_eq!(fs::read_to_string(&config).unwrap(), compact);
+        assert_eq!(fs::metadata(&config).unwrap().modified().unwrap(), modified);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_config_is_a_conflict_left_intact() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real-hooks.json");
+        let seed = r#"{"hooks":{"SessionStart":[]}}"#;
+        fs::write(&target, seed).unwrap();
+        let config = dir.path().join("hooks.json");
+        symlink(&target, &config).unwrap();
+
+        assert_eq!(
+            add_global_hook_in(&config, "/opt/amber hook"),
+            HookInstallOutcome::Conflict
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), seed);
+        assert_eq!(fs::read_link(&config).unwrap(), target);
+
+        // A dangling symlink is left alone too; its target is not created.
+        let missing_target = dir.path().join("not-created.json");
+        let dangling = dir.path().join("dangling.json");
+        symlink(&missing_target, &dangling).unwrap();
+        assert_eq!(
+            add_global_hook_in(&dangling, "/opt/amber hook"),
+            HookInstallOutcome::Conflict
+        );
+        assert!(!missing_target.exists());
+        assert_eq!(fs::read_link(&dangling).unwrap(), missing_target);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserves_restrictive_mode_on_install() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("hooks.json");
+        fs::write(&config, r#"{"hooks":{"SessionStart":[]}}"#).unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o640)).unwrap();
+
+        assert_eq!(
+            add_global_hook_in(&config, "/opt/amber hook"),
+            HookInstallOutcome::Installed
+        );
+        assert_eq!(
+            fs::metadata(&config).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readonly_config_is_failed_and_left_intact() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("hooks.json");
+        let seed = r#"{"hooks":{"SessionStart":[]}}"#;
+        fs::write(&config, seed).unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o400)).unwrap();
+
+        assert_eq!(
+            add_global_hook_in(&config, "/opt/amber hook"),
+            HookInstallOutcome::Failed
+        );
+        assert_eq!(fs::read_to_string(&config).unwrap(), seed);
+        assert_eq!(
+            fs::metadata(&config).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
+    }
+
+    #[test]
+    fn external_edit_during_install_is_merged_on_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("hooks.json");
+        let hook = existing_amber_hook(dir.path());
+        fs::write(
+            &config,
+            r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"foreign-a"}]}]}}"#,
+        )
+        .unwrap();
+
+        // Simulate an uncooperative external editor landing a whole-file
+        // rewrite between our read and our replace (once only).
+        let mut edited = false;
+        let outcome = add_global_hook_in_with_probe(
+            &config,
+            &hook,
+            &mut || {
+                if edited {
+                    return;
+                }
+                edited = true;
+                let mut v: serde_json::Value =
+                    serde_json::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
+                v["hooks"]["SessionStart"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(serde_json::json!({
+                        "hooks": [{ "type": "command", "command": "foreign-b" }]
+                    }));
+                fs::write(&config, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+            },
+            LOCK_WAIT,
+        );
+
+        assert!(edited);
+        assert_eq!(outcome, HookInstallOutcome::Installed);
+        let cmds = session_start_commands(&config);
+        assert!(cmds.iter().any(|c| c == "foreign-a"), "{cmds:?}");
+        assert!(cmds.iter().any(|c| c == "foreign-b"), "{cmds:?}");
+        assert_eq!(cmds.iter().filter(|c| *c == &hook).count(), 1, "{cmds:?}");
+    }
+
+    #[test]
+    fn held_lock_install_is_bounded_and_loses_no_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("hooks.json");
+        let hook = existing_amber_hook(dir.path());
+        let seed =
+            r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"foreign-a"}]}]}}"#;
+        fs::write(&config, seed).unwrap();
+
+        // Hold the cooperating-process lock the way another installer
+        // would, so the bounded wait below genuinely contends.
+        let lock_path = sibling_path(&config, "hooks.json", ".lock");
+        let holder = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        holder.try_lock().unwrap();
+
+        // Startup must not block forever on the holder: the install gives
+        // up within its bound, as Conflict, with the config untouched.
+        let started = std::time::Instant::now();
+        let outcome =
+            add_global_hook_in_with_probe(&config, &hook, &mut || {}, Duration::from_millis(250));
+        let waited = started.elapsed();
+        assert_eq!(outcome, HookInstallOutcome::Conflict);
+        assert!(
+            waited < Duration::from_secs(2),
+            "install blocked past its bound: {waited:?}"
+        );
+        assert!(
+            waited >= Duration::from_millis(150),
+            "install gave up without waiting: {waited:?}"
+        );
+        assert_eq!(fs::read_to_string(&config).unwrap(), seed);
+
+        // An uncooperative external edit lands while the lock is held; it
+        // must survive the install that succeeds once the lock frees.
+        let mut v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
+        v["hooks"]["SessionStart"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "hooks": [{ "type": "command", "command": "foreign-b" }]
+            }));
+        fs::write(&config, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+        drop(holder);
+
+        assert_eq!(
+            add_global_hook_in(&config, &hook),
+            HookInstallOutcome::Installed
+        );
+        let cmds = session_start_commands(&config);
+        assert!(cmds.iter().any(|c| c == "foreign-a"), "{cmds:?}");
+        assert!(cmds.iter().any(|c| c == "foreign-b"), "{cmds:?}");
+        assert_eq!(cmds.iter().filter(|c| *c == &hook).count(), 1, "{cmds:?}");
+        for entry in fs::read_dir(dir.path()).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!name.contains("amber-tmp"), "leftover temp file: {name}");
+        }
+    }
+
     #[test]
     fn leaves_wrong_shape_file_untouched() {
         let dir = tempfile::tempdir().unwrap();
@@ -551,6 +1628,187 @@ mod tests {
         add_global_hook_in(&config, "/opt/amber hook");
 
         assert_eq!(fs::read_to_string(&config).unwrap(), original);
+    }
+
+    #[test]
+    fn diagnose_classifies_without_mutating_or_creating_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("hooks.json");
+        let hook = existing_amber_hook(dir.path());
+        let cases: Vec<(Vec<u8>, HookDiagnostic)> = vec![
+            // Registered, with unrelated content that must never be echoed.
+            (
+                format!(
+                    r#"{{"secret":"do-not-print","hooks":{{"SessionStart":[{{"hooks":[{{"type":"command","command":"{}"}}]}}]}}}}"#,
+                    hook
+                )
+                .into_bytes(),
+                HookDiagnostic::Present,
+            ),
+            // A different amber hook also counts when no exact command is known.
+            (
+                br#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/elsewhere/amber hook"}]}]}}"#.to_vec(),
+                HookDiagnostic::Present,
+            ),
+            (br#"{"hooks":{"SessionStart":[]}}"#.to_vec(), HookDiagnostic::Missing),
+            (br#"{}"#.to_vec(), HookDiagnostic::Missing),
+            (
+                br#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"foreign hook"}]}]}}"#.to_vec(),
+                HookDiagnostic::Missing,
+            ),
+            (br#"not json"#.to_vec(), HookDiagnostic::Invalid),
+            (vec![0xff, 0xfe], HookDiagnostic::Invalid),
+            (br#"["not","an","object"]"#.to_vec(), HookDiagnostic::Invalid),
+            (br#"{"hooks":[]}"#.to_vec(), HookDiagnostic::Invalid),
+            (br#"{"hooks":{"SessionStart":{}}}"#.to_vec(), HookDiagnostic::Invalid),
+        ];
+        for (bytes, expected) in cases {
+            fs::write(&config, &bytes).unwrap();
+            let modified = fs::metadata(&config).unwrap().modified().unwrap();
+            let mut before: Vec<String> = fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            before.sort();
+            assert_eq!(
+                diagnose_global_codex_hook_in(&config, None),
+                expected,
+                "config: {}",
+                String::from_utf8_lossy(&bytes)
+            );
+            // Exact expected command matches too, and nothing was touched:
+            // no rewrite, no mtime change, no lock/temp file created.
+            assert_eq!(fs::read(&config).unwrap(), bytes);
+            assert_eq!(fs::metadata(&config).unwrap().modified().unwrap(), modified);
+            let mut after: Vec<String> = fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            after.sort();
+            assert_eq!(before, after, "diagnosis must not create files");
+            assert!(!expected.summary().contains("do-not-print"));
+            assert!(!expected.summary().contains(&hook));
+        }
+        // The last case above is Invalid, with or without an exact command.
+        assert_eq!(
+            diagnose_global_codex_hook_in(&config, Some(&hook)),
+            HookDiagnostic::Invalid
+        );
+        fs::write(
+            &config,
+            format!(
+                r#"{{"hooks":{{"SessionStart":[{{"hooks":[{{"type":"command","command":"{}"}}]}}]}}}}"#,
+                hook
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            diagnose_global_codex_hook_in(&config, Some(&hook)),
+            HookDiagnostic::Present
+        );
+    }
+
+    #[test]
+    fn diagnose_missing_file_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("codex-home").join("hooks.json");
+        assert_eq!(
+            diagnose_global_codex_hook_in(&config, None),
+            HookDiagnostic::Missing
+        );
+        assert!(
+            !config.parent().unwrap().exists(),
+            "doctor must not create the Codex home"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn diagnose_symlink_is_conflict_and_target_untouched() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real-hooks.json");
+        let seed = r#"{"secret":"do-not-print","hooks":{"SessionStart":[]}}"#;
+        fs::write(&target, seed).unwrap();
+        let modified = fs::metadata(&target).unwrap().modified().unwrap();
+        let config = dir.path().join("hooks.json");
+        symlink(&target, &config).unwrap();
+
+        assert_eq!(
+            diagnose_global_codex_hook_in(&config, None),
+            HookDiagnostic::Conflict
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), seed);
+        assert_eq!(fs::metadata(&target).unwrap().modified().unwrap(), modified);
+        assert_eq!(fs::read_link(&config).unwrap(), target);
+        assert!(
+            !dir.path().join("hooks.json.lock").exists(),
+            "diagnosis must not create the install lock"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn diagnose_readonly_missing_hook_is_failed_but_present_is_present() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("hooks.json");
+        let hook = existing_amber_hook(dir.path());
+
+        fs::write(&config, r#"{"hooks":{"SessionStart":[]}}"#).unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o400)).unwrap();
+        assert_eq!(
+            diagnose_global_codex_hook_in(&config, None),
+            HookDiagnostic::Failed,
+            "installing into a read-only file would fail"
+        );
+        assert_eq!(
+            fs::read_to_string(&config).unwrap(),
+            r#"{"hooks":{"SessionStart":[]}}"#
+        );
+
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(
+            &config,
+            format!(
+                r#"{{"hooks":{{"SessionStart":[{{"hooks":[{{"type":"command","command":"{}"}}]}}]}}}}"#,
+                hook
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o400)).unwrap();
+        assert_eq!(
+            diagnose_global_codex_hook_in(&config, None),
+            HookDiagnostic::Present,
+            "a registered hook needs no write, read-only or not"
+        );
+    }
+
+    #[test]
+    fn hook_install_failure_journals_category_only_and_success_records_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = amber_core::state::StateStore::new(dir.path());
+        record_hook_install_failure(&store, HookInstallOutcome::Installed, Some("amber-1-1-0-a"));
+        record_hook_install_failure(&store, HookInstallOutcome::Unchanged, None);
+        assert!(store.list_recovery_events(10).unwrap().is_empty());
+
+        record_hook_install_failure(&store, HookInstallOutcome::Invalid, Some("amber-1-1-0-a"));
+        let events = store.list_recovery_events(10).unwrap();
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.event, "codex.hook_install_failed");
+        assert_eq!(event.level, "warning");
+        assert_eq!(event.session.as_deref(), Some("amber-1-1-0-a"));
+        assert!(
+            event.detail.contains("not a valid Codex hooks object"),
+            "{}",
+            event.detail
+        );
+        assert!(
+            !event.detail.contains("hooks.json"),
+            "no path identity: {}",
+            event.detail
+        );
     }
 
     #[test]

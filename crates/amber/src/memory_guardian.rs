@@ -10,6 +10,8 @@ use crate::host_pressure::{HostPressureCause, HostPressureDecision, HostPressure
 use crate::manager::SessionManager;
 use crate::watchers::Watchers;
 
+pub use crate::host_pressure::HostPressureCandidate;
+
 pub const RECENT_USE_MS: u64 = 120_000;
 const SUSPEND_STALL_MS: u64 = 10_000;
 const PRESSURE_REFRESH_MS: u64 = 3_000;
@@ -34,15 +36,63 @@ pub struct Candidate {
     pub has_resume_id: bool,
     pub suspended: bool,
     pub protected: bool,
+    /// Stable slot plus live-session identity captured at selection. The
+    /// manager refuses the automatic suspend when any of them no longer
+    /// matches, so a rename/recreate reusing the name cannot be parked by a
+    /// stale selection. Identity is the scrollback epoch (unique per
+    /// session ring for the life of the process) plus the child pid and
+    /// its kernel start time — never a raw allocation address, which a
+    /// recreated session can reuse after the old one is freed (ABA).
+    pub slot: u32,
+    pub incarnation: u64,
+    pub pid: Option<u32>,
+    pub pid_start_time: Option<u64>,
+    /// The pane currently in the foreground stable slot. Both automatic
+    /// policies preserve it; a memory candidate is still reported with this
+    /// flag so shadow reporting can show why it was skipped.
+    pub foreground: bool,
 }
 
-/// A host-pressure victim. It carries only host-policy truth: user activity
-/// deliberately excludes PTY output, while measured memory breaks ties.
-pub struct HostPressureCandidate {
+/// A selection bound to one live incarnation: name for the manager recheck
+/// plus the slot, scrollback incarnation and child pid/start identity
+/// observed at selection. `incarnation == 0` is unbound (only pure-policy
+/// test fixtures construct it) and the manager recheck refuses it: a bound
+/// automatic suspend must always name a proved live incarnation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundCandidate {
     pub name: String,
-    pub memory_kb: u64,
-    pub last_user_ms: u64,
-    pub protected: bool,
+    pub slot: u32,
+    pub incarnation: u64,
+    pub pid: Option<u32>,
+    pub pid_start_time: Option<u64>,
+}
+
+impl BoundCandidate {
+    fn from_memory_candidate(candidate: &Candidate) -> Self {
+        Self {
+            name: candidate.name.clone(),
+            slot: candidate.slot,
+            incarnation: candidate.incarnation,
+            pid: candidate.pid,
+            pid_start_time: candidate.pid_start_time,
+        }
+    }
+
+    fn from_host_candidate(candidate: &HostPressureCandidate) -> Self {
+        // Direct field copies, no casts: the host candidate carries the
+        // same explicit incarnation + pid/start identity the memory
+        // candidate does, so the manager recheck binds a host-bound
+        // selection to one live incarnation exactly as it binds a
+        // memory-bound one. `pid_start_time` is `None` only where the
+        // platform cannot report it, matching the memory path.
+        Self {
+            name: candidate.name.clone(),
+            slot: candidate.slot,
+            incarnation: candidate.incarnation,
+            pid: candidate.pid,
+            pid_start_time: candidate.pid_start_time,
+        }
+    }
 }
 
 pub fn pressure_level(previous: PressureLevel, current_kb: u64, budget_kb: u64) -> PressureLevel {
@@ -72,6 +122,7 @@ pub fn select_candidate(now_ms: u64, candidates: &[Candidate]) -> Option<&Candid
                 && candidate.has_resume_id
                 && !candidate.suspended
                 && !candidate.protected
+                && !candidate.foreground
                 && now_ms.saturating_sub(candidate.last_used_ms) >= RECENT_USE_MS
         })
         .min_by(|left, right| {
@@ -85,7 +136,7 @@ pub fn select_candidate(now_ms: u64, candidates: &[Candidate]) -> Option<&Candid
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct StepDecision {
     pub level: PressureLevel,
-    pub candidate: Option<String>,
+    pub candidate: Option<BoundCandidate>,
     pub blocked: bool,
 }
 
@@ -112,7 +163,8 @@ pub(crate) fn step(
             blocked: now_ms.saturating_sub(started) >= SUSPEND_STALL_MS,
         };
     }
-    let candidate = select_candidate(now_ms, candidates).map(|candidate| candidate.name.clone());
+    let candidate =
+        select_candidate(now_ms, candidates).map(BoundCandidate::from_memory_candidate);
     StepDecision {
         level,
         blocked: candidate.is_none(),
@@ -123,12 +175,12 @@ pub(crate) fn step(
 fn apply_action(
     decision: &mut StepDecision,
     snapshot: impl FnOnce() -> anyhow::Result<()>,
-    suspend: impl FnOnce(&str) -> anyhow::Result<()>,
+    suspend: impl FnOnce(&BoundCandidate) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    let Some(name) = decision.candidate.as_deref() else {
+    let Some(candidate) = decision.candidate.as_ref() else {
         return Ok(());
     };
-    let result = snapshot().and_then(|()| suspend(name));
+    let result = snapshot().and_then(|()| suspend(candidate));
     if result.is_err() {
         decision.blocked = true;
     }
@@ -157,7 +209,7 @@ struct ResourcePressureStatus {
 #[derive(Debug, PartialEq, Eq)]
 struct HostStepDecision {
     status: Option<ResourcePressureStatus>,
-    candidate: Option<String>,
+    candidate: Option<BoundCandidate>,
     blocked: bool,
 }
 
@@ -212,10 +264,8 @@ fn host_step(
                 blocked = now_ms.saturating_sub(started) >= SUSPEND_STALL_MS;
                 None
             } else {
-                let candidate = candidates
-                    .iter()
-                    .find(|candidate| !candidate.protected)
-                    .map(|candidate| candidate.name.clone());
+                let candidate = crate::host_pressure::select_candidate(candidates)
+                    .map(BoundCandidate::from_host_candidate);
                 blocked = candidate.is_none();
                 candidate
             };
@@ -238,12 +288,12 @@ fn host_step(
 fn apply_host_action(
     decision: &mut HostStepDecision,
     snapshot: impl FnOnce() -> anyhow::Result<()>,
-    suspend: impl FnOnce(&str) -> anyhow::Result<u64>,
+    suspend: impl FnOnce(&BoundCandidate) -> anyhow::Result<u64>,
 ) -> anyhow::Result<Option<u64>> {
-    let Some(name) = decision.candidate.as_deref() else {
+    let Some(candidate) = decision.candidate.as_ref() else {
         return Ok(None);
     };
-    let result = snapshot().and_then(|()| suspend(name));
+    let result = snapshot().and_then(|()| suspend(candidate));
     if result.is_err() {
         decision.blocked = true;
         if let Some(status) = &mut decision.status {
@@ -291,6 +341,143 @@ fn select_pressure_sample(
     } else {
         rss_sample
     }
+}
+
+/// Minimum silence before the advisory shadow policy may even name a pane:
+/// fifteen minutes with neither user input nor PTY output. The live
+/// policies keep their existing 120-second windows; this longer gate is the
+/// experiment's conservatism, not a new live threshold.
+pub const SHADOW_MIN_IDLE_MS: u64 = 15 * 60 * 1000;
+
+/// One pane as the offline shadow policy sees it. Every safety fact is an
+/// explicit field so a caller that cannot prove a fact must say so (the
+/// manager builder fails closed on signals the daemon does not have).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShadowCandidate {
+    pub name: String,
+    pub slot: u32,
+    /// Scrollback incarnation of the sampled session (see [`Candidate`]).
+    pub incarnation: u64,
+    pub memory_kb: u64,
+    pub anon_kb: Option<u64>,
+    pub last_user_ms: u64,
+    /// Input-or-output recency: a silently running job keeps refreshing it.
+    pub last_used_ms: u64,
+    pub foreground: bool,
+    pub viewed: bool,
+    pub protected: bool,
+    pub manually_frozen: bool,
+    pub is_agent: bool,
+    pub shell_fallback: bool,
+    pub pending_transition: bool,
+    pub reading_complete: bool,
+    pub snapshot_ok: bool,
+    pub recording_valid: bool,
+    /// A trustworthy agent-readiness signal attests the agent is idle. Idle
+    /// inferred from silence alone never sets this.
+    pub agent_idle_verified: bool,
+    pub child_work_outstanding: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecommendationConfidence {
+    /// Estimated from a measured reduction for this slot's workload.
+    Measured,
+    /// No measurement yet; the estimate is the pane's current charge.
+    LowEstimate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recommendation {
+    pub name: String,
+    pub slot: u32,
+    pub incarnation: u64,
+    pub estimated_reclaimable_kb: u64,
+    pub confidence: RecommendationConfidence,
+    pub idle_ms: u64,
+}
+
+/// Measured outcomes of earlier confirmed parks, keyed by stable slot.
+#[derive(Debug, Default)]
+pub struct ShadowHistory {
+    pub measured_reduction_kb: HashMap<u32, u64>,
+}
+
+/// Pure advisory recommendation: which panes *would* be parked to bring
+/// `current_kb` under 80% of `budget_kb`, without any signal path. The
+/// smallest set reaching the headroom is returned, ranked by expected
+/// recovery, then longest idle, then stable slot. Estimates are capped at
+/// the pane's current anonymous bytes (or charge when anon is unknown).
+/// This function takes no manager, snapshot or suspend callback, so
+/// computing a recommendation cannot park anything.
+pub fn recommend(
+    now_ms: u64,
+    current_kb: u64,
+    budget_kb: u64,
+    candidates: &[ShadowCandidate],
+    history: &ShadowHistory,
+) -> Vec<Recommendation> {
+    if budget_kb == 0 {
+        return Vec::new();
+    }
+    let needed_kb = current_kb.saturating_sub(budget_kb.saturating_mul(80) / 100);
+    if needed_kb == 0 {
+        return Vec::new();
+    }
+    let mut eligible: Vec<Recommendation> = candidates
+        .iter()
+        .filter(|candidate| {
+            candidate.slot >= 1
+                && candidate.is_agent
+                && !candidate.shell_fallback
+                && !candidate.foreground
+                && !candidate.viewed
+                && !candidate.protected
+                && !candidate.manually_frozen
+                && !candidate.pending_transition
+                && candidate.reading_complete
+                && candidate.snapshot_ok
+                && candidate.recording_valid
+                && candidate.agent_idle_verified
+                && !candidate.child_work_outstanding
+                && now_ms.saturating_sub(candidate.last_user_ms) >= SHADOW_MIN_IDLE_MS
+                && now_ms.saturating_sub(candidate.last_used_ms) >= SHADOW_MIN_IDLE_MS
+        })
+        .filter_map(|candidate| {
+            let cap_kb = candidate.anon_kb.unwrap_or(candidate.memory_kb);
+            let (estimated_reclaimable_kb, confidence) =
+                match history.measured_reduction_kb.get(&candidate.slot) {
+                    Some(measured) => (cap_kb.min(*measured), RecommendationConfidence::Measured),
+                    None => (cap_kb, RecommendationConfidence::LowEstimate),
+                };
+            (estimated_reclaimable_kb > 0).then(|| Recommendation {
+                name: candidate.name.clone(),
+                slot: candidate.slot,
+                incarnation: candidate.incarnation,
+                estimated_reclaimable_kb,
+                confidence,
+                idle_ms: now_ms.saturating_sub(candidate.last_user_ms.max(candidate.last_used_ms)),
+            })
+        })
+        .collect();
+    eligible.sort_by(|left, right| {
+        right
+            .estimated_reclaimable_kb
+            .cmp(&left.estimated_reclaimable_kb)
+            .then_with(|| right.idle_ms.cmp(&left.idle_ms))
+            .then_with(|| left.slot.cmp(&right.slot))
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    let mut recommendations = Vec::new();
+    let mut projected_kb = 0u64;
+    for recommendation in eligible {
+        if projected_kb >= needed_kb {
+            break;
+        }
+        projected_kb = projected_kb.saturating_add(recommendation.estimated_reclaimable_kb);
+        recommendations.push(recommendation);
+    }
+    recommendations
 }
 
 /// Start the daemon's single resource-pressure guardian thread. Cgroup charge
@@ -424,7 +611,7 @@ pub fn start(
                     if let Err(error) = apply_action(
                         &mut decision,
                         || manager.snapshot(),
-                        |name| manager.suspend_for_memory(name, now_ms),
+                        |bound| manager.suspend_for_memory_bound(bound, now_ms),
                     ) {
                         eprintln!("amber daemon: automatic memory suspend failed: {error}");
                     }
@@ -498,7 +685,7 @@ pub fn start(
                 match apply_host_action(
                     &mut host_action,
                     || manager.snapshot(),
-                    |name| manager.suspend_for_pressure(name),
+                    |bound| manager.suspend_for_pressure_bound(bound),
                 ) {
                     Ok(Some(signaled_at_ms)) => host_pressure.record_parked(signaled_at_ms),
                     Ok(None) => {}
@@ -563,7 +750,19 @@ mod tests {
             has_resume_id,
             suspended,
             protected,
+            slot: 1,
+            incarnation: 0,
+            pid: None,
+            pid_start_time: None,
+            foreground: false,
         }
+    }
+
+    fn foreground_candidate(name: &str) -> Candidate {
+        let mut candidate = candidate(name, 900, 0, true, true, true, false, false);
+        candidate.slot = 7;
+        candidate.foreground = true;
+        candidate
     }
 
     #[test]
@@ -695,7 +894,7 @@ mod tests {
             None,
             &candidates,
         );
-        assert_eq!(decision.candidate.as_deref(), Some("oldest"));
+        assert_eq!(decision.candidate.as_ref().map(|c| c.name.as_str()), Some("oldest"));
 
         let calls = RefCell::new(Vec::new());
         apply_action(
@@ -704,8 +903,8 @@ mod tests {
                 calls.borrow_mut().push("snapshot".to_string());
                 Ok(())
             },
-            |name| {
-                calls.borrow_mut().push(format!("suspend:{name}"));
+            |bound| {
+                calls.borrow_mut().push(format!("suspend:{}", bound.name));
                 Ok(())
             },
         )
@@ -725,7 +924,7 @@ mod tests {
             None,
             &candidates,
         );
-        assert_eq!(first.candidate.as_deref(), Some("old"));
+        assert_eq!(first.candidate.as_ref().map(|c| c.name.as_str()), Some("old"));
 
         let second = step(first.level, 500_001, 799, 1000, None, &candidates);
         assert_eq!(second.level, PressureLevel::Warning);
@@ -856,7 +1055,19 @@ mod tests {
             memory_kb: 10,
             last_user_ms: 0,
             protected: false,
+            slot: 1,
+            incarnation: 0,
+            pid: None,
+            pid_start_time: None,
+            foreground: false,
         }
+    }
+
+    fn foreground_host_candidate(name: &str) -> HostPressureCandidate {
+        let mut candidate = host_candidate(name);
+        candidate.slot = 7;
+        candidate.foreground = true;
+        candidate
     }
 
     fn cpu_pressure_sample() -> crate::host_pressure::HostPressureSample {
@@ -899,7 +1110,7 @@ mod tests {
             None,
             &candidates,
         );
-        assert_eq!(ready.candidate.as_deref(), Some("oldest"));
+        assert_eq!(ready.candidate.as_ref().map(|c| c.name.as_str()), Some("oldest"));
         let calls = RefCell::new(Vec::new());
         assert_eq!(
             apply_host_action(
@@ -908,8 +1119,8 @@ mod tests {
                     calls.borrow_mut().push("snapshot".to_string());
                     Ok(())
                 },
-                |name| {
-                    calls.borrow_mut().push(format!("suspend:{name}"));
+                |bound| {
+                    calls.borrow_mut().push(format!("suspend:{}", bound.name));
                     Ok(120_000)
                 },
             )
@@ -932,7 +1143,7 @@ mod tests {
             None,
             &candidates,
         );
-        assert_eq!(after_cooldown.candidate.as_deref(), Some("oldest"));
+        assert_eq!(after_cooldown.candidate.as_ref().map(|c| c.name.as_str()), Some("oldest"));
     }
 
     #[test]
@@ -997,8 +1208,12 @@ mod tests {
             || Some(cpu_pressure_sample()),
             || clock_ms.get(),
         );
-        let mut action = host_step(ready_at, ready, None, &[host_candidate(name)]);
-        assert_eq!(action.candidate.as_deref(), Some(name));
+        // Select through the manager so the bound candidate carries the
+        // live incarnation the final recheck will verify.
+        let live_candidates =
+            manager.host_pressure_candidates(ready_at, &HashMap::from([(name.to_string(), 10)]));
+        let mut action = host_step(ready_at, ready, None, &live_candidates);
+        assert_eq!(action.candidate.as_ref().map(|c| c.name.as_str()), Some(name));
 
         let signaled_at = apply_host_action(
             &mut action,
@@ -1010,7 +1225,7 @@ mod tests {
             },
             |selected| {
                 let clock_reads = Cell::new(0);
-                manager.suspend_for_pressure_with_clock(selected, || {
+                manager.suspend_for_pressure_bound_with_clock(selected, || {
                     let read = clock_reads.get() + 1;
                     clock_reads.set(read);
                     if read == 2 {
@@ -1147,5 +1362,313 @@ mod tests {
         assert!(error.to_string().contains("foreground"));
         assert_eq!(session.suspend_origin(), crate::pty::SuspendOrigin::None);
         manager.remove(name).unwrap();
+    }
+
+    fn shadow_candidate(name: &str, slot: u32) -> ShadowCandidate {
+        ShadowCandidate {
+            name: name.to_string(),
+            slot,
+            incarnation: 0,
+            memory_kb: 500,
+            anon_kb: Some(400),
+            last_user_ms: 0,
+            last_used_ms: 0,
+            foreground: false,
+            viewed: false,
+            protected: false,
+            manually_frozen: false,
+            is_agent: true,
+            shell_fallback: false,
+            pending_transition: false,
+            reading_complete: true,
+            snapshot_ok: true,
+            recording_valid: true,
+            agent_idle_verified: true,
+            child_work_outstanding: false,
+        }
+    }
+
+    #[test]
+    fn both_policies_preserve_foreground() {
+        // Memory policy: the foreground pane is never selected, however old
+        // or large it is; the next safe candidate is taken instead.
+        let now = 500_000;
+        let only_foreground = [foreground_candidate("focused")];
+        assert!(select_candidate(now, &only_foreground).is_none());
+        let decision = step(
+            PressureLevel::Normal,
+            now,
+            900,
+            1000,
+            None,
+            &[
+                foreground_candidate("focused"),
+                candidate("old", 10, 0, true, true, true, false, false),
+            ],
+        );
+        assert_eq!(
+            decision.candidate.as_ref().map(|c| c.name.as_str()),
+            Some("old"),
+        );
+
+        // Host policy: the same exclusion in its pure selector.
+        let critical = || HostPressureDecision::Critical {
+            causes: vec![HostPressureCause::Cpu],
+            can_park: true,
+        };
+        let host_only_foreground = [foreground_host_candidate("focused")];
+        let blocked = host_step(now, critical(), None, &host_only_foreground);
+        assert_eq!(blocked.candidate, None);
+        assert!(blocked.blocked);
+        let host_decision = host_step(
+            now,
+            critical(),
+            None,
+            &[foreground_host_candidate("focused"), host_candidate("old")],
+        );
+        assert_eq!(
+            host_decision.candidate.as_ref().map(|c| c.name.as_str()),
+            Some("old"),
+        );
+    }
+
+    #[test]
+    fn silent_job_never_recommended() {
+        let history = ShadowHistory::default();
+        let now = 10_000_000;
+
+        // User absent for hours, but the job emitted output a minute ago:
+        // silence from the user is not idleness of the agent.
+        let mut silent_job = shadow_candidate("silent-job", 3);
+        silent_job.last_user_ms = 0;
+        silent_job.last_used_ms = now - 60_000;
+        assert!(recommend(now, 9_000, 1_000, &[silent_job], &history).is_empty());
+
+        // Idle-looking but unverified: without a trustworthy readiness
+        // signal the shadow policy stays silent.
+        let mut unverified = shadow_candidate("unverified", 4);
+        unverified.agent_idle_verified = false;
+        assert!(recommend(now, 9_000, 1_000, &[unverified], &history).is_empty());
+
+        // Control: the same pane with verified idleness and old output is
+        // recommended, so the gates above are what excluded it.
+        let verified = shadow_candidate("verified", 5);
+        let recommendations = recommend(now, 9_000, 1_000, &[verified], &history);
+        assert_eq!(recommendations.len(), 1);
+        assert_eq!(recommendations[0].name, "verified");
+    }
+
+    #[test]
+    fn shadow_never_signals() {
+        // `recommend` is pure: it receives no manager, snapshot or suspend
+        // callback, so computing a recommendation cannot signal a session.
+        // Assert the observable half too — repeated calls are identical and
+        // leave every input untouched.
+        let history = ShadowHistory::default();
+        let now = 10_000_000;
+        let candidates = vec![shadow_candidate("idle-agent", 2)];
+        let first = recommend(now, 9_000, 1_000, &candidates, &history);
+        let second = recommend(now, 9_000, 1_000, &candidates, &history);
+        assert_eq!(first, second);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].estimated_reclaimable_kb, 400);
+        assert_eq!(first[0].confidence, RecommendationConfidence::LowEstimate);
+        assert_eq!(candidates[0].name, "idle-agent");
+        assert_eq!(candidates[0].last_used_ms, 0);
+    }
+
+    #[test]
+    fn recommend_uses_smallest_set_within_the_projected_budget() {
+        let now = 10_000_000;
+        // Needed headroom at 80% of a 1000 KiB trial budget with 900 KiB
+        // current is 100 KiB. The measured pane's estimate is capped at its
+        // anonymous bytes, outranks the unmeasured pane and alone reaches
+        // the headroom, so the other must not also be recommended.
+        let mut measured = shadow_candidate("measured", 2);
+        measured.memory_kb = 500;
+        measured.anon_kb = Some(300);
+        let mut larger = shadow_candidate("unmeasured", 3);
+        larger.memory_kb = 200;
+        larger.anon_kb = None;
+        let history = ShadowHistory {
+            measured_reduction_kb: HashMap::from([(2, 999)]),
+        };
+        let recommendations = recommend(now, 900, 1_000, &[larger.clone(), measured], &history);
+        assert_eq!(recommendations.len(), 1);
+        assert_eq!(recommendations[0].name, "measured");
+        assert_eq!(recommendations[0].estimated_reclaimable_kb, 300);
+        assert_eq!(recommendations[0].confidence, RecommendationConfidence::Measured);
+
+        // Zero budget disables; at or below the 80% line nothing is needed.
+        let history = ShadowHistory::default();
+        assert!(recommend(now, 900, 0, &[larger.clone()], &history).is_empty());
+        assert!(recommend(now, 800, 1_000, &[larger], &history).is_empty());
+    }
+
+    #[test]
+    fn recheck_after_snapshot() {
+        // Interleave the snapshot that runs between selection and the
+        // manager's final recheck with a focus change and with a rename.
+        // Neither race may park the pane the user just acted on.
+        fn race_agent(manager: &Arc<SessionManager>, dir: &tempfile::TempDir, name: &str) {
+            manager.create(name, dir.path(), SessionKind::Shell).unwrap();
+            let session = manager.session(name).unwrap();
+            session.set_run_state(Some("claude".into()));
+            let store = StateStore::new(dir.path());
+            let mut meta = store.read_session(name).unwrap().unwrap();
+            meta.kind = SessionKind::Claude;
+            store.write_session(&meta).unwrap();
+            store
+                .write_claude(
+                    name,
+                    &ClaudeMeta { session_file: None, agent_kind: None,
+                        session_id: "resume-id".into(),
+                        cwd: PathBuf::from(dir.path()),
+                        updated: 1,
+                    },
+                )
+                .unwrap();
+        }
+
+        let dir = tempdir().unwrap();
+        let manager = Arc::new(SessionManager::new(dir.path()).unwrap());
+        race_agent(&manager, &dir, "race-agent");
+        let session = manager.session("race-agent").unwrap();
+        let selected_at = session.last_used_ms() + RECENT_USE_MS;
+        let candidates = manager.memory_candidates(&HashMap::from([("race-agent".to_string(), 10)]));
+        let mut decision = step(
+            PressureLevel::Normal,
+            selected_at,
+            900,
+            1000,
+            None,
+            &candidates,
+        );
+        assert_eq!(
+            decision.candidate.as_ref().map(|c| c.name.as_str()),
+            Some("race-agent"),
+        );
+        let error = apply_action(
+            &mut decision,
+            || {
+                manager.focus_session("race-agent").unwrap();
+                Ok(())
+            },
+            |bound| manager.suspend_for_memory_bound(bound, selected_at),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("foreground"), "{error}");
+        assert_eq!(session.suspend_origin(), crate::pty::SuspendOrigin::None);
+        assert_eq!(session.memory_suspend_started_ms(), 0);
+        manager.remove("race-agent").unwrap();
+
+        let dir = tempdir().unwrap();
+        let manager = Arc::new(SessionManager::new(dir.path()).unwrap());
+        race_agent(&manager, &dir, "race-agent");
+        let session = manager.session("race-agent").unwrap();
+        let selected_at = session.last_used_ms() + RECENT_USE_MS;
+        let candidates = manager.memory_candidates(&HashMap::from([("race-agent".to_string(), 10)]));
+        let mut decision = step(
+            PressureLevel::Normal,
+            selected_at,
+            900,
+            1000,
+            None,
+            &candidates,
+        );
+        assert!(decision.candidate.is_some());
+        let error = apply_action(
+            &mut decision,
+            || {
+                manager.rename("race-agent", "renamed-agent").unwrap();
+                Ok(())
+            },
+            |bound| manager.suspend_for_memory_bound(bound, selected_at),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("no such session"),
+            "a renamed-away selection must not park the replacement: {error}"
+        );
+        assert_eq!(session.suspend_origin(), crate::pty::SuspendOrigin::None);
+        manager.remove("renamed-agent").unwrap();
+
+        // Protection granted while the snapshot runs must rescue the pane
+        // at the final recheck.
+        let dir = tempdir().unwrap();
+        let manager = Arc::new(SessionManager::new(dir.path()).unwrap());
+        race_agent(&manager, &dir, "race-agent");
+        let session = manager.session("race-agent").unwrap();
+        let selected_at = session.last_used_ms() + RECENT_USE_MS;
+        let candidates = manager.memory_candidates(&HashMap::from([("race-agent".to_string(), 10)]));
+        let mut decision = step(
+            PressureLevel::Normal,
+            selected_at,
+            900,
+            1000,
+            None,
+            &candidates,
+        );
+        assert!(decision.candidate.is_some());
+        let error = apply_action(
+            &mut decision,
+            || {
+                let store = StateStore::new(dir.path());
+                let mut meta = store.read_session("race-agent").unwrap().unwrap();
+                meta.protected = true;
+                store.write_session(&meta).unwrap();
+                Ok(())
+            },
+            |bound| manager.suspend_for_memory_bound(bound, selected_at),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("protected"),
+            "a pane protected after selection must not park: {error}"
+        );
+        assert_eq!(session.suspend_origin(), crate::pty::SuspendOrigin::None);
+        assert_eq!(session.memory_suspend_started_ms(), 0);
+        manager.remove("race-agent").unwrap();
+
+        // A manual freeze while the snapshot runs is the user's choice:
+        // the automatic path must fail at the recheck and leave the
+        // manual origin (and its started stamp) untouched.
+        let dir = tempdir().unwrap();
+        let manager = Arc::new(SessionManager::new(dir.path()).unwrap());
+        race_agent(&manager, &dir, "race-agent");
+        let session = manager.session("race-agent").unwrap();
+        let selected_at = session.last_used_ms() + RECENT_USE_MS;
+        let candidates = manager.memory_candidates(&HashMap::from([("race-agent".to_string(), 10)]));
+        let mut decision = step(
+            PressureLevel::Normal,
+            selected_at,
+            900,
+            1000,
+            None,
+            &candidates,
+        );
+        assert!(decision.candidate.is_some());
+        let error = apply_action(
+            &mut decision,
+            || {
+                manager
+                    .suspend("race-agent", crate::pty::SuspendOrigin::Manual)
+                    .unwrap();
+                Ok(())
+            },
+            |bound| manager.suspend_for_memory_bound(bound, selected_at),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("running agent")
+                || error.to_string().contains("already suspended"),
+            "a manually frozen pane must refuse the automatic park: {error}"
+        );
+        assert_eq!(
+            session.suspend_origin(),
+            crate::pty::SuspendOrigin::Manual
+        );
+        assert_eq!(session.memory_suspend_started_ms(), 0);
+        manager.remove("race-agent").unwrap();
     }
 }
