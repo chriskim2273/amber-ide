@@ -440,6 +440,49 @@ describe('proto', () => {
     expect(roundtrip(full)).toEqual(full)
   })
 
+  it('encodes the memory guard requests as the daemon expects them', () => {
+    const json = (frame: Frame): unknown => JSON.parse(new TextDecoder().decode(encode(frame).slice(5)))
+    expect(json({ type: 'control', msg: { kind: 'WatchMemoryGuard', version: 1 } }))
+      .toEqual({ WatchMemoryGuard: { version: 1 } })
+    expect(json({ type: 'control', msg: { kind: 'SetPaneMemoryLimit', name: 's', mb: 6144 } }))
+      .toEqual({ SetPaneMemoryLimit: { name: 's', mb: 6144 } })
+    expect(json({ type: 'control', msg: { kind: 'SetPaneMemoryLimit', name: 's', mb: null } }))
+      .toEqual({ SetPaneMemoryLimit: { name: 's', mb: null } })
+    expect(json({ type: 'control', msg: { kind: 'ResolvePause', name: 's', action: 'stop-biggest-job' } }))
+      .toEqual({ ResolvePause: { name: 's', action: 'stop-biggest-job' } })
+  })
+
+  it('decodes a memory guard event, with or without its optional fields', () => {
+    expect(decodeControlJson('{"MemoryGuard":{"kind":"job-killed","name":"s","job":{"label":"node","rss_kb":5,"certain":true},"limit_kb":8,"suggested_limit_kb":16,"at":1}}')).toEqual({
+      type: 'control',
+      msg: {
+        kind: 'MemoryGuard',
+        event: { kind: 'job-killed', name: 's', job: { label: 'node', rss_kb: 5, certain: true }, limit_kb: 8, suggested_limit_kb: 16, at: 1 },
+      },
+    })
+    expect(decodeControlJson('{"MemoryGuard":{"kind":"outside-pressure","name":null,"job":{"label":"x"}}}')).toEqual({
+      type: 'control',
+      msg: {
+        kind: 'MemoryGuard',
+        event: { kind: 'outside-pressure', name: null, job: { label: 'x', rss_kb: 0, certain: false }, limit_kb: 0, suggested_limit_kb: 0, at: 0 },
+      },
+    })
+  })
+
+  it('skips a memory guard event of a kind it does not know', () => {
+    const decoder = new Decoder()
+    const wire = (json: string): Uint8Array => {
+      const body = new TextEncoder().encode(json)
+      const frame = new Uint8Array(5 + body.length)
+      new DataView(frame.buffer).setUint32(0, 1 + body.length, false)
+      frame.set(body, 5)
+      return frame
+    }
+    decoder.feed(wire('{"MemoryGuard":{"kind":"from-the-future","name":"s"}}'))
+    decoder.feed(wire('{"Activity":{"name":"s"}}'))
+    expect(decoder.next()).toEqual({ type: 'control', msg: { kind: 'Activity', name: 's' } })
+  })
+
   it('rejects an unknown MemoryPressure level', () => {
     expect(() => decodeControlJson('{"MemoryPressure":{"level":"severe"}}'))
       .toThrow(/pressure level/)

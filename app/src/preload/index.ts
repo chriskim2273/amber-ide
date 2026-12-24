@@ -2,6 +2,7 @@ import { ipcRenderer, contextBridge, type IpcRendererEvent } from 'electron'
 import type { LoadLayoutResult, SaveLayoutResult } from '../shared/layoutFile'
 import type { LoadProductivityResult, SaveProductivityResult } from '../shared/productivity'
 import type { CheckpointSummary } from '../shared/checkpoint'
+import type { PauseAction } from '../shared/proto'
 
 // This preload runs SANDBOXED — no node builtins, no `process.env`. Both would
 // throw/return-empty and kill the bridge. Values come from `additionalArguments`
@@ -36,6 +37,10 @@ contextBridge.exposeInMainWorld('amber', {
   // Manual protection from automatic suspension: the guardians never park a
   // protected session. A manual freeze still applies.
   setSessionProtected: (name: string, protect: boolean) => ipcRenderer.send('daemon-command', { cmd: 'setProtected', name, protected: protect }),
+  // Hard memory limit of a pane in MiB (null = default), and what to do with a
+  // pane that is paused for lack of memory. A refusal arrives as an Error.
+  setPaneMemoryLimit: (name: string, mb: number | null) => ipcRenderer.send('daemon-command', { cmd: 'setPaneMemoryLimit', name, mb }),
+  resolvePause: (name: string, action: PauseAction) => ipcRenderer.send('daemon-command', { cmd: 'resolvePause', name, action }),
   focusSession: (name: string) => ipcRenderer.send('daemon-command', { cmd: 'focus', name }),
   // Request the daemon dump a session's scrollback ring; the reply arrives as a
   // `Backlog` control frame via onDaemonEvent. With a requestId it runs on an

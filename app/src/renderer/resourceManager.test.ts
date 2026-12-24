@@ -31,6 +31,25 @@ describe('resourceRows', () => {
     expect(resourceStateLabel({ alive: false, frozen: false, kind: 'pi', runState: 'claude' })).toBe('Exited')
   })
 
+  it('shows a pause first, and a missing limit only where limits exist', () => {
+    const paused = { since: 1, grew_kb: 1, over_ms: 1, current_kb: 1, biggest: null, can_freeze: false, auto_resume: true }
+    const sessions = [
+      { name: 'amber-1-1-0-a', cwd: '/a', kind: 'shell', alive: true, slot: 1, paused, memory_limit_kb: 8 },
+      { name: 'amber-1-1-1-b', cwd: '/b', kind: 'shell', alive: true, slot: 2, memory_limit_kb: 0 },
+      { name: 'amber-1-1-2-c', cwd: '/c', kind: 'shell', alive: false, slot: 3, memory_limit_kb: 0 },
+    ]
+    const rows = resourceRows(sessions, {}, new Set(), {}, true)
+    expect(rows.map((row) => row.stateLabel)).toEqual(['Paused: low memory', 'Running', 'Exited'])
+    expect(rows.map((row) => row.limitUnavailable)).toEqual([false, true, false])
+    const old = resourceRows(sessions, {}, new Set(), {})
+    expect(old.some((row) => row.limitUnavailable)).toBe(false)
+    const html = renderToStaticMarkup(createElement(ResourceManager, {
+      rows, onClose: () => {}, onFreeze: () => {}, onUnfreeze: () => {}, onKill: () => {},
+      onFreezeTab: () => {}, onUnfreezeTab: () => {},
+    }))
+    expect(html.split('limit unavailable').length - 1).toBe(1)
+  })
+
   it('groups tab peers by the name-encoded workspace and tab', () => {
     const rows = resourceRows(
       [

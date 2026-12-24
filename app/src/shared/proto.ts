@@ -71,6 +71,55 @@ export interface SessionInfo {
   // in the session record; the guardians never park a protected session.
   // Optional on the wire (serde default false → undefined from older daemons).
   protected?: boolean | undefined
+  // The hard memory limit in force, 0 when there is none, and whether the user
+  // chose it. Absent from older daemons.
+  memory_limit_kb?: number | undefined
+  memory_limit_custom?: boolean | undefined
+  // Present while the pane is paused because the machine is low on memory.
+  paused?: PauseInfo | undefined
+}
+
+/** A job in a pane: the program's name and memory, never its command line. */
+export interface JobInfo {
+  label: string
+  /** 0 when unknown. */
+  rss_kb: number
+  /** Whether this is surely the one. If not, say "likely". */
+  certain: boolean
+}
+
+export interface PauseInfo {
+  /** Unix seconds. */
+  since: number
+  grew_kb: number
+  over_ms: number
+  current_kb: number
+  /** What 'stop-biggest-job' would stop. */
+  biggest: JobInfo | null
+  can_freeze: boolean
+  /** Whether it goes on by itself once there is enough memory again. */
+  auto_resume: boolean
+}
+
+export type PauseAction = 'continue' | 'stop-biggest-job' | 'freeze'
+
+const MEMORY_GUARD_KINDS = [
+  'job-killed', 'agent-killed', 'agent-parked', 'paused', 'resumed', 'outside-pressure', 'limit-unavailable',
+] as const
+
+/** Something was killed, paused or resumed to protect the machine. */
+export interface MemoryGuardEvent {
+  kind: typeof MEMORY_GUARD_KINDS[number]
+  /** The pane, or null for events about the whole machine. */
+  name: string | null
+  /** For 'outside-pressure', the largest app outside Amber. */
+  job: JobInfo | null
+  /** The limit the pane reached. 0 when its limit was not the cause. */
+  limit_kb: number
+  /** A higher limit worth offering, 0 for none. */
+  suggested_limit_kb: number
+  /** Unix seconds. */
+  at: number
 }
 
 /**
@@ -136,6 +185,7 @@ export type PiCommand =
  * strings in a Capabilities reply are ignored by consumers. */
 export const FEATURE_CAPABILITIES = 'capabilities'
 export const FEATURE_MEMORY_DETAILS = 'memory-details'
+export const FEATURE_MEMORY_GUARD = 'memory-guard'
 
 export const MEMORY_SOURCE_CGROUP2 = 'cgroup2'
 export const MEMORY_SOURCE_PROCESS_TREE_RSS = 'process-tree-rss'
@@ -185,6 +235,11 @@ export type ControlMsg =
   | { kind: 'ListSessions' }
   | { kind: 'WatchSessions' }
   | { kind: 'WatchMemoryPressure'; version: number }
+  | { kind: 'WatchMemoryGuard'; version: number }
+  | { kind: 'MemoryGuard'; event: MemoryGuardEvent }
+  // `mb: null` goes back to the default. Refused with `Error`.
+  | { kind: 'SetPaneMemoryLimit'; name: string; mb: number | null }
+  | { kind: 'ResolvePause'; name: string; action: PauseAction }
   | { kind: 'WatchPiEvents'; version: number }
   | { kind: 'PiBridgeHello'; name: string }
   | { kind: 'PiBridgeCommand'; name: string; command: PiCommand }
@@ -295,6 +350,14 @@ function msgToJson(m: ControlMsg): unknown {
       return m.kind // unit variant -> bare string
     case 'WatchMemoryPressure':
       return { WatchMemoryPressure: { version: m.version } }
+    case 'WatchMemoryGuard':
+      return { WatchMemoryGuard: { version: m.version } }
+    case 'MemoryGuard':
+      return { MemoryGuard: m.event }
+    case 'SetPaneMemoryLimit':
+      return { SetPaneMemoryLimit: { name: m.name, mb: m.mb } }
+    case 'ResolvePause':
+      return { ResolvePause: { name: m.name, action: m.action } }
     case 'WatchPiEvents':
       return { WatchPiEvents: { version: m.version } }
     case 'PiBridgeHello':
@@ -792,6 +855,10 @@ function jsonToMsg(v: unknown): ControlMsg | null {
         }
         return { kind: 'ResourcePressure', level, causes: [...causes] as Array<'cpu' | 'io' | 'memory'>, blocked: (body['blocked'] as boolean) ?? false }
       }
+      case 'MemoryGuard': {
+        const event = decodeMemoryGuardEvent(body)
+        return event && { kind: 'MemoryGuard', event }
+      }
       case 'Created': return { kind: 'Created', name: body['name'] as string }
       case 'Exit': return { kind: 'Exit', name: body['name'] as string, code: body['code'] as number }
       case 'Error': return { kind: 'Error', msg: body['msg'] as string }
@@ -799,6 +866,23 @@ function jsonToMsg(v: unknown): ControlMsg | null {
     }
   }
   throw new Error('malformed control value')
+}
+
+/** Null for a kind this client doesn't know: a newer daemon may have more. */
+export function decodeMemoryGuardEvent(body: Record<string, unknown>): MemoryGuardEvent | null {
+  const kind = MEMORY_GUARD_KINDS.find((known) => known === body['kind'])
+  if (kind === undefined) return null
+  const job = body['job']
+  return {
+    kind,
+    name: typeof body['name'] === 'string' ? body['name'] : null,
+    job: isRecord(job)
+      ? { label: stringField(job, 'label'), rss_kb: optionalNumberField(job, 'rss_kb', 0), certain: job['certain'] === true }
+      : null,
+    limit_kb: optionalNumberField(body, 'limit_kb', 0),
+    suggested_limit_kb: optionalNumberField(body, 'suggested_limit_kb', 0),
+    at: optionalNumberField(body, 'at', 0),
+  }
 }
 
 function stringField(body: Record<string, unknown>, key: string): string {

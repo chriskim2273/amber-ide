@@ -737,6 +737,58 @@ select:focus-visible {
   backdrop-filter: blur(2px);
   font-family: var(--font-ui);
 }
+/* Paused for lack of memory: says why, and what can be done. */
+.paused-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: safe center;
+  gap: var(--sp-2);
+  padding: var(--sp-4);
+  overflow-y: auto;
+  text-align: center;
+  overflow-wrap: anywhere;
+  color: var(--text);
+  background: rgba(8, 10, 16, 0.9);
+  font-family: var(--font-ui);
+  font-size: 13px;
+}
+.paused-overlay-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--warn);
+  font-weight: 600;
+}
+.paused-overlay-actions,
+.guard-notice-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: var(--sp-2); }
+.paused-overlay-hint { color: var(--text-dim); font-size: 12px; }
+/* Lies over the terminal, so that showing it doesn't change the pane's size. */
+.guard-notice {
+  position: absolute;
+  inset: 8px 8px auto;
+  z-index: 3;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  max-height: calc(100% - 16px);
+  padding: 10px 12px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  color: var(--text);
+  background: var(--surface-2);
+  border: 1px solid var(--warn);
+  border-radius: var(--radius);
+  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.45);
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+}
+.guard-notice-text { flex: 1 1 240px; }
 .memory-parked-overlay {
   position: absolute;
   inset: 0;
@@ -764,6 +816,7 @@ select:focus-visible {
   overflow-wrap: anywhere;
 }
 .frozen-unfreeze,
+.paused-overlay button,
 .memory-parked-overlay button {
   font-family: inherit;
   font-size: 11.5px;
@@ -776,8 +829,11 @@ select:focus-visible {
   transition: background 0.12s, color 0.12s, border-color 0.12s;
 }
 .frozen-unfreeze:hover,
+.paused-overlay button:hover:not(:disabled),
 .memory-parked-overlay button:hover { background: var(--surface-3); color: var(--text); border-color: var(--accent-2); }
+.paused-overlay button:disabled { opacity: 0.5; cursor: default; }
 .frozen-unfreeze:focus-visible,
+.paused-overlay button:focus-visible,
 .memory-parked-overlay button:focus-visible { outline: var(--focus-ring); outline-offset: 1px; }
 .frozen-badge-lg {
   display: grid;
@@ -1055,6 +1111,8 @@ select:focus-visible {
   font-family: var(--font-mono); font-size: 11.5px;
   background: var(--surface-3); border-radius: 4px; padding: 1px 5px; color: var(--text);
 }
+.dialog-error { margin: var(--sp-2) 0 0; color: var(--danger); }
+.dialog-error::first-letter { text-transform: uppercase; }
 .dialog-actions { display: flex; gap: var(--sp-2); }
 .dialog-actions.column { flex-direction: column; }
 .dialog-actions .btn { flex: 1; justify-content: center; text-align: center; }
@@ -2009,6 +2067,7 @@ select:focus-visible {
 .pi-subagent-fleet-row span:nth-child(3) { margin-left: auto; color: var(--text-faint); }
 
 @media (max-width: 700px), (pointer: coarse) {
+  .paused-overlay button, .guard-notice button { min-height: 44px; padding-inline: 14px; }
   .pane-view-toggle { min-height: 44px; padding-inline: 10px; }
   .pi-chat-status { min-height: 42px; padding-inline: 10px; }
   .pi-chat-status label { display: none; }

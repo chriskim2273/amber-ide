@@ -1,4 +1,4 @@
-import type { SessionInfo } from '../shared/proto'
+import type { PauseInfo, SessionInfo } from '../shared/proto'
 import type { WsLayout } from '../shared/layoutFile'
 import { parseName } from '../shared/names'
 import { memoryLabel } from './memoryLabel'
@@ -71,6 +71,8 @@ export interface PaneModel {
   slot?: number | undefined
   /** Manual user protection from automatic suspension (daemon-owned). */
   isProtected?: boolean | undefined
+  /** Set while the pane is paused because the machine is low on memory. */
+  paused?: PauseInfo | undefined
   /** Git branch of `cwd`; what separates two panes in one repository. */
   branch?: string | undefined
 }
@@ -113,7 +115,10 @@ function sameSessionChrome(state: AppState, next: SessionInfo[]): boolean {
     if (!prev || prev.name !== session.name || prev.cwd !== session.cwd || prev.kind !== session.kind
       || prev.alive !== session.alive || prev.title !== session.title || prev.branch !== session.branch || prev.run_state !== session.run_state
       || (prev.slot ?? 0) !== (session.slot ?? 0) || prev.claude_id !== session.claude_id
-      || (prev.protected ?? false) !== (session.protected ?? false)) return false
+      || (prev.protected ?? false) !== (session.protected ?? false)
+      || (prev.memory_limit_kb ?? 0) !== (session.memory_limit_kb ?? 0)
+      || (prev.memory_limit_custom ?? false) !== (session.memory_limit_custom ?? false)
+      || JSON.stringify(prev.paused) !== JSON.stringify(session.paused)) return false
     if (session.alive && state.dead[session.name] !== undefined) return false
     live.add(session.name)
   }
@@ -469,6 +474,7 @@ export function groupSessions(state: AppState): WorkspaceModel[] {
       ord: p.ord, deadCode: sess.name in state.dead ? state.dead[sess.name]! : null,
       title: sess.title, runState: sess.run_state, claudeId: sess.claude_id, slot: sess.slot,
       isProtected: sess.protected ?? false,
+      paused: sess.paused,
       branch: sess.branch,
     }
     if (!wsMap.has(p.ws)) wsMap.set(p.ws, new Map())

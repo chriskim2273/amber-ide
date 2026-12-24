@@ -11,12 +11,14 @@ import { PANE_KIND_OPTIONS, continuityView, machineWindowTitle, type SnapshotSta
 import type { EditorApi } from './Editor'
 import { initialState, reduce, groupSessions, mergeBrowserRailTabs, mergeEditors, tabDot, hasActivity, isAgentKind, type DaemonEvent } from './store'
 import { ResourcePressureBanner, StatusBanners } from './PressureBanners'
+import { guardNotification, limitAnswer, noticeText, pruneNotices, type GuardNotices, type LimitRequest } from './memoryGuard'
+import { MemoryLimitDialog } from './MemoryLimitDialog'
 import { sameMemoryBanner, sameResourceBanner, usePressureBanner } from './pressureBannerLatch'
 import { ResourceManager } from './ResourceManager'
 import { ClosedHistory } from './ClosedHistory'
-import { memoryDetailBreakdown, memorySourceLabel, resourceRows } from './resourceManager'
+import { matchMemoryDetails, memoryDetailBreakdown, memoryDetailPrimaryKb, memorySourceLabel, resourceRows } from './resourceManager'
 import { planFreezeRepair, pruneFrozenMap, tabSessionNames } from './freezeSync'
-import { FEATURE_MEMORY_DETAILS, hasDaemonCapability, type ClosedSessionInfo, type ControlMsg, type MemoryDetailsReport } from '../shared/proto'
+import { FEATURE_MEMORY_DETAILS, FEATURE_MEMORY_GUARD, hasDaemonCapability, type ClosedSessionInfo, type ControlMsg, type MemoryDetailsReport, type MemoryGuardEvent, type PauseAction } from '../shared/proto'
 import { sessionRows } from './sessionRows'
 import { commandCenterModel, type CommandCenterItem } from './commandCenter'
 import { DesktopAttention, attentionNames } from './DesktopAttention'
@@ -89,6 +91,8 @@ declare global {
       suspendSession: (name: string) => void
       resumeSession: (name: string) => void
       setSessionProtected: (name: string, protect: boolean) => void
+      setPaneMemoryLimit?: (name: string, mb: number | null) => void
+      resolvePause?: (name: string, action: PauseAction) => void
       focusSession: (name: string) => void
       dumpBacklog: (name: string, requestId?: number) => void
       cancelDumpBacklog?: (requestId: number) => void
@@ -530,7 +534,7 @@ function App(): JSX.Element {
   const [budget, setBudget] = useState<BudgetView | null>(null)
   const [budgetInput, setBudgetInput] = useState('')
   const [budgetError, setBudgetError] = useState<string | null>(null)
-  // Detailed memory for the open Resource Manager only: requested after a
+  // Detailed memory for the open Resource Manager or limit dialog only: requested after a
   // capability opt-in, dropped on close/disconnect, and matched by name+slot
   // before display. Null always means "fall back to the streamed readings".
   const [memoryDetails, setMemoryDetails] = useState<MemoryDetailsReport | null>(null)
@@ -538,8 +542,22 @@ function App(): JSX.Element {
   const memoryEpoch = useRef(0)
   const memoryPendingEpoch = useRef(0)
   const memoryTimeout = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const resourcesOpenRef = useRef(resourcesOpen)
-  resourcesOpenRef.current = resourcesOpen
+  // What the connected daemon can do. Empty until it answers; an older one
+  // never does.
+  const [daemonFeatures, setDaemonFeatures] = useState<readonly string[]>([])
+  const memoryGuard = hasDaemonCapability(daemonFeatures, FEATURE_MEMORY_GUARD)
+  const [guardNotices, setGuardNotices] = useState<GuardNotices>({})
+  const [outsidePressure, setOutsidePressure] = useState<MemoryGuardEvent | null>(null)
+  // The pane whose limit is being changed, the size that was sent for it, and
+  // the daemon's refusal.
+  const [limitPane, setLimitPane] = useState<string | null>(null)
+  const [limitSent, setLimitSent] = useState<LimitRequest | null>(null)
+  const [limitError, setLimitError] = useState<string | null>(null)
+  const limitSentRef = useRef(limitSent)
+  limitSentRef.current = limitSent
+  const memoryDetailsWanted = resourcesOpen || limitPane !== null
+  const memoryDetailsWantedRef = useRef(memoryDetailsWanted)
+  memoryDetailsWantedRef.current = memoryDetailsWanted
   // A load in flight: created sessions not yet all confirmed by the daemon. The
   // sidecar (trees/labels/frozen) + scrollback replay commit ONCE the daemon
   // confirms every created session, every title-bearing create has both Created
@@ -748,13 +766,56 @@ function App(): JSX.Element {
   }, [killAsk, connected, sessions])
   const locationRef = useRef({ ws: activeWs, tab: activeTab })
   locationRef.current = { ws: activeWs, tab: activeTab }
-  const deliverNotification = (kind: 'activity' | 'exit' | 'retry' | 'fallback' | 'pressure', session: string | undefined, title: string, body: string): void => {
+  const deliverNotification = (kind: 'activity' | 'exit' | 'retry' | 'fallback' | 'pressure', session: string | undefined, title: string, body: string, gapMs?: number): void => {
     const parsed = session ? parseName(session) : null
-    const candidate = { kind, ...(session ? { session } : {}), ...(parsed ? { ws: parsed.ws } : {}), title, body }
+    const candidate = { kind, ...(session ? { session } : {}), ...(parsed ? { ws: parsed.ws } : {}), title, body, ...(gapMs ? { gapMs } : {}) }
     if (shouldNotify(candidate, productivityRef.current.notifications, {
       focused: document.hasFocus(), ws: locationRef.current.ws, tab: locationRef.current.tab,
     }, Date.now(), notificationDedup.current)) window.amber.notify?.({ title, body, ...(session ? { session } : {}) })
   }
+  const showGuardEvent = (event: MemoryGuardEvent): void => {
+    const { name } = event
+    const kind = sessionsRef.current.find((session) => session.name === name)?.kind ?? 'shell'
+    const notification = guardNotification(event, kind)
+    if (notification && name) deliverNotification('pressure', name, notification.title, notification.body, 60_000)
+    if (!noticeText(event, kind)) return
+    if (!name) {
+      setOutsidePressure(event)
+      setTimeout(() => setOutsidePressure((shown) => shown === event ? null : shown), 60_000)
+      return
+    }
+    setGuardNotices((notices) => ({ ...notices, [name]: event }))
+    if (event.kind === 'agent-killed') setTimeout(() => dismissGuardNotice(name, event), 15_000)
+  }
+  const dismissGuardNotice = useCallback((name: string, only?: MemoryGuardEvent): void => {
+    setGuardNotices((notices) => {
+      if (!notices[name] || (only && notices[name] !== only)) return notices
+      const { [name]: _dismissed, ...rest } = notices
+      return rest
+    })
+  }, [])
+  const listedBefore = useRef(sessions)
+  useEffect(() => {
+    const before = listedBefore.current
+    listedBefore.current = sessions
+    setGuardNotices((notices) => pruneNotices(notices, before, sessions))
+  }, [sessions])
+
+  // A new limit is in force once the daemon's listing shows it.
+  const closeLimitDialog = useCallback((): void => { setLimitPane(null); setLimitSent(null); setLimitError(null) }, [])
+  useEffect(() => {
+    if (limitPane && !sessions.some((session) => session.name === limitPane)) closeLimitDialog()
+    else if (limitSent && limitAnswer(limitSent, sessions) !== 'waiting') closeLimitDialog()
+  }, [limitPane, limitSent, sessions, closeLimitDialog])
+  useEffect(() => {
+    if (!limitSent) return
+    const timer = setTimeout(() => {
+      setLimitSent(null)
+      setLimitError('The daemon did not answer. Try again.')
+    }, 8_000)
+    return () => clearTimeout(timer)
+  }, [limitSent])
+
   useEffect(() => {
     if (!loaded) return
     setLayout((current) => pruneLocalTitles(current))
@@ -943,8 +1004,19 @@ function App(): JSX.Element {
       // Resource Manager, and only the reply to the current request cycle:
       // a late reply from a closed dialog or a previous connection (epoch
       // bumped) is dropped, never shown against reused targets.
+      if (bf?.type === 'control' && bf.msg?.kind === 'MemoryGuard') {
+        showGuardEvent((bf.msg as ControlMsg & { kind: 'MemoryGuard' }).event)
+        return
+      }
+      if (bf?.type === 'control' && bf.msg?.kind === 'Error' && limitSentRef.current && typeof bf.msg.msg === 'string'
+        && typeof bf.msg.requestId !== 'number') {
+        setLimitSent(null)
+        setLimitError(bf.msg.msg)
+        return
+      }
       if (bf?.type === 'control' && bf.msg?.kind === 'Capabilities') {
-        if (!resourcesOpenRef.current || memoryPendingEpoch.current === 0 || memoryPendingEpoch.current !== memoryEpoch.current) return
+        setDaemonFeatures((bf.msg as ControlMsg & { kind: 'Capabilities' }).features)
+        if (!memoryDetailsWantedRef.current || memoryPendingEpoch.current === 0 || memoryPendingEpoch.current !== memoryEpoch.current) return
         const m = bf.msg as ControlMsg & { kind: 'Capabilities' }
         if (hasDaemonCapability(m.features, FEATURE_MEMORY_DETAILS)) {
           setMemoryDetailsLoading(true)
@@ -956,7 +1028,7 @@ function App(): JSX.Element {
         return
       }
       if (bf?.type === 'control' && bf.msg?.kind === 'MemoryDetails') {
-        if (!resourcesOpenRef.current || memoryPendingEpoch.current === 0 || memoryPendingEpoch.current !== memoryEpoch.current) return
+        if (!memoryDetailsWantedRef.current || memoryPendingEpoch.current === 0 || memoryPendingEpoch.current !== memoryEpoch.current) return
         memoryPendingEpoch.current = 0
         if (memoryTimeout.current) { clearTimeout(memoryTimeout.current); memoryTimeout.current = null }
         setMemoryDetailsLoading(false)
@@ -1031,6 +1103,8 @@ function App(): JSX.Element {
         // so stale host and aggregate-memory warnings cannot cross the socket
         // boundary.
         dispatch({ kind: 'ClearPressure' })
+        setOutsidePressure(null)
+        setDaemonFeatures([])
         setConnected(false)
       }
       // The client utilityProcess was relaunched: its old pane ports are dead,
@@ -1868,13 +1942,13 @@ function App(): JSX.Element {
     if (budgetOpen && nativeTools) window.amber.getMemoryBudget()
   }, [budgetOpen, nativeTools])
 
-  // Opening the Resource Manager (and reconnecting while it is open) starts
+  // Opening the Resource Manager or a limit dialog (and reconnecting) starts
   // one capability request cycle; the Capabilities reply decides whether
   // detailed memory is asked for. Closing or disconnecting bumps the epoch,
   // so a late reply is dropped. A legacy daemon never replies — the timeout
   // just stops the loading note and the streamed readings stand.
   useEffect(() => {
-    if (!resourcesOpen || !connected || !nativeTools) return
+    if (!memoryDetailsWanted || !connected || !nativeTools) return
     const epoch = ++memoryEpoch.current
     memoryPendingEpoch.current = epoch
     setMemoryDetails(null)
@@ -1893,7 +1967,9 @@ function App(): JSX.Element {
       setMemoryDetails(null)
       setMemoryDetailsLoading(false)
     }
-  }, [resourcesOpen, connected, nativeTools])
+  }, [memoryDetailsWanted, connected, nativeTools])
+
+  useEffect(() => { if (connected) window.amber.getCapabilities?.() }, [connected])
 
   // Conversation labels for the cleanup dialog. Fetched when it opens (and on
   // the session list changing while it is open) rather than kept live: it is a
@@ -2860,6 +2936,14 @@ function App(): JSX.Element {
             <span className="banner-msg">{message}</span>
           </div>
         })()}
+        {outsidePressure && (() => {
+          const text = noticeText(outsidePressure, 'shell')
+          return text && <div className="banner memory-banner critical" role="alert">
+            <span className="dot" />
+            <span className="banner-msg">{text.title} {text.body}</span>
+            <button className="banner-close" aria-label="dismiss memory warning" title="dismiss" onClick={() => setOutsidePressure(null)}><Icon name="close" /></button>
+          </div>
+        })()}
         {!pocketCommandActive && resourceBanner && <ResourcePressureBanner pressure={resourceBanner} />}
         {notice && (
           <div className="banner notice-banner" role="status" aria-live="polite">
@@ -3264,6 +3348,15 @@ function App(): JSX.Element {
                           onUnfreeze={unfreezePane}
                           onProtect={(paneId) => setProtected(paneId, true)}
                           onUnprotect={(paneId) => setProtected(paneId, false)}
+                          onResolvePause={(paneId, action) => window.amber.resolvePause?.(paneId, action)}
+                          guardNotices={guardNotices} onDismissNotice={dismissGuardNotice}
+                          {...(memoryGuard && window.amber.setPaneMemoryLimit ? {
+                            onMemoryLimit: setLimitPane,
+                            onSetMemoryLimit: (paneId: string, mb: number) => {
+                              window.amber.setPaneMemoryLimit?.(paneId, mb)
+                              dismissGuardNotice(paneId)
+                            },
+                          } : {})}
                           {...(productivityAvailable ? {
                             onBookmark: addBookmark, onExportHandoff: exportHandoff, paneActionRequest,
                             onPresetInputs: choosePresetForPane, hasPresetInputs: productivity.inputSlots.length > 0, insertPresetRequest,
@@ -3534,7 +3627,7 @@ function App(): JSX.Element {
       })()}
       {resourcesOpen && (
         <ResourceManager
-          readOnly={!connected} rows={resourceRows(sessions, state.mem, frozenSet, titles)}
+          readOnly={!connected} rows={resourceRows(sessions, state.mem, frozenSet, titles, memoryGuard)}
           memoryDetails={memoryDetails} memoryDetailsLoading={memoryDetailsLoading}
           onClose={() => setResourcesOpen(false)}
           onFreeze={(name) => freezePane(name, '')}
@@ -3736,6 +3829,9 @@ function App(): JSX.Element {
                           title={isProtected ? 'Allow automatic suspension again' : 'Never park this session automatically'}
                           onClick={() => setProtected(r.name, !isProtected)}>{isProtected ? 'Unprotect' : 'Protect'}</button>
                       })()}
+                      {r.alive && memoryGuard && window.amber.setPaneMemoryLimit &&
+                        <button className="btn btn-ghost session-adopt" disabled={!connected}
+                          onClick={() => { setSessionsOpen(false); setLimitPane(r.name) }}>Memory limit…</button>}
                       {productivityAvailable && <>
                         <button className="btn btn-ghost session-adopt" onClick={() => { setSessionsOpen(false); openProductivity('bookmarks') }}>Bookmarks</button>
                         <button className="btn btn-ghost session-adopt" onClick={() => exportHandoff(r.name)}>Export</button>
@@ -3758,6 +3854,21 @@ function App(): JSX.Element {
             </div>
           </div>
         )
+      })()}
+      {limitPane && (() => {
+        const session = sessions.find((candidate) => candidate.name === limitPane)
+        if (!session) return null
+        return <MemoryLimitDialog key={limitPane}
+          title={[session.slot ? `#${session.slot}` : '', session.title || titles[session.name] || session.cwd].filter(Boolean).join(' ')}
+          usedKb={memoryDetailPrimaryKb(matchMemoryDetails([session], memoryDetails).get(session.name)) ?? state.mem[session.name]?.rssKb}
+          limitKb={session.memory_limit_kb ?? 0} custom={session.memory_limit_custom ?? false}
+          saving={limitSent !== null} error={limitError} readOnly={!connected}
+          onSubmit={(mb) => {
+            setLimitError(null)
+            setLimitSent({ name: session.name, mb })
+            window.amber.setPaneMemoryLimit?.(session.name, mb)
+          }}
+          onClose={closeLimitDialog} />
       })()}
       {budgetOpen && (() => {
         const apply = (text: string): void => {

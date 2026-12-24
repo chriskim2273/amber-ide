@@ -11,10 +11,18 @@ import type { Frame } from '../shared/proto'
  */
 export const DESKTOP_SESSION_POLL_MS = 2_000
 
+/** Whether to list the sessions now rather than at the next poll. */
+export function changesSessions(frame: Frame): boolean {
+  if (frame.type !== 'control' || frame.msg.kind !== 'MemoryGuard') return false
+  const { kind } = frame.msg.event
+  return kind === 'paused' || kind === 'resumed' || kind === 'agent-parked'
+}
+
 type Sender = { send(frame: Frame): void }
 
 export function startDesktopSessionSync(conn: Sender, pollMs = DESKTOP_SESSION_POLL_MS): () => void {
   conn.send({ type: 'control', msg: { kind: 'WatchMemoryPressure', version: 2 } })
+  conn.send({ type: 'control', msg: { kind: 'WatchMemoryGuard', version: 1 } })
   const list = (): void => {
     conn.send({ type: 'control', msg: { kind: 'ListSessionsDetailed' } })
   }

@@ -24,7 +24,7 @@ export function filterRecovery(events: RecoveryEvent[], filter: RecoveryFilter, 
 }
 
 export type NotificationKind = 'activity' | 'exit' | 'retry' | 'fallback' | 'pressure'
-export interface NotificationCandidate { kind: NotificationKind; session?: string; ws?: number; title: string; body: string }
+export interface NotificationCandidate { kind: NotificationKind; session?: string; ws?: number; title: string; body: string; /** Default 30 s. */ gapMs?: number }
 export function shouldNotify(
   candidate: NotificationCandidate,
   prefs: NotificationPreferences,
@@ -39,7 +39,7 @@ export function shouldNotify(
     if (parsed?.tab === visible.tab) return false
   }
   const key = `${candidate.kind}:${candidate.session ?? ''}`
-  if (now - (last.get(key) ?? -Infinity) < 30_000) return false
+  if (now - (last.get(key) ?? -Infinity) < (candidate.gapMs ?? 30_000)) return false
   last.set(key, now)
   return true
 }

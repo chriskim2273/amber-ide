@@ -1,6 +1,6 @@
 import { resolveSocketPath } from '../shared/socketPath'
 import { Connection, SendRefusalNotifier, sendRefusalOrigin } from './connection'
-import { startDesktopSessionSync } from './desktopSync'
+import { changesSessions, startDesktopSessionSync } from './desktopSync'
 import { Router, type PortLike } from './router'
 import { handleDaemonCommand, type DaemonCommand } from './commands'
 import { IsolatedDumpClient } from './dumpBacklog'
@@ -46,6 +46,7 @@ const dumps = new IsolatedDumpClient(socketPath, () => controlPort)
 let stopSessionSync: (() => void) | null = null
 
 conn.on('frame', (f: Frame) => {
+  if (changesSessions(f)) reportingConn.send({ type: 'control', msg: { kind: 'ListSessionsDetailed' } })
   // Pi semantic payloads have dedicated per-pane ports. Do not duplicate large
   // message/tool events onto the window-global control channel.
   if (f.type === 'control' && f.msg.kind !== 'PiEvent' && f.msg.kind !== 'PiBridgeStatus') {

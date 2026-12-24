@@ -5,7 +5,7 @@
 // `process.parentPort` at import time: a test that imported the mapping from
 // there would boot the whole utility process.
 
-import type { Frame } from '../shared/proto'
+import type { Frame, PauseAction } from '../shared/proto'
 
 /**
  * Every control gesture the renderer can ask for, as it arrives over the
@@ -30,6 +30,8 @@ export type DaemonCommand =
   | { cmd: 'suspend'; name: string }
   | { cmd: 'resume'; name: string }
   | { cmd: 'setProtected'; name: string; protected: boolean }
+  | { cmd: 'setPaneMemoryLimit'; name: string; mb: number | null }
+  | { cmd: 'resolvePause'; name: string; action: PauseAction }
   | { cmd: 'focus'; name: string }
   | { cmd: 'getMemoryBudget' }
   | { cmd: 'setMemoryBudget'; mb: number }
@@ -88,6 +90,12 @@ export function handleDaemonCommand(
     conn.send({ type: 'control', msg: { kind: 'Resume', name: cmd.name } })
   } else if (cmd.cmd === 'setProtected') {
     conn.send({ type: 'control', msg: { kind: 'SetProtected', name: cmd.name, protected: cmd.protected } })
+  } else if (cmd.cmd === 'setPaneMemoryLimit') {
+    conn.send({ type: 'control', msg: { kind: 'SetPaneMemoryLimit', name: cmd.name, mb: cmd.mb } })
+    conn.send({ type: 'control', msg: { kind: 'ListSessionsDetailed' } })
+  } else if (cmd.cmd === 'resolvePause') {
+    conn.send({ type: 'control', msg: { kind: 'ResolvePause', name: cmd.name, action: cmd.action } })
+    conn.send({ type: 'control', msg: { kind: 'ListSessionsDetailed' } })
   } else if (cmd.cmd === 'focus') {
     conn.send({ type: 'control', msg: { kind: 'Focus', name: cmd.name } })
   } else if (cmd.cmd === 'getMemoryBudget') {

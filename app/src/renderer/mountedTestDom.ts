@@ -259,7 +259,7 @@ export function installFakeDom(coarse = false): FakeDomHandle {
   }
   document.defaultView = window
   const globals: Record<string, unknown> = {
-    document, window, navigator: { userAgent: 'fake-mounted-dom' }, Node: FakeNode, Element: FakeElement,
+    document, window, navigator: { userAgent: 'fake-mounted-dom', platform: 'Linux' }, Node: FakeNode, Element: FakeElement,
     HTMLElement: FakeElement, HTMLIFrameElement: window.HTMLIFrameElement, SVGElement: FakeElement,
     Event: FakeEvent, MouseEvent: FakeEvent, KeyboardEvent: FakeEvent,
     ResizeObserver: class { observe(): void {} disconnect(): void {} },

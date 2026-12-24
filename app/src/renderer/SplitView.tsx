@@ -8,6 +8,9 @@ import { paneRects, handles, nextPaneInDirection, focusCandidates, ratioAt, leav
 import { appChord, chordLabel, findBarPassthrough } from './keys'
 import { isAgentKind, paneDot, parkedOverlayText, piChatAvailable, shouldHintTerminalFocus, shouldResumeMemoryParked } from './store'
 import { ParkedOverlay } from './PressureBanners'
+import { GuardNotice, PausedOverlay } from './MemoryGuardNotices'
+import type { GuardNotices } from './memoryGuard'
+import type { PauseAction, PauseInfo } from '../shared/proto'
 import { reloadAgentCommand, reloadAgentVisibility } from './reloadAgent'
 import { Icon } from './Icon'
 import { PANE_KIND_OPTIONS, paneHeaderPresentation } from './uiModel'
@@ -36,6 +39,8 @@ export interface PaneMeta {
   claudeId?: string | undefined
   /** Manual user protection from automatic suspension (daemon-owned). */
   isProtected?: boolean | undefined
+  /** Set while the pane is paused because the machine is low on memory. */
+  paused?: PauseInfo | undefined
 }
 
 /** Which agent binary a pane's recorded conversation id belongs to. Explicit
@@ -244,6 +249,13 @@ export function SplitView(props: {
   // button: toggle on/off from the pane menu; a badge labels protected panes).
   onProtect?: (paneId: string) => void
   onUnprotect?: (paneId: string) => void
+  onResolvePause?: (paneId: string, action: PauseAction) => void
+  /** What was stopped in a pane to protect the machine. */
+  guardNotices?: GuardNotices
+  onDismissNotice?: (paneId: string) => void
+  onSetMemoryLimit?: (paneId: string, mb: number) => void
+  /** Opens the dialog. Absent when the daemon has no limits. */
+  onMemoryLimit?: (paneId: string) => void
   onBookmark?: (paneId: string, excerpt: string) => void
   onExportHandoff?: (paneId: string) => void
   readerMode?: boolean
@@ -816,7 +828,9 @@ export function SplitView(props: {
   const focusedIsPiGui = focused !== null
     && props.meta[focused]?.kind === 'pi'
     && props.piViews[focused] === 'gui'
-  const inputPaused = (name: string): boolean => props.connected === false || props.paused?.has(name) === true
+  const memoryPaused = (name: string): boolean => props.meta[name]?.paused !== undefined
+  const inputPaused = (name: string): boolean =>
+    props.connected === false || props.paused?.has(name) === true || memoryPaused(name)
   const keyBarTarget = mobile && zoomActive && focused === props.zoomedPane && props.active && focused !== null && !focusedIsPiGui
     ? (inputApis.current.get(focused) ?? null)
     : null
@@ -849,6 +863,7 @@ export function SplitView(props: {
           rssKb: meta?.rssKb,
           growing: meta?.growing,
           width: box.w,
+          paused: memoryPaused(paneId) && dead === undefined,
         })
         const hidden = zoomActive && !isZoomedPane
         return (
@@ -911,7 +926,7 @@ export function SplitView(props: {
                 setMenu({ paneId, x: e.clientX - b.left, y: e.clientY - b.top })
               }}>
               <span className={'kind-dot ' + dot.cls} role="img" aria-label={dot.label} title={dot.label} />
-              {inputPaused(paneId) && !isEditor && <span role="status" className="pane-paused">Input paused</span>}
+              {inputPaused(paneId) && !memoryPaused(paneId) && !isEditor && <span role="status" className="pane-paused">Input paused</span>}
               {mobile && meta?.slot && <span className="pane-slot">#{meta.slot}</span>}
               <span className="pane-title">{mobile && meta?.slot ? meta.title.replace(/^#\d+ /, '') : meta?.title ?? paneId}</span>
               {header.showMemory && meta?.rssKb !== undefined &&
@@ -921,7 +936,7 @@ export function SplitView(props: {
                 </span>}
               {header.state && (
                 <span className={`pane-state-badge ${header.state.kind}`} title={header.state.title}>
-                  <Icon name={header.state.kind === 'zoomed' ? 'restore' : header.state.kind === 'attention' ? 'reload' : 'snowflake'} size={12} />
+                  <Icon name={header.state.label === 'Paused' ? 'pause' : header.state.kind === 'zoomed' ? 'restore' : header.state.kind === 'attention' ? 'reload' : 'snowflake'} size={12} />
                   {header.state.label}{header.state.kind === 'zoomed' ? ` · ${chordLabel('zoom')}` : ''}
                 </span>
               )}
@@ -950,7 +965,7 @@ export function SplitView(props: {
             </div>
             <div className="pane-body" ref={(el) => { if (el) bodyEls.current.set(paneId, el); else bodyEls.current.delete(paneId) }}>
               {isPiGui
-                ? <PiPane session={paneId} portEpoch={props.portEpoch} paused={props.connected === false} />
+                ? <PiPane session={paneId} portEpoch={props.portEpoch} paused={props.connected === false || memoryPaused(paneId)} />
                 : isEditor
                 ? (() => {
                     if (window.amber?.nativeTools === false) return <div className="editor-unavailable" role="note">
@@ -1035,14 +1050,21 @@ export function SplitView(props: {
                   session has EXITED: death takes precedence (same z-index would
                   otherwise hide the exit code + close button under the note). The
                   header frozen badge still marks the pane as parked. */}
-              {isFrozen && dead === undefined &&
+              {meta?.paused && dead === undefined &&
+                <PausedOverlay key={meta.paused.since} info={meta.paused}
+                  onResolve={(action) => props.onResolvePause?.(paneId, action)} />}
+              {props.guardNotices?.[paneId] && !meta?.paused && dead === undefined &&
+                <GuardNotice event={props.guardNotices[paneId]!} kind={meta?.kind ?? 'shell'}
+                  onRaise={props.onSetMemoryLimit && ((mb) => props.onSetMemoryLimit?.(paneId, mb))}
+                  onDismiss={() => props.onDismissNotice?.(paneId)} />}
+              {isFrozen && !meta?.paused && dead === undefined &&
                 <div className="frozen-overlay">
                   <div className="frozen-badge-lg" role="img" aria-label={`frozen ${surfaceNoun}`}><Icon name="snowflake" size={30} /></div>
                   <div className="frozen-note-text">{frozenEntry.note?.trim() || 'Frozen by you'}</div>
                   <button className="frozen-unfreeze btn-with-icon" aria-label={`unfreeze ${surfaceNoun}`}
                     onClick={() => props.onUnfreeze(paneId)}><Icon name="play" size={14} /> Unfreeze {surfaceNoun}</button>
                 </div>}
-              {parkedText && !isFrozen && dead === undefined &&
+              {parkedText && !isFrozen && !meta?.paused && dead === undefined &&
                 <ParkedOverlay text={parkedText} active={props.active}
                   onResume={() => props.onPaneFocus(paneId)} />}
             </div>
@@ -1203,6 +1225,11 @@ export function SplitView(props: {
                     <Icon name="preserve" /><span>Protect {menuNoun}</span>
                   </button>
             )}
+            {menuMeta && menuKind !== 'editor' && props.onMemoryLimit && props.deadCodes[paneId] === undefined &&
+              <button className="ctx-item" role="menuitem" disabled={props.connected === false}
+                onClick={run(() => props.onMemoryLimit?.(paneId))}>
+                <Icon name="memory" /><span>Memory limit…</span>
+              </button>}
             <button className="ctx-item" role="menuitem"
               onClick={run(() => {
                 // Swallow a rejection (clipboard perms) — no unhandled promise rejection.

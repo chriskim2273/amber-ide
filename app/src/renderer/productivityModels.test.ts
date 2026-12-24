@@ -46,6 +46,19 @@ describe('productivity models', () => {
     expect(shouldNotify({ ...candidate, session: 'amber-1-1-0-x', ws: 1 }, prefs, { focused: true, ws: 1, tab: 1 }, 200_000, last)).toBe(false)
   })
 
+  it('leaves a longer gap when the caller asks for one', () => {
+    const last = new Map<string, number>()
+    const prefs = emptyProductivity().notifications
+    const visible = { focused: false, ws: 1, tab: 1 }
+    const candidate = { kind: 'pressure' as const, session: 'amber-1-1-0-x', ws: 1, title: '', body: '', gapMs: 60_000 }
+    expect(shouldNotify(candidate, prefs, visible, 100_000, last)).toBe(true)
+    expect(shouldNotify(candidate, prefs, visible, 159_999, last)).toBe(false)
+    expect(shouldNotify({ ...candidate, session: 'amber-1-1-0-y' }, prefs, visible, 159_999, last)).toBe(true)
+    expect(shouldNotify(candidate, prefs, visible, 160_000, last)).toBe(true)
+    expect(shouldNotify(candidate, { ...prefs, pressure: false }, visible, 300_000, last)).toBe(false)
+    expect(shouldNotify(candidate, { ...prefs, mutedWorkspaces: [1] }, visible, 300_000, last)).toBe(false)
+  })
+
   it('summarizes daemon telemetry and creates semantic bookmarks', () => {
     const summary = activitySummary(sessions, {
       dead: {}, mem: { 'amber-1-2-0-a': { rssKb: 100, growing: false } },

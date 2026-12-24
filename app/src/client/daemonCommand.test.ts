@@ -44,6 +44,19 @@ describe('handleDaemonCommand', () => {
     expect(sent({ cmd: 'getMemoryDetails' })).toEqual([{ type: 'control', msg: { kind: 'GetMemoryDetails' } }])
   })
 
+  it('sends limits and pause decisions, and asks at once what became of them', () => {
+    const list = { type: 'control', msg: { kind: 'ListSessionsDetailed' } }
+    expect(sent({ cmd: 'setPaneMemoryLimit', name: 's', mb: 6144 })).toEqual([
+      { type: 'control', msg: { kind: 'SetPaneMemoryLimit', name: 's', mb: 6144 } }, list,
+    ])
+    expect(sent({ cmd: 'setPaneMemoryLimit', name: 's', mb: null })).toEqual([
+      { type: 'control', msg: { kind: 'SetPaneMemoryLimit', name: 's', mb: null } }, list,
+    ])
+    expect(sent({ cmd: 'resolvePause', name: 's', action: 'continue' })).toEqual([
+      { type: 'control', msg: { kind: 'ResolvePause', name: 's', action: 'continue' } }, list,
+    ])
+  })
+
   it('maps protection toggles to SetProtected control messages', () => {
     expect(sent({ cmd: 'setProtected', name: 's', protected: true })).toEqual([
       { type: 'control', msg: { kind: 'SetProtected', name: 's', protected: true } },

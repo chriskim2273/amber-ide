@@ -1,5 +1,5 @@
 import { parseName } from '../shared/names'
-import { MEMORY_SOURCE_CGROUP2, MEMORY_SOURCE_PROCESS_TREE_RSS, MEMORY_SOURCE_UNAVAILABLE, type MemoryDetail, type MemoryDetailsReport } from '../shared/proto'
+import { MEMORY_SOURCE_CGROUP2, MEMORY_SOURCE_PROCESS_TREE_RSS, MEMORY_SOURCE_UNAVAILABLE, type MemoryDetail, type MemoryDetailsReport, type PauseInfo } from '../shared/proto'
 import { isAgentKind } from './store'
 
 export interface ResourceSession {
@@ -11,6 +11,8 @@ export interface ResourceSession {
   title?: string | undefined
   run_state?: string | null | undefined
   protected?: boolean | undefined
+  memory_limit_kb?: number | undefined
+  paused?: PauseInfo | undefined
 }
 
 export interface ResourceRow {
@@ -27,6 +29,8 @@ export interface ResourceRow {
   ws: number | null
   tab: number | null
   stateLabel: string
+  /** Runs without a memory limit although the daemon sets them. */
+  limitUnavailable?: boolean | undefined
   /** Matched detailed-memory row (see `applyMemoryDetails`); absent on the
    *  legacy path, where only the streamed `rssKb` reading exists. */
   memoryDetail?: MemoryDetail | undefined
@@ -37,8 +41,10 @@ export function resourceStateLabel(row: {
   frozen: boolean
   kind: string
   runState: string | null
+  paused?: boolean
 }): string {
   if (!row.alive) return 'Exited'
+  if (row.paused) return 'Paused: low memory'
   if (row.runState === 'resource-suspended') return 'Parked for resources'
   if (row.runState === 'memory-suspended') return 'Parked for memory'
   if (row.runState === 'shell-fallback') return 'Shell fallback'
@@ -58,6 +64,8 @@ export function resourceRows(
   mem: Readonly<Record<string, { rssKb: number } | undefined>>,
   frozen: ReadonlySet<string>,
   titles: Readonly<Record<string, string | undefined>>,
+  /** Whether the daemon limits the memory of panes. */
+  limits = false,
 ): ResourceRow[] {
   return sessions.map((session): ResourceRow => {
     const parsed = parseName(session.name)
@@ -77,7 +85,8 @@ export function resourceRows(
       protected: session.protected ?? false,
       ws: parsed ? parsed.ws : null,
       tab: parsed ? parsed.tab : null,
-      stateLabel: resourceStateLabel({ alive: session.alive, frozen: rowFrozen, kind: session.kind, runState }),
+      stateLabel: resourceStateLabel({ alive: session.alive, frozen: rowFrozen, kind: session.kind, runState, paused: session.paused !== undefined }),
+      limitUnavailable: limits && session.alive && !session.memory_limit_kb,
     }
   }).sort((a, b) => {
     const am = a.rssKb ?? -1

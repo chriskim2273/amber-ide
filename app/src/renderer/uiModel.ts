@@ -1,3 +1,4 @@
+import { PAUSE_TITLE } from './memoryGuard'
 import type { PaneKind } from './SplitView'
 
 export interface PaneKindOption {
@@ -43,9 +44,12 @@ export function paneHeaderPresentation(input: {
   rssKb: number | undefined
   growing: boolean | undefined
   width: number
+  paused?: boolean | undefined
 }): PaneHeaderPresentation {
   let state: PaneHeaderPresentation['state'] = null
-  if (input.frozen) {
+  if (input.paused) {
+    state = { kind: 'attention', label: 'Paused', title: PAUSE_TITLE }
+  } else if (input.frozen) {
     state = { kind: 'frozen', label: 'Frozen by you', title: 'Manually frozen in Amber' }
   } else if (input.runState === 'claude-retrying') {
     state = { kind: 'attention', label: 'Retrying', title: 'The supervised agent is retrying' }

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { initialState, reduce, groupSessions, mergeBrowserRailTabs, mergeEditors, isAgentKind, paneDot, tabDot, hasActivity, piChatAvailable, shouldHintTerminalFocus, shouldResumeMemoryParked, parkedOverlayText, resourcePressureMessage, type PaneModel, type WorkspaceModel } from './store'
+import { initialState, reduce, groupSessions, mergeBrowserRailTabs, mergeEditors, isAgentKind, paneDot, tabDot, hasActivity, piChatAvailable, shouldHintTerminalFocus, shouldResumeMemoryParked, parkedOverlayText, resourcePressureMessage, type AppState, type PaneModel, type WorkspaceModel } from './store'
 import type { SessionInfo } from '../shared/proto'
 
 describe('mergeBrowserRailTabs', () => {
@@ -80,6 +80,28 @@ describe('store', () => {
     const errored = reduce(st, { kind: 'Error', msg: 'boom' })
     const cleared = reduce(errored, { kind: 'Sessions', sessions: [session] })
     expect(cleared.error).toBeNull()
+  })
+
+  it('Sessions shows a pause, its end and a new limit', () => {
+    const session = { name: 'amber-1-1-0-a', cwd: '/', kind: 'shell' as const, alive: true, memory_limit_kb: 8 }
+    const paused = { since: 1, grew_kb: 1, over_ms: 1, current_kb: 1, biggest: null, can_freeze: false, auto_resume: true }
+    const pane = (state: AppState): PaneModel => groupSessions(state)[0]!.tabs[0]!.panes[0]!
+    const before = reduce(initialState(), { kind: 'Sessions', sessions: [session] })
+    expect(pane(before).paused).toBeUndefined()
+    const during = reduce(before, { kind: 'Sessions', sessions: [{ ...session, paused }] })
+    expect(pane(during).paused).toEqual(paused)
+    expect(reduce(during, { kind: 'Sessions', sessions: [{ ...session, paused: { ...paused } }] })).toBe(during)
+    const job = { label: 'node', rss_kb: 1, certain: true }
+    const known = reduce(during, { kind: 'Sessions', sessions: [{ ...session, paused: { ...paused, biggest: job } }] })
+    expect(pane(known).paused?.biggest).toEqual(job)
+    expect(pane(reduce(known, { kind: 'Sessions', sessions: [session] })).paused).toBeUndefined()
+    expect(pane(reduce(known, { kind: 'SessionsChanged', added: [session], removed: [] })).paused).toBeUndefined()
+
+    const raised = reduce(before, { kind: 'Sessions', sessions: [{ ...session, memory_limit_kb: 16 }] })
+    expect(raised).not.toBe(before)
+    expect(raised.sessions[0]!.memory_limit_kb).toBe(16)
+    const chosen = reduce(before, { kind: 'Sessions', sessions: [{ ...session, memory_limit_custom: true }] })
+    expect(chosen).not.toBe(before)
   })
 
   it('Sessions still prunes a stale map entry and clears a live Exit', () => {

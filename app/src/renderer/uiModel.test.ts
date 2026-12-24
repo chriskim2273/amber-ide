@@ -85,6 +85,12 @@ describe('paneHeaderPresentation', () => {
     expect(paneHeaderPresentation({ frozen: false, runState: null, zoomed: true, rssKb: 800_000, growing: false, width: 900 }).state?.label).toContain('Zoomed')
   })
 
+  it('puts a pause before everything else', () => {
+    expect(paneHeaderPresentation({
+      frozen: true, runState: 'resource-suspended', zoomed: true, rssKb: 1, growing: true, width: 900, paused: true,
+    }).state).toEqual({ kind: 'attention', label: 'Paused', title: 'Paused: the machine is almost out of memory' })
+  })
+
   it('keeps ordinary memory secondary to width unless it is growing', () => {
     expect(paneHeaderPresentation({ frozen: false, runState: null, zoomed: false, rssKb: 100_000, growing: false, width: 420 }).showMemory).toBe(false)
     expect(paneHeaderPresentation({ frozen: false, runState: null, zoomed: false, rssKb: 100_000, growing: false, width: 520 }).showMemory).toBe(true)

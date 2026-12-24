@@ -240,6 +240,7 @@ export function ResourceManager({ rows, readOnly, memoryDetails, memoryDetailsLo
                           {row.ws !== null ? ` · ws ${row.ws} tab ${row.tab}` : ''}
                           {' · '}{row.cwd}
                           {row.protected && <span className="session-tag protected"> protected</span>}
+                          {row.limitUnavailable && <span className="session-tag" title="This system can't limit the memory of this pane"> limit unavailable</span>}
                         </span>
                         {(breakdown.length > 0 || detail?.partial) && (
                           <span className="session-sub" title={breakdownText}>

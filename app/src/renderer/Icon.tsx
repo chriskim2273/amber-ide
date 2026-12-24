@@ -1,6 +1,6 @@
 export type IconName =
   | 'add' | 'folder' | 'more' | 'move' | 'close' | 'split-right' | 'split-down'
-  | 'refresh' | 'reload' | 'snowflake' | 'play' | 'save' | 'load' | 'edit' | 'sessions'
+  | 'refresh' | 'reload' | 'snowflake' | 'play' | 'pause' | 'save' | 'load' | 'edit' | 'sessions'
   | 'memory' | 'help' | 'preserve' | 'preset' | 'up' | 'down' | 'maximize' | 'restore'
 
 export function Icon({ name, size = 16 }: { name: IconName; size?: number }): JSX.Element {
@@ -30,6 +30,7 @@ export function Icon({ name, size = 16 }: { name: IconName; size?: number }): JS
     case 'reload': return <svg {...common}><path d="M4 11a8 8 0 1 1 2.3 6M4 11V5m0 6h6" /><path d="M10 16h4" /></svg>
     case 'snowflake': return <svg {...common}><path d="M12 3v18M4.2 7.5l15.6 9M19.8 7.5l-15.6 9M9.5 4.5 12 7l2.5-2.5M9.5 19.5 12 17l2.5 2.5" /></svg>
     case 'play': return <svg {...common}><path d="m8 5 11 7-11 7z" /></svg>
+    case 'pause': return <svg {...common}><path d="M8.5 5v14M15.5 5v14" /></svg>
     case 'save': return <svg {...common}><path d="M5 3.5h12l2 2V20.5H5zM8 3.5v6h8v-6M8 20.5v-7h8v7" /></svg>
     case 'load': return <svg {...common}><path d="M4 8.5h6l2-2h8v12H4zM12 10v6m-2.5-2.5L12 16l2.5-2.5" /></svg>
     case 'edit': return <svg {...common}><path d="m4 16.5-.8 4.3 4.3-.8L19 8.5 15.5 5zM13.5 7l3.5 3.5" /></svg>
