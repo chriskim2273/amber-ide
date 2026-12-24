@@ -124,6 +124,38 @@ pub struct ClosedSessionInfo {
     pub resumable: bool,
 }
 
+/// A job in a pane: the program's name and its memory. Never a command line,
+/// which could hold a password.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobInfo {
+    pub label: String,
+    /// 0 when unknown.
+    #[serde(default)]
+    pub rss_kb: u64,
+    /// Whether this is surely the one. If not, say "likely".
+    #[serde(default)]
+    pub certain: bool,
+}
+
+/// What a [`ControlMsg::MemoryGuard`] event reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MemoryGuardKind {
+    /// A job was killed. The agent or shell is still running.
+    JobKilled,
+    /// The agent itself was killed. Its conversation is being resumed.
+    AgentKilled,
+    /// The agent kept running out of memory, so its pane was frozen.
+    AgentParked,
+    /// The machine is nearly out of memory, so a pane was paused.
+    Paused,
+    Resumed,
+    /// Memory is nearly gone because of an app outside Amber.
+    OutsidePressure,
+    /// Panes run without a memory limit here.
+    LimitUnavailable,
+}
+
 /// Feature string advertised in [`ControlMsg::Capabilities`] when the daemon
 /// answers [`ControlMsg::GetCapabilities`]. Clients must ignore feature
 /// strings they do not know, and treat a missing reply as a legacy peer.
@@ -816,6 +848,9 @@ pub enum ControlMsg {
     /// events. Separate from WatchSessions so older strict clients are never
     /// sent variants they cannot decode.
     WatchPiEvents { version: u16 },
+    /// Client -> daemon: opt this connection in to [`ControlMsg::MemoryGuard`]
+    /// events. Separate from WatchSessions for the same reason.
+    WatchMemoryGuard { version: u16 },
     /// Pi extension -> daemon: register the semantic sideband for one live Pi
     /// pane. Accepted only on the extension's private local connection.
     PiBridgeHello { name: String },
@@ -850,6 +885,25 @@ pub enum ControlMsg {
         rss_kb: u64,
         #[serde(default)]
         growing: bool,
+    },
+    /// Daemon -> guard watchers: something was killed, paused or resumed to
+    /// protect the machine.
+    MemoryGuard {
+        kind: MemoryGuardKind,
+        /// The pane. `None` for events about the whole machine.
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        job: Option<JobInfo>,
+        /// The limit the pane reached. 0 when its limit was not the cause.
+        #[serde(default)]
+        limit_kb: u64,
+        /// A higher limit worth offering, 0 for none.
+        #[serde(default)]
+        suggested_limit_kb: u64,
+        /// Unix seconds.
+        #[serde(default)]
+        at: u64,
     },
     /// Daemon -> watchers: aggregate memory pressure. Numeric/boolean fields
     /// are additive for older clients; `level` stays required so a malformed
@@ -1024,6 +1078,8 @@ fn known_control_variant(name: &str) -> bool {
             | "WatchSessions"
             | "WatchMemoryPressure"
             | "WatchPiEvents"
+            | "WatchMemoryGuard"
+            | "MemoryGuard"
             | "PiBridgeHello"
             | "PiBridgeCommand"
             | "PiEvent"
@@ -1886,6 +1942,37 @@ mod tests {
             serde_json::from_str(r#"{"name":"s","cwd":"/","kind":"shell","alive":true}"#).unwrap();
         assert_eq!(old.memory_limit_kb, 0);
         assert!(!old.memory_limit_custom);
+    }
+
+    #[test]
+    fn memory_guard_events_roundtrip_and_tolerate_missing_fields() {
+        let event = Frame::Control(ControlMsg::MemoryGuard {
+            kind: MemoryGuardKind::JobKilled,
+            name: Some("s".into()),
+            job: Some(JobInfo { label: "node".into(), rss_kb: 5, certain: true }),
+            limit_kb: 8,
+            suggested_limit_kb: 16,
+            at: 1,
+        });
+        assert_eq!(roundtrip(&event), event);
+        let watch = Frame::Control(ControlMsg::WatchMemoryGuard { version: 1 });
+        assert_eq!(roundtrip(&watch), watch);
+        assert!(known_control_variant("MemoryGuard"));
+        assert!(known_control_variant("WatchMemoryGuard"));
+
+        let short: ControlMsg =
+            serde_json::from_str(r#"{"MemoryGuard":{"kind":"job-killed"}}"#).unwrap();
+        assert_eq!(
+            short,
+            ControlMsg::MemoryGuard {
+                kind: MemoryGuardKind::JobKilled,
+                name: None,
+                job: None,
+                limit_kb: 0,
+                suggested_limit_kb: 0,
+                at: 0,
+            }
+        );
     }
 
     #[test]

@@ -79,6 +79,7 @@ struct Entry {
     session_events: bool,
     pressure_version: u16,
     pi_version: u16,
+    guard_version: u16,
     tx: SyncSender<QueuedFrame>,
 }
 
@@ -114,20 +115,31 @@ impl Watchers {
     /// dedicated forwarder thread. Holds only a `Weak` to the writer, so a
     /// vanished connection is pruned automatically.
     pub fn register(&self, writer: &Arc<Mutex<LocalWriter>>) {
-        self.register_capability(writer, true, None, None);
+        self.register_capability(writer, |entry| entry.session_events = true);
     }
 
     /// Opt a connection in to versioned memory-pressure controls without
     /// changing what legacy `WatchSessions` means.
     pub fn register_pressure(&self, writer: &Arc<Mutex<LocalWriter>>, version: u16) {
-        self.register_capability(writer, false, Some(version), None);
+        self.register_capability(writer, |entry| {
+            entry.pressure_version = entry.pressure_version.max(version);
+        });
     }
 
     /// Opt a connection into Pi semantic events. Kept separate from session
     /// watching because old strict clients would disconnect on an unknown
     /// PiEvent variant.
     pub fn register_pi(&self, writer: &Arc<Mutex<LocalWriter>>, version: u16) {
-        self.register_capability(writer, false, None, Some(version));
+        self.register_capability(writer, |entry| {
+            entry.pi_version = entry.pi_version.max(version);
+        });
+    }
+
+    /// Opt a connection in to memory-guard events (kills, pauses).
+    pub fn register_guard(&self, writer: &Arc<Mutex<LocalWriter>>, version: u16) {
+        self.register_capability(writer, |entry| {
+            entry.guard_version = entry.guard_version.max(version);
+        });
     }
 
     /// Register a session watcher before building its full snapshot. Its
@@ -175,6 +187,7 @@ impl Watchers {
                     session_events: true,
                     pressure_version: 0,
                     pi_version: 0,
+                    guard_version: 0,
                     tx,
                 });
                 Some((id, rx, Arc::downgrade(writer), Arc::clone(&self.entries)))
@@ -194,32 +207,27 @@ impl Watchers {
     fn register_capability(
         &self,
         writer: &Arc<Mutex<LocalWriter>>,
-        session_events: bool,
-        pressure_version: Option<u16>,
-        pi_version: Option<u16>,
+        grant: impl FnOnce(&mut Entry),
     ) {
         let writer_key = Arc::as_ptr(writer) as usize;
         let mut entries = self.entries.lock().unwrap();
         if let Some(entry) = entries.iter_mut().find(|entry| entry.writer_key == writer_key) {
-            entry.session_events |= session_events;
-            if let Some(version) = pressure_version {
-                entry.pressure_version = entry.pressure_version.max(version);
-            }
-            if let Some(version) = pi_version {
-                entry.pi_version = entry.pi_version.max(version);
-            }
+            grant(entry);
             return;
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = sync_channel(WATCHER_QUEUE_DEPTH);
-        entries.push(Entry {
+        let mut entry = Entry {
             id,
             writer_key,
-            session_events,
-            pressure_version: pressure_version.unwrap_or(0),
-            pi_version: pi_version.unwrap_or(0),
-            tx: tx.clone(),
-        });
+            session_events: false,
+            pressure_version: 0,
+            pi_version: 0,
+            guard_version: 0,
+            tx,
+        };
+        grant(&mut entry);
+        entries.push(entry);
         drop(entries);
         let weak = Arc::downgrade(writer);
         let entries = Arc::clone(&self.entries);
@@ -253,6 +261,12 @@ impl Watchers {
     pub fn broadcast_pi(&self, msg: &ControlMsg) {
         debug_assert!(matches!(msg, ControlMsg::PiEvent { .. } | ControlMsg::PiBridgeStatus { .. }));
         self.broadcast_where(msg, |entry| entry.pi_version >= 1);
+    }
+
+    /// Queue a memory-guard event only for clients that asked for them.
+    pub fn broadcast_guard(&self, msg: &ControlMsg) {
+        debug_assert!(matches!(msg, ControlMsg::MemoryGuard { .. }));
+        self.broadcast_where(msg, |entry| entry.guard_version >= 1);
     }
 
     fn broadcast_where(&self, msg: &ControlMsg, include: impl Fn(&Entry) -> bool) {
@@ -533,6 +547,35 @@ mod tests {
             read_next(&mut version_two_client, &mut version_two_decoder),
             Some(Frame::Control(resource))
         );
+    }
+
+    #[test]
+    fn only_opted_in_clients_receive_guard_events() {
+        let watchers = Watchers::new();
+        let (mut plain_client, plain_server) = pair();
+        let (mut guard_client, guard_server) = pair();
+        let plain = Arc::new(Mutex::new(plain_server));
+        let guard = Arc::new(Mutex::new(guard_server));
+        watchers.register(&plain);
+        watchers.register_guard(&guard, 1);
+
+        let event = ControlMsg::MemoryGuard {
+            kind: proto::MemoryGuardKind::JobKilled,
+            name: Some("s".into()),
+            job: None,
+            limit_kb: 0,
+            suggested_limit_kb: 0,
+            at: 0,
+        };
+        watchers.broadcast_guard(&event);
+        assert_eq!(read_one(&mut guard_client), Some(Frame::Control(event)));
+
+        // The next thing the plain watcher sees is an ordinary event, so it
+        // was never sent the guard event and is still connected.
+        let delta = ControlMsg::SessionsChanged { added: vec![], removed: vec!["x".into()] };
+        watchers.broadcast(&delta);
+        assert_eq!(read_one(&mut plain_client), Some(Frame::Control(delta)));
+        assert_eq!(watchers.watcher_count(), 2);
     }
 
     #[test]

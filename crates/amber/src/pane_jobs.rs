@@ -6,6 +6,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use amber_core::proto::JobInfo;
+
 use crate::procinfo::{ProcEntry, ProcessIndex};
 
 /// Trees smaller than this are ordinary helpers, not worth stopping.
@@ -66,6 +68,24 @@ fn sample_one(pid: u32) -> Option<JobProcess> {
         }
     }
     Some(JobProcess { pid, ppid, start_time, comm, rss_kb: pages * page_kb })
+}
+
+/// Which job was killed, judging by who is gone since the last look. Linux
+/// doesn't tell ordinary users, so this is only certain when exactly one
+/// process of real size disappeared.
+pub fn killed_job(before: &[JobProcess], after: &[JobProcess], kills: u64) -> JobInfo {
+    let missing: Vec<&JobProcess> = before
+        .iter()
+        .filter(|b| !after.iter().any(|a| (a.pid, a.start_time) == (b.pid, b.start_time)))
+        .collect();
+    match missing.iter().max_by_key(|m| m.rss_kb) {
+        Some(job) => JobInfo {
+            label: job.comm.clone(),
+            rss_kb: job.rss_kb,
+            certain: kills == 1 && missing.len() == 1 && job.rss_kb >= MIN_JOB_KB,
+        },
+        None => JobInfo { label: "a job".into(), rss_kb: 0, certain: false },
+    }
 }
 
 fn is_agent(comm: &str) -> bool {
@@ -220,6 +240,42 @@ mod tests {
     fn a_parent_cycle_ends() {
         let members = [p(10, 100, "claude", 1), p(11, 12, "a", 300 * MIB), p(12, 11, "b", 300 * MIB)];
         assert_eq!(biggest_job(10, &members).map(|job| job.label), None);
+    }
+
+    #[test]
+    fn one_missing_process_is_named_with_certainty() {
+        let agent = p(10, 100, "claude", 300 * MIB);
+        let k = killed_job(
+            &[agent.clone(), p(11, 10, "node (vitest)", 5_000_000)],
+            std::slice::from_ref(&agent),
+            1,
+        );
+        assert_eq!((k.label.as_str(), k.rss_kb, k.certain), ("node (vitest)", 5_000_000, true));
+    }
+
+    #[test]
+    fn several_missing_processes_name_the_largest_as_likely() {
+        let k = killed_job(&[p(11, 10, "node", 900), p(12, 10, "cc1plus", 400_000)], &[], 1);
+        assert_eq!((k.label.as_str(), k.certain), ("cc1plus", false));
+        let k = killed_job(&[p(12, 10, "cc1plus", 400_000)], &[], 2);
+        assert!(!k.certain, "two kills but one known process");
+    }
+
+    #[test]
+    fn growth_too_fast_to_sample_still_produces_a_report() {
+        let k = killed_job(&[], &[], 1);
+        assert_eq!((k.label.as_str(), k.rss_kb, k.certain), ("a job", 0, false));
+        // A small command that merely ended in that second is not the culprit.
+        let k = killed_job(&[p(11, 10, "rg", 5 * MIB)], &[], 1);
+        assert!(!k.certain);
+    }
+
+    #[test]
+    fn a_reused_process_id_counts_as_missing() {
+        let mut reused = p(11, 10, "bash", 1);
+        reused.start_time += 1;
+        let k = killed_job(&[p(11, 10, "node", 900 * MIB)], &[reused], 1);
+        assert_eq!((k.label.as_str(), k.certain), ("node", true));
     }
 
     #[cfg(target_os = "linux")]

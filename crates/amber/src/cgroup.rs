@@ -531,6 +531,13 @@ impl CgroupManager {
         }
     }
 
+    /// How often a pane ran into its own limit with nothing left to free. A
+    /// kill without a rise here was for the whole machine, not this limit.
+    pub fn workload_limit_hits(&self, slot: u32) -> Option<u64> {
+        let body = fs::read_to_string(self.workload_path(slot)?.join("memory.events.local")).ok()?;
+        parse_memory_stat_by_key(&body).get("oom").copied()
+    }
+
     /// Every process in a pane's workload, nested groups included.
     pub fn workload_pids(&self, slot: u32) -> io::Result<Vec<u32>> {
         match self.workload_path(slot) {

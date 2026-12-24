@@ -1,16 +1,20 @@
 //! Keeps one pane from taking the machine down: marks each pane's jobs so
-//! that Linux kills them before the agent, and follows changed settings.
+//! that Linux kills them before the agent, says what was killed, and follows
+//! changed settings.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use amber_core::proto::{ControlMsg, JobInfo, MemoryGuardKind};
 
 use crate::manager::SessionManager;
 use crate::pane_jobs::{self, JobProcess};
 use crate::pane_limit;
 use crate::pty::PtySession;
+use crate::watchers::Watchers;
 
 const CONFIG_CHECK_MS: u64 = 5_000;
 const MARK_EVERY_MS: u64 = 2_000;
@@ -25,12 +29,12 @@ pub struct PaneRef {
 }
 
 /// Start the pane watcher. Does nothing where panes can't be contained.
-pub fn start(manager: Arc<SessionManager>) {
+pub fn start(manager: Arc<SessionManager>, watchers: Arc<Watchers>) {
     if !manager.cgroup_memory_enabled() {
         return;
     }
     let spawned = thread::Builder::new().name("pane-watch".into()).spawn(move || {
-        let mut watch = PaneWatch::new(manager);
+        let mut watch = PaneWatch::new(manager, watchers);
         loop {
             thread::sleep(Duration::from_secs(1));
             watch.tick(crate::pty::monotonic_ms());
@@ -41,17 +45,30 @@ pub fn start(manager: Arc<SessionManager>) {
     }
 }
 
+/// What the watcher remembers about one pane between looks.
+#[derive(Default)]
+struct Seen {
+    /// Tells a pane apart from an earlier one in the same slot.
+    epoch: u64,
+    /// `None` until the first look: earlier kills are old news.
+    kills: Option<(u64, u64)>,
+    /// The pane's processes a second ago, kept only while it is getting full.
+    members: Vec<JobProcess>,
+    /// So that a refusal is logged once.
+    mark_failed: bool,
+}
+
 struct PaneWatch {
     manager: Arc<SessionManager>,
+    watchers: Arc<Watchers>,
     next_config_check_ms: u64,
     next_mark_ms: u64,
-    /// Slots whose jobs couldn't be marked, so each is logged once.
-    mark_failed: HashSet<u32>,
+    seen: HashMap<u32, Seen>,
 }
 
 impl PaneWatch {
-    fn new(manager: Arc<SessionManager>) -> Self {
-        Self { manager, next_config_check_ms: 0, next_mark_ms: 0, mark_failed: HashSet::new() }
+    fn new(manager: Arc<SessionManager>, watchers: Arc<Watchers>) -> Self {
+        Self { manager, watchers, next_config_check_ms: 0, next_mark_ms: 0, seen: HashMap::new() }
     }
 
     fn tick(&mut self, now_ms: u64) {
@@ -59,33 +76,94 @@ impl PaneWatch {
             self.next_config_check_ms = now_ms + CONFIG_CHECK_MS;
             self.manager.reload_memory_settings();
         }
-        if now_ms < self.next_mark_ms {
-            return;
+        let mark_due = now_ms >= self.next_mark_ms;
+        if mark_due {
+            self.next_mark_ms = now_ms + MARK_EVERY_MS;
         }
-        self.next_mark_ms = now_ms + MARK_EVERY_MS;
         let panes = self.manager.guard_panes();
-        self.mark_failed.retain(|slot| panes.iter().any(|pane| pane.slot == *slot));
+        self.seen.retain(|slot, _| panes.iter().any(|pane| pane.slot == *slot));
         for pane in &panes {
-            self.mark(pane);
+            self.look_at(pane, mark_due);
         }
     }
 
-    /// Only panes that are getting anywhere near their limit need marks.
-    fn mark(&mut self, pane: &PaneRef) {
-        let Some(limit_kb) = pane.limit_kb else { return };
-        let held_kb = self.manager.pane_held_kb(pane.slot).unwrap_or(0);
-        if held_kb < limit_kb / 4 {
-            return;
+    fn look_at(&mut self, pane: &PaneRef, mark_due: bool) {
+        let manager = &self.manager;
+        let epoch = pane.session.scrollback_epoch();
+        let seen = self.seen.entry(pane.slot).or_default();
+        if seen.epoch != epoch {
+            *seen = Seen { epoch, ..Seen::default() };
         }
-        let members = pane_jobs::sample(&self.manager.pane_pids(pane.slot));
-        let principal = pane.session.pid().and_then(|pid| pane_jobs::principal_pid(pid, &members));
-        let Some(principal) = principal else { return };
-        if let Err(error) = apply_marks(principal, &members, limit_kb) {
-            if self.mark_failed.insert(pane.slot) {
-                eprintln!("amber daemon: could not mark jobs in {}: {error}", pane.name);
+        let sample = || pane_jobs::sample(&manager.pane_pids(pane.slot));
+
+        let kills = manager.pane_kills(pane.slot);
+        if let (Some((before, hits_before)), Some((now, hits))) = (seen.kills, kills) {
+            if now > before {
+                let job = pane_jobs::killed_job(&seen.members, &sample(), now - before);
+                report_kill(manager, &self.watchers, pane, job, hits > hits_before);
             }
         }
+        seen.kills = kills;
+
+        // Processes are only worth reading in a pane that is getting full.
+        let Some(limit_kb) = pane.limit_kb else {
+            seen.members.clear();
+            return;
+        };
+        let held_kb = manager.pane_held_kb(pane.slot).unwrap_or(0);
+        let mark = mark_due && held_kb >= limit_kb / 4;
+        let remember = held_kb >= limit_kb / 2;
+        let members = if mark || remember { sample() } else { Vec::new() };
+        if mark {
+            let pid = pane.session.pid();
+            let principal = pid.and_then(|pid| pane_jobs::principal_pid(pid, &members));
+            if let Some(Err(error)) = principal.map(|pid| apply_marks(pid, &members, limit_kb)) {
+                if !std::mem::replace(&mut seen.mark_failed, true) {
+                    eprintln!("amber daemon: could not mark jobs in {}: {error}", pane.name);
+                }
+            }
+        }
+        seen.members = if remember { members } else { Vec::new() };
     }
+}
+
+/// Tell the user what was stopped and why.
+fn report_kill(
+    manager: &SessionManager,
+    watchers: &Watchers,
+    pane: &PaneRef,
+    job: JobInfo,
+    own_limit: bool,
+) {
+    let limit_kb = pane.limit_kb.filter(|_| own_limit).unwrap_or(0);
+    let suggested_limit_kb = crate::procinfo::total_memory_kb()
+        .filter(|_| limit_kb > 0)
+        .and_then(|physical_kb| pane_limit::suggested_limit_kb(limit_kb, physical_kb))
+        .unwrap_or(0);
+    let size = match job.rss_kb {
+        0 => String::new(),
+        kb => format!(" (about {})", pane_limit::format_memory(kb)),
+    };
+    let reason = match limit_kb {
+        0 => "the machine ran out of memory".to_string(),
+        kb => format!("this pane reached its {} limit", pane_limit::format_memory(kb)),
+    };
+    let likely = if job.certain || job.rss_kb == 0 { "" } else { "likely " };
+    manager.record_recovery_event(
+        "warn",
+        "memory.job_killed",
+        Some(&pane.name),
+        format!("stopped {likely}{}{size}: {reason}", job.label),
+        None,
+    );
+    watchers.broadcast_guard(&ControlMsg::MemoryGuard {
+        kind: MemoryGuardKind::JobKilled,
+        name: Some(pane.name.clone()),
+        job: Some(job),
+        limit_kb,
+        suggested_limit_kb,
+        at: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
+    });
 }
 
 /// Raise the kill priority of every job above the principal's. Never lowers
@@ -152,42 +230,163 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    struct Bench {
+        dir: tempfile::TempDir,
+        cgroups: tempfile::TempDir,
+        manager: Arc<SessionManager>,
+        watch: PaneWatch,
+        client: crate::transport::LocalStream,
+        decoder: amber_core::proto::Decoder,
+        _writer: Arc<std::sync::Mutex<crate::transport::LocalWriter>>,
+    }
+
+    /// One shell pane in fake control groups, and a client that asked for
+    /// guard events.
+    #[cfg(target_os = "linux")]
+    impl Bench {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let cgroups = tempfile::tempdir().unwrap();
+            let manager = Arc::new(
+                SessionManager::new_with_cgroups(
+                    dir.path(),
+                    Config::default(),
+                    CgroupManager::test_root(cgroups.path()),
+                )
+                .unwrap(),
+            );
+            manager.create("amber-1-1-0-pane", dir.path(), SessionKind::Shell).unwrap();
+            let watchers = Arc::new(Watchers::new());
+            let (client, server) = crate::transport::test_pair().unwrap();
+            let writer = Arc::new(std::sync::Mutex::new(server.into_split().unwrap().1));
+            watchers.register_guard(&writer, 1);
+            let watch = PaneWatch::new(Arc::clone(&manager), watchers);
+            let decoder = amber_core::proto::Decoder::new();
+            Bench { dir, cgroups, manager, watch, client, decoder, _writer: writer }
+        }
+
+        fn workload(&self) -> std::path::PathBuf {
+            self.cgroups.path().join("session-1/workload")
+        }
+
+        fn set_kills(&self, limit_hits: u64, kills: u64) {
+            let body = format!("oom {limit_hits}\noom_kill {kills}\n");
+            std::fs::write(self.workload().join("memory.events.local"), body).unwrap();
+        }
+
+        /// The next guard event, or `None` when nothing arrives.
+        fn event(&mut self) -> Option<ControlMsg> {
+            use std::io::Read;
+            self.client.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+            let mut buf = [0u8; 4096];
+            loop {
+                if let Some(amber_core::proto::Frame::Control(msg)) =
+                    self.decoder.next_frame().unwrap()
+                {
+                    return Some(msg);
+                }
+                match self.client.read(&mut buf) {
+                    Ok(n) if n > 0 => self.decoder.feed(&buf[..n]),
+                    _ => return None,
+                }
+            }
+        }
+
+        fn recorded(&self, event: &str) -> Vec<String> {
+            let events = self.manager.recovery_events(100).unwrap();
+            events.into_iter().filter(|e| e.event == event).map(|e| e.detail).collect()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_rising_kill_count_reports_once() {
+        let mut bench = Bench::new();
+        bench.set_kills(5, 5);
+        bench.watch.tick(0);
+        assert_eq!(bench.event(), None, "kills from before the daemon looked are old news");
+
+        // Two real processes in the pane, using most of a small limit.
+        let mut job = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let shell = bench.manager.guard_panes()[0].session.pid().unwrap();
+        let procs = format!("{shell}\n{}\n", job.id());
+        std::fs::write(bench.workload().join("cgroup.procs"), procs).unwrap();
+        let limit_kb = bench.manager.guard_panes()[0].limit_kb.unwrap();
+        let held = (limit_kb * 1024 * 3 / 4).to_string();
+        std::fs::write(bench.workload().join("memory.current"), held).unwrap();
+        bench.watch.tick(1_000);
+
+        job.kill().unwrap();
+        job.wait().unwrap();
+        std::fs::write(bench.workload().join("cgroup.procs"), format!("{shell}\n")).unwrap();
+        bench.set_kills(6, 7);
+        bench.watch.tick(2_000);
+        let Some(ControlMsg::MemoryGuard { kind, name, job, limit_kb: limit, suggested_limit_kb, at }) =
+            bench.event()
+        else {
+            panic!("no guard event");
+        };
+        assert_eq!(kind, MemoryGuardKind::JobKilled);
+        assert_eq!(name.as_deref(), Some("amber-1-1-0-pane"));
+        assert_eq!(job.unwrap().label, "sleep");
+        assert_eq!(limit, limit_kb);
+        assert!(suggested_limit_kb > limit_kb);
+        assert!(at > 1_700_000_000);
+        let details = bench.recorded("memory.job_killed");
+        assert_eq!(details.len(), 1);
+        assert!(details[0].contains("sleep") && details[0].contains("limit"), "{details:?}");
+
+        bench.watch.tick(3_000);
+        assert_eq!(bench.event(), None);
+        assert_eq!(bench.recorded("memory.job_killed").len(), 1);
+        bench.manager.remove("amber-1-1-0-pane").unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_kill_for_the_whole_machine_does_not_blame_the_pane_limit() {
+        let mut bench = Bench::new();
+        bench.watch.tick(0);
+        bench.set_kills(0, 1);
+        bench.watch.tick(1_000);
+        let Some(ControlMsg::MemoryGuard { kind, job, limit_kb, suggested_limit_kb, .. }) =
+            bench.event()
+        else {
+            panic!("no guard event");
+        };
+        assert_eq!(kind, MemoryGuardKind::JobKilled);
+        assert_eq!(job.unwrap().label, "a job");
+        assert_eq!((limit_kb, suggested_limit_kb), (0, 0), "raising the limit would not help");
+        assert!(bench.recorded("memory.job_killed")[0].contains("machine"));
+        bench.manager.remove("amber-1-1-0-pane").unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn config_edits_take_effect_without_a_restart() {
-        let dir = tempfile::tempdir().unwrap();
-        let cgroups = tempfile::tempdir().unwrap();
-        let manager = Arc::new(
-            SessionManager::new_with_cgroups(
-                dir.path(),
-                Config::default(),
-                CgroupManager::test_root(cgroups.path()),
-            )
-            .unwrap(),
-        );
-        manager.create("amber-1-1-0-cfg", dir.path(), SessionKind::Shell).unwrap();
-        let limit = || manager.session_infos().unwrap()[0].memory_limit_kb;
-        let write = |mb: u64| {
+        let mut bench = Bench::new();
+        let limit = |bench: &Bench| bench.manager.session_infos().unwrap()[0].memory_limit_kb;
+        let write = |bench: &Bench, mb: u64| {
             let memory = MemoryConfig { pane_max_mb: Some(mb), ..Default::default() };
             let config = Config { memory, ..Default::default() };
-            StateStore::new(dir.path()).save_config(&config).unwrap();
+            StateStore::new(bench.dir.path()).save_config(&config).unwrap();
         };
-        let mut watch = PaneWatch::new(Arc::clone(&manager));
-        let default = limit();
+        let default = limit(&bench);
 
-        watch.tick(0);
-        assert_eq!(limit(), default);
-        write(1024);
-        watch.tick(1_000);
-        assert_eq!(limit(), default, "the file is checked at most every 5 s");
-        watch.tick(5_000);
-        assert_eq!(limit(), 1024 * 1024);
+        bench.watch.tick(0);
+        assert_eq!(limit(&bench), default);
+        write(&bench, 1024);
+        bench.watch.tick(1_000);
+        assert_eq!(limit(&bench), default, "the file is checked at most every 5 s");
+        bench.watch.tick(5_000);
+        assert_eq!(limit(&bench), 1024 * 1024);
         // A half-saved or broken file keeps the last good settings.
-        std::fs::write(dir.path().join("config.toml"), "[memory\n").unwrap();
-        watch.tick(10_000);
-        assert_eq!(limit(), 1024 * 1024);
-        write(2048);
-        watch.tick(15_000);
-        assert_eq!(limit(), 2048 * 1024);
-        manager.remove("amber-1-1-0-cfg").unwrap();
+        std::fs::write(bench.dir.path().join("config.toml"), "[memory\n").unwrap();
+        bench.watch.tick(10_000);
+        assert_eq!(limit(&bench), 1024 * 1024);
+        write(&bench, 2048);
+        bench.watch.tick(15_000);
+        assert_eq!(limit(&bench), 2048 * 1024);
+        bench.manager.remove("amber-1-1-0-pane").unwrap();
     }
 }

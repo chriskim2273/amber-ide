@@ -1186,6 +1186,77 @@ fn a_job_that_streams_a_file_twice_its_limit_is_not_killed() {
     send_control(&socket, ControlMsg::Kill { name: "stream".into() });
 }
 
+/// The next guard event on a connection that asked for them.
+#[cfg(target_os = "linux")]
+fn wait_for_guard_event(stream: &mut UnixStream, timeout: Duration) -> ControlMsg {
+    let deadline = Instant::now() + timeout;
+    let mut decoder = Decoder::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        while let Some(frame) = decoder.next_frame().unwrap() {
+            if let Frame::Control(event @ ControlMsg::MemoryGuard { .. }) = frame {
+                return event;
+            }
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "no memory guard event arrived");
+        stream.set_read_timeout(Some(left)).unwrap();
+        let read = stream.read(&mut buf).expect("no memory guard event arrived");
+        decoder.feed(&buf[..read]);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires user systemd with delegated cgroup controllers; run explicitly for private Linux proof"]
+fn a_runaway_job_is_killed_and_named_while_its_shell_lives() {
+    let _exec_guard = exec_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    mark_private_test_root(&root);
+    let socket = root.join("amberd.sock");
+    let store = StateStore::new(&root);
+    let mut config = store.load_config().unwrap();
+    config.memory.pane_max_mb = Some(512);
+    store.save_config(&config).unwrap();
+    // About 100 MB/s, so that the daemon sees it grow, as with a real leak.
+    fs::write(
+        root.join("leak.py"),
+        "import time\nkeep = []\nwhile True:\n    keep.append(bytearray(b'x') * (10 << 20))\n    time.sleep(0.1)\n",
+    )
+    .unwrap();
+
+    let _daemon = start_required_delegated_daemon(&root, &socket);
+    create_private_session_of_kind(&root, &socket, "leak", "shell");
+    wait_for_session(&socket, "leak", |info| info.alive);
+    let mut events = UnixStream::connect(&socket).unwrap();
+    events
+        .write_all(&proto::encode(&Frame::Control(ControlMsg::WatchMemoryGuard { version: 1 })))
+        .unwrap();
+
+    type_line(&socket, "leak", "python3 -I leak.py; echo ended-$? > ended");
+    let ControlMsg::MemoryGuard { kind, name, job, limit_kb, suggested_limit_kb, .. } =
+        wait_for_guard_event(&mut events, Duration::from_secs(40))
+    else {
+        unreachable!()
+    };
+    assert_eq!(kind, proto::MemoryGuardKind::JobKilled);
+    assert_eq!(name.as_deref(), Some("leak"));
+    assert_eq!((limit_kb, suggested_limit_kb), (512 * 1024, 1024 * 1024));
+    let job = job.unwrap();
+    assert!(job.label.starts_with("python") && job.certain, "{job:?}");
+    assert!(job.rss_kb > 256 * 1024, "{job:?}");
+
+    // 137: killed. The shell itself carries on.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fs::read_to_string(root.join("ended")).ok().as_deref() != Some("ended-137\n") {
+        assert!(Instant::now() < deadline, "the shell did not go on after its job was killed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(wait_for_session(&socket, "leak", |_| true).alive);
+    send_control(&socket, ControlMsg::Kill { name: "leak".into() });
+}
+
 #[test]
 fn suspend_reclaims_a_stubborn_descendant_before_reporting_suspended() {
     let _exec_guard = exec_guard();

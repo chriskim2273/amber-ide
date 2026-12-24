@@ -1559,6 +1559,7 @@ fn handle_control(
         ControlMsg::WatchMemoryPressure { version } => {
             watchers.register_pressure(writer, version);
         }
+        ControlMsg::WatchMemoryGuard { version } => watchers.register_guard(writer, version),
         ControlMsg::WatchPiEvents { version } => {
             watchers.register_pi(writer, version);
             // A watcher that reconnects needs current availability immediately;

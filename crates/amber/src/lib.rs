@@ -172,7 +172,7 @@ pub fn daemon_main(root: Option<PathBuf>, socket: Option<PathBuf>) -> anyhow::Re
         memory_config,
         pressure_config,
     );
-    memory_guard::start(Arc::clone(&manager));
+    memory_guard::start(Arc::clone(&manager), Arc::clone(&watchers));
 
     #[cfg(unix)]
     {

@@ -3488,6 +3488,12 @@ impl SessionManager {
         self.cgroups.workload_held_kb(slot).ok().flatten()
     }
 
+    /// Kills in a pane's workload so far, and how often its own limit was hit.
+    pub(crate) fn pane_kills(&self, slot: u32) -> Option<(u64, u64)> {
+        let kills = self.cgroups.workload_kills(slot).ok().flatten()?;
+        Some((kills, self.cgroups.workload_limit_hits(slot).unwrap_or(0)))
+    }
+
     /// Every process in a pane's workload.
     pub(crate) fn pane_pids(&self, slot: u32) -> Vec<u32> {
         self.cgroups.workload_pids(slot).unwrap_or_default()
