@@ -31,7 +31,7 @@ pub struct JobTree {
     pub pids: Vec<(u32, u64)>,
 }
 
-/// Look up processes by id. Ones that ended meanwhile are left out.
+/// Look up processes by id. Ones that ended, or are ending, are left out.
 #[cfg(target_os = "linux")]
 pub fn sample(pids: &[u32]) -> Vec<JobProcess> {
     pids.iter().filter_map(|&pid| sample_one(pid)).collect()
@@ -54,6 +54,9 @@ fn sample_one(pid: u32) -> Option<JobProcess> {
     // Resident pages. `smaps_rollup` is exact but far too slow every second.
     let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
     let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+    if pages == 0 {
+        return None; // Already dying, or dead and not collected yet.
+    }
     // Safety: sysconf only reads a constant.
     let page_kb = match unsafe { libc::sysconf(libc::_SC_PAGESIZE) } {
         bytes if bytes > 0 => bytes as u64 / 1024,
@@ -94,19 +97,39 @@ fn is_agent(comm: &str) -> bool {
 
 /// The process a pane exists for, which must outlive its jobs.
 ///
-/// In an agent pane that is the child of `amber run`. In a shell pane it is
-/// the shell, or the agent the user started in it. A process whose parent is
-/// elsewhere for any other reason lost its parent: it's a job, not the agent.
+/// In an agent pane that is the agent `amber run` started. In a shell pane it
+/// is the shell, or the agent the user started in it.
 pub fn principal_pid(session_pid: u32, members: &[JobProcess]) -> Option<u32> {
-    if !members.iter().any(|m| m.pid == session_pid) {
-        return members.iter().find(|m| m.ppid == session_pid).map(|m| m.pid);
+    if members.iter().any(|m| m.pid == session_pid) {
+        return Some(agent_below(session_pid, members).unwrap_or(session_pid));
     }
+    supervised_agent(session_pid, members).map(|agent| agent.pid)
+}
+
+/// The agent `amber run` started, which it will start again if it dies.
+/// `None` in a shell pane.
+///
+/// `amber run` itself lives outside the workload. A process whose parent is
+/// elsewhere for any other reason lost its parent: it's a job, not the agent.
+pub fn supervised_agent(session_pid: u32, members: &[JobProcess]) -> Option<&JobProcess> {
+    if members.iter().any(|m| m.pid == session_pid) {
+        return None;
+    }
+    let child = members.iter().find(|m| m.ppid == session_pid)?;
+    if is_agent(&child.comm) {
+        return Some(child);
+    }
+    // Some agents are installed as a small script that starts the real one.
+    let agent = agent_below(child.pid, members);
+    members.iter().find(|m| Some(m.pid) == agent).or(Some(child))
+}
+
+fn agent_below(pid: u32, members: &[JobProcess]) -> Option<u32> {
     let table: Vec<ProcEntry> = members
         .iter()
         .map(|m| ProcEntry { pid: m.pid, ppid: m.ppid, comm: m.comm.clone(), rss_kb: m.rss_kb })
         .collect();
-    let by_hand = ProcessIndex::new(&table).nearest_matching_descendant(session_pid, is_agent);
-    Some(by_hand.map_or(session_pid, |(pid, _)| pid))
+    ProcessIndex::new(&table).nearest_matching_descendant(pid, is_agent).map(|(pid, _)| pid)
 }
 
 /// The principal and whatever it runs under inside the pane, such as the shell
@@ -240,6 +263,38 @@ mod tests {
     fn a_parent_cycle_ends() {
         let members = [p(10, 100, "claude", 1), p(11, 12, "a", 300 * MIB), p(12, 11, "b", 300 * MIB)];
         assert_eq!(biggest_job(10, &members).map(|job| job.label), None);
+    }
+
+    #[test]
+    fn an_agent_behind_a_wrapper_is_the_one_to_protect() {
+        let members = [
+            p(10, 100, "node", 40 * MIB),
+            p(11, 10, "codex", 300 * MIB),
+            p(12, 11, "cargo", 900 * MIB),
+        ];
+        assert_eq!(principal_pid(100, &members), Some(11));
+        assert_eq!(supervised_agent(100, &members).map(|agent| agent.pid), Some(11));
+        assert_eq!(biggest_job(11, &members).unwrap().label, "cargo");
+    }
+
+    #[test]
+    fn an_agent_started_by_hand_is_not_a_supervised_one() {
+        let members = [p(100, 1, "bash", MIB), p(10, 100, "claude", 300 * MIB)];
+        assert!(supervised_agent(100, &members).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_killed_process_nobody_collected_yet_is_gone() {
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        assert_eq!(sample(&[child.id()]).len(), 1);
+        child.kill().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !sample(&[child.id()]).is_empty() {
+            assert!(std::time::Instant::now() < deadline, "a dead process still counts");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        child.wait().unwrap();
     }
 
     #[test]

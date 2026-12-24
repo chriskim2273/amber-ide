@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use amber_core::proto::{self, ControlMsg, Decoded, Decoder, Frame};
 use amber_core::state::{SessionKind, StateStore};
@@ -46,6 +46,14 @@ const WORKLOAD_KILL_LOG_INTERVAL: u32 = 20;
 /// [`select_grok_start`] — a just-killed session can 404 once and then resume
 /// fine, so a single failure must not cost the conversation.
 const GROK_RESUME_ATTEMPTS: u32 = 2;
+/// How often to look whether Linux killed something in this pane.
+const KILL_COUNT_POLL: Duration = Duration::from_secs(1);
+/// A large process can take seconds to go away after it was killed.
+const KILL_IS_RECENT: Duration = Duration::from_secs(5);
+/// Lets the machine settle before an agent that ran out of memory returns.
+const MEMORY_RETRY_DELAY: Duration = Duration::from_secs(1);
+const FREE_MEMORY_RETRIES: usize = 3;
+const FREE_MEMORY_RETRY_WINDOW: Duration = Duration::from_secs(600);
 
 /// A request delivered only to a supervised agent. Unix signal handlers and
 /// the Windows supervisor-control link apply the same two-state command.
@@ -175,6 +183,8 @@ pub fn supervise_agent(
     // ladder.
     let mut escalation = 0u32;
     let mut prev_recording = None;
+    let mut memory_deaths = MemoryDeaths::default();
+    let mut kills = RecentKills::default();
     'sup: loop {
         if ctl.take_suspend() {
             report("suspended");
@@ -270,6 +280,8 @@ pub fn supervise_agent(
         if matches!(agent, Agent::Pi) {
             command.env("SSH_CONNECTION", "amber-daemon");
         }
+        let mut out_of_memory = false;
+        kills.observe(workload_kills(slot), Instant::now());
         let outcome = match spawn_agent(&mut command, slot) {
             Err(e) => Err(e),
             Ok(mut child) => {
@@ -277,7 +289,8 @@ pub fn supervise_agent(
                 // reached the real agent's exec. Wrapper spawn alone is not
                 // process truth and must not produce a running report.
                 report("claude");
-                'wait: loop {
+                let mut next_kill_count = Instant::now() + KILL_COUNT_POLL;
+                let outcome = 'wait: loop {
                     // Prefer a real exit over a coincident suspend: if claude has
                     // already exited (e.g. a user quit), handle that normally.
                     match child.try_wait() {
@@ -318,10 +331,36 @@ pub fn supervise_agent(
                         prev_recording = None;
                         continue 'sup;
                     }
+                    if Instant::now() >= next_kill_count {
+                        next_kill_count = Instant::now() + KILL_COUNT_POLL;
+                        kills.observe(workload_kills(slot), Instant::now());
+                    }
                     std::thread::sleep(WAIT_POLL);
+                };
+                if was_killed(&outcome) {
+                    let now = Instant::now();
+                    kills.observe(workload_kills(slot), now);
+                    out_of_memory = kills.take_recent(now) && memory_deaths.allow_free_retry(now);
                 }
+                if out_of_memory {
+                    report("claude-retrying");
+                    // Whatever the agent had started still holds its memory.
+                    if let Err(error) = reclaim_workload(&mut child, slot) {
+                        eprintln!("amber: jobs of session {name} may still be running: {error}");
+                    }
+                }
+                outcome
             }
         };
+        if out_of_memory {
+            // Not a crash: nothing is wrong with the conversation, so go back
+            // to it instead of working towards a fresh one.
+            eprintln!("amber: {} ran out of memory; resuming its conversation", agent.label());
+            escalation = 0;
+            prev_recording = None;
+            std::thread::sleep(MEMORY_RETRY_DELAY);
+            continue 'sup;
+        }
 
         let class = classify_run(&outcome);
         if class.is_user_quit() {
@@ -749,6 +788,67 @@ fn classify_run(outcome: &std::io::Result<std::process::ExitStatus>) -> RunClass
     }
 }
 
+/// Whether the run ended the way Linux ends a process to free memory. A shell
+/// script that wraps the agent reports the same as exit code 137.
+fn was_killed(outcome: &std::io::Result<std::process::ExitStatus>) -> bool {
+    let Ok(status) = outcome else { return false };
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal() == Some(nix::libc::SIGKILL)
+            || status.code() == Some(128 + nix::libc::SIGKILL)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        false
+    }
+}
+
+fn workload_kills(slot: Option<u32>) -> Option<u64> {
+    crate::cgroup::workload_kills_from_current(slot?).ok().flatten()
+}
+
+/// Whether Linux just killed something in this pane for memory.
+#[derive(Default)]
+struct RecentKills {
+    count: Option<u64>,
+    rose_at: Option<Instant>,
+}
+
+impl RecentKills {
+    fn observe(&mut self, count: Option<u64>, now: Instant) {
+        let Some(count) = count else { return };
+        if self.count.is_some_and(|before| count > before) {
+            self.rose_at = Some(now);
+        }
+        self.count = Some(count);
+    }
+
+    /// One rise explains one death, so this forgets it.
+    fn take_recent(&mut self, now: Instant) -> bool {
+        self.rose_at.take().is_some_and(|at| now.duration_since(at) <= KILL_IS_RECENT)
+    }
+}
+
+/// Deaths from memory that were retried without counting as crashes.
+#[derive(Default)]
+struct MemoryDeaths(std::collections::VecDeque<Instant>);
+
+impl MemoryDeaths {
+    /// Bounded, so that an agent that can't fit doesn't restart forever.
+    fn allow_free_retry(&mut self, now: Instant) -> bool {
+        while self.0.front().is_some_and(|&at| now.duration_since(at) >= FREE_MEMORY_RETRY_WINDOW) {
+            self.0.pop_front();
+        }
+        if self.0.len() >= FREE_MEMORY_RETRIES {
+            return false;
+        }
+        self.0.push_back(now);
+        true
+    }
+}
+
 /// After a failed attempt, decide whether to retry. `attempts` is the number of
 /// failures so far (including the one that just occurred). Returns the backoff
 /// to sleep before retrying, or `None` once the budget is exhausted.
@@ -1127,7 +1227,7 @@ pub fn run_session(
     // shell ignore interrupts too.
     #[cfg(unix)]
     drop(terminal_interrupts);
-    shell_fallback(&cwd, name)
+    shell_fallback(&cwd, name, slot)
 }
 
 /// Restores SIGINT and SIGQUIT when dropped. Installed only in the dedicated
@@ -1264,10 +1364,18 @@ fn apply_supervisor_control_frame(control: &SupervisorControl, expected_name: &s
 /// hook recorded against THIS pane (the daemon snapshot then recaptures it
 /// as the pane's agent). Without it the hook is a no-op and a reboot would
 /// resume the quit agent's stale recording.
+///
+/// It moves to where the agent was, so that the pane's memory limit covers
+/// what the user runs in it.
 #[cfg(unix)]
-fn shell_fallback(cwd: &Path, name: &str) -> anyhow::Result<()> {
+fn shell_fallback(cwd: &Path, name: &str, slot: Option<u32>) -> anyhow::Result<()> {
     use std::os::unix::process::CommandExt;
 
+    if let Some(mut workload) = workload_placement(slot) {
+        if let Err(error) = workload.write_all(b"0") {
+            eprintln!("amber: this shell runs without the pane's memory limit: {error}");
+        }
+    }
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
     let err = Command::new(&shell)
         .arg("-l")
@@ -1278,7 +1386,7 @@ fn shell_fallback(cwd: &Path, name: &str) -> anyhow::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn shell_fallback(cwd: &Path, name: &str) -> anyhow::Result<()> {
+fn shell_fallback(cwd: &Path, name: &str, _slot: Option<u32>) -> anyhow::Result<()> {
     let shell = crate::platform::default_shell();
     let status = Command::new(&shell).current_dir(cwd).env("AMBER_SESSION", name).status()?;
     if status.success() { Ok(()) } else { anyhow::bail!("shell fallback {} exited with {status}", shell.to_string_lossy()) }
@@ -2061,6 +2169,59 @@ mod tests {
         #[cfg(unix)]
         assert!(!RunClass::Signaled.is_user_quit());
         assert!(!RunClass::LaunchFailed.is_user_quit());
+    }
+
+    #[test]
+    fn memory_deaths_do_not_use_up_crash_retries() {
+        let start = Instant::now();
+        let after = |secs| start + Duration::from_secs(secs);
+        let mut deaths = MemoryDeaths::default();
+        for second in 0..3 {
+            assert!(deaths.allow_free_retry(after(second)));
+        }
+        assert!(!deaths.allow_free_retry(after(3)));
+        assert!(!deaths.allow_free_retry(after(599)));
+        assert!(deaths.allow_free_retry(after(600)), "the first one is 10 minutes ago");
+        assert!(!deaths.allow_free_retry(after(600)));
+    }
+
+    #[test]
+    fn an_ordinary_sigkill_still_counts_as_a_crash() {
+        let start = Instant::now();
+        let mut kills = RecentKills::default();
+        kills.observe(Some(4), start);
+        kills.observe(Some(4), start + Duration::from_secs(1));
+        assert!(!kills.take_recent(start + Duration::from_secs(1)));
+        // A pane without control groups has no count at all.
+        kills.observe(None, start + Duration::from_secs(2));
+        assert!(!kills.take_recent(start + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn an_old_kill_does_not_excuse_a_later_crash() {
+        let start = Instant::now();
+        let after = |secs| start + Duration::from_secs(secs);
+        let mut kills = RecentKills::default();
+        kills.observe(Some(4), start);
+        kills.observe(Some(5), after(1));
+        assert!(!kills.take_recent(after(10)));
+        // A big process takes a moment to go away after it was killed.
+        kills.observe(Some(6), after(20));
+        kills.observe(Some(6), after(21));
+        assert!(kills.take_recent(after(22)));
+        assert!(!kills.take_recent(after(22)), "one kill excuses one death");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_kill_counts_as_running_out_of_memory() {
+        use std::os::unix::process::ExitStatusExt;
+        assert!(was_killed(&Ok(ExitStatus::from_raw(9))));
+        // How a shell script wrapping the agent passes that on.
+        assert!(was_killed(&Ok(ExitStatus::from_raw(137 << 8))));
+        assert!(!was_killed(&Ok(ExitStatus::from_raw(15))));
+        assert!(!was_killed(&Ok(ExitStatus::from_raw(1 << 8))));
+        assert!(!was_killed(&Err(std::io::Error::other("no such agent"))));
     }
 
     #[test]

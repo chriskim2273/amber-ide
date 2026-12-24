@@ -4561,7 +4561,7 @@ fn usable_session_file(path: Option<PathBuf>) -> Option<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::cgroup::CgroupManager;
     use crate::pty::SuspendOrigin;
@@ -4847,17 +4847,28 @@ mod tests {
 
     #[cfg(unix)]
     fn fake_agent_with_slot(mgr: &SessionManager, name: &str, slot: u32) -> Arc<PtySession> {
+        fake_supervisor(mgr, name, slot, "")
+    }
+
+    /// Stands in for `amber run`. `start` runs first, for its child processes.
+    #[cfg(unix)]
+    pub(crate) fn fake_supervisor(
+        mgr: &SessionManager,
+        name: &str,
+        slot: u32,
+        start: &str,
+    ) -> Arc<PtySession> {
         let mut cmd = CommandBuilder::new("/bin/sh");
         cmd.arg("-c");
-        cmd.arg(
+        cmd.arg(format!(
             "trap 'printf RESUME_SIGNAL\\n' USR2; \
              trap 'printf SUSPEND_SIGNAL\\n' USR1; \
-             printf READY\\n; \
+             {start} printf READY\\n; \
              while :; do \
                if IFS= read -r line; then printf 'INPUT:%s\\n' \"$line\"; \
                else sleep 0.05; fi; \
              done",
-        );
+        ));
         let session = Arc::new(PtySession::spawn(cmd, 24, 80, 4096).unwrap());
         wait_for_output(&session, b"READY");
         mgr.store

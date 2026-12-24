@@ -13,11 +13,15 @@ use amber_core::proto::{ControlMsg, JobInfo, MemoryGuardKind};
 use crate::manager::SessionManager;
 use crate::pane_jobs::{self, JobProcess};
 use crate::pane_limit;
-use crate::pty::PtySession;
+use crate::pty::{PtySession, SuspendOrigin};
 use crate::watchers::Watchers;
 
 const CONFIG_CHECK_MS: u64 = 5_000;
 const MARK_EVERY_MS: u64 = 2_000;
+/// An agent that dies twice within this time won't fit: stop restarting it.
+const AGENT_DEATH_WINDOW_MS: u64 = 600_000;
+/// Parking only works while an agent runs, and it is being restarted.
+const PARK_PATIENCE_MS: u64 = 10_000;
 
 /// One live pane, as the guard threads see it.
 pub struct PaneRef {
@@ -56,6 +60,17 @@ struct Seen {
     members: Vec<JobProcess>,
     /// So that a refusal is logged once.
     mark_failed: bool,
+    /// The agent that `amber run` started, while it is running.
+    agent: Option<JobProcess>,
+    last_agent_death_ms: Option<u64>,
+    /// The agent died again. Give up parking its pane at this time.
+    park: Option<(u64, Kill)>,
+}
+
+/// What was killed, and the limit it was killed for (0: the whole machine).
+struct Kill {
+    job: JobInfo,
+    limit_kb: u64,
 }
 
 struct PaneWatch {
@@ -83,11 +98,11 @@ impl PaneWatch {
         let panes = self.manager.guard_panes();
         self.seen.retain(|slot, _| panes.iter().any(|pane| pane.slot == *slot));
         for pane in &panes {
-            self.look_at(pane, mark_due);
+            self.look_at(pane, mark_due, now_ms);
         }
     }
 
-    fn look_at(&mut self, pane: &PaneRef, mark_due: bool) {
+    fn look_at(&mut self, pane: &PaneRef, mark_due: bool, now_ms: u64) {
         let manager = &self.manager;
         let epoch = pane.session.scrollback_epoch();
         let seen = self.seen.entry(pane.slot).or_default();
@@ -99,11 +114,51 @@ impl PaneWatch {
         let kills = manager.pane_kills(pane.slot);
         if let (Some((before, hits_before)), Some((now, hits))) = (seen.kills, kills) {
             if now > before {
-                let job = pane_jobs::killed_job(&seen.members, &sample(), now - before);
-                report_kill(manager, &self.watchers, pane, job, hits > hits_before);
+                let limit_kb = pane.limit_kb.filter(|_| hits > hits_before).unwrap_or(0);
+                let after = sample();
+                if let Some(agent) = seen.agent.take_if(|agent| !is_among(agent, &after)) {
+                    // The last sample knows best how large it had become.
+                    let last = seen.members.iter().find(|m| m.pid == agent.pid);
+                    let rss_kb = last.map_or(agent.rss_kb, |m| m.rss_kb);
+                    let job = JobInfo { label: agent.comm, rss_kb, certain: true };
+                    let kill = Kill { job, limit_kb };
+                    let before = seen.last_agent_death_ms.replace(now_ms);
+                    if before.is_some_and(|at| now_ms - at < AGENT_DEATH_WINDOW_MS) {
+                        seen.park = Some((now_ms + PARK_PATIENCE_MS, kill));
+                    } else {
+                        report(manager, &self.watchers, pane, MemoryGuardKind::AgentKilled, kill);
+                    }
+                } else {
+                    let job = pane_jobs::killed_job(&seen.members, &after, now - before);
+                    let kill = Kill { job, limit_kb };
+                    report(manager, &self.watchers, pane, MemoryGuardKind::JobKilled, kill);
+                }
             }
         }
         seen.kills = kills;
+        if let Some((deadline_ms, kill)) = seen.park.take() {
+            match manager.suspend(&pane.name, SuspendOrigin::Pressure) {
+                Ok(()) => {
+                    report(manager, &self.watchers, pane, MemoryGuardKind::AgentParked, kill);
+                }
+                Err(_) if now_ms < deadline_ms => seen.park = Some((deadline_ms, kill)),
+                Err(error) => {
+                    // `amber run` stops restarting it after a few more tries.
+                    let detail = format!("could not freeze the pane: {error}");
+                    let name = Some(pane.name.as_str());
+                    manager.record_recovery_event("warn", "memory.park_failed", name, detail, None);
+                    report(manager, &self.watchers, pane, MemoryGuardKind::AgentKilled, kill);
+                }
+            }
+        }
+        if pane.session.run_state().as_deref() == Some("claude") {
+            let running = |agent: &JobProcess| is_among(agent, &pane_jobs::sample(&[agent.pid]));
+            if !seen.agent.as_ref().is_some_and(running) {
+                let pid = pane.session.pid();
+                let members = sample();
+                seen.agent = pid.and_then(|p| pane_jobs::supervised_agent(p, &members)).cloned();
+            }
+        }
 
         // Processes are only worth reading in a pane that is getting full.
         let Some(limit_kb) = pane.limit_kb else {
@@ -127,15 +182,18 @@ impl PaneWatch {
     }
 }
 
+fn is_among(process: &JobProcess, others: &[JobProcess]) -> bool {
+    others.iter().any(|o| (o.pid, o.start_time) == (process.pid, process.start_time))
+}
+
 /// Tell the user what was stopped and why.
-fn report_kill(
+fn report(
     manager: &SessionManager,
     watchers: &Watchers,
     pane: &PaneRef,
-    job: JobInfo,
-    own_limit: bool,
+    kind: MemoryGuardKind,
+    Kill { job, limit_kb }: Kill,
 ) {
-    let limit_kb = pane.limit_kb.filter(|_| own_limit).unwrap_or(0);
     let suggested_limit_kb = crate::procinfo::total_memory_kb()
         .filter(|_| limit_kb > 0)
         .and_then(|physical_kb| pane_limit::suggested_limit_kb(limit_kb, physical_kb))
@@ -148,16 +206,24 @@ fn report_kill(
         0 => "the machine ran out of memory".to_string(),
         kb => format!("this pane reached its {} limit", pane_limit::format_memory(kb)),
     };
-    let likely = if job.certain || job.rss_kb == 0 { "" } else { "likely " };
-    manager.record_recovery_event(
-        "warn",
-        "memory.job_killed",
-        Some(&pane.name),
-        format!("stopped {likely}{}{size}: {reason}", job.label),
-        None,
-    );
+    let label = &job.label;
+    let (event, detail) = match kind {
+        MemoryGuardKind::AgentKilled => (
+            "memory.agent_killed",
+            format!("{label}{size} was stopped and is being resumed: {reason}"),
+        ),
+        MemoryGuardKind::AgentParked => (
+            "memory.agent_parked",
+            format!("froze the pane because {label}{size} keeps being stopped: {reason}"),
+        ),
+        _ => {
+            let likely = if job.certain || job.rss_kb == 0 { "" } else { "likely " };
+            ("memory.job_killed", format!("stopped {likely}{label}{size}: {reason}"))
+        }
+    };
+    manager.record_recovery_event("warn", event, Some(&pane.name), detail, None);
     watchers.broadcast_guard(&ControlMsg::MemoryGuard {
-        kind: MemoryGuardKind::JobKilled,
+        kind,
         name: Some(pane.name.clone()),
         job: Some(job),
         limit_kb,
@@ -194,6 +260,7 @@ fn apply_marks(principal: u32, members: &[JobProcess], limit_kb: u64) -> io::Res
 mod tests {
     use super::*;
     use crate::cgroup::CgroupManager;
+    use crate::pty::SuspendOrigin;
     use amber_core::state::{Config, MemoryConfig, SessionKind, StateStore};
 
     #[cfg(target_os = "linux")]
@@ -245,6 +312,53 @@ mod tests {
     #[cfg(target_os = "linux")]
     impl Bench {
         fn new() -> Self {
+            Self::with(|manager, dir| {
+                manager.create("amber-1-1-0-pane", dir, SessionKind::Shell).unwrap();
+            })
+        }
+
+        /// A supervised agent pane. Its supervisor has two children, to stand
+        /// for the agent before and after a relaunch.
+        fn with_agent() -> (Self, [u32; 2]) {
+            let bench = Self::with(|manager, _| {
+                crate::manager::tests::fake_supervisor(
+                    manager,
+                    "amber-1-1-0-pane",
+                    1,
+                    "sleep 301 & sleep 302 &",
+                );
+            });
+            std::fs::create_dir_all(bench.workload()).unwrap();
+            let supervisor = bench.pane().session.pid().unwrap();
+            let path = format!("/proc/{supervisor}/task/{supervisor}/children");
+            let children = std::fs::read_to_string(path).unwrap();
+            let mut pids = children.split_whitespace().map(|pid| pid.parse().unwrap());
+            let agents = [pids.next().unwrap(), pids.next().unwrap()];
+            bench.set_kills(0, 0);
+            bench.set_members(&agents[..1]);
+            (bench, agents)
+        }
+
+        fn pane(&self) -> PaneRef {
+            self.manager.guard_panes().remove(0)
+        }
+
+        fn set_members(&self, pids: &[u32]) {
+            let body: String = pids.iter().map(|pid| format!("{pid}\n")).collect();
+            std::fs::write(self.workload().join("cgroup.procs"), body).unwrap();
+        }
+
+        fn kill(&self, pid: u32) {
+            let status = std::process::Command::new("kill").args(["-9", &pid.to_string()]).status();
+            assert!(status.unwrap().success());
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !pane_jobs::sample(&[pid]).is_empty() {
+                assert!(std::time::Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn with(fill: impl FnOnce(&SessionManager, &std::path::Path)) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let cgroups = tempfile::tempdir().unwrap();
             let manager = Arc::new(
@@ -255,7 +369,7 @@ mod tests {
                 )
                 .unwrap(),
             );
-            manager.create("amber-1-1-0-pane", dir.path(), SessionKind::Shell).unwrap();
+            fill(&manager, dir.path());
             let watchers = Arc::new(Watchers::new());
             let (client, server) = crate::transport::test_pair().unwrap();
             let writer = Arc::new(std::sync::Mutex::new(server.into_split().unwrap().1));
@@ -359,6 +473,99 @@ mod tests {
         assert_eq!((limit_kb, suggested_limit_kb), (0, 0), "raising the limit would not help");
         assert!(bench.recorded("memory.job_killed")[0].contains("machine"));
         bench.manager.remove("amber-1-1-0-pane").unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn kind_of(event: Option<ControlMsg>) -> Option<MemoryGuardKind> {
+        event.map(|event| match event {
+            ControlMsg::MemoryGuard { kind, .. } => kind,
+            other => panic!("not a guard event: {other:?}"),
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_second_agent_death_in_ten_minutes_parks_the_pane() {
+        let (mut bench, [first, second]) = Bench::with_agent();
+        let session = bench.pane().session;
+        bench.watch.tick(0);
+
+        bench.kill(first);
+        bench.set_kills(1, 1);
+        bench.watch.tick(1_000);
+        let Some(ControlMsg::MemoryGuard { kind, job, .. }) = bench.event() else {
+            panic!("no guard event");
+        };
+        assert_eq!(kind, MemoryGuardKind::AgentKilled);
+        assert_eq!(job.unwrap().label, "sleep");
+        assert_eq!(bench.recorded("memory.agent_killed").len(), 1);
+        assert_eq!(session.suspend_origin(), SuspendOrigin::None);
+
+        bench.set_members(&[second]);
+        bench.watch.tick(2_000);
+        assert_eq!(bench.event(), None);
+
+        // The supervisor is between two launches: too early to park.
+        bench.kill(second);
+        bench.set_kills(2, 2);
+        session.set_run_state(Some("claude-retrying".into()));
+        bench.watch.tick(3_000);
+        assert_eq!(bench.event(), None);
+        assert_eq!(session.suspend_origin(), SuspendOrigin::None);
+
+        session.set_run_state(Some("claude".into()));
+        bench.watch.tick(4_000);
+        assert_eq!(kind_of(bench.event()), Some(MemoryGuardKind::AgentParked));
+        assert_eq!(session.suspend_origin(), SuspendOrigin::Pressure);
+        assert_eq!(bench.recorded("memory.agent_parked").len(), 1);
+        bench.watch.tick(5_000);
+        assert_eq!(bench.event(), None);
+        session.kill().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn agent_deaths_far_apart_do_not_park_the_pane() {
+        let (mut bench, [first, second]) = Bench::with_agent();
+        let session = bench.pane().session;
+        bench.watch.tick(0);
+        bench.kill(first);
+        bench.set_kills(1, 1);
+        bench.watch.tick(1_000);
+        assert_eq!(kind_of(bench.event()), Some(MemoryGuardKind::AgentKilled));
+        bench.set_members(&[second]);
+        bench.watch.tick(2_000);
+        bench.kill(second);
+        bench.set_kills(2, 2);
+        bench.watch.tick(601_001);
+        assert_eq!(kind_of(bench.event()), Some(MemoryGuardKind::AgentKilled));
+        assert_eq!(session.suspend_origin(), SuspendOrigin::None);
+        session.kill().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pane_that_cannot_be_parked_is_left_to_its_supervisor() {
+        let (mut bench, [first, second]) = Bench::with_agent();
+        let session = bench.pane().session;
+        bench.watch.tick(0);
+        bench.kill(first);
+        bench.set_kills(1, 1);
+        bench.watch.tick(1_000);
+        assert_eq!(kind_of(bench.event()), Some(MemoryGuardKind::AgentKilled));
+        bench.set_members(&[second]);
+        bench.watch.tick(2_000);
+        bench.kill(second);
+        bench.set_kills(2, 2);
+        session.set_run_state(Some("shell-fallback".into()));
+        bench.watch.tick(3_000);
+        assert_eq!(bench.event(), None);
+        bench.watch.tick(13_001);
+        assert_eq!(kind_of(bench.event()), Some(MemoryGuardKind::AgentKilled));
+        assert_eq!(bench.recorded("memory.park_failed").len(), 1);
+        bench.watch.tick(14_000);
+        assert_eq!(bench.event(), None);
+        session.kill().unwrap();
     }
 
     #[cfg(target_os = "linux")]

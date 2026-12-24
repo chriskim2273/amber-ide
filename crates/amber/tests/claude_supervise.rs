@@ -539,13 +539,14 @@ fn wait_for_session(
 ) -> SessionInfo {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if let Some(info) = detailed_sessions(socket)
-            .into_iter()
-            .find(|info| info.name == name && predicate(info))
-        {
+        let info = detailed_sessions(socket).into_iter().find(|info| info.name == name);
+        if let Some(info) = info.clone().filter(|info| predicate(info)) {
             return info;
         }
-        assert!(Instant::now() < deadline, "session {name} never reached expected state");
+        assert!(
+            Instant::now() < deadline,
+            "session {name} never reached expected state; last seen: {info:?}"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -1255,6 +1256,169 @@ fn a_runaway_job_is_killed_and_named_while_its_shell_lives() {
     }
     assert!(wait_for_session(&socket, "leak", |_| true).alive);
     send_control(&socket, ControlMsg::Kill { name: "leak".into() });
+}
+
+/// The agent grows past the pane's limit whenever the test says so.
+#[cfg(target_os = "linux")]
+fn write_growing_fake_claude(root: &Path) -> PathBuf {
+    let claude_path = write_sleeping_fake_claude(root);
+    fs::write(
+        &claude_path,
+        r#"#!/bin/sh
+echo "$@" >> "$AMBER_STATE_DIR/claude_argv.log"
+echo "agent-run-$(wc -l < "$AMBER_STATE_DIR/claude_argv.log")"
+sleep 987 &
+echo $! > "$AMBER_STATE_DIR/helper"
+while [ ! -e "$AMBER_STATE_DIR/grow" ]; do sleep 0.05; done
+rm "$AMBER_STATE_DIR/grow"
+exec python3 -I -c 'import time
+keep = []
+for _ in range(80):
+    keep.append(bytearray(b"x") * (10 << 20))
+    time.sleep(0.02)
+time.sleep(60)'
+"#,
+    )
+    .unwrap();
+    claude_path
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires user systemd with delegated cgroup controllers; run explicitly for private Linux proof"]
+fn an_agent_killed_by_its_limit_resumes_the_same_conversation() {
+    let _exec_guard = exec_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    mark_private_test_root(&root);
+    let socket = root.join("amberd.sock");
+    let store = StateStore::new(&root);
+    let mut config = store.load_config().unwrap();
+    config.claude_path = Some(write_growing_fake_claude(&root));
+    config.memory.pane_max_mb = Some(512);
+    store.save_config(&config).unwrap();
+
+    let _daemon = start_required_delegated_daemon(&root, &socket);
+    create_private_session(&root, &socket, "grow");
+    let mut events = UnixStream::connect(&socket).unwrap();
+    events
+        .write_all(&proto::encode(&Frame::Control(ControlMsg::WatchMemoryGuard { version: 1 })))
+        .unwrap();
+    let wait_for_run = |run: usize| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while log_lines(&root).len() < run {
+            assert!(Instant::now() < deadline, "the agent was not started a {run}. time");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        wait_for_session(&socket, "grow", |info| info.run_state.as_deref() == Some("claude"));
+    };
+    let grow = || fs::write(root.join("grow"), "").unwrap();
+
+    wait_for_run(1);
+    store
+        .write_claude(
+            "grow",
+            &ClaudeMeta {
+                session_file: None,
+                agent_kind: None,
+                session_id: "the-conversation".into(),
+                cwd: root.clone(),
+                updated: 1,
+            },
+        )
+        .unwrap();
+    let helper = fs::read_to_string(root.join("helper")).unwrap();
+    // The daemon looks once a second. It has to have seen this agent running.
+    std::thread::sleep(Duration::from_millis(1_500));
+    grow();
+    let ControlMsg::MemoryGuard { kind, name, job, limit_kb, .. } =
+        wait_for_guard_event(&mut events, Duration::from_secs(20))
+    else {
+        unreachable!()
+    };
+    assert_eq!(kind, proto::MemoryGuardKind::AgentKilled, "{job:?}");
+    assert_eq!((name.as_deref(), limit_kb), (Some("grow"), 512 * 1024));
+
+    wait_for_run(2);
+    let second = log_lines(&root)[1].clone();
+    assert!(second.contains("--resume the-conversation"), "{second}");
+    assert!(
+        !Path::new("/proc").join(helper.trim()).exists(),
+        "what the dead agent had started is still running",
+    );
+
+    // Dying again so soon means it doesn't fit: the pane waits for the user.
+    std::thread::sleep(Duration::from_millis(1_500));
+    grow();
+    let ControlMsg::MemoryGuard { kind, .. } =
+        wait_for_guard_event(&mut events, Duration::from_secs(30))
+    else {
+        unreachable!()
+    };
+    assert_eq!(kind, proto::MemoryGuardKind::AgentParked);
+    wait_for_session(&socket, "grow", |info| info.run_state.as_deref() == Some("resource-suspended"));
+
+    let before = log_lines(&root).len();
+    send_control(&socket, ControlMsg::Resume { name: "grow".into() });
+    wait_for_run(before + 1);
+    let last = log_lines(&root).pop().unwrap();
+    assert!(last.contains("--resume the-conversation"), "{last}");
+
+    // Nothing the pane showed was lost on the way.
+    let mut stream = UnixStream::connect(&socket).unwrap();
+    stream
+        .write_all(&proto::encode(&Frame::Control(ControlMsg::DumpBacklog { name: "grow".into() })))
+        .unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut decoder = Decoder::new();
+    let mut buf = [0u8; 8192];
+    let shown = loop {
+        match decoder.next_frame().unwrap() {
+            Some(Frame::Backlog { bytes, .. }) => break String::from_utf8_lossy(&bytes).into_owned(),
+            Some(_) => {}
+            None => {
+                let read = stream.read(&mut buf).unwrap();
+                assert!(read > 0, "the daemon closed the connection");
+                decoder.feed(&buf[..read]);
+            }
+        }
+    };
+    assert!(shown.contains("agent-run-1") && shown.contains("agent-run-2"), "{shown}");
+    send_control(&socket, ControlMsg::Kill { name: "grow".into() });
+}
+
+/// Quitting an agent leaves a shell. What the user runs in that shell must be
+/// limited like in any other pane.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires user systemd with delegated cgroup controllers; run explicitly for private Linux proof"]
+fn the_shell_after_an_agent_is_under_the_pane_limit() {
+    let _exec_guard = exec_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    mark_private_test_root(&root);
+    let socket = root.join("amberd.sock");
+    let store = StateStore::new(&root);
+    let mut config = store.load_config().unwrap();
+    config.claude_path = Some(write_fake_claude(&root, 0));
+    store.save_config(&config).unwrap();
+
+    let _daemon = start_required_delegated_daemon(&root, &socket);
+    create_private_session(&root, &socket, "quit");
+    let info = wait_for_session(&socket, "quit", |info| {
+        info.run_state.as_deref() == Some("shell-fallback")
+    });
+    type_line(&socket, "quit", &format!("cat /proc/self/cgroup > '{}/where'", root.display()));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let place = loop {
+        match fs::read_to_string(root.join("where")) {
+            Ok(place) if place.ends_with('\n') => break place,
+            _ => assert!(Instant::now() < deadline, "the shell never answered"),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(place.trim().ends_with(&format!("session-{}/workload", info.slot)), "{place}");
+    send_control(&socket, ControlMsg::Kill { name: "quit".into() });
 }
 
 #[test]
