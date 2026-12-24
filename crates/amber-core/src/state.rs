@@ -409,11 +409,6 @@ impl MemoryConfig {
             .max(512 * 1024);
         Some(cgroup_limit_kb.map_or(requested, |limit| requested.min(limit)))
     }
-
-    pub fn session_high_kb(&self, budget_kb: Option<u64>) -> u64 {
-        let requested = self.session_high_mb.saturating_mul(1024).max(256 * 1024);
-        budget_kb.map_or(requested, |budget| requested.min(budget))
-    }
 }
 
 /// Configurable Linux PSI policy thresholds and timings.
@@ -2470,7 +2465,7 @@ mod tests {
     }
 
     #[test]
-    fn memory_budget_uses_available_sources_and_clamps_session_high() {
+    fn memory_budget_uses_available_sources() {
         let cfg = MemoryConfig::default();
         assert_eq!(
             cfg.budget_kb(Some(32 * 1024 * 1024), None),
@@ -2481,7 +2476,6 @@ mod tests {
             Some(8 * 1024 * 1024)
         );
         assert_eq!(cfg.budget_kb(None, None), None);
-        assert_eq!(cfg.session_high_kb(Some(512 * 1024)), 512 * 1024);
     }
 
     #[test]

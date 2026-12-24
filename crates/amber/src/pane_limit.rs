@@ -4,6 +4,8 @@
 
 use std::fmt;
 
+use amber_core::state::MemoryConfig;
+
 const MIB: u64 = 1024;
 const GIB: u64 = 1024 * MIB;
 const MIN_DEFAULT_KB: u64 = 2 * GIB;
@@ -73,6 +75,19 @@ pub fn validate_pane_limit_kb(
     Ok(requested_kb)
 }
 
+/// The limit every pane gets unless the user chose one for it. `None` when pane
+/// limits are switched off or the machine's memory can't be read.
+pub fn configured_pane_max_kb(config: &MemoryConfig, physical_kb: Option<u64>) -> Option<u64> {
+    if !config.pane_limit {
+        return None;
+    }
+    let physical_kb = physical_kb?;
+    Some(match config.normalized().pane_max_mb {
+        Some(mb) => mb.saturating_mul(MIB).min(largest_pane_limit_kb(physical_kb)),
+        None => default_pane_max_kb(physical_kb),
+    })
+}
+
 /// What "Raise limit" offers after a kill: double, up to the largest allowed.
 pub fn suggested_limit_kb(limit_kb: u64, physical_kb: u64) -> Option<u64> {
     let raised = limit_kb.saturating_mul(2).min(largest_pane_limit_kb(physical_kb));
@@ -138,6 +153,19 @@ mod tests {
             LimitError::TooSmall { min_kb: 512 * 1024 }.to_string(),
             "the smallest limit is 0.5 GiB"
         );
+    }
+
+    #[test]
+    fn the_configured_default_can_be_changed_or_switched_off() {
+        let auto = MemoryConfig::default();
+        assert_eq!(configured_pane_max_kb(&auto, Some(32 * GIB)), Some(8 * GIB));
+        assert_eq!(configured_pane_max_kb(&auto, None), None);
+        let custom = MemoryConfig { pane_max_mb: Some(4096), ..Default::default() };
+        assert_eq!(configured_pane_max_kb(&custom, Some(32 * GIB)), Some(4 * GIB));
+        let absurd = MemoryConfig { pane_max_mb: Some(999_999), ..Default::default() };
+        assert_eq!(configured_pane_max_kb(&absurd, Some(32 * GIB)), Some(24 * GIB));
+        let off = MemoryConfig { pane_limit: false, ..Default::default() };
+        assert_eq!(configured_pane_max_kb(&off, Some(32 * GIB)), None);
     }
 
     #[test]

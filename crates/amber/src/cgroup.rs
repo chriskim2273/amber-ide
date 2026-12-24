@@ -23,8 +23,16 @@ pub enum CgroupRole {
     Workload,
 }
 
-/// Sentinel for "no session `memory.high` configured yet" in the atomic.
-const SESSION_HIGH_UNSET: u64 = u64::MAX;
+/// What happened when a pane's hard limit was written.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LimitOutcome {
+    Applied,
+    /// The kernel has no swap accounting. The limit holds, but the pane may
+    /// swap for longer before a job is stopped.
+    AppliedWithoutSwapCap,
+    /// No containment here, so the pane runs without a limit.
+    Unavailable,
+}
 
 #[derive(Debug)]
 pub struct CgroupManager {
@@ -37,13 +45,6 @@ pub struct CgroupManager {
     /// daemon log on every focus/input event. A successful full reconciliation
     /// clears this latch so a later regression is still visible once.
     cpu_weight_error_reported: std::sync::atomic::AtomicBool,
-    /// Shared with `SetMemoryBudget`'s live update path, which holds only
-    /// `&self` — the manager is shared across connection threads. The unset
-    /// sentinel is [`SESSION_HIGH_UNSET`] (0 is a REAL value: a test layout's
-    /// leaves are written with `memory.high = 0`). Manual `Clone`: the std
-    /// atomic integer types do not implement it, and a clone must snapshot
-    /// the current ceiling, not reset it to "unset".
-    session_high_bytes: std::sync::atomic::AtomicU64,
 }
 
 impl Clone for CgroupManager {
@@ -54,10 +55,6 @@ impl Clone for CgroupManager {
             cpu_enabled: self.cpu_enabled,
             cpu_weight_error_reported: std::sync::atomic::AtomicBool::new(
                 self.cpu_weight_error_reported
-                    .load(std::sync::atomic::Ordering::SeqCst),
-            ),
-            session_high_bytes: std::sync::atomic::AtomicU64::new(
-                self.session_high_bytes
                     .load(std::sync::atomic::Ordering::SeqCst),
             ),
         }
@@ -133,7 +130,6 @@ impl CgroupManager {
             mount_point: None,
             cpu_enabled: false,
             cpu_weight_error_reported: std::sync::atomic::AtomicBool::new(false),
-            session_high_bytes: std::sync::atomic::AtomicU64::new(SESSION_HIGH_UNSET),
         }
     }
 
@@ -146,7 +142,6 @@ impl CgroupManager {
             mount_point: None,
             cpu_enabled: false,
             cpu_weight_error_reported: std::sync::atomic::AtomicBool::new(false),
-            session_high_bytes: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -160,7 +155,6 @@ impl CgroupManager {
             mount_point: None,
             cpu_enabled: true,
             cpu_weight_error_reported: std::sync::atomic::AtomicBool::new(false),
-            session_high_bytes: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -258,29 +252,11 @@ impl CgroupManager {
             mount_point: Some(mount_point),
             cpu_enabled,
             cpu_weight_error_reported: std::sync::atomic::AtomicBool::new(false),
-            session_high_bytes: std::sync::atomic::AtomicU64::new(SESSION_HIGH_UNSET),
         };
         if cpu_enabled {
             manager.reconcile_cpu_weights(0);
         }
         Ok(manager)
-    }
-
-    pub fn set_session_high_kb(&self, session_high_kb: u64) {
-        self.session_high_bytes.store(
-            session_high_kb.saturating_mul(1024),
-            std::sync::atomic::Ordering::SeqCst,
-        );
-    }
-
-    fn current_session_high_bytes(&self) -> Option<u64> {
-        match self
-            .session_high_bytes
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            SESSION_HIGH_UNSET => None,
-            value => Some(value),
-        }
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -363,21 +339,24 @@ impl CgroupManager {
                 fs::create_dir(path)?;
                 fs::write(path.join("cgroup.procs"), "")?;
                 fs::write(path.join("cgroup.events"), "populated 0\n")?;
+                fs::write(path.join("memory.high"), "max")?;
+            }
+            for (file, value) in [
+                ("memory.max", "max"),
+                ("memory.swap.max", "max"),
+                ("memory.oom.group", "0"),
+                ("cgroup.freeze", "0"),
+                ("memory.events.local", "oom 0\noom_kill 0\n"),
+            ] {
+                fs::write(paths.workload.join(file), value)?;
             }
             fs::write(paths.parent.join("cgroup.subtree_control"), "+memory")?;
-            fs::write(paths.parent.join("memory.high"), "0")?;
             if self.cpu_enabled {
                 fs::write(paths.parent.join("cpu.weight"), "")?;
             }
             protect_session_from_oomd(&paths);
             return Ok(());
         }
-        let high = self.current_session_high_bytes().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "session memory.high is not configured",
-            )
-        })?;
         let paths = SessionPaths::new(root, slot)?;
         if paths.parent.exists() {
             if !self.kill_session(slot)? {
@@ -394,7 +373,6 @@ impl CgroupManager {
             fs::create_dir(&paths.supervisor)?;
             fs::create_dir(&paths.workload)?;
             write_control(&paths.parent.join("cgroup.subtree_control"), "+memory")?;
-            write_control_nonblocking(&paths.parent.join("memory.high"), &high.to_string())?;
             protect_session_from_oomd(&paths);
             Ok(())
         })();
@@ -466,25 +444,73 @@ impl CgroupManager {
         self.read_current_kb(Some(&paths.parent))
     }
 
-    /// Rewrite an EXISTING session leaf's `memory.high` — the live-budget
-    /// path. Unlike [`prepare_session`](Self::prepare_session) this must not
-    /// kill or recreate anything: the pane keeps running and only its soft
-    /// ceiling moves. Returns `Ok(false)` when there is nothing to write
-    /// (containment disabled, or the non-delegated test layout whose leaves
-    /// are plain directories).
-    pub fn rewrite_session_high(&self, slot: u32) -> io::Result<bool> {
-        let Some(root) = &self.root else {
-            return Ok(false);
+    /// The group holding a session's agent, shell and jobs.
+    pub fn workload_path(&self, slot: u32) -> Option<PathBuf> {
+        let root = self.root.as_ref()?;
+        Some(SessionPaths::new(root, slot).ok()?.workload)
+    }
+
+    /// Set or remove (`None`) a pane's hard memory limit. The swap cap always
+    /// goes with it: a hard limit with unlimited swap never stops anything, it
+    /// only stalls the machine.
+    pub fn set_workload_limit(&self, slot: u32, limit_kb: Option<u64>) -> io::Result<LimitOutcome> {
+        let Some(workload) = self.workload_path(slot) else {
+            return Ok(LimitOutcome::Unavailable);
         };
-        let Some(high) = self.current_session_high_bytes() else {
-            return Ok(false);
+        let bytes = |kb: Option<u64>| match kb {
+            Some(kb) => kb.saturating_mul(1024).to_string(),
+            None => "max".to_string(),
         };
-        let paths = SessionPaths::new(root, slot)?;
-        if !paths.parent.join("cgroup.procs").exists() {
-            return Ok(false); // leaf not materialised (dead/unreaped): nothing to move
+        let max = workload.join("memory.max");
+        if !max.exists() {
+            return Ok(LimitOutcome::Unavailable);
         }
-        write_control_nonblocking(&paths.parent.join("memory.high"), &high.to_string())?;
-        Ok(true)
+        let swap = write_control_nonblocking(
+            &workload.join("memory.swap.max"),
+            &bytes(limit_kb.map(crate::pane_limit::swap_max_kb)),
+        );
+        write_control_nonblocking(&max, &bytes(limit_kb))?;
+        match swap {
+            Ok(()) => Ok(LimitOutcome::Applied),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                Ok(LimitOutcome::AppliedWithoutSwapCap)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Pause or resume everything in a pane's workload. `Ok(false)` when there
+    /// is nothing to pause here.
+    pub fn set_workload_frozen(&self, slot: u32, frozen: bool) -> io::Result<bool> {
+        match self.workload_path(slot) {
+            Some(workload) => write_freeze(&workload, frozen),
+            None => Ok(false),
+        }
+    }
+
+    /// Resume every paused workload. Returns how many were paused.
+    pub fn thaw_all(&self) -> io::Result<usize> {
+        match &self.root {
+            Some(root) => thaw_all_in(root),
+            None => Ok(0),
+        }
+    }
+
+    /// Processes killed in a pane's workload for lack of memory, by the kernel
+    /// or by systemd-oomd. `None` when this system doesn't report it.
+    pub fn workload_kills(&self, slot: u32) -> io::Result<Option<u64>> {
+        match self.workload_path(slot) {
+            Some(workload) => read_kills(&workload),
+            None => Ok(None),
+        }
+    }
+
+    /// Every process in a pane's workload, nested groups included.
+    pub fn workload_pids(&self, slot: u32) -> io::Result<Vec<u32>> {
+        match self.workload_path(slot) {
+            Some(workload) => read_pids(&workload),
+            None => Ok(Vec::new()),
+        }
     }
 
     pub fn kill_workload(&self, slot: u32) -> io::Result<bool> {
@@ -628,18 +654,7 @@ pub fn exec_current_into(slot: u32, role: CgroupRole, command: Vec<OsString>) ->
 /// after fork and immediately before the real agent exec.
 #[cfg(target_os = "linux")]
 pub(crate) fn open_workload_procs_from_current(slot: u32) -> io::Result<Option<File>> {
-    let unified = match parse_unified_path(&fs::read_to_string("/proc/self/cgroup")?) {
-        Ok(path) => path,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let mount = match parse_cgroup2_mount(&fs::read_to_string("/proc/self/mountinfo")?, &unified) {
-        Ok(mount) => mount,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let current = resolve_cgroup_path(&mount, &unified)?;
-    let Some(workload) = workload_from_current(&current, slot) else {
+    let Some(workload) = current_workload(slot)? else {
         return Ok(None);
     };
     OpenOptions::new()
@@ -684,28 +699,49 @@ fn placement_target(current: &Path, slot: u32, role: CgroupRole) -> Option<PathB
     })
 }
 
+/// The workload sibling of the current Amber supervisor. `None` means this
+/// process is not inside the expected delegated session hierarchy.
+#[cfg(target_os = "linux")]
+fn current_workload(slot: u32) -> io::Result<Option<PathBuf>> {
+    let unified = match parse_unified_path(&fs::read_to_string("/proc/self/cgroup")?) {
+        Ok(path) => path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mount = match parse_cgroup2_mount(&fs::read_to_string("/proc/self/mountinfo")?, &unified) {
+        Ok(mount) => mount,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let current = resolve_cgroup_path(&mount, &unified)?;
+    Ok(workload_from_current(&current, slot))
+}
+
 /// Kill the workload sibling of the current Amber supervisor. `None` means
 /// this process is not inside the expected delegated session hierarchy.
 pub fn kill_workload_from_current(slot: u32) -> io::Result<Option<bool>> {
     #[cfg(target_os = "linux")]
     {
-        let cgroup = fs::read_to_string("/proc/self/cgroup")?;
-        let unified = match parse_unified_path(&cgroup) {
-            Ok(path) => path,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
-        let mount = match parse_cgroup2_mount(&mountinfo, &unified) {
-            Ok(mount) => mount,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let current = resolve_cgroup_path(&mount, &unified)?;
-        let Some(workload) = workload_from_current(&current, slot) else {
-            return Ok(None);
-        };
-        kill_tree(&workload).map(Some)
+        match current_workload(slot)? {
+            Some(workload) => kill_tree(&workload).map(Some),
+            None => Ok(None),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = slot;
+        Ok(None)
+    }
+}
+
+/// [`CgroupManager::workload_kills`] for the supervisor, which has no manager.
+pub fn workload_kills_from_current(slot: u32) -> io::Result<Option<u64>> {
+    #[cfg(target_os = "linux")]
+    {
+        match current_workload(slot)? {
+            Some(workload) => read_kills(&workload),
+            None => Ok(None),
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -828,7 +864,7 @@ fn decode_proc_path(value: &str) -> String {
 
 fn open_control_nonblocking(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
-    options.write(true);
+    options.write(true).truncate(true);
     #[cfg(unix)]
     options.custom_flags(libc::O_NONBLOCK);
     options.open(path)
@@ -843,35 +879,10 @@ fn write_control_nonblocking(path: &Path, value: &str) -> io::Result<()> {
 /// onto children Amber creates under a delegated controller.
 fn set_oomd_preference(path: &Path, name: &str) {
     #[cfg(target_os = "linux")]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-
-        let Ok(path_c) = CString::new(path.as_os_str().as_bytes()) else {
-            return;
-        };
-        let Ok(name_c) = CString::new(name) else {
-            return;
-        };
-        let value = b"1";
-        // Safety: both pointers are NUL-terminated CStrings, and the value
-        // buffer is valid for `value.len()` bytes. flags=0 means create or
-        // replace.
-        let rc = unsafe {
-            libc::setxattr(
-                path_c.as_ptr(),
-                name_c.as_ptr(),
-                value.as_ptr().cast(),
-                value.len(),
-                0,
-            )
-        };
-        if rc != 0 {
-            let err = io::Error::last_os_error();
-            // A filesystem without user xattrs must not block session start.
-            if err.raw_os_error() != Some(libc::EOPNOTSUPP) {
-                eprintln!("amber: could not set {name} on {}: {err}", path.display());
-            }
+    if let Err(err) = set_user_xattr(path, name, b"1") {
+        // A filesystem without user xattrs must not block session start.
+        if err.raw_os_error() != Some(libc::EOPNOTSUPP) {
+            eprintln!("amber: could not set {name} on {}: {err}", path.display());
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -880,18 +891,128 @@ fn set_oomd_preference(path: &Path, name: &str) {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn set_user_xattr(path: &Path, name: &str, value: &[u8]) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let path_c = CString::new(path.as_os_str().as_bytes())?;
+    let name_c = CString::new(name)?;
+    // Safety: both pointers are NUL-terminated CStrings, and the value buffer
+    // is valid for `value.len()` bytes. flags=0 means create or replace.
+    let rc = unsafe {
+        libc::setxattr(path_c.as_ptr(), name_c.as_ptr(), value.as_ptr().cast(), value.len(), 0)
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_user_xattr(path: &Path, name: &str) -> Option<Vec<u8>> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let path_c = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let name_c = CString::new(name).ok()?;
+    let mut buf = vec![0u8; 32];
+    // Safety: both pointers are NUL-terminated CStrings, and the buffer is
+    // valid for `buf.len()` bytes.
+    let n = unsafe {
+        libc::getxattr(path_c.as_ptr(), name_c.as_ptr(), buf.as_mut_ptr().cast(), buf.len())
+    };
+    buf.truncate(usize::try_from(n).ok()?);
+    Some(buf)
+}
+
+fn write_freeze(group: &Path, frozen: bool) -> io::Result<bool> {
+    match write_control(&group.join("cgroup.freeze"), if frozen { "1" } else { "0" }) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Resume every paused `session-*/workload` under an amber service group.
+/// Works on the files alone, so it also helps when the daemon is down.
+pub fn thaw_all_in(root: &Path) -> io::Result<usize> {
+    let mut thawed = 0;
+    let mut first_error = None;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if !entry.file_name().to_string_lossy().starts_with("session-") {
+            continue;
+        }
+        let workload = entry.path().join("workload");
+        let frozen = fs::read_to_string(workload.join("cgroup.freeze"))
+            .is_ok_and(|value| value.trim() == "1");
+        if !frozen {
+            continue;
+        }
+        match write_freeze(&workload, false) {
+            Ok(_) => thawed += 1,
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    first_error.map_or(Ok(thawed), Err)
+}
+
+fn read_kills(workload: &Path) -> io::Result<Option<u64>> {
+    let body = match fs::read_to_string(workload.join("memory.events.local")) {
+        Ok(body) => body,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let Some(kernel) = parse_memory_stat_by_key(&body).get("oom_kill").copied() else {
+        return Ok(None);
+    };
+    #[cfg(target_os = "linux")]
+    let oomd = read_user_xattr(workload, "user.oomd_kill")
+        .and_then(|value| String::from_utf8(value).ok()?.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    #[cfg(not(target_os = "linux"))]
+    let oomd = 0;
+    Ok(Some(kernel + oomd))
+}
+
+fn read_pids(workload: &Path) -> io::Result<Vec<u32>> {
+    let mut pids = Vec::new();
+    let mut pending = vec![workload.to_path_buf()];
+    while let Some(group) = pending.pop() {
+        // A group can vanish between listing and reading it.
+        let Ok(body) = fs::read_to_string(group.join("cgroup.procs")) else {
+            continue;
+        };
+        pids.extend(body.lines().filter_map(|line| line.trim().parse::<u32>().ok()));
+        let Ok(entries) = fs::read_dir(&group) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                pending.push(entry.path());
+            }
+        }
+    }
+    Ok(pids)
+}
+
 fn protect_session_from_oomd(paths: &SessionPaths) {
     // Killing the session or supervisor cgroup takes the pane's control
-    // process with it. The workload stays `avoid`, so a real last-resort
-    // kill can still land on the agent.
+    // process with it. The workload carries no mark, so when systemd-oomd has
+    // to act it can pick the pane causing the pressure rather than an app
+    // that did nothing wrong. The supervisor then resumes the conversation.
     set_oomd_preference(&paths.parent, "user.oomd_omit");
     set_oomd_preference(&paths.supervisor, "user.oomd_omit");
-    set_oomd_preference(&paths.workload, "user.oomd_avoid");
 }
 
 fn write_control(path: &Path, value: &str) -> io::Result<()> {
     OpenOptions::new()
         .write(true)
+        .truncate(true)
         .open(path)?
         .write_all(value.as_bytes())
 }
@@ -938,6 +1059,9 @@ fn kill_tree(target: &Path) -> io::Result<bool> {
             return Ok(false);
         }
         if !read_populated(target)? {
+            // The group outlives its processes. Left paused, the next agent
+            // placed in it would never run.
+            let _ = write_freeze(target, false);
             return Ok(true);
         }
         if Instant::now() >= deadline {
@@ -1032,29 +1156,6 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn read_user_xattr(path: &Path, name: &str) -> Option<Vec<u8>> {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-
-        let path_c = CString::new(path.as_os_str().as_bytes()).unwrap();
-        let name_c = CString::new(name).unwrap();
-        let mut buf = vec![0u8; 16];
-        let n = unsafe {
-            libc::getxattr(
-                path_c.as_ptr(),
-                name_c.as_ptr(),
-                buf.as_mut_ptr().cast(),
-                buf.len(),
-            )
-        };
-        if n < 0 {
-            return None;
-        }
-        buf.truncate(n as usize);
-        Some(buf)
-    }
-
-    #[cfg(target_os = "linux")]
     #[test]
     fn daemon_cgroup_is_omitted_from_oomd() {
         let temp = tempfile::tempdir().unwrap();
@@ -1066,9 +1167,129 @@ mod tests {
         );
     }
 
+    fn fake(slot: u32) -> (tempfile::TempDir, CgroupManager) {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = CgroupManager::test_root(temp.path());
+        manager.prepare_session(slot).unwrap();
+        (temp, manager)
+    }
+
+    fn body(path: &Path) -> String {
+        fs::read_to_string(path).unwrap().trim().to_string()
+    }
+
+    #[test]
+    fn new_sessions_have_no_soft_limit() {
+        let (temp, _m) = fake(3);
+        for group in ["session-3", "session-3/supervisor", "session-3/workload"] {
+            assert_eq!(body(&temp.path().join(group).join("memory.high")), "max", "{group}");
+        }
+    }
+
+    #[test]
+    fn a_limit_sets_memory_and_swap_together_and_can_be_removed() {
+        let (temp, m) = fake(3);
+        let w = temp.path().join("session-3/workload");
+        assert_eq!(m.set_workload_limit(3, Some(8 * 1024 * 1024)).unwrap(), LimitOutcome::Applied);
+        assert_eq!(body(&w.join("memory.max")), "8589934592");
+        assert_eq!(body(&w.join("memory.swap.max")), "1073741824");
+        assert_eq!(m.set_workload_limit(3, None).unwrap(), LimitOutcome::Applied);
+        assert_eq!(body(&w.join("memory.max")), "max");
+        assert_eq!(body(&w.join("memory.swap.max")), "max");
+    }
+
+    #[test]
+    fn a_kernel_without_swap_accounting_still_gets_the_memory_limit() {
+        let (temp, m) = fake(3);
+        let w = temp.path().join("session-3/workload");
+        fs::remove_file(w.join("memory.swap.max")).unwrap();
+        assert_eq!(
+            m.set_workload_limit(3, Some(2 * 1024 * 1024)).unwrap(),
+            LimitOutcome::AppliedWithoutSwapCap
+        );
+        assert_eq!(body(&w.join("memory.max")), "2147483648");
+    }
+
+    #[test]
+    fn a_group_without_a_memory_limit_file_reports_unavailable() {
+        let (temp, m) = fake(3);
+        fs::remove_file(temp.path().join("session-3/workload/memory.max")).unwrap();
+        assert_eq!(m.set_workload_limit(3, Some(1024)).unwrap(), LimitOutcome::Unavailable);
+        assert_eq!(m.set_workload_limit(9, Some(1024)).unwrap(), LimitOutcome::Unavailable);
+    }
+
+    #[test]
+    fn disabled_containment_reports_unavailable_not_an_error() {
+        let m = CgroupManager::disabled();
+        assert_eq!(m.set_workload_limit(3, Some(1)).unwrap(), LimitOutcome::Unavailable);
+        assert!(!m.set_workload_frozen(3, true).unwrap());
+        assert_eq!(m.thaw_all().unwrap(), 0);
+        assert_eq!(m.workload_kills(3).unwrap(), None);
+        assert!(m.workload_pids(3).unwrap().is_empty());
+        assert_eq!(m.workload_path(3), None);
+    }
+
+    #[test]
+    fn thaw_all_clears_every_frozen_workload() {
+        let (temp, m) = fake(3);
+        m.prepare_session(4).unwrap();
+        m.prepare_session(5).unwrap();
+        assert!(m.set_workload_frozen(3, true).unwrap());
+        assert!(m.set_workload_frozen(5, true).unwrap());
+        assert_eq!(body(&temp.path().join("session-3/workload/cgroup.freeze")), "1");
+        assert_eq!(m.thaw_all().unwrap(), 2);
+        for slot in [3, 4, 5] {
+            let freeze = temp.path().join(format!("session-{slot}/workload/cgroup.freeze"));
+            assert_eq!(body(&freeze), "0");
+        }
+        assert_eq!(m.thaw_all().unwrap(), 0);
+    }
+
+    #[test]
+    fn killing_a_tree_always_leaves_it_thawed() {
+        // A process placed in a group that stayed frozen would start paused.
+        let (temp, _m) = fake(3);
+        let w = temp.path().join("session-3/workload");
+        fs::write(w.join("cgroup.kill"), "").unwrap();
+        fs::write(w.join("cgroup.freeze"), "1").unwrap();
+        assert!(kill_tree(&w).unwrap());
+        assert_eq!(body(&w.join("cgroup.freeze")), "0");
+    }
+
+    #[test]
+    fn kills_are_counted_from_the_local_events_only() {
+        let (temp, m) = fake(3);
+        let w = temp.path().join("session-3/workload");
+        assert_eq!(m.workload_kills(3).unwrap(), Some(0));
+        fs::write(w.join("memory.events.local"), "low 0\nhigh 9\nmax 70\noom 4\noom_kill 3\noom_group_kill 0\n").unwrap();
+        assert_eq!(m.workload_kills(3).unwrap(), Some(3));
+        fs::remove_file(w.join("memory.events.local")).unwrap();
+        assert_eq!(m.workload_kills(3).unwrap(), None);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
-    fn session_control_plane_is_omitted_and_workload_stays_avoid() {
+    fn kills_by_systemd_oomd_are_counted_too() {
+        let (temp, m) = fake(3);
+        set_user_xattr(&temp.path().join("session-3/workload"), "user.oomd_kill", b"4").unwrap();
+        assert_eq!(m.workload_kills(3).unwrap(), Some(4));
+    }
+
+    #[test]
+    fn workload_pids_include_nested_groups() {
+        let (temp, m) = fake(3);
+        let w = temp.path().join("session-3/workload");
+        fs::write(w.join("cgroup.procs"), "10\n11\n").unwrap();
+        fs::create_dir(w.join("nested")).unwrap();
+        fs::write(w.join("nested/cgroup.procs"), "12\n").unwrap();
+        let mut pids = m.workload_pids(3).unwrap();
+        pids.sort_unstable();
+        assert_eq!(pids, [10, 11, 12]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn session_control_plane_is_omitted_and_workload_can_be_chosen() {
         let temp = tempfile::tempdir().unwrap();
         let manager = CgroupManager::test_root(temp.path());
         manager.prepare_session(3).unwrap();
@@ -1081,8 +1302,9 @@ mod tests {
             Some(b"1".as_slice())
         );
         assert_eq!(
-            read_user_xattr(&temp.path().join("session-3/workload"), "user.oomd_avoid").as_deref(),
-            Some(b"1".as_slice())
+            read_user_xattr(&temp.path().join("session-3/workload"), "user.oomd_avoid"),
+            None,
+            "the pane causing the pressure must be a candidate before other apps"
         );
         assert_eq!(
             read_user_xattr(&temp.path().join("session-3/workload"), "user.oomd_omit"),
@@ -1264,7 +1486,6 @@ file_mapped 4096
         assert_eq!(std::env::var("AMBER_TEST_CGROUP_ISOLATED").as_deref(), Ok("1"));
         let manager = CgroupManager::activate();
         assert!(manager.is_enabled());
-        manager.set_session_high_kb(64 * 1024);
         manager.prepare_session(1).unwrap();
         let paths = SessionPaths::new(manager.root.as_ref().unwrap(), 1).unwrap();
         fs::create_dir(paths.workload.join("_daemon")).unwrap();
@@ -1417,7 +1638,6 @@ file_mapped 4096
             mount_point: Some(temp.path().to_path_buf()),
             cpu_enabled: false,
             cpu_weight_error_reported: std::sync::atomic::AtomicBool::new(false),
-            session_high_bytes: std::sync::atomic::AtomicU64::new(SESSION_HIGH_UNSET),
         };
         assert_eq!(manager.lowest_finite_limit_kb().unwrap(), Some(4096));
     }
@@ -1441,7 +1661,6 @@ file_mapped 4096
             mount_point: Some(mount),
             cpu_enabled: false,
             cpu_weight_error_reported: std::sync::atomic::AtomicBool::new(false),
-            session_high_bytes: std::sync::atomic::AtomicU64::new(SESSION_HIGH_UNSET),
         };
         assert_eq!(manager.lowest_finite_limit_kb().unwrap(), Some(4096));
     }
@@ -1455,7 +1674,7 @@ file_mapped 4096
     }
 
     #[test]
-    fn disabled_manager_is_harmless_and_unconfigured_prepare_fails_closed() {
+    fn disabled_manager_is_harmless_and_a_failed_prepare_leaves_nothing() {
         let disabled = CgroupManager::disabled();
         assert!(!disabled.is_enabled());
         assert_eq!(disabled.aggregate_current_kb().unwrap(), None);
@@ -1471,7 +1690,6 @@ file_mapped 4096
             mount_point: Some(temp.path().to_path_buf()),
             cpu_enabled: false,
             cpu_weight_error_reported: std::sync::atomic::AtomicBool::new(false),
-            session_high_bytes: std::sync::atomic::AtomicU64::new(SESSION_HIGH_UNSET),
         };
         assert!(enabled.prepare_session(1).is_err());
         assert!(!temp.path().join("session-1").exists());

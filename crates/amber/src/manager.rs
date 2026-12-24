@@ -409,7 +409,8 @@ pub struct BudgetStatus {
     pub effective_budget_kb: Option<u64>,
     /// The live lowest finite ancestor cap on the daemon's cgroup.
     pub cgroup_limit_kb: Option<u64>,
-    /// Each session leaf's soft ceiling (`memory.high`).
+    /// Default hard limit per pane, 0 when limits are off. The name is the
+    /// wire field's, from when this was a soft ceiling.
     pub session_high_kb: u64,
     /// Total physical RAM, when the platform reports it.
     pub physical_kb: Option<u64>,
@@ -3231,7 +3232,8 @@ impl SessionManager {
             configured_mb: cfg.memory.budget_mb,
             effective_budget_kb: effective,
             cgroup_limit_kb,
-            session_high_kb: cfg.memory.session_high_kb(effective),
+            session_high_kb: crate::pane_limit::configured_pane_max_kb(&cfg.memory, physical_kb)
+                .unwrap_or(0),
             physical_kb,
             enabled: cfg.memory.enabled,
         })
@@ -3239,9 +3241,9 @@ impl SessionManager {
 
     /// Change the aggregate memory budget (`None` = auto) and make it LIVE:
     /// persist to config, re-derive against the CURRENT service cap (a
-    /// `systemctl --user set-property` may have moved it under us), move
-    /// every existing session leaf's `memory.high`, and flip the guardian's
-    /// handle — all without a restart. Returns the new truth.
+    /// `systemctl --user set-property` may have moved it under us), and flip
+    /// the guardian's handle — all without a restart. Pane limits are
+    /// separate and don't move with the budget. Returns the new truth.
     pub fn set_memory_budget(&self, mb: Option<u64>) -> anyhow::Result<BudgetStatus> {
         const MAX_BUDGET_MB: u64 = 1024 * 1024; // 1 TiB: only rejects nonsense
         if let Some(mb) = mb {
@@ -3255,27 +3257,7 @@ impl SessionManager {
         cfg.memory.budget_mb = mb;
         self.store.save_config(&cfg)?;
         let status = self.get_memory_budget()?;
-        self.cgroups.set_session_high_kb(status.session_high_kb);
         self.store_effective_budget_kb(status.effective_budget_kb);
-        // Move existing leaves to the new ceiling. Best-effort per slot: one
-        // unwritable leaf must not stop the others.
-        let slots: Vec<u32> = {
-            let sessions = self.sessions.lock().unwrap();
-            sessions
-                .iter()
-                .filter_map(|(name, sess)| {
-                    self.effective_meta_for(name, sess)
-                        .ok()
-                        .flatten()
-                        .map(|meta| meta.slot)
-                })
-                .collect()
-        };
-        for slot in slots {
-            if let Err(error) = self.cgroups.rewrite_session_high(slot) {
-                eprintln!("amber daemon: could not move session-{slot} memory.high: {error}");
-            }
-        }
         Ok(status)
     }
 
@@ -4434,10 +4416,10 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn set_memory_budget_persists_and_moves_the_live_handle_and_leaves() {
-        // The whole feature: a budget change survives (config write) AND takes
-        // effect immediately (guardian handle + existing session leaves),
-        // without a daemon restart.
+    fn set_memory_budget_persists_and_moves_the_live_handle_but_not_pane_limits() {
+        // A budget change survives (config write) AND takes effect immediately
+        // (guardian handle), without a daemon restart. It must not bring back
+        // a soft limit on the panes.
         let dir = tempdir().unwrap();
         let state = dir.path().join("state");
         std::fs::create_dir_all(&state).unwrap();
@@ -4455,14 +4437,13 @@ mod tests {
         .with_test_shell(shell.into_os_string());
         mgr.store_effective_budget_kb(Some(4 * 1024 * 1024));
 
-        // A live session so one materialised leaf exists to be moved.
         let sess = mgr
             .create("amber-1-1-0-a", "/tmp", SessionKind::Shell)
             .unwrap();
         wait_for_output(&sess, b"READY");
         let high = cgroup_root.join("session-1").join("memory.high");
         assert!(high.exists(), "prepare_session must have written the leaf");
-        assert_eq!(std::fs::read_to_string(&high).unwrap().trim(), "0");
+        assert_eq!(std::fs::read_to_string(&high).unwrap().trim(), "max");
 
         let status = mgr.set_memory_budget(Some(20_480)).unwrap();
         assert_eq!(status.configured_mb, Some(20_480));
@@ -4470,6 +4451,15 @@ mod tests {
             mgr.effective_budget_kb(),
             status.effective_budget_kb,
             "the guardian handle must move with the set"
+        );
+        assert_eq!(std::fs::read_to_string(&high).unwrap().trim(), "max");
+        assert_eq!(
+            status.session_high_kb,
+            crate::pane_limit::configured_pane_max_kb(
+                &amber_core::state::MemoryConfig::default(),
+                crate::procinfo::total_memory_kb()
+            )
+            .unwrap_or(0)
         );
 
         // Persisted: a fresh manager loads the same configured value.

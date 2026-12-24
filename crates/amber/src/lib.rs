@@ -102,7 +102,6 @@ pub fn daemon_main(root: Option<PathBuf>, socket: Option<PathBuf>) -> anyhow::Re
     let budget_kb = config
         .memory
         .budget_kb(procinfo::total_memory_kb(), cgroup_limit_kb);
-    cgroups.set_session_high_kb(config.memory.session_high_kb(budget_kb));
     let codex_path = config.codex_path.clone();
     let memory_config = config.memory.clone();
     let pressure_config = config.pressure.clone();

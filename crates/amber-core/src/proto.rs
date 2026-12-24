@@ -884,7 +884,7 @@ pub enum ControlMsg {
     /// budget in MiB (0 = auto). `effective_budget_kb` is what the guardian
     /// uses right now (0 = no usable aggregate: automatic parking disabled).
     /// `cgroup_limit_kb` is the live lowest finite ancestor cap (0 = none).
-    /// `session_high_kb` is each session leaf's soft ceiling.
+    /// `session_high_kb` is the default hard limit per pane, 0 when off.
     BudgetApplied {
         mb: u64,
         #[serde(default)]

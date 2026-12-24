@@ -1289,7 +1289,10 @@ fn render_budget(
         )),
         None => lines.push("service cap       : none".to_string()),
     }
-    lines.push(format!("per-pane ceiling  : {}", fmt_gib(session_high_kb)));
+    lines.push(match session_high_kb {
+        0 => "per-pane limit    : off".to_string(),
+        kb => format!("per-pane limit    : {}", fmt_gib(kb)),
+    });
     if let (Some(effective), Some(limit)) = (effective_kb, cgroup_limit_kb) {
         if effective == limit {
             lines.push(
@@ -3444,6 +3447,8 @@ mod tests {
         assert!(!headroom.contains("clamped"), "{headroom}");
 
         let disabled = render_budget(None, None, None, 0, None);
+        assert!(disabled.contains("per-pane limit    : off"), "{disabled}");
+        assert!(headroom.contains("per-pane limit    : 4 GiB"), "{headroom}");
         assert!(disabled.contains("automatic parking disabled"), "{disabled}");
     }
 
