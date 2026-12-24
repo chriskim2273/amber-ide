@@ -134,6 +134,22 @@ single xterm.js emulator.
 - Restore points recreate session structure and replay scrollback; they are not
   process-memory checkpoints and arbitrary programs do not resume after reboot.
 
+**Task manager** — see what every pane is doing
+- Open it from the workspace tools, the command palette or, on a phone, with
+  **Tasks**. It lists every pane with its CPU, memory and number of processes,
+  with a short history. Open a pane to see its processes, with ports, folders
+  and what started what.
+- Interrupt, pause, end or force-end one process, or it and everything it
+  started. Amber asks first, and says when ending it closes the pane or
+  restarts the agent. Only processes inside Amber's panes can be touched.
+- Search by name, folder, process or port. Processes that outlived the command
+  that started them are marked **left behind**.
+- `amber top` shows the same in a terminal. `amber top --once` prints one table,
+  `amber top --json` everything.
+- Only program and script names are shown, never full command lines.
+- macOS doesn't show ports, other apps or what was left behind, and its history
+  starts when the window opens. On Windows only the panes are listed.
+
 **Memory limits (Linux)** — one pane can't take the machine down
 - Every pane has a hard memory limit: a quarter of RAM by default, at least
   2 GiB. When it is reached, Linux stops the biggest job in that pane. The agent,
@@ -363,6 +379,7 @@ amber attach 2              # attach by the slot `amber ls` prints
 amber kill 2                # kill by slot or name
 amber freeze 2              # park an agent session (unfreeze to resume)
 amber limit 2 12G           # let pane 2 use up to 12 GiB
+amber top                   # what every pane uses; end single processes
 amber ctl status            # daemon health
 ```
 
