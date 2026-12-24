@@ -31,6 +31,9 @@ export interface ResourceRow {
   stateLabel: string
   /** Runs without a memory limit although the daemon sets them. */
   limitUnavailable?: boolean | undefined
+  /** 0 or absent when nothing limits it. */
+  memoryLimitKb?: number | undefined
+  pausedForMemory?: boolean | undefined
   /** Matched detailed-memory row (see `applyMemoryDetails`); absent on the
    *  legacy path, where only the streamed `rssKb` reading exists. */
   memoryDetail?: MemoryDetail | undefined
@@ -87,6 +90,8 @@ export function resourceRows(
       tab: parsed ? parsed.tab : null,
       stateLabel: resourceStateLabel({ alive: session.alive, frozen: rowFrozen, kind: session.kind, runState, paused: session.paused !== undefined }),
       limitUnavailable: limits && session.alive && !session.memory_limit_kb,
+      memoryLimitKb: session.memory_limit_kb,
+      pausedForMemory: session.paused !== undefined,
     }
   }).sort((a, b) => {
     const am = a.rssKb ?? -1
