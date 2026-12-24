@@ -1137,7 +1137,7 @@ describe('createAmber', () => {
     amber.suspendSession('n')
     amber.resumeSession('n')
     amber.setSessionProtected('n', true)
-    amber.resolvePause('n', 'stop-biggest-job')
+    amber.resolvePause('n', 'stop-biggest-job', 7)
     amber.setPaneMemoryLimit('n', 6144)
     amber.setPaneMemoryLimit('n', null)
     amber.dumpBacklog('n')
@@ -1149,7 +1149,7 @@ describe('createAmber', () => {
       JSON.stringify({ t: 'suspend', name: 'n' }),
       JSON.stringify({ t: 'resume', name: 'n' }),
       JSON.stringify({ t: 'set-protected', name: 'n', protected: true }),
-      JSON.stringify({ t: 'resolve-pause', name: 'n', action: 'stop-biggest-job' }),
+      JSON.stringify({ t: 'resolve-pause', name: 'n', action: 'stop-biggest-job', since: 7 }),
       JSON.stringify({ t: 'set-memory-limit', name: 'n', mb: 6144 }),
       JSON.stringify({ t: 'set-memory-limit', name: 'n', mb: null }),
       JSON.stringify({ t: 'dumpBacklog', name: 'n' }),

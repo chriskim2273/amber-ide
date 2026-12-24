@@ -48,7 +48,7 @@ export function PocketSessionSheet({
   onEdit?: () => void
   onProtect?: () => void
   isProtected?: boolean
-  onResolvePause?: (action: PauseAction) => void
+  onResolvePause?: (action: PauseAction, since: number) => void
   onMemoryLimit?: () => void
   focus?: {
     onFind: () => void
@@ -85,13 +85,13 @@ export function PocketSessionSheet({
       </div>
       <div className="pocket-sheet-actions">
         {pause && onResolvePause && <>
-          <button type="button" disabled={readOnly} onClick={() => onResolvePause('continue')}>
+          <button type="button" disabled={readOnly} onClick={() => onResolvePause('continue', pause.since)}>
             <strong>Continue</strong><span>{pauseText(pause).detail}</span>
           </button>
-          {pause.biggest && <button type="button" disabled={readOnly} onClick={() => onResolvePause('stop-biggest-job')}>
+          {pause.biggest && <button type="button" disabled={readOnly} onClick={() => onResolvePause('stop-biggest-job', pause.since)}>
             <strong>Stop biggest job</strong><span>{pause.biggest.label}, {formatGb(pause.biggest.rss_kb)}</span>
           </button>}
-          {pause.can_freeze && <button type="button" disabled={readOnly} onClick={() => onResolvePause('freeze')}>
+          {pause.can_freeze && <button type="button" disabled={readOnly} onClick={() => onResolvePause('freeze', pause.since)}>
             <strong>Freeze</strong><span>Free agent memory now</span>
           </button>}
         </>}

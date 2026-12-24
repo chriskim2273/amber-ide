@@ -826,8 +826,10 @@ pub enum ControlMsg {
     },
     /// Client -> daemon: act on a pane that is paused for lack of memory
     /// ([`SessionInfo::paused`]). The change is published through
-    /// `SessionsChanged`. Replies `Error` when it can't be done.
-    ResolvePause { name: String, action: PauseAction },
+    /// `SessionsChanged`. `since` is the [`PauseInfo::since`] the user was
+    /// shown, so that a late answer can't act on a later pause. Replies `Error`
+    /// when it can't be done.
+    ResolvePause { name: String, action: PauseAction, since: u64 },
     /// Ask the daemon to flush a snapshot to the state store now.
     Snapshot,
     /// Daemon reply: the snapshot completed successfully.
@@ -2017,7 +2019,7 @@ mod tests {
             (PauseAction::Freeze, "freeze"),
         ] {
             assert_eq!(serde_json::to_string(&action).unwrap(), format!("\"{wire}\""));
-            let frame = Frame::Control(ControlMsg::ResolvePause { name: "s".into(), action });
+            let frame = Frame::Control(ControlMsg::ResolvePause { name: "s".into(), action, since: 7 });
             assert_eq!(roundtrip(&frame), frame);
         }
         assert!(known_control_variant("ResolvePause"));

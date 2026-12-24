@@ -1346,7 +1346,7 @@ export function createAmber(deps: AmberDeps): WebAmber {
     suspendSession: (name): void => control.send({ t: 'suspend', name }),
     resumeSession: (name): void => control.send({ t: 'resume', name }),
     setSessionProtected: (name, protect): void => control.send({ t: 'set-protected', name, protected: protect }),
-    resolvePause: (name, action): void => control.send({ t: 'resolve-pause', name, action }),
+    resolvePause: (name, action, since): void => control.send({ t: 'resolve-pause', name, action, since }),
     setPaneMemoryLimit: (name, mb): void => control.send({ t: 'set-memory-limit', name, mb }),
     focusSession: (name): void => control.send({ t: 'focus', name }),
     dumpBacklog: (name): void => control.send({ t: 'dumpBacklog', name }),

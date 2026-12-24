@@ -239,7 +239,7 @@ export type ControlMsg =
   | { kind: 'MemoryGuard'; event: MemoryGuardEvent }
   // `mb: null` goes back to the default. Refused with `Error`.
   | { kind: 'SetPaneMemoryLimit'; name: string; mb: number | null }
-  | { kind: 'ResolvePause'; name: string; action: PauseAction }
+  | { kind: 'ResolvePause'; name: string; action: PauseAction; since: number }
   | { kind: 'WatchPiEvents'; version: number }
   | { kind: 'PiBridgeHello'; name: string }
   | { kind: 'PiBridgeCommand'; name: string; command: PiCommand }
@@ -357,7 +357,7 @@ function msgToJson(m: ControlMsg): unknown {
     case 'SetPaneMemoryLimit':
       return { SetPaneMemoryLimit: { name: m.name, mb: m.mb } }
     case 'ResolvePause':
-      return { ResolvePause: { name: m.name, action: m.action } }
+      return { ResolvePause: { name: m.name, action: m.action, since: m.since } }
     case 'WatchPiEvents':
       return { WatchPiEvents: { version: m.version } }
     case 'PiBridgeHello':

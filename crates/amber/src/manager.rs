@@ -429,6 +429,8 @@ struct PaneLimits {
     config_stamp: Option<(SystemTime, u64)>,
     /// By slot. Missing or 0 means the pane runs without a limit.
     in_force_kb: HashMap<u32, u64>,
+    /// Slots that use more than their new limit and keep the old one for now.
+    waiting: HashSet<u32>,
     /// One journal entry per daemon run is enough: when a write is refused
     /// for one pane it is refused for all of them.
     failure_reported: bool,
@@ -617,6 +619,7 @@ impl SessionManager {
             config: cfg.memory.clone(),
             config_stamp: StateStore::new(&root).config_stamp(),
             in_force_kb: HashMap::new(),
+            waiting: HashSet::new(),
             failure_reported: false,
         });
         Ok(SessionManager {
@@ -3384,6 +3387,7 @@ impl SessionManager {
             let mut limits = self.pane_limits.lock().unwrap();
             let in_force = if failure.is_none() { limit_kb.unwrap_or(0) } else { 0 };
             limits.in_force_kb.insert(slot, in_force);
+            limits.waiting.remove(&slot);
             failure.filter(|_| {
                 limit_kb.is_some()
                     && self.cgroups.workload_path(slot).is_some()
@@ -3392,7 +3396,7 @@ impl SessionManager {
         };
         if let Some(reason) = report {
             self.record_recovery_event(
-                "warn",
+                "warning",
                 "memory.limit_unavailable",
                 None,
                 format!("panes run without a memory limit: {reason}"),
@@ -3481,12 +3485,21 @@ impl SessionManager {
     }
 
     /// Do what the user chose for a pane that is paused for lack of memory.
-    pub fn resolve_pause(&self, name: &str, action: PauseAction) -> anyhow::Result<()> {
+    /// `since` is the pause they were looking at.
+    pub fn resolve_pause(
+        &self,
+        name: &str,
+        action: PauseAction,
+        since: u64,
+    ) -> anyhow::Result<()> {
         let session = self
             .session(name)
             .ok_or_else(|| anyhow::anyhow!("no such session: {name}"))?;
         let not_paused = || anyhow::anyhow!("session is not paused: {name}");
-        let Some(info) = session.pause_info() else { return Err(not_paused()) };
+        let Some((info, job)) = session.pause_choice() else { return Err(not_paused()) };
+        if info.since != since {
+            anyhow::bail!("session was paused again in the meantime: {name}");
+        }
         let detail = match action {
             PauseAction::Freeze => {
                 let meta = self.effective_meta_for(name, &session)?;
@@ -3500,10 +3513,14 @@ impl SessionManager {
             }
             PauseAction::Continue => "continued by the user".to_string(),
             PauseAction::StopBiggestJob => {
-                let (Some(job), Some(shown)) = (session.pause_job(), &info.biggest) else {
+                let (Some(job), Some(shown)) = (job, &info.biggest) else {
                     anyhow::bail!("there is no job to stop");
                 };
-                crate::pane_jobs::stop(&job);
+                // It may have started something just before it was paused.
+                let slot = self.effective_meta_for(name, &session)?.map(|meta| meta.slot);
+                let pids = slot.map(|slot| self.pane_pids(slot)).unwrap_or_default();
+                let members = crate::pane_jobs::sample(&pids);
+                crate::pane_jobs::stop(&crate::pane_jobs::with_new_children(job, &members));
                 let size = pane_limit::format_memory(shown.rss_kb);
                 format!("continued after the user stopped {} ({size})", shown.label)
             }
@@ -3533,18 +3550,29 @@ impl SessionManager {
     }
 
     /// Pick up edits to `[memory]` in the config file. A file that can't be
-    /// read, such as one saved halfway, keeps the last good settings.
+    /// read, such as one saved halfway, keeps the last good settings. Also
+    /// gives panes that were still using too much their lower limit.
     pub(crate) fn reload_memory_settings(&self) {
         let stamp = self.store.config_stamp();
-        {
+        let unchanged = {
             let mut limits = self.pane_limits.lock().unwrap();
-            if limits.config_stamp == stamp {
+            let unchanged = limits.config_stamp == stamp;
+            limits.config_stamp = stamp;
+            if unchanged && limits.waiting.is_empty() {
                 return;
             }
-            limits.config_stamp = stamp;
+            unchanged.then(|| limits.config.clone())
+        };
+        if let Some(config) = unchanged {
+            return self.reapply_pane_limits(&config);
         }
         match self.store.load_config() {
-            Ok(config) => self.reapply_pane_limits(&config.memory),
+            Ok(config) => {
+                for line in self.store.unusable_memory_settings() {
+                    eprintln!("amber daemon: warning: {line}");
+                }
+                self.reapply_pane_limits(&config.memory);
+            }
             Err(error) => eprintln!("amber daemon: keeping the memory settings in use: {error}"),
         }
     }
@@ -3600,7 +3628,9 @@ impl SessionManager {
         self.cgroups.workload_pids(slot).unwrap_or_default()
     }
 
-    /// Follow changed `[memory]` settings on every live pane.
+    /// Follow changed `[memory]` settings on every live pane. One that uses more
+    /// than its new limit keeps the old one until it uses less: the kernel would
+    /// kill something in it at once.
     pub fn reapply_pane_limits(&self, config: &MemoryConfig) {
         self.pane_limits.lock().unwrap().config = config.clone();
         let live: Vec<_> = {
@@ -3608,10 +3638,34 @@ impl SessionManager {
             sessions.iter().map(|(name, session)| (name.clone(), Arc::clone(session))).collect()
         };
         for (name, session) in live {
-            if let Ok(Some(meta)) = self.effective_meta_for(&name, &session) {
+            let Ok(Some(meta)) = self.effective_meta_for(&name, &session) else { continue };
+            if !self.waits_for_lower_limit(&name, &meta) {
                 self.apply_pane_limit(meta.slot, meta.memory_limit_mb);
             }
         }
+    }
+
+    fn waits_for_lower_limit(&self, name: &str, meta: &SessionMeta) -> bool {
+        let slot = meta.slot;
+        let Some(wanted_kb) = self.wanted_limit_kb(meta.memory_limit_mb) else { return false };
+        let old_kb = self.pane_limit_in_force_kb(slot);
+        let held_kb = self.pane_held_kb(slot).unwrap_or(0);
+        if held_kb <= wanted_kb || (old_kb > 0 && old_kb <= wanted_kb) {
+            return false;
+        }
+        if self.pane_limits.lock().unwrap().waiting.insert(slot) {
+            let old = match old_kb {
+                0 => "goes on without a limit".to_string(),
+                kb => format!("keeps its limit of {}", pane_limit::format_memory(kb)),
+            };
+            let detail = format!(
+                "{old} for now: it uses {}, more than the new limit of {}",
+                pane_limit::format_memory(held_kb),
+                pane_limit::format_memory(wanted_kb),
+            );
+            self.record_recovery_event("warning", "memory.limit_waiting", Some(name), detail, None);
+        }
+        true
     }
 
     /// Record an agent session's supervision phase (from `ReportRunState`).
@@ -9276,7 +9330,11 @@ pub(crate) mod tests {
     }
 
     fn limit_events(mgr: &SessionManager, event: &str) -> usize {
-        mgr.recovery_events(100).unwrap().iter().filter(|record| record.event == event).count()
+        let events = mgr.recovery_events(100).unwrap();
+        let levels: Vec<_> =
+            events.iter().filter(|record| record.event == event).map(|r| &r.level).collect();
+        assert!(levels.iter().all(|level| *level == "warning"), "{levels:?}");
+        levels.len()
     }
 
     #[test]
@@ -9384,6 +9442,50 @@ pub(crate) mod tests {
         for slot in 1..=3u32 {
             mgr.remove(&format!("amber-1-1-{slot}-nol")).unwrap();
         }
+    }
+
+    /// The dialog refuses a limit below what a pane uses. A config edit that
+    /// hits every pane at once must not be less careful.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_lower_default_waits_for_panes_that_use_more() {
+        let dir = tempdir().unwrap();
+        let cgroups = tempdir().unwrap();
+        let mgr = with_fake_cgroups(dir.path(), cgroups.path());
+        for name in ["amber-1-1-0-big", "amber-1-1-1-small"] {
+            mgr.create(name, dir.path(), SessionKind::Shell).unwrap();
+        }
+        let before = workload_max(cgroups.path(), 1);
+        let uses = |slot: u32, bytes: u64| {
+            let workload = cgroups.path().join(format!("session-{slot}/workload"));
+            std::fs::write(workload.join("memory.current"), format!("{bytes}\n")).unwrap();
+        };
+        uses(1, 3 << 30);
+        uses(2, 1 << 30);
+        let mut config = mgr.store.load_config().unwrap();
+        config.memory.pane_max_mb = Some(2048);
+        mgr.store.save_config(&config).unwrap();
+
+        for _ in 0..3 {
+            mgr.reload_memory_settings();
+            assert_eq!(workload_max(cgroups.path(), 1), before);
+            assert_eq!(info_of(&mgr, "amber-1-1-0-big").memory_limit_kb, default_limit_kb());
+            assert_eq!(workload_max(cgroups.path(), 2), "2147483648");
+            assert_eq!(limit_events(&mgr, "memory.limit_waiting"), 1);
+        }
+        uses(1, 1 << 30);
+        mgr.reload_memory_settings();
+        assert_eq!(workload_max(cgroups.path(), 1), "2147483648");
+        assert_eq!(info_of(&mgr, "amber-1-1-0-big").memory_limit_kb, 2 << 20);
+
+        // Switching limits on again is no different.
+        mgr.reapply_pane_limits(&MemoryConfig { pane_limit: false, ..Default::default() });
+        uses(1, 3 << 30);
+        mgr.reapply_pane_limits(&config.memory);
+        assert_eq!(workload_max(cgroups.path(), 1), "max");
+        assert_eq!(limit_events(&mgr, "memory.limit_waiting"), 2);
+        mgr.remove("amber-1-1-0-big").unwrap();
+        mgr.remove("amber-1-1-1-small").unwrap();
     }
 
     #[test]

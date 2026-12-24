@@ -629,7 +629,7 @@ fn resolving_a_pause_tells_every_client_and_refuses_what_makes_no_sense() {
     let mut decoder = Decoder::new();
     let mut resolve = |action| {
         let name = "paused-pane".to_string();
-        send(&mut stream, &Frame::Control(ControlMsg::ResolvePause { name, action }));
+        send(&mut stream, &Frame::Control(ControlMsg::ResolvePause { name, action, since: 1 }));
     };
     resolve(amber_core::proto::PauseAction::Freeze);
     resolve(amber_core::proto::PauseAction::Continue);

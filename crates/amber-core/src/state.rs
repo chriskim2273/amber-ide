@@ -341,7 +341,7 @@ pub struct Config {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(from = "RawMemoryConfig")]
 pub struct MemoryConfig {
     pub enabled: bool,
     pub budget_mb: Option<u64>,
@@ -361,6 +361,53 @@ pub struct MemoryConfig {
     pub clear_above_pct: u8,
     /// Record per-pane memory history.
     pub history: bool,
+}
+
+/// `[memory]` as written by hand. A value of the wrong type or size counts as
+/// missing: the daemon refuses to start with a file it can't parse, and then no
+/// pane comes back.
+#[derive(Deserialize)]
+struct RawMemoryConfig {
+    enabled: Option<bool>,
+    budget_mb: Option<u64>,
+    session_high_mb: Option<u64>,
+    #[serde(default, deserialize_with = "if_usable")]
+    pane_limit: Option<bool>,
+    #[serde(default, deserialize_with = "if_usable")]
+    pane_max_mb: Option<u64>,
+    #[serde(default, deserialize_with = "if_usable")]
+    emergency_pause: Option<bool>,
+    #[serde(default, deserialize_with = "if_usable")]
+    pause_below_pct: Option<u8>,
+    #[serde(default, deserialize_with = "if_usable")]
+    clear_above_pct: Option<u8>,
+    #[serde(default, deserialize_with = "if_usable")]
+    history: Option<bool>,
+}
+
+fn if_usable<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    Ok(toml::Value::deserialize(deserializer)?.try_into().ok())
+}
+
+impl From<RawMemoryConfig> for MemoryConfig {
+    fn from(raw: RawMemoryConfig) -> Self {
+        let defaults = Self::default();
+        Self {
+            enabled: raw.enabled.unwrap_or(defaults.enabled),
+            budget_mb: raw.budget_mb,
+            session_high_mb: raw.session_high_mb.unwrap_or(defaults.session_high_mb),
+            pane_limit: raw.pane_limit.unwrap_or(defaults.pane_limit),
+            pane_max_mb: raw.pane_max_mb,
+            emergency_pause: raw.emergency_pause.unwrap_or(defaults.emergency_pause),
+            pause_below_pct: raw.pause_below_pct.unwrap_or(defaults.pause_below_pct),
+            clear_above_pct: raw.clear_above_pct.unwrap_or(defaults.clear_above_pct),
+            history: raw.history.unwrap_or(defaults.history),
+        }
+    }
 }
 
 const UNUSED_SOFT_LIMIT_MB: u64 = 4096;
@@ -1537,6 +1584,27 @@ impl StateStore {
         }
     }
 
+    /// One line for each `[memory]` value in the config file that is replaced
+    /// by a safe one, for logs and `amber ctl doctor`.
+    pub fn unusable_memory_settings(&self) -> Vec<String> {
+        let Ok(source) = fs::read_to_string(self.config_path()) else { return Vec::new() };
+        let Ok(file) = source.parse::<toml::Table>() else { return Vec::new() };
+        let Some(written) = file.get("memory").and_then(toml::Value::as_table) else {
+            return Vec::new();
+        };
+        let used = written.clone().try_into::<MemoryConfig>().ok();
+        let used = used.and_then(|memory| toml::Table::try_from(memory.normalized()).ok());
+        let Some(used) = used else { return Vec::new() };
+        ["pane_limit", "pane_max_mb", "emergency_pause", "pause_below_pct", "clear_above_pct", "history"]
+            .into_iter()
+            .filter_map(|key| {
+                let wrote = written.get(key).filter(|value| used.get(key) != Some(value))?;
+                let instead = used.get(key).map_or("the default".into(), toml::Value::to_string);
+                Some(format!("[memory] {key} = {wrote} can't be used, using {instead}"))
+            })
+            .collect()
+    }
+
     /// Changes whenever the config file does. `None` when there is no file.
     pub fn config_stamp(&self) -> Option<(std::time::SystemTime, u64)> {
         let meta = fs::metadata(self.config_path()).ok()?;
@@ -2428,6 +2496,45 @@ mod tests {
         )
         .unwrap();
         assert!(!store.load_config_with_diagnostics().unwrap().1);
+    }
+
+    /// A typo in the new settings must not keep the daemon from starting.
+    #[test]
+    fn unusable_memory_settings_fall_back_and_are_named() {
+        let dir = tempdir().unwrap();
+        let store = StateStore::new(dir.path());
+        let write = |memory: &str| {
+            let base = "snapshot_interval_secs = 10\nscrollback_bytes = 2048\n[memory]\n";
+            fs::write(dir.path().join("config.toml"), format!("{base}{memory}")).unwrap();
+        };
+        for (line, told) in [
+            ("pause_below_pct = 300", "pause_below_pct = 300 can't be used, using 8"),
+            ("pause_below_pct = -1", "pause_below_pct = -1 can't be used, using 8"),
+            ("pause_below_pct = 90", "pause_below_pct = 90 can't be used, using 8"),
+            ("clear_above_pct = 12.5", "clear_above_pct = 12.5 can't be used, using 25"),
+            ("pane_max_mb = -5", "pane_max_mb = -5 can't be used, using the default"),
+            ("pane_max_mb = 10", "pane_max_mb = 10 can't be used, using the default"),
+            ("pane_max_mb = \"8G\"", "pane_max_mb = \"8G\" can't be used, using the default"),
+            ("pane_limit = \"yes\"", "pane_limit = \"yes\" can't be used, using true"),
+            ("emergency_pause = 1", "emergency_pause = 1 can't be used, using true"),
+            ("history = 0", "history = 0 can't be used, using true"),
+        ] {
+            write(line);
+            let config = store.load_config().unwrap_or_else(|e| panic!("{line}: {e}"));
+            assert_eq!(config.memory.normalized(), MemoryConfig::default(), "{line}");
+            assert_eq!(store.unusable_memory_settings(), [format!("[memory] {told}")]);
+        }
+        // Only the broken one is replaced.
+        write("pause_below_pct = 300\npane_max_mb = 4096\nhistory = false\nbudget_mb = 6144\n");
+        let memory = store.load_config().unwrap().memory;
+        assert_eq!((memory.pause_below_pct, memory.pane_max_mb), (8, Some(4096)));
+        assert_eq!((memory.history, memory.budget_mb), (false, Some(6144)));
+        assert_eq!(store.unusable_memory_settings().len(), 1);
+
+        write("pause_below_pct = 10\nclear_above_pct = 30\npane_max_mb = 4096\n");
+        assert_eq!(store.unusable_memory_settings(), [""; 0]);
+        fs::remove_file(dir.path().join("config.toml")).unwrap();
+        assert_eq!(store.unusable_memory_settings(), [""; 0]);
     }
 
     #[test]

@@ -817,7 +817,9 @@ function main() {
   }
 
   $('pause-continue').addEventListener('click', function () {
-    if (ready && open) control({ t: 'resolve-pause', name: open, action: 'continue' });
+    var row = open && sessionByName(open);
+    if (!ready || !row || !row.paused) return;
+    control({ t: 'resolve-pause', name: open, action: 'continue', since: row.paused.since });
   });
 
   function connect() {

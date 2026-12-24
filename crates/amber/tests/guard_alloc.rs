@@ -6,7 +6,9 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::{mpsc, Arc};
 
-use amber::pause_guard::{Pane, PaneFiles, PauseGuard, PauseSwitch, SharedTable, Table};
+use amber::pause_guard::{
+    Pane, PaneFiles, PauseGuard, PauseSwitch, SharedTable, Table, EVENTS_WAITING,
+};
 use amber::pty::PtySession;
 
 thread_local! {
@@ -68,8 +70,8 @@ fn a_warm_guard_tick_allocates_nothing() {
     // Low on memory, so that every rule is looked at.
     let meminfo = dir.path().join("meminfo");
     std::fs::write(&meminfo, "MemTotal: 33554432 kB\nMemAvailable: 1048576 kB\n").unwrap();
-    let (tell, _events) = mpsc::channel();
-    let mut guard = PauseGuard::new(table, meminfo, tell, PauseSwitch::default());
+    let (tell, _events) = mpsc::sync_channel(EVENTS_WAITING);
+    let mut guard = PauseGuard::new(table, meminfo.clone(), tell, PauseSwitch::default());
     let mut now = 1_000_000;
     let mut tick = || {
         now += 250;
@@ -83,6 +85,21 @@ fn a_warm_guard_tick_allocates_nothing() {
     (11..=200).for_each(|_| tick());
     let allocated = COUNT.take();
     assert_eq!(allocated, Some(0));
+
+    // The tick that matters most: one pane takes what is left.
+    let mut grown_kb = 0;
+    while !sessions[0].is_paused() {
+        grown_kb += 65_536;
+        assert!(grown_kb < 1_048_576, "never paused");
+        let stat = format!("anon {}\nfile 0\nshmem 0\n", (1024 + grown_kb) * 1024);
+        std::fs::write(dir.path().join("1/memory.stat"), stat).unwrap();
+        let left = format!("MemTotal: 33554432 kB\nMemAvailable: {} kB\n", 1_048_576 - grown_kb);
+        std::fs::write(&meminfo, left).unwrap();
+        COUNT.set(Some(0));
+        tick();
+        assert_eq!(COUNT.take(), Some(0), "after growing by {grown_kb} kB");
+    }
+    assert_eq!(std::fs::read_to_string(dir.path().join("1/cgroup.freeze")).unwrap(), "1");
     for session in sessions {
         session.kill().unwrap();
     }

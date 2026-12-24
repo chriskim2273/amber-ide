@@ -527,6 +527,7 @@ fn run_doctor(root: Option<PathBuf>) -> anyhow::Result<()> {
     let store = StateStore::new(&root);
     // Asked first: saving the settings below drops the key when nobody chose it.
     let old_soft_limit = store.sets_unused_soft_limit();
+    let unusable_settings = store.unusable_memory_settings();
 
     // grok/codex/opencode/hermes/pi/muse are optional: a machine with only claude installed is
     // a working amber, so a missing optional agent is reported but never fails
@@ -583,6 +584,9 @@ fn run_doctor(root: Option<PathBuf>) -> anyhow::Result<()> {
     }
 
     print_snapshot_health(&store, &root, None);
+    for line in unusable_settings {
+        println!("config: {line}");
+    }
     for line in memory_doctor_lines(
         old_soft_limit,
         &store.load_config()?.memory,

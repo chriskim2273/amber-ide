@@ -158,6 +158,9 @@ single xterm.js emulator.
   | `clear_above_pct` | `25` | Free memory, in percent, above which panes resume |
   | `history` | `true` | Record memory use |
 
+  A value that can't be used counts as missing, and `amber ctl doctor` names it.
+  A lower default limit waits for panes that already use more.
+
 - Containers and `systemd-run` jobs started from a pane run outside it, so these
   limits don't cover them. macOS and Windows have no pane limits.
 

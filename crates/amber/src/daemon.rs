@@ -1843,8 +1843,8 @@ fn handle_control(
                 removed: vec![],
             });
         }
-        ControlMsg::ResolvePause { name, action } => {
-            if let Err(e) = manager.resolve_pause(&name, action) {
+        ControlMsg::ResolvePause { name, action, since } => {
+            if let Err(e) = manager.resolve_pause(&name, action, since) {
                 let _ = write_frame(
                     writer,
                     &Frame::Control(ControlMsg::Error { msg: e.to_string() }),

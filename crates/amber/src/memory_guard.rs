@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use amber_core::proto::{ControlMsg, JobInfo, MemoryGuardKind};
 
 use crate::manager::SessionManager;
-use crate::memory_history::{self, HistoryRecord, HistoryWriter, PaneRecord};
+use crate::memory_history::{self, HistoryRecord, HistoryThread, PaneRecord};
 use crate::pane_jobs::{self, JobProcess};
 use crate::pane_limit::{self, format_memory};
 use crate::pause_guard::{
@@ -94,7 +94,7 @@ fn connect(
 ) -> (PaneWatch, PauseGuard, PauseSwitch) {
     let table = SharedTable::default();
     let switch = PauseSwitch::default();
-    let (tell, events) = mpsc::channel();
+    let (tell, events) = mpsc::sync_channel(crate::pause_guard::EVENTS_WAITING);
     let guard = PauseGuard::new(Arc::clone(&table), meminfo.clone(), tell, switch.clone());
     (PaneWatch::new(manager, watchers, meminfo, table, events), guard, switch)
 }
@@ -138,10 +138,8 @@ struct PaneWatch {
     next_mark_ms: u64,
     seen: HashMap<u32, Seen>,
     meminfo: PathBuf,
-    history: HistoryWriter,
+    history: HistoryThread,
     next_history_ms: u64,
-    /// So that a full disk is logged once.
-    history_failed: bool,
 }
 
 impl PaneWatch {
@@ -152,7 +150,7 @@ impl PaneWatch {
         table: SharedTable,
         events: Receiver<PauseEvent>,
     ) -> Self {
-        let history = HistoryWriter::new(manager.root().join("memory-history"));
+        let history = HistoryThread::start(manager.root().join("memory-history"));
         Self {
             manager,
             watchers,
@@ -164,7 +162,6 @@ impl PaneWatch {
             meminfo,
             history,
             next_history_ms: 0,
-            history_failed: false,
         }
     }
 
@@ -293,7 +290,7 @@ impl PaneWatch {
             detail += &format!("; biggest job {}, {}", job.label, format_memory(job.rss_kb));
         }
         let name = Some(pane.name.as_str());
-        self.manager.record_recovery_event("warn", "memory.paused", name, detail, None);
+        self.manager.record_recovery_event("warning", "memory.paused", name, detail, None);
         self.publish(&pane.name, MemoryGuardKind::Paused, info.biggest);
     }
 
@@ -318,7 +315,7 @@ impl PaneWatch {
         if let Some(job) = &job {
             detail += &format!("; the largest is {}, {}", job.label, format_memory(job.rss_kb));
         }
-        self.manager.record_recovery_event("warn", "memory.outside_pressure", None, detail, None);
+        self.manager.record_recovery_event("warning", "memory.outside_pressure", None, detail, None);
         let event = guard_event(MemoryGuardKind::OutsidePressure, None, job);
         self.watchers.broadcast_guard(&event);
     }
@@ -357,14 +354,7 @@ impl PaneWatch {
                 memory_history::outside_groups(mount, own, current_uid(), OUTSIDE_GROUPS)
             }),
         };
-        match self.history.append(&record, low) {
-            Ok(()) => self.history_failed = false,
-            Err(error) => {
-                if !std::mem::replace(&mut self.history_failed, true) {
-                    eprintln!("amber daemon: could not record memory history: {error}");
-                }
-            }
-        }
+        self.history.append(record, low);
     }
 
     fn look_at(&mut self, pane: &PaneRef, mark_due: bool, now_ms: u64) {
@@ -411,7 +401,7 @@ impl PaneWatch {
                     // `amber run` stops restarting it after a few more tries.
                     let detail = format!("could not freeze the pane: {error}");
                     let name = Some(pane.name.as_str());
-                    manager.record_recovery_event("warn", "memory.park_failed", name, detail, None);
+                    manager.record_recovery_event("warning", "memory.park_failed", name, detail, None);
                     report(manager, &self.watchers, pane, MemoryGuardKind::AgentKilled, kill);
                 }
             }
@@ -514,7 +504,7 @@ fn report(
             ("memory.job_killed", format!("stopped {likely}{label}{size}: {reason}"))
         }
     };
-    manager.record_recovery_event("warn", event, Some(&pane.name), detail, None);
+    manager.record_recovery_event("warning", event, Some(&pane.name), detail, None);
     watchers.broadcast_guard(&ControlMsg::MemoryGuard {
         kind,
         name: Some(pane.name.clone()),
@@ -739,7 +729,14 @@ mod tests {
         }
 
         fn resolve(&self, action: PauseAction) -> Result<(), String> {
-            self.manager.resolve_pause("amber-1-1-0-pane", action).map_err(|e| e.to_string())
+            let since = self.pane().session.pause_info().map_or(0, |info| info.since);
+            self.resolve_shown(action, since)
+        }
+
+        /// What a click does on a screen that shows the pause of `since`.
+        fn resolve_shown(&self, action: PauseAction, since: u64) -> Result<(), String> {
+            let name = "amber-1-1-0-pane";
+            self.manager.resolve_pause(name, action, since).map_err(|e| e.to_string())
         }
 
         fn resume(&mut self) {
@@ -777,7 +774,13 @@ mod tests {
 
         fn recorded(&self, event: &str) -> Vec<String> {
             let events = self.manager.recovery_events(100).unwrap();
-            events.into_iter().filter(|e| e.event == event).map(|e| e.detail).collect()
+            let matching = events.into_iter().filter(|e| e.event == event);
+            matching
+                .map(|e| {
+                    assert_eq!(e.level == "warning", event != "memory.resumed", "{e:?}");
+                    e.detail
+                })
+                .collect()
         }
     }
 
@@ -932,6 +935,7 @@ mod tests {
     }
 
     fn history(bench: &Bench) -> Vec<crate::memory_history::HistoryRecord> {
+        bench.watch.history.flush();
         let dir = bench.dir.path().join("memory-history");
         let Ok(files) = std::fs::read_dir(dir) else { return Vec::new() };
         let bodies = files.map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap());
@@ -1114,6 +1118,28 @@ mod tests {
         bench.manager.remove("amber-1-1-0-pane").unwrap();
     }
 
+    /// A tap on a slow connection can arrive when the pane went on by itself and
+    /// was paused again, for another job.
+    #[test]
+    fn a_choice_made_for_an_earlier_pause_is_refused() {
+        let mut bench = Bench::new();
+        let session = bench.pause();
+        let mut job = sleeping();
+        let started = crate::procinfo::process_start_time(job.id()).unwrap();
+        session.set_pause_job(job_of(vec![(job.id(), started)]));
+        let earlier = session.pause_info().unwrap().since - 1;
+        for action in [PauseAction::Continue, PauseAction::StopBiggestJob, PauseAction::Freeze] {
+            let error = bench.resolve_shown(action, earlier).unwrap_err();
+            assert_eq!(error, "session was paused again in the meantime: amber-1-1-0-pane");
+        }
+        assert!(job.try_wait().unwrap().is_none());
+        assert!(bench.frozen() && session.is_paused());
+        job.kill().unwrap();
+        job.wait().unwrap();
+        bench.resume();
+        bench.manager.remove("amber-1-1-0-pane").unwrap();
+    }
+
     #[test]
     fn stop_biggest_job_when_it_already_ended_just_resumes() {
         let mut bench = Bench::new();
@@ -1172,7 +1198,7 @@ mod tests {
             let error = bench.resolve(action).unwrap_err();
             assert_eq!(error, "session is not paused: amber-1-1-0-pane");
         }
-        let error = bench.manager.resolve_pause("nobody", PauseAction::Continue).unwrap_err();
+        let error = bench.manager.resolve_pause("nobody", PauseAction::Continue, 0).unwrap_err();
         assert_eq!(error.to_string(), "no such session: nobody");
         bench.manager.remove("amber-1-1-0-pane").unwrap();
     }
@@ -1304,14 +1330,15 @@ mod tests {
         let blocked = bench.dir.path().join("memory-history");
         std::fs::write(&blocked, "").unwrap();
         bench.watch.tick(0);
-        assert!(bench.watch.history_failed);
+        assert!(bench.watch.history.flush());
         bench.set_kills(0, 1);
         bench.watch.tick(30_000);
         assert_eq!(kind_of(bench.event()), Some(MemoryGuardKind::JobKilled));
 
+        assert!(bench.watch.history.flush());
         std::fs::remove_file(&blocked).unwrap();
         bench.watch.tick(60_000);
-        assert!(!bench.watch.history_failed);
+        assert!(!bench.watch.history.flush());
         assert_eq!(history(&bench).len(), 1);
         bench.manager.remove("amber-1-1-0-pane").unwrap();
     }

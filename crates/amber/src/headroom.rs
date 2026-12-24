@@ -14,7 +14,8 @@ use crate::procinfo::parse_meminfo_kb;
 /// leak is missed.
 const SHORT_WINDOW_MS: u64 = 3_000;
 const LONG_WINDOW_MS: u64 = 30_000;
-/// Less growth than this within a window is normal work.
+/// Less growth than this within a window is normal work, as long as there is
+/// enough left for it: see [`min_growth_kb`].
 const MIN_GROWTH_KB: u64 = 256 * 1024;
 const PAUSE_GAP_MS: u64 = 2_000;
 const RESUME_GAP_MS: u64 = 2_000;
@@ -62,6 +63,12 @@ pub enum GuardAction {
     Resume { slot: u32 },
     /// Memory is running out because of something outside Amber.
     Outside,
+}
+
+/// How much growth within a window calls for a pause. An eighth of what is left
+/// in half a minute means that nothing is left in four.
+fn min_growth_kb(available_kb: u64) -> u64 {
+    MIN_GROWTH_KB.min(available_kb / 8)
 }
 
 /// The last half minute of one figure.
@@ -156,7 +163,7 @@ impl HeadroomGuard {
             return self.resume_one(now_ms, clear_since, panes);
         }
         if host.is_below(self.pause_below_pct) {
-            return self.pause_or_blame(now_ms, panes);
+            return self.pause_or_blame(now_ms, min_growth_kb(host.available_kb), panes);
         }
         GuardAction::None
     }
@@ -179,7 +186,12 @@ impl HeadroomGuard {
         GuardAction::Resume { slot }
     }
 
-    fn pause_or_blame(&mut self, now_ms: u64, panes: &[PaneSample]) -> GuardAction {
+    fn pause_or_blame(
+        &mut self,
+        now_ms: u64,
+        min_growth_kb: u64,
+        panes: &[PaneSample],
+    ) -> GuardAction {
         // Before the last pause, memory was falling because of that pane.
         let last_pause = self.last_pause_ms.unwrap_or(0);
         let since = |window_ms: u64| now_ms.saturating_sub(window_ms).max(last_pause);
@@ -194,36 +206,40 @@ impl HeadroomGuard {
             if drop_kb <= 0 {
                 continue;
             }
+            let drop_kb = drop_kb as u64;
             // Several panes can bring the machine down together, so it is their
-            // growth taken together that has to explain the drop.
-            let mut grown_kb = 0;
-            let mut fastest: Option<(u32, u64, u64)> = None;
+            // growth taken together that has to be large and explain the drop.
+            let (mut grown_kb, mut pausable_kb, mut lasting_kb) = (0, 0, 0);
+            let mut fastest: Option<(u32, u64, u64, u64)> = None;
             for sample in panes.iter().filter(|sample| !sample.paused) {
                 let pane = &self.panes[&sample.slot];
                 let (rise, over_ms) = pane.private.rise_since(since(window_ms));
                 let Some(grew_kb) = u64::try_from(rise).ok().filter(|kb| *kb > 0) else { continue };
                 grown_kb += grew_kb;
-                // Growth in the long window may be over by now. It has to go on
-                // at a pace that would reach the minimum again.
-                let lately = pane.private.rise_since(since(SHORT_WINDOW_MS)).0;
-                let pace = MIN_GROWTH_KB * SHORT_WINDOW_MS / LONG_WINDOW_MS;
-                if grew_kb >= MIN_GROWTH_KB
-                    && lately >= pace as i64
-                    && now_ms >= pane.protected_until_ms
-                    && fastest.is_none_or(|(_, most, _)| grew_kb > most)
-                {
-                    fastest = Some((sample.slot, grew_kb, over_ms));
+                // The user knows about this one. Nobody else pays for it.
+                if now_ms < pane.protected_until_ms {
+                    continue;
+                }
+                pausable_kb += grew_kb;
+                // Growth in the long window may be over by now. Only what would
+                // come again at the latest pace counts.
+                let lately = pane.private.rise_since(since(SHORT_WINDOW_MS)).0.max(0) as u64;
+                let lasts_kb = grew_kb.min(lately * window_ms / SHORT_WINDOW_MS);
+                lasting_kb += lasts_kb;
+                if lasts_kb > 0 && fastest.is_none_or(|(_, most, ..)| lasts_kb > most) {
+                    fastest = Some((sample.slot, lasts_kb, grew_kb, over_ms));
                 }
             }
-            let explained = grown_kb * 2 >= drop_kb as u64;
-            if let (true, Some((slot, grew_kb, over_ms))) = (explained, fastest) {
+            if let (true, true, Some((slot, _, grew_kb, over_ms))) =
+                (pausable_kb * 2 >= drop_kb, lasting_kb >= min_growth_kb, fastest)
+            {
                 if self.last_pause_ms.is_some_and(|at| now_ms - at < PAUSE_GAP_MS) {
                     return GuardAction::None;
                 }
                 return self.pause(now_ms, slot, grew_kb, over_ms);
             }
-            if drop_kb as u64 >= MIN_GROWTH_KB {
-                outside.get_or_insert(!explained);
+            if drop_kb >= min_growth_kb {
+                outside.get_or_insert(grown_kb * 2 < drop_kb);
             }
         }
 
@@ -452,6 +468,50 @@ mod tests {
         machine.run(20_000);
         assert_eq!(machine.paused_slots(), [2, 3, 1]);
         assert!(machine.available_kb > 0);
+    }
+
+    /// Each of them is slower than anything that would be noticed alone.
+    #[test]
+    fn many_slowly_growing_panes_do_not_use_up_the_memory() {
+        for count in [3, 10] {
+            let panes: Vec<_> = (1..=count).map(|slot| (slot, 1_000, 7)).collect();
+            let mut machine = Machine::new(2_700, &panes);
+            machine.run(300_000);
+            assert!(machine.available_kb > 128 * MIB, "{count}: {}", machine.available_kb / MIB);
+            assert!(!machine.actions.contains(&(machine.now, GuardAction::Outside)));
+            assert_eq!(machine.paused_slots().len(), count as usize, "{:?}", machine.actions);
+        }
+    }
+
+    /// The less is left, the less growth it takes.
+    #[test]
+    fn even_a_slow_leak_is_paused_before_everything_is_gone() {
+        for mib_per_s in [8, 2] {
+            let mut machine = Machine::new(2_700, &[(1, 1_000, mib_per_s), (2, 9_000, 0)]);
+            machine.run(2_700 / mib_per_s * 1_000);
+            assert_eq!(machine.paused_slots(), [1], "{mib_per_s} MiB/s");
+            assert!(machine.available_kb > 256 * MIB, "{} MiB left", machine.available_kb / MIB);
+        }
+    }
+
+    #[test]
+    fn a_slow_leak_outside_is_blamed_before_everything_is_gone() {
+        let mut machine = Machine::new(1_500, &[(1, 1_024, 0)]);
+        machine.outside_mib_per_s = 7;
+        machine.run(60_000);
+        assert_eq!(machine.actions.first().map(|(_, action)| *action), Some(GuardAction::Outside));
+    }
+
+    #[test]
+    fn a_small_pane_is_not_paused_for_one_the_user_continued() {
+        let mut machine = Machine::new(3_000, &[(1, 100, 200), (2, 100, 20)]);
+        machine.run(8_000);
+        assert_eq!(machine.paused_slots(), [1]);
+        machine.guard.user_continued(1, machine.now);
+        machine.pane(1).paused = false;
+        machine.run(9_000);
+        assert!(machine.available_kb < 512 * MIB);
+        assert_eq!(machine.actions.len(), 1, "{:?}", machine.actions);
     }
 
     #[test]

@@ -448,8 +448,8 @@ describe('proto', () => {
       .toEqual({ SetPaneMemoryLimit: { name: 's', mb: 6144 } })
     expect(json({ type: 'control', msg: { kind: 'SetPaneMemoryLimit', name: 's', mb: null } }))
       .toEqual({ SetPaneMemoryLimit: { name: 's', mb: null } })
-    expect(json({ type: 'control', msg: { kind: 'ResolvePause', name: 's', action: 'stop-biggest-job' } }))
-      .toEqual({ ResolvePause: { name: 's', action: 'stop-biggest-job' } })
+    expect(json({ type: 'control', msg: { kind: 'ResolvePause', name: 's', action: 'stop-biggest-job', since: 7 } }))
+      .toEqual({ ResolvePause: { name: 's', action: 'stop-biggest-job', since: 7 } })
   })
 
   it('decodes a memory guard event, with or without its optional fields', () => {

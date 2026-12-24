@@ -31,7 +31,7 @@ export type DaemonCommand =
   | { cmd: 'resume'; name: string }
   | { cmd: 'setProtected'; name: string; protected: boolean }
   | { cmd: 'setPaneMemoryLimit'; name: string; mb: number | null }
-  | { cmd: 'resolvePause'; name: string; action: PauseAction }
+  | { cmd: 'resolvePause'; name: string; action: PauseAction; since: number }
   | { cmd: 'focus'; name: string }
   | { cmd: 'getMemoryBudget' }
   | { cmd: 'setMemoryBudget'; mb: number }
@@ -94,7 +94,7 @@ export function handleDaemonCommand(
     conn.send({ type: 'control', msg: { kind: 'SetPaneMemoryLimit', name: cmd.name, mb: cmd.mb } })
     conn.send({ type: 'control', msg: { kind: 'ListSessionsDetailed' } })
   } else if (cmd.cmd === 'resolvePause') {
-    conn.send({ type: 'control', msg: { kind: 'ResolvePause', name: cmd.name, action: cmd.action } })
+    conn.send({ type: 'control', msg: { kind: 'ResolvePause', name: cmd.name, action: cmd.action, since: cmd.since } })
     conn.send({ type: 'control', msg: { kind: 'ListSessionsDetailed' } })
   } else if (cmd.cmd === 'focus') {
     conn.send({ type: 'control', msg: { kind: 'Focus', name: cmd.name } })

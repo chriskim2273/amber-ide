@@ -96,7 +96,7 @@ describe('a paused pane', () => {
         const onResolve = vi.fn()
         await render(createElement(PausedOverlay, { info, onResolve }))
         await act(async () => { button(container, 'Stop biggest job').click() })
-        expect(onResolve.mock.calls).toEqual([['stop-biggest-job']])
+        expect(onResolve.mock.calls).toEqual([['stop-biggest-job', info.since]])
         expect(container.querySelectorAll('button').every((candidate) => candidate.disabled)).toBe(true)
         await act(async () => { vi.advanceTimersByTime(6_000) })
         expect(container.querySelectorAll('button').some((candidate) => candidate.disabled)).toBe(false)
@@ -125,7 +125,7 @@ describe('a paused pane', () => {
       expect(container.querySelector('.paused-overlay')).not.toBeNull()
       expect(container.textContent).toContain('Paused')
       await act(async () => { button(container, 'Continue').click() })
-      expect(onResolve).toHaveBeenCalledWith(PANE, 'continue')
+      expect(onResolve).toHaveBeenCalledWith(PANE, 'continue', info.since)
     })
   })
 

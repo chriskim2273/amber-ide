@@ -442,8 +442,9 @@ pub enum BrowserMsg {
     Suspend { name: String },
     Resume { name: String },
     SetProtected { name: String, protected: bool },
-    /// What to do with a pane that is paused for lack of memory.
-    ResolvePause { name: String, action: proto::PauseAction },
+    /// What to do with a pane that is paused for lack of memory. `since` says
+    /// which pause the user was looking at.
+    ResolvePause { name: String, action: proto::PauseAction, since: u64 },
     /// A pane's memory limit in MiB, `None` for the default. Untrusted:
     /// [`map_browser_msg`] checks the size.
     SetMemoryLimit { name: String, mb: Option<u64> },
@@ -571,6 +572,7 @@ pub fn parse_browser_msg(text: &str) -> Option<BrowserMsg> {
         "resolve-pause" => Some(BrowserMsg::ResolvePause {
             name: f("name")?,
             action: serde_json::from_value(v.get("action")?.clone()).ok()?,
+            since: v.get("since")?.as_u64()?,
         }),
         "set-memory-limit" => Some(BrowserMsg::SetMemoryLimit {
             name: f("name")?,
@@ -809,11 +811,11 @@ pub fn map_browser_msg(
             }
             vec![ControlMsg::SetProtected { name: name.clone(), protected: *protected }]
         }
-        BrowserMsg::ResolvePause { name, action } => {
+        BrowserMsg::ResolvePause { name, action, since } => {
             if !live(name) {
                 return Vec::new();
             }
-            vec![ControlMsg::ResolvePause { name: name.clone(), action: *action }]
+            vec![ControlMsg::ResolvePause { name: name.clone(), action: *action, since: *since }]
         }
         BrowserMsg::SetMemoryLimit { name, mb } => {
             if !live(name) || mb.is_some_and(|mb| !MEMORY_LIMIT_MB.contains(&mb)) {
@@ -4561,8 +4563,8 @@ mod tests {
             ("freeze", PauseAction::Freeze),
         ] {
             assert_eq!(
-                map(&format!(r#"{{"t":"resolve-pause","name":"s","action":"{text}"}}"#)),
-                [ControlMsg::ResolvePause { name: "s".into(), action }]
+                map(&format!(r#"{{"t":"resolve-pause","name":"s","action":"{text}","since":7}}"#)),
+                [ControlMsg::ResolvePause { name: "s".into(), action, since: 7 }]
             );
         }
         for (text, mb) in [("null", None), ("512", Some(512)), ("1048576", Some(1_048_576))] {
@@ -4572,9 +4574,11 @@ mod tests {
             );
         }
         for refused in [
-            r#"{"t":"resolve-pause","name":"ghost","action":"continue"}"#,
-            r#"{"t":"resolve-pause","name":"s","action":"kill-everything"}"#,
-            r#"{"t":"resolve-pause","name":"s"}"#,
+            r#"{"t":"resolve-pause","name":"ghost","action":"continue","since":7}"#,
+            r#"{"t":"resolve-pause","name":"s","action":"kill-everything","since":7}"#,
+            r#"{"t":"resolve-pause","name":"s","since":7}"#,
+            r#"{"t":"resolve-pause","name":"s","action":"continue"}"#,
+            r#"{"t":"resolve-pause","name":"s","action":"continue","since":-7}"#,
             r#"{"t":"set-memory-limit","name":"ghost","mb":600}"#,
             r#"{"t":"set-memory-limit","name":"ghost","mb":null}"#,
             // Leaving the size out must not mean "back to the default".
@@ -4618,7 +4622,7 @@ mod tests {
         assert!(html.contains("Paused: low memory"));
         assert!(html.contains(r#"id="pause-continue""#));
         assert!(js.contains("if (s.paused) return 'Paused: low memory';"));
-        assert!(js.contains("{ t: 'resolve-pause', name: open, action: 'continue' }"));
+        assert!(js.contains("{ t: 'resolve-pause', name: open, action: 'continue', since: "));
         // Nothing can be typed into a paused program.
         assert!(js.contains("|| !!row.paused"));
     }
@@ -5555,7 +5559,7 @@ mod tests {
             r#"{"t":"piPrompt","name":"pi","message":"hi","delivery":"now"}"#,
             r#"{"t":"piAbort","name":"pi"}"#,
             r#"{"t":"piThinking","name":"pi","level":"high"}"#,
-            r#"{"t":"resolve-pause","name":"s","action":"stop-biggest-job"}"#,
+            r#"{"t":"resolve-pause","name":"s","action":"stop-biggest-job","since":7}"#,
             r#"{"t":"set-memory-limit","name":"s","mb":600}"#,
             r#"{"t":"set-memory-limit","name":"s","mb":9000000}"#,
             r#"{"t":"set-memory-limit","name":"s","mb":null}"#,

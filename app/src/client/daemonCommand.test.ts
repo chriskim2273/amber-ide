@@ -52,8 +52,8 @@ describe('handleDaemonCommand', () => {
     expect(sent({ cmd: 'setPaneMemoryLimit', name: 's', mb: null })).toEqual([
       { type: 'control', msg: { kind: 'SetPaneMemoryLimit', name: 's', mb: null } }, list,
     ])
-    expect(sent({ cmd: 'resolvePause', name: 's', action: 'continue' })).toEqual([
-      { type: 'control', msg: { kind: 'ResolvePause', name: 's', action: 'continue' } }, list,
+    expect(sent({ cmd: 'resolvePause', name: 's', action: 'continue', since: 7 })).toEqual([
+      { type: 'control', msg: { kind: 'ResolvePause', name: 's', action: 'continue', since: 7 } }, list,
     ])
   })
 

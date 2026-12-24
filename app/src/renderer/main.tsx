@@ -92,7 +92,7 @@ declare global {
       resumeSession: (name: string) => void
       setSessionProtected: (name: string, protect: boolean) => void
       setPaneMemoryLimit: (name: string, mb: number | null) => void
-      resolvePause: (name: string, action: PauseAction) => void
+      resolvePause: (name: string, action: PauseAction, since: number) => void
       focusSession: (name: string) => void
       dumpBacklog: (name: string, requestId?: number) => void
       cancelDumpBacklog?: (requestId: number) => void
@@ -775,8 +775,9 @@ function App(): JSX.Element {
   }
   const showGuardEvent = (event: MemoryGuardEvent): void => {
     const { name } = event
-    const kind = sessionsRef.current.find((session) => session.name === name)?.kind ?? 'shell'
-    const notification = guardNotification(event, kind)
+    const pane = sessionsRef.current.find((session) => session.name === name)
+    const kind = pane?.kind ?? 'shell'
+    const notification = guardNotification(event, kind, pane?.run_state)
     if (notification && name) deliverNotification('pressure', name, notification.title, notification.body, 60_000)
     if (!noticeText(event, kind)) return
     if (!name) {
@@ -3348,7 +3349,7 @@ function App(): JSX.Element {
                           onUnfreeze={unfreezePane}
                           onProtect={(paneId) => setProtected(paneId, true)}
                           onUnprotect={(paneId) => setProtected(paneId, false)}
-                          onResolvePause={(paneId, action) => window.amber.resolvePause(paneId, action)}
+                          onResolvePause={(paneId, action, since) => window.amber.resolvePause(paneId, action, since)}
                           guardNotices={guardNotices} onDismissNotice={dismissGuardNotice}
                           {...(paneLimits ? {
                             onMemoryLimit: setLimitPane,
@@ -3470,7 +3471,7 @@ function App(): JSX.Element {
           isProtected={isProtected}
           onProtect={() => closePocketSheet(() => setProtected(name, !isProtected))}
           onEdit={() => closePocketSheet(() => openPaneTitleEditor(name))}
-          onResolvePause={(action) => closePocketSheet(() => window.amber.resolvePause(name, action))}
+          onResolvePause={(action, since) => closePocketSheet(() => window.amber.resolvePause(name, action, since))}
           {...(paneLimits && item.pane.alive ? { onMemoryLimit: () => closePocketSheet(() => setLimitPane(name)) } : {})}
           {...(terminal && pocketFocused && name === zoomedPane && piViews[name] !== 'gui' ? {
             focus: {

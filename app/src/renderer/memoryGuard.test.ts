@@ -52,6 +52,13 @@ describe('memory guard wording', () => {
     })
   })
 
+  it('does not claim an agent is running that gave way to a shell', () => {
+    const body = 'This pane reached its 8 GB limit. The shell is still running.'
+    expect(noticeText(killed, 'claude', 'shell-fallback')?.body).toBe(body)
+    expect(guardNotification(killed, 'claude', 'shell-fallback')?.body).toBe(body)
+    expect(noticeText(killed, 'claude', 'claude')?.body).toContain('The agent is')
+  })
+
   it('does not blame the limit of the pane when the whole machine ran out', () => {
     expect(noticeText({ ...killed, limit_kb: 0, suggested_limit_kb: 0 }, 'claude')).toEqual({
       title: 'Amber stopped a job: vitest, about 5.1 GB.',

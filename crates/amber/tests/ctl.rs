@@ -291,7 +291,7 @@ fn ctl_doctor_reports_codex_hook_without_mutating_it() {
     std::fs::create_dir_all(&state).unwrap();
     std::fs::write(
         state.join("config.toml"),
-        "snapshot_interval_secs = 10\nscrollback_bytes = 2048\n[memory]\nsession_high_mb = 12288\n",
+        "snapshot_interval_secs = 10\nscrollback_bytes = 2048\n[memory]\nsession_high_mb = 12288\npause_below_pct = 300\n",
     )
     .unwrap();
 
@@ -311,6 +311,7 @@ fn ctl_doctor_reports_codex_hook_without_mutating_it() {
     );
     assert!(stdout.contains("\nsession_high_mb is no longer used; panes now have a hard limit"), "{stdout}");
     assert!(stdout.contains("\npane limits: "), "{stdout}");
+    assert!(stdout.contains("\nconfig: [memory] pause_below_pct = 300 can't be used, using 8\n"), "{stdout}");
     assert!(
         !stdout.contains("do-not-print"),
         "hooks contents must not leak: {stdout}"

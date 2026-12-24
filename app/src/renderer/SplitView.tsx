@@ -249,7 +249,7 @@ export function SplitView(props: {
   // button: toggle on/off from the pane menu; a badge labels protected panes).
   onProtect?: (paneId: string) => void
   onUnprotect?: (paneId: string) => void
-  onResolvePause?: (paneId: string, action: PauseAction) => void
+  onResolvePause?: (paneId: string, action: PauseAction, since: number) => void
   /** What was stopped in a pane to protect the machine. */
   guardNotices?: GuardNotices
   onDismissNotice?: (paneId: string) => void
@@ -1052,9 +1052,9 @@ export function SplitView(props: {
                   header frozen badge still marks the pane as parked. */}
               {meta?.paused && dead === undefined &&
                 <PausedOverlay key={meta.paused.since} info={meta.paused}
-                  onResolve={(action) => props.onResolvePause?.(paneId, action)} />}
+                  onResolve={(action, since) => props.onResolvePause?.(paneId, action, since)} />}
               {props.guardNotices?.[paneId] && !meta?.paused && dead === undefined &&
-                <GuardNotice event={props.guardNotices[paneId]!} kind={meta?.kind ?? 'shell'}
+                <GuardNotice event={props.guardNotices[paneId]!} kind={meta?.kind ?? 'shell'} runState={meta?.runState}
                   onRaise={props.onSetMemoryLimit && ((mb) => props.onSetMemoryLimit?.(paneId, mb))}
                   onDismiss={() => props.onDismissNotice?.(paneId)} />}
               {isFrozen && !meta?.paused && dead === undefined &&

@@ -44,15 +44,17 @@ export interface NoticeText {
   raiseToMb: number | null
 }
 
+type RunState = string | null | undefined
+
 /** The notice for an event, or null when the pane itself already shows it. */
-export function noticeText(event: MemoryGuardEvent, kind: string): NoticeText | null {
+export function noticeText(event: MemoryGuardEvent, kind: string, runState?: RunState): NoticeText | null {
   const raiseToMb = event.suggested_limit_kb > 0 ? Math.round(event.suggested_limit_kb / 1024) : null
   switch (event.kind) {
     case 'job-killed': {
       const cause = event.limit_kb > 0
         ? `This pane reached its ${formatGb(event.limit_kb)} limit.`
         : 'The machine ran out of memory.'
-      const survivor = isAgentKind(kind) ? 'agent' : 'shell'
+      const survivor = isAgentKind(kind) && runState !== 'shell-fallback' ? 'agent' : 'shell'
       return { title: stoppedJob(event.job), body: `${cause} The ${survivor} is still running.`, raiseToMb }
     }
     case 'agent-killed':
@@ -81,10 +83,10 @@ export function noticeText(event: MemoryGuardEvent, kind: string): NoticeText | 
 }
 
 /** The desktop notification for an event, or null when it can wait. */
-export function guardNotification(event: MemoryGuardEvent, kind: string): { title: string; body: string } | null {
+export function guardNotification(event: MemoryGuardEvent, kind: string, runState?: RunState): { title: string; body: string } | null {
   if (event.kind === 'paused') return { title: PAUSE_TITLE, body: biggestJob(event.job) ?? 'Open the pane to continue it.' }
   if (event.kind !== 'job-killed' && event.kind !== 'agent-parked') return null
-  const text = noticeText(event, kind)
+  const text = noticeText(event, kind, runState)
   return text && { title: text.title, body: text.body }
 }
 

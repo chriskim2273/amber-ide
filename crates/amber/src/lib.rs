@@ -103,6 +103,9 @@ pub fn daemon_main(
             "amber daemon: warning: configured [pressure] values were normalized to safe limits/defaults"
         );
     }
+    for line in StateStore::new(&root).unusable_memory_settings() {
+        eprintln!("amber daemon: warning: {line}");
+    }
     let cgroups = cgroup::CgroupManager::activate();
     let cgroup_limit_kb = match cgroups.lowest_finite_limit_kb() {
         Ok(limit) => limit,

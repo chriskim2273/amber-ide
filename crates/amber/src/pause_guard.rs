@@ -10,7 +10,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -88,6 +88,10 @@ pub struct Table {
 /// Replaced as a whole once a second, so the lock is only ever held briefly.
 pub type SharedTable = Arc<Mutex<Arc<Table>>>;
 
+/// How many events may wait for the pane watcher. Room for them is set aside
+/// up front: a channel that grows needs memory just when a pane is paused.
+pub const EVENTS_WAITING: usize = 256;
+
 /// What the pane watcher has to tell the user about.
 pub enum PauseEvent {
     Paused { slot: u32, epoch: u64 },
@@ -121,7 +125,7 @@ pub struct PauseGuard {
     epochs: HashMap<u32, u64>,
     samples: Vec<PaneSample>,
     buf: Vec<u8>,
-    events: Sender<PauseEvent>,
+    events: SyncSender<PauseEvent>,
     switch: PauseSwitch,
 }
 
@@ -129,7 +133,7 @@ impl PauseGuard {
     pub fn new(
         table: SharedTable,
         meminfo_path: PathBuf,
-        events: Sender<PauseEvent>,
+        events: SyncSender<PauseEvent>,
         switch: PauseSwitch,
     ) -> Self {
         Self {
@@ -264,9 +268,9 @@ impl PauseGuard {
     }
 
     fn tell(&self, event: PauseEvent) {
-        // Nobody listens any more when the watcher has died. Panes still have
-        // to be paused and resumed.
-        let _ = self.events.send(event);
+        // Nobody listens any more when the watcher has died or hangs. Panes
+        // still have to be paused and resumed.
+        let _ = self.events.try_send(event);
     }
 }
 
@@ -371,7 +375,7 @@ mod tests {
         // Pausing is switched off, so a working guard resumes the pane at once.
         let table = SharedTable::default();
         *table.lock().unwrap() = Arc::new(Table { lines: None, panes: vec![pane] });
-        let (tell, events) = std::sync::mpsc::channel();
+        let (tell, events) = std::sync::mpsc::sync_channel(EVENTS_WAITING);
         let guard = PauseGuard::new(table, "/nonexistent".into(), tell, PauseSwitch::default());
         guard.spawn(|| Err(io::ErrorKind::PermissionDenied.into())).unwrap();
         let event = events.recv_timeout(Duration::from_secs(5)).unwrap();

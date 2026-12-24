@@ -9,7 +9,7 @@ const RETRY_MS = 5_000
 /** Covers a pane that is paused because the machine is low on memory. */
 export function PausedOverlay({ info, onResolve }: {
   info: PauseInfo
-  onResolve: (action: PauseAction) => void
+  onResolve: (action: PauseAction, since: number) => void
 }): JSX.Element {
   const [sent, setSent] = useState(false)
   useEffect(() => {
@@ -19,7 +19,7 @@ export function PausedOverlay({ info, onResolve }: {
   }, [sent])
   const text = pauseText(info)
   const action = (label: string, value: PauseAction): JSX.Element =>
-    <button type="button" disabled={sent} onClick={() => { setSent(true); onResolve(value) }}>{label}</button>
+    <button type="button" disabled={sent} onClick={() => { setSent(true); onResolve(value, info.since) }}>{label}</button>
   return (
     <div className="paused-overlay" role="group" aria-label={text.title}>
       <div className="paused-overlay-title" role="alert"><Icon name="pause" size={16} /> {text.title}</div>
@@ -36,13 +36,14 @@ export function PausedOverlay({ info, onResolve }: {
 }
 
 /** Lies over a pane, so that the terminal keeps its size. */
-export function GuardNotice({ event, kind, onRaise, onDismiss }: {
+export function GuardNotice({ event, kind, runState, onRaise, onDismiss }: {
   event: MemoryGuardEvent
   kind: string
+  runState?: string | undefined
   onRaise?: ((mb: number) => void) | undefined
   onDismiss: () => void
 }): JSX.Element | null {
-  const text = noticeText(event, kind)
+  const text = noticeText(event, kind, runState)
   if (!text) return null
   const { raiseToMb } = text
   return (

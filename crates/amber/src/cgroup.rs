@@ -973,12 +973,13 @@ fn read_user_xattr(path: &Path, name: &str) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-/// Files a group has cached, which the kernel can drop. 0 when it doesn't say.
+/// Files a group has cached, and what the kernel remembers about files, all of
+/// which it can drop. 0 when it doesn't say.
 pub fn cached_bytes(group: &Path) -> u64 {
     let stat = fs::read_to_string(group.join("memory.stat"))
         .map(|body| parse_memory_stat_by_key(&body))
         .unwrap_or_default();
-    ["active_file", "inactive_file"].iter().filter_map(|key| stat.get(*key)).sum()
+    ["active_file", "inactive_file", "slab_reclaimable"].iter().filter_map(|key| stat.get(*key)).sum()
 }
 
 fn is_frozen(group: &Path) -> bool {
@@ -1292,10 +1293,12 @@ mod tests {
         fs::write(
             w.join("memory.stat"),
             "anon 1073741824\nfile 4294967296\nshmem 1073741824\n\
-             inactive_file 2147483648\nactive_file 1073741824\n",
+             inactive_file 2147483648\nactive_file 1073741824\n\
+             slab_reclaimable 1073741824\nslab_unreclaimable 7\n",
         )
         .unwrap();
-        assert_eq!(m.workload_held_kb(3).unwrap(), Some(2 * 1024 * 1024));
+        // Names of files the kernel remembers after a large clone can go too.
+        assert_eq!(m.workload_held_kb(3).unwrap(), Some(1024 * 1024));
     }
 
     #[test]

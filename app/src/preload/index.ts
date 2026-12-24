@@ -40,7 +40,7 @@ contextBridge.exposeInMainWorld('amber', {
   // Hard memory limit of a pane in MiB (null = default), and what to do with a
   // pane that is paused for lack of memory. A refusal arrives as an Error.
   setPaneMemoryLimit: (name: string, mb: number | null) => ipcRenderer.send('daemon-command', { cmd: 'setPaneMemoryLimit', name, mb }),
-  resolvePause: (name: string, action: PauseAction) => ipcRenderer.send('daemon-command', { cmd: 'resolvePause', name, action }),
+  resolvePause: (name: string, action: PauseAction, since: number) => ipcRenderer.send('daemon-command', { cmd: 'resolvePause', name, action, since }),
   focusSession: (name: string) => ipcRenderer.send('daemon-command', { cmd: 'focus', name }),
   // Request the daemon dump a session's scrollback ring; the reply arrives as a
   // `Backlog` control frame via onDaemonEvent. With a requestId it runs on an

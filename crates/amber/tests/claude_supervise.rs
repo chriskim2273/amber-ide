@@ -1482,6 +1482,7 @@ fn a_runaway_pane_is_paused_and_goes_on_without_its_biggest_job() {
     println!("paused: {info:?}");
     assert!(info.grew_kb >= 256 * 1024 && info.auto_resume && !info.can_freeze, "{info:?}");
     assert!(info.biggest.unwrap().rss_kb >= 256 * 1024);
+    let since = info.since;
 
     // Really stopped: it would have grown by 200 MB otherwise.
     let used_mib = || {
@@ -1494,7 +1495,7 @@ fn a_runaway_pane_is_paused_and_goes_on_without_its_biggest_job() {
     assert!(!root.join("ended").exists());
 
     let action = proto::PauseAction::StopBiggestJob;
-    send_control(&socket, ControlMsg::ResolvePause { name: "grow".into(), action });
+    send_control(&socket, ControlMsg::ResolvePause { name: "grow".into(), action, since });
     let deadline = Instant::now() + Duration::from_secs(5);
     while fs::read_to_string(root.join("ended")).ok().as_deref() != Some("ended-137\n") {
         assert!(Instant::now() < deadline, "the shell did not go on without its job");
@@ -1554,10 +1555,12 @@ fn freezing_a_paused_agent_then_unfreezing_starts_it_running() {
     std::thread::sleep(Duration::from_millis(1_500));
     fs::write(root.join("grow"), "").unwrap();
     let info = run_low_until_paused(&root, &socket, &workload, "agent");
-    assert!(info.paused.unwrap().can_freeze);
+    let pause = info.paused.unwrap();
+    assert!(pause.can_freeze);
 
     let action = proto::PauseAction::Freeze;
-    send_control(&socket, ControlMsg::ResolvePause { name: "agent".into(), action });
+    let since = pause.since;
+    send_control(&socket, ControlMsg::ResolvePause { name: "agent".into(), action, since });
     let info =
         wait_for_session(&socket, "agent", |info| info.run_state.as_deref() == Some("suspended"));
     assert_eq!(info.paused, None);

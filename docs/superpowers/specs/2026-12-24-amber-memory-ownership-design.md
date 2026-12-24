@@ -184,10 +184,14 @@ explanation instead of looping.
 A guard thread in the daemon reads the machine's free memory (`MemAvailable`) every second, and every
 250 ms once it is below 25%.
 
-Below **8% free** (2.5 GB here) it picks the pane that grew most over the last 3 s. It pauses that
-pane only if it grew by at least 256 MB **and** accounts for at least half of the drop. Otherwise the
-cause is outside amber, so no pane is paused and the notice names the largest outside app. It pauses
-at most one pane every 2 s, for as long as memory keeps falling.
+Below **8% free** (2.5 GB here) it adds up what the panes grew over the last 3 s. If that is at least
+half of the drop, and at least 256 MB, it pauses the pane that grew fastest. Otherwise the cause is
+outside amber, so no pane is paused and the notice names the largest outside app. It pauses at most
+one pane every 2 s, for as long as memory keeps falling.
+
+- The panes count together because ten test runners in ten panes use up the memory just as one does.
+- Below 2 GB free the 256 MB shrink to an eighth of what is left, so a slow leak is caught as well.
+- A pane that the user let continue doesn't count, or a bystander would be paused in its place.
 
 Pausing writes `cgroup.freeze` on the workload. Nothing is lost. Input is blocked, as it is for
 frozen panes.
@@ -204,8 +208,11 @@ frozen panes.
 | Action | Effect |
 |---|---|
 | Continue | Resumes. Can't be paused again for 60 s. The hard limit still applies |
-| Stop biggest job | Kills the job shown, with its children, then resumes the pane |
+| Stop biggest job | Kills the job shown, with everything it has started since, then resumes the pane |
 | Freeze | Agent panes with a recorded conversation only. Same as today's freeze |
+
+Each choice names the pause it was made for (`since`). A tap that arrives late, when the pane has been
+paused again for another reason, is refused.
 
 The pane resumes by itself once free memory has been above 25% for 10 s. After three automatic
 resumes in 10 minutes it waits for the user. The same actions work on the phone.
@@ -316,7 +323,8 @@ The first two account for about 390 MB of the 640 MB of helpers in each Claude p
   memory, swap and pressure; each running pane's memory; the five largest groups outside amber. It
   stores program names only.
 - **Storage.** `<state>/memory-history/`, one file per day, 14 days, at most 64 MB. During an incident
-  it is flushed to disk every 5 s so it survives a hard reset.
+  it is flushed to disk every 5 s so it survives a hard reset. A thread of its own writes it, so a
+  slow disk never delays the rest of the watch.
 - **After an unclean shutdown** the recovery center shows a summary, such as: "Before the last
   shutdown, #44 agent-hub grew from 0.7 to 12.8 GB in 3 minutes. Free memory reached 0.4 GB."
 - **Views.** `amber ctl memory --history [--since 2h]`, and in the resource manager each pane's limit,
@@ -341,6 +349,10 @@ sessions and the same bounds. `AgentTurn` is not reachable from a browser.
 | `freeze_finished` / `freeze_below_pct` / `clear_above_pct` | on / 20 / 25 |
 | `staged_restore` | on |
 | `history` | on |
+
+A value of the wrong type or out of range counts as missing: that setting uses its default, the others
+stay as they are, and the daemon's log and `amber ctl doctor` name it. When a lower default limit is
+set, a pane that uses more keeps its old limit until it fits, so no edit of a file kills a job.
 
 `session_high_mb` is ignored and `amber ctl doctor` says so. `budget_mb` keeps working for people who
 set it, but changing it no longer rewrites each session's limit (`set_memory_budget` does that today).

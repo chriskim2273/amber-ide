@@ -664,8 +664,10 @@ impl PtySession {
         }
     }
 
-    pub fn pause_job(&self) -> Option<JobTree> {
-        self.paused.lock().unwrap().as_ref()?.job.clone()
+    /// The pause and the job that can be stopped to end it, read together.
+    pub fn pause_choice(&self) -> Option<(PauseInfo, Option<JobTree>)> {
+        let paused = self.paused.lock().unwrap();
+        paused.as_ref().map(|pause| (pause.info.clone(), pause.job.clone()))
     }
 
     pub fn set_continued(&self) {

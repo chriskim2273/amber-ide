@@ -46,6 +46,22 @@ pub fn stop(job: &JobTree) {
     }
 }
 
+/// The job with everything its processes have started by now.
+pub fn with_new_children(mut job: JobTree, members: &[JobProcess]) -> JobTree {
+    let id = |m: &JobProcess| (m.pid, m.start_time);
+    let mut parents: Vec<u32> =
+        members.iter().filter(|m| job.pids.contains(&id(m))).map(|m| m.pid).collect();
+    while let Some(parent) = parents.pop() {
+        for child in members.iter().filter(|m| m.ppid == parent) {
+            if !job.pids.contains(&id(child)) {
+                job.pids.push(id(child));
+                parents.push(child.pid);
+            }
+        }
+    }
+    job
+}
+
 /// Look up processes by id. Ones that ended, or are ending, are left out.
 #[cfg(target_os = "linux")]
 pub fn sample(pids: &[u32]) -> Vec<JobProcess> {
@@ -250,6 +266,24 @@ mod tests {
         assert_eq!(principal_pid(100, &members), Some(10));
         let job = biggest_job(10, &members).unwrap();
         assert_eq!((job.label.as_str(), job.pids), ("node", vec![(30, 300)]));
+    }
+
+    /// Between showing a job and stopping it, it may have started something.
+    #[test]
+    fn a_job_includes_what_it_started_since() {
+        let job = JobTree { label: "make".into(), rss_kb: 9, pids: vec![(11, 110), (12, 119)] };
+        let members = [
+            p(10, 100, "claude", 9),
+            p(11, 10, "make", 9),
+            p(15, 14, "cc1", 9),
+            p(14, 11, "cc", 9),
+            // Another process than the one shown, so its child isn't the job's.
+            p(12, 10, "node", 9),
+            p(13, 12, "node", 9),
+        ];
+        let mut pids = with_new_children(job, &members).pids;
+        pids.sort();
+        assert_eq!(pids, [(11, 110), (12, 119), (14, 140), (15, 150)]);
     }
 
     #[test]

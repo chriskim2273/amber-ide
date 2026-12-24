@@ -7,6 +7,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::thread;
 
 use serde::{Deserialize, Serialize};
 
@@ -165,6 +167,67 @@ fn parse_file_name(name: &str) -> Option<(&str, Option<u32>)> {
     is_day.then_some((day, part))
 }
 
+/// Records that may wait for the disk. More than that are dropped.
+const MAX_WAITING: usize = 32;
+
+/// Writes the history on a thread of its own. When the machine is swapping, a
+/// write can take seconds, and the caller has panes to look after.
+pub struct HistoryThread {
+    tell: SyncSender<Request>,
+}
+
+enum Request {
+    Append(Box<HistoryRecord>, bool),
+    /// Answered, once everything before it is written, with whether that failed.
+    #[cfg(test)]
+    Flush(mpsc::Sender<bool>),
+}
+
+impl HistoryThread {
+    pub fn start(dir: PathBuf) -> Self {
+        let (tell, requests) = mpsc::sync_channel(MAX_WAITING);
+        let writer = HistoryWriter::new(dir);
+        let started = thread::Builder::new()
+            .name("memory-history".into())
+            .spawn(move || write_all(writer, requests));
+        if let Err(error) = started {
+            eprintln!("amber daemon: could not start recording memory history: {error}");
+        }
+        Self { tell }
+    }
+
+    /// See [`HistoryWriter::append`]. Never waits for the disk.
+    pub fn append(&self, record: HistoryRecord, incident: bool) {
+        let _ = self.tell.try_send(Request::Append(Box::new(record), incident));
+    }
+
+    #[cfg(test)]
+    pub fn flush(&self) -> bool {
+        let (reply, answer) = mpsc::channel();
+        self.tell.send(Request::Flush(reply)).unwrap();
+        answer.recv().unwrap()
+    }
+}
+
+fn write_all(mut writer: HistoryWriter, requests: Receiver<Request>) {
+    // So that a full disk is logged once.
+    let mut failed = false;
+    for request in requests {
+        match request {
+            Request::Append(record, incident) => match writer.append(&record, incident) {
+                Ok(()) => failed = false,
+                Err(error) => {
+                    if !std::mem::replace(&mut failed, true) {
+                        eprintln!("amber daemon: could not record memory history: {error}");
+                    }
+                }
+            },
+            #[cfg(test)]
+            Request::Flush(reply) => drop(reply.send(failed)),
+        }
+    }
+}
+
 pub struct HistoryWriter {
     dir: PathBuf,
     /// The day being written and its file.
@@ -316,6 +379,23 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    /// A pipe nobody reads from takes a few records and then blocks forever.
+    #[test]
+    #[cfg(unix)]
+    fn a_disk_that_hangs_does_not_hold_up_the_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("{}.jsonl", day_name(DAY / 86_400)));
+        let made = std::process::Command::new("mkfifo").arg(&path).status().unwrap();
+        assert!(made.success());
+        let history = HistoryThread::start(dir.path().into());
+        let (done, finished) = mpsc::channel();
+        thread::spawn(move || {
+            (0..5_000).for_each(|_| history.append(record(DAY), false));
+            done.send(()).unwrap();
+        });
+        finished.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
     }
 
     #[test]
