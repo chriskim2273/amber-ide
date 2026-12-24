@@ -26,6 +26,7 @@ pub mod codex_skill;
 pub mod daemon;
 pub mod grok;
 pub mod host_pressure;
+pub mod headroom;
 pub mod hermes;
 pub mod input_queue;
 pub mod layout_cas;
