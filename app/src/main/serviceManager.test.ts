@@ -130,12 +130,12 @@ describe('constants', () => {
     expect(SYSTEMD_SERVICE).toBe('amber.service')
   })
 
-  it('delegates CPU and memory with a soft aggregate boundary and no hard max', () => {
+  it('delegates CPU and memory with a hard aggregate limit and no soft one', () => {
     expect(AMBER_SYSTEMD_UNIT).toContain('Delegate=cpu memory')
     expect(AMBER_SYSTEMD_UNIT).toContain('MemoryAccounting=yes')
-    expect(AMBER_SYSTEMD_UNIT).toContain('MemoryHigh=50%')
+    expect(AMBER_SYSTEMD_UNIT).toContain('MemoryMax=85%')
     expect(AMBER_SYSTEMD_UNIT).toContain('OOMPolicy=continue')
-    expect(AMBER_SYSTEMD_UNIT).not.toContain('MemoryMax=')
+    expect(AMBER_SYSTEMD_UNIT).not.toContain('MemoryHigh')
   })
 
   it('keeps the installed and embedded resource directives in lockstep', () => {
@@ -150,7 +150,7 @@ describe('constants', () => {
     const expected = [
       'Delegate=cpu memory',
       'MemoryAccounting=yes',
-      'MemoryHigh=50%',
+      'MemoryMax=85%',
       'OOMPolicy=continue',
     ]
     expect(resourceDirectives(installedUnit)).toEqual(expected)

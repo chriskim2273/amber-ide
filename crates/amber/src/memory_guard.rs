@@ -561,7 +561,7 @@ fn apply_marks(principal: u32, members: &[JobProcess], limit_kb: u64) -> io::Res
     refused.map_or(Ok(()), Err)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::cgroup::CgroupManager;
@@ -569,7 +569,6 @@ mod tests {
     use amber_core::proto::PauseAction;
     use amber_core::state::{Config, MemoryConfig, SessionKind, StateStore};
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn marks_jobs_but_never_the_agent() {
         let mut agent = std::process::Command::new("sleep").arg("30").spawn().unwrap();
@@ -602,7 +601,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     struct Bench {
         dir: tempfile::TempDir,
         cgroups: tempfile::TempDir,
@@ -618,7 +616,6 @@ mod tests {
 
     /// One shell pane in fake control groups, and a client that asked for
     /// guard events.
-    #[cfg(target_os = "linux")]
     impl Bench {
         fn new() -> Self {
             Self::with(|manager, dir| {
@@ -784,7 +781,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_rising_kill_count_reports_once() {
         let mut bench = Bench::new();
@@ -828,7 +824,6 @@ mod tests {
         bench.manager.remove("amber-1-1-0-pane").unwrap();
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_kill_for_the_whole_machine_does_not_blame_the_pane_limit() {
         let mut bench = Bench::new();
@@ -847,7 +842,6 @@ mod tests {
         bench.manager.remove("amber-1-1-0-pane").unwrap();
     }
 
-    #[cfg(target_os = "linux")]
     fn kind_of(event: Option<ControlMsg>) -> Option<MemoryGuardKind> {
         event.map(|event| match event {
             ControlMsg::MemoryGuard { kind, .. } => kind,
@@ -855,7 +849,6 @@ mod tests {
         })
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_second_agent_death_in_ten_minutes_parks_the_pane() {
         let (mut bench, [first, second]) = Bench::with_agent();
@@ -895,7 +888,6 @@ mod tests {
         session.kill().unwrap();
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn agent_deaths_far_apart_do_not_park_the_pane() {
         let (mut bench, [first, second]) = Bench::with_agent();
@@ -915,7 +907,6 @@ mod tests {
         session.kill().unwrap();
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_pane_that_cannot_be_parked_is_left_to_its_supervisor() {
         let (mut bench, [first, second]) = Bench::with_agent();
@@ -940,7 +931,6 @@ mod tests {
         session.kill().unwrap();
     }
 
-    #[cfg(target_os = "linux")]
     fn history(bench: &Bench) -> Vec<crate::memory_history::HistoryRecord> {
         let dir = bench.dir.path().join("memory-history");
         let Ok(files) = std::fs::read_dir(dir) else { return Vec::new() };
@@ -949,7 +939,6 @@ mod tests {
         body.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn history_is_recorded_twice_a_minute_and_every_second_when_low() {
         let mut bench = Bench::new();
@@ -992,7 +981,6 @@ mod tests {
         bench.manager.remove("amber-1-1-0-pane").unwrap();
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn the_guard_pauses_the_growing_pane_and_says_why() {
         let mut bench = Bench::new();
@@ -1016,7 +1004,6 @@ mod tests {
         bench.manager.remove("amber-1-1-0-pane").unwrap();
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn the_guard_works_while_the_manager_is_locked() {
         let mut bench = Bench::new();
@@ -1044,7 +1031,6 @@ mod tests {
         bench.manager.remove("amber-1-1-0-pane").unwrap();
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn typing_into_a_paused_pane_is_refused() {
         let mut bench = Bench::new();
@@ -1057,7 +1043,6 @@ mod tests {
         bench.manager.remove("amber-1-1-0-pane").unwrap();
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn continue_thaws_and_tells_the_policy() {
         let mut bench = Bench::new();
@@ -1075,7 +1060,6 @@ mod tests {
         bench.manager.remove("amber-1-1-0-pane").unwrap();
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_paused_pane_goes_on_by_itself_once_there_is_memory() {
         let mut bench = Bench::new();
@@ -1094,17 +1078,14 @@ mod tests {
         bench.manager.remove("amber-1-1-0-pane").unwrap();
     }
 
-    #[cfg(target_os = "linux")]
     fn sleeping() -> std::process::Child {
         std::process::Command::new("sleep").arg("30").spawn().unwrap()
     }
 
-    #[cfg(target_os = "linux")]
     fn job_of(pids: Vec<(u32, u64)>) -> pane_jobs::JobTree {
         pane_jobs::JobTree { label: "vitest".into(), rss_kb: 5 << 20, pids }
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn stop_biggest_job_kills_only_the_job_that_was_shown() {
         let mut bench = Bench::new();
@@ -1133,7 +1114,6 @@ mod tests {
         bench.manager.remove("amber-1-1-0-pane").unwrap();
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn stop_biggest_job_when_it_already_ended_just_resumes() {
         let mut bench = Bench::new();
@@ -1148,7 +1128,6 @@ mod tests {
         bench.manager.remove("amber-1-1-0-pane").unwrap();
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn freeze_is_refused_for_shells_and_agents_without_a_conversation() {
         let refusal = "only an agent with a recorded conversation can be frozen";
@@ -1186,7 +1165,6 @@ mod tests {
         session.kill().unwrap();
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn resolving_a_pane_that_is_not_paused_is_a_clear_error() {
         let bench = Bench::new();
@@ -1199,7 +1177,6 @@ mod tests {
         bench.manager.remove("amber-1-1-0-pane").unwrap();
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn closing_or_renaming_a_paused_pane_leaves_nothing_frozen() {
         let mut bench = Bench::new();
@@ -1223,7 +1200,6 @@ mod tests {
         assert!(!bench.workload().exists());
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn turning_emergency_pause_off_resumes_every_pane() {
         let mut bench = Bench::new();
@@ -1240,7 +1216,6 @@ mod tests {
         bench.manager.remove("amber-1-1-0-pane").unwrap();
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn daemon_start_and_shutdown_thaw_everything() {
         // Left behind by a daemon that was killed.
@@ -1259,7 +1234,6 @@ mod tests {
         bench.manager.remove("amber-1-1-0-pane").unwrap();
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_freeze_nobody_accounts_for_is_undone() {
         let mut bench = Bench::new();
@@ -1274,7 +1248,6 @@ mod tests {
         bench.manager.remove("amber-1-1-0-pane").unwrap();
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_pane_resumed_behind_our_back_is_not_shown_as_paused() {
         // By `amber ctl thaw-all`, or by a supervisor that started a new agent.
@@ -1290,7 +1263,6 @@ mod tests {
         bench.manager.remove("amber-1-1-0-pane").unwrap();
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn pressure_from_outside_is_reported_without_pausing_anyone() {
         let mut bench = Bench::new();
@@ -1311,7 +1283,6 @@ mod tests {
         bench.manager.remove("amber-1-1-0-pane").unwrap();
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_parked_pane_is_left_out_of_the_history() {
         let (mut bench, _) = Bench::with_agent();
@@ -1326,7 +1297,6 @@ mod tests {
         session.kill().unwrap();
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_full_disk_never_stops_the_watch_thread() {
         let mut bench = Bench::new();
@@ -1346,7 +1316,6 @@ mod tests {
         bench.manager.remove("amber-1-1-0-pane").unwrap();
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn records_carry_no_command_lines() {
         let mut bench = Bench::new();
@@ -1374,7 +1343,6 @@ mod tests {
         bench.manager.remove("amber-1-1-0-pane").unwrap();
     }
 
-    #[cfg(target_os = "linux")]
     fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
         let mut found = Vec::new();
         for entry in std::fs::read_dir(dir).unwrap().flatten() {
@@ -1388,7 +1356,6 @@ mod tests {
         found
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn config_edits_take_effect_without_a_restart() {
         let mut bench = Bench::new();

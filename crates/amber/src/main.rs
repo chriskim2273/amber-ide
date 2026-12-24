@@ -243,21 +243,21 @@ enum CtlAction {
         socket: Option<PathBuf>,
     },
     /// View or change amber's aggregate memory budget — the soft ceiling the
-    /// guardian enforces by parking agent panes under real pressure, which
-    /// also caps every pane leaf's `memory.high`. Changes persist to config
-    /// and take effect immediately (no restart).
+    /// guardian enforces by parking agent panes under real pressure. Changes
+    /// persist to config and take effect immediately (no restart). A single
+    /// pane's own limit is `amber limit`.
     ///
-    /// The budget cannot exceed the OS-level service cap (`amber.service`
-    /// `MemoryHigh`, default 50% of RAM); pass --systemd to move that too.
+    /// The budget cannot exceed systemd's limit on `amber.service`
+    /// (`MemoryMax`, 85% of RAM as shipped); pass --systemd to raise that too.
     Budget {
         /// New budget: `20G`, `1536M`, a bare MiB count like `20480`, or
         /// `auto` (half of physical RAM, capped by the service). Omit to
         /// view the current state.
         set: Option<String>,
-        /// ALSO raise/lower `amber.service`'s `MemoryHigh` to match, live +
-        /// persistently (`systemctl --user set-property`). This overwrites
-        /// any hand-written calibration drop-in. Without it, a budget above
-        /// the existing cap is silently clamped to the cap.
+        /// ALSO raise `amber.service`'s `MemoryMax` when it is below the
+        /// budget, and remove a `MemoryHigh` set by an older version, live +
+        /// persistently (`systemctl --user set-property`). Without it, a
+        /// budget above the existing cap is silently clamped to the cap.
         #[arg(long)]
         systemd: bool,
         #[arg(long)]
@@ -509,14 +509,7 @@ fn main() -> anyhow::Result<()> {
 fn run_thaw_all() -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
     {
-        let output = std::process::Command::new("systemctl")
-            .args(["--user", "show", "amber.service", "-p", "ControlGroup", "--value"])
-            .output()
-            .map_err(|e| anyhow::anyhow!("could not run systemctl: {e}"))?;
-        if !output.status.success() {
-            anyhow::bail!("systemctl: {}", String::from_utf8_lossy(&output.stderr).trim());
-        }
-        let group = String::from_utf8_lossy(&output.stdout);
+        let group = show_service(&["ControlGroup"])?.remove(0);
         let thawed = amber::cgroup::thaw_service(Path::new("/sys/fs/cgroup"), &group)?;
         println!("thawed {thawed} pane(s)");
     }
@@ -532,6 +525,8 @@ fn run_doctor(root: Option<PathBuf>) -> anyhow::Result<()> {
     let root = amber::platform::resolve_state_root(root)?;
     std::fs::create_dir_all(&root)?;
     let store = StateStore::new(&root);
+    // Asked first: saving the settings below drops the key when nobody chose it.
+    let old_soft_limit = store.sets_unused_soft_limit();
 
     // grok/codex/opencode/hermes/pi/muse are optional: a machine with only claude installed is
     // a working amber, so a missing optional agent is reported but never fails
@@ -588,6 +583,14 @@ fn run_doctor(root: Option<PathBuf>) -> anyhow::Result<()> {
     }
 
     print_snapshot_health(&store, &root, None);
+    for line in memory_doctor_lines(
+        old_soft_limit,
+        &store.load_config()?.memory,
+        amber::procinfo::total_memory_kb(),
+        service_controls_memory(),
+    ) {
+        println!("{line}");
+    }
 
     match claude::resolve_claude() {
         Some(path) => {
@@ -602,6 +605,73 @@ fn run_doctor(root: Option<PathBuf>) -> anyhow::Result<()> {
             std::process::exit(1);
         }
     }
+}
+
+fn memory_doctor_lines(
+    old_soft_limit: bool,
+    memory: &amber_core::state::MemoryConfig,
+    physical_kb: Option<u64>,
+    service: Result<(), String>,
+) -> Vec<String> {
+    let limit = if !memory.pane_limit {
+        Err("switched off with pane_limit = false".to_string())
+    } else {
+        service.and_then(|()| {
+            amber::pane_limit::configured_pane_max_kb(memory, physical_kb)
+                .ok_or_else(|| "cannot read how much memory this machine has".to_string())
+        })
+    };
+    let mut lines = Vec::new();
+    if old_soft_limit {
+        lines.push("session_high_mb is no longer used; panes now have a hard limit (amber limit)".into());
+    }
+    lines.push(match limit {
+        Ok(kb) => format!("pane limits: {} default", amber::pane_limit::format_memory(kb)),
+        Err(reason) => format!("pane limits: unavailable ({reason})"),
+    });
+    lines
+}
+
+/// Whether Amber may set memory limits below its own service.
+#[cfg(target_os = "linux")]
+fn service_controls_memory() -> Result<(), String> {
+    let group = show_service(&["ControlGroup"]).map_err(|e| e.to_string())?.remove(0);
+    if group.is_empty() {
+        return Err("amber.service is not running".into());
+    }
+    let controllers = Path::new("/sys/fs/cgroup")
+        .join(group.trim_start_matches('/'))
+        .join("cgroup.controllers");
+    match std::fs::read_to_string(controllers) {
+        Ok(names) if names.split_whitespace().any(|name| name == "memory") => Ok(()),
+        _ => Err("amber.service needs Delegate=cpu memory".into()),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn service_controls_memory() -> Result<(), String> {
+    Err("Linux only".into())
+}
+
+/// Properties of `amber.service` as systemd prints them, in the order asked.
+#[cfg(target_os = "linux")]
+fn show_service(properties: &[&str]) -> anyhow::Result<Vec<String>> {
+    let output = std::process::Command::new("systemctl")
+        .args(["--user", "show", "amber.service"])
+        .args(properties.iter().flat_map(|property| ["-p", property]))
+        .output()
+        .map_err(|e| anyhow::anyhow!("could not run systemctl: {e}"))?;
+    if !output.status.success() {
+        anyhow::bail!("systemctl: {}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(properties
+        .iter()
+        .map(|property| {
+            let value = text.lines().find_map(|line| line.strip_prefix(property)?.strip_prefix('='));
+            value.unwrap_or_default().to_string()
+        })
+        .collect())
 }
 
 /// Read-only Codex hook diagnostic for doctor: classifies the hooks file
@@ -1312,7 +1382,23 @@ fn render_pane_limit(s: &proto::SessionInfo, used_kb: Option<u64>) -> String {
     )
 }
 
-/// Render MiB the way systemctl accepts MemoryHigh values (binary units).
+/// What to change on `amber.service` so that a budget of `wanted_mb` fits,
+/// given its `MemoryHigh` and `MemoryMax` as systemd prints them. Never lowers
+/// the hard limit. A soft limit only stalls the machine, so one that is still
+/// there from an older version goes.
+#[cfg(any(target_os = "linux", test))]
+fn service_cap_changes(high: &str, max: &str, wanted_mb: u64) -> Vec<String> {
+    let mut changes = Vec::new();
+    if high.parse::<u64>().is_ok() {
+        changes.push("MemoryHigh=infinity".to_string());
+    }
+    if max.parse::<u64>().is_ok_and(|bytes| bytes >> 20 < wanted_mb) {
+        changes.push(format!("MemoryMax={}", format_mb_for_systemctl(wanted_mb)));
+    }
+    changes
+}
+
+/// Render MiB the way systemctl accepts sizes (binary units).
 #[cfg(any(target_os = "linux", test))]
 fn format_mb_for_systemctl(mb: u64) -> String {
     if mb.is_multiple_of(1024 * 1024) && mb > 0 {
@@ -1354,7 +1440,7 @@ fn render_budget(
     }
     match cgroup_limit_kb {
         Some(kb) => lines.push(format!(
-            "service cap       : {} (amber.service MemoryHigh)",
+            "service cap       : {} (systemd's limit on amber.service)",
             fmt_gib(kb)
         )),
         None => lines.push("service cap       : none".to_string()),
@@ -1396,19 +1482,25 @@ fn run_budget(set: Option<&str>, systemd: bool, socket: &Path) -> anyhow::Result
                         })?
                 }
             };
-            let value = format_mb_for_systemctl(target_mib);
-            let status = std::process::Command::new("systemctl")
-                .args(["--user", "set-property", "amber.service", &format!("MemoryHigh={value}")])
-                .status()
-                .map_err(|e| anyhow::anyhow!("could not run systemctl: {e}"))?;
-            if !status.success() {
-                anyhow::bail!("systemctl set-property failed with {status}");
+            let now = show_service(&["MemoryHigh", "MemoryMax"])?;
+            let changes = service_cap_changes(&now[0], &now[1], target_mib);
+            if changes.is_empty() {
+                println!("amber.service already has room for this budget");
+            } else {
+                let status = std::process::Command::new("systemctl")
+                    .args(["--user", "set-property", "amber.service"])
+                    .args(&changes)
+                    .status()
+                    .map_err(|e| anyhow::anyhow!("could not run systemctl: {e}"))?;
+                if !status.success() {
+                    anyhow::bail!("systemctl set-property failed with {status}");
+                }
+                println!("amber.service: {} (now and after a restart)", changes.join(", "));
             }
-            println!("amber.service MemoryHigh := {value} (live + persistent drop-in)");
         }
         #[cfg(not(target_os = "linux"))]
         {
-            eprintln!("warning: --systemd has no effect off-Linux (no systemd MemoryHigh)");
+            eprintln!("warning: --systemd has no effect off-Linux");
         }
     }
 
@@ -3590,10 +3682,54 @@ mod tests {
     }
 
     #[test]
+    fn doctor_reports_the_pane_limit_or_why_there_is_none() {
+        const RAM_KB: u64 = 32_620_544;
+        let mut memory = amber_core::state::MemoryConfig::default();
+        assert_eq!(
+            memory_doctor_lines(false, &memory, Some(RAM_KB), Ok(())),
+            ["pane limits: 8.0 GiB default"]
+        );
+        assert_eq!(
+            memory_doctor_lines(true, &memory, Some(RAM_KB), Err("amber.service is not running".into())),
+            [
+                "session_high_mb is no longer used; panes now have a hard limit (amber limit)",
+                "pane limits: unavailable (amber.service is not running)",
+            ]
+        );
+        assert_eq!(
+            memory_doctor_lines(false, &memory, None, Ok(())),
+            ["pane limits: unavailable (cannot read how much memory this machine has)"]
+        );
+        memory.pane_limit = false;
+        assert_eq!(
+            memory_doctor_lines(false, &memory, Some(RAM_KB), Err("anything".into())),
+            ["pane limits: unavailable (switched off with pane_limit = false)"]
+        );
+    }
+
+    #[test]
+    fn making_room_for_a_budget_raises_the_hard_limit_and_never_sets_a_soft_one() {
+        const GIB: u64 = 1 << 30;
+        let twenty = 20 * 1024;
+        let changes = |high: &str, max: &str| service_cap_changes(high, max, twenty);
+        assert_eq!(changes("infinity", &(16 * GIB).to_string()), ["MemoryMax=20G"]);
+        // Already enough, or no limit at all: nothing is lowered.
+        assert!(changes("infinity", &(26 * GIB).to_string()).is_empty());
+        assert!(changes("infinity", "infinity").is_empty());
+        // The soft limit older versions set would still hold the budget down.
+        assert_eq!(changes(&(16 * GIB).to_string(), "infinity"), ["MemoryHigh=infinity"]);
+        assert_eq!(
+            changes(&(28 * GIB).to_string(), &(16 * GIB).to_string()),
+            ["MemoryHigh=infinity", "MemoryMax=20G"]
+        );
+    }
+
+    #[test]
     fn budget_view_renders_the_clamp_note_only_when_actually_clamped() {
         let clamped = render_budget(Some(20_480), Some(8_388_608), Some(8_388_608), 4_194_304, Some(33_554_432));
         assert!(clamped.contains("clamped by the service cap"), "{clamped}");
         assert!(clamped.contains("configured budget : 20480 MiB"), "{clamped}");
+        assert!(!clamped.contains("MemoryHigh"), "{clamped}");
 
         let headroom = render_budget(Some(4_096), Some(4_194_304), Some(8_388_608), 4_194_304, None);
         assert!(!headroom.contains("clamped"), "{headroom}");

@@ -347,6 +347,7 @@ pub struct MemoryConfig {
     pub budget_mb: Option<u64>,
     /// No longer used: panes have a hard limit (`pane_max_mb`) instead of a
     /// soft one. Still parsed so existing files load and doctor can say so.
+    #[serde(skip_serializing_if = "is_unused_soft_limit_default")]
     pub session_high_mb: u64,
     /// Give every pane a hard memory limit.
     pub pane_limit: bool,
@@ -362,12 +363,18 @@ pub struct MemoryConfig {
     pub history: bool,
 }
 
+const UNUSED_SOFT_LIMIT_MB: u64 = 4096;
+
+fn is_unused_soft_limit_default(mb: &u64) -> bool {
+    *mb == UNUSED_SOFT_LIMIT_MB
+}
+
 impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
             enabled: true,
             budget_mb: None,
-            session_high_mb: 4096,
+            session_high_mb: UNUSED_SOFT_LIMIT_MB,
             pane_limit: true,
             pane_max_mb: None,
             emergency_pause: true,
@@ -1512,6 +1519,16 @@ impl StateStore {
         serde_json::from_str(&text).ok()
     }
 
+    /// Whether the settings file still sets `session_high_mb`, which has no
+    /// effect any more.
+    pub fn sets_unused_soft_limit(&self) -> bool {
+        fs::read_to_string(self.config_path())
+            .ok()
+            .and_then(|text| text.parse::<toml::Table>().ok())
+            .and_then(|table| Some(table.get("memory")?.as_table()?.contains_key("session_high_mb")))
+            .unwrap_or(false)
+    }
+
     pub fn load_config(&self) -> anyhow::Result<Config> {
         match fs::read_to_string(self.config_path()) {
             Ok(s) => Ok(toml::from_str(&s)?),
@@ -2424,6 +2441,19 @@ mod tests {
 
         store.save_config(&cfg).unwrap();
         assert_eq!(store.load_config().unwrap(), cfg);
+    }
+
+    #[test]
+    fn the_unused_soft_limit_is_only_kept_when_someone_chose_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = StateStore::new(dir.path());
+        let mut cfg = Config::default();
+        store.save_config(&cfg).unwrap();
+        assert!(!store.sets_unused_soft_limit());
+
+        cfg.memory.session_high_mb = 2048;
+        store.save_config(&cfg).unwrap();
+        assert!(store.sets_unused_soft_limit());
     }
 
     #[test]

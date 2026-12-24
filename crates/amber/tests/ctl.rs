@@ -287,6 +287,13 @@ fn ctl_doctor_reports_codex_hook_without_mutating_it() {
     let modified = std::fs::metadata(&target).unwrap().modified().unwrap();
     let hooks = codex_home.join("hooks.json");
     symlink(&target, &hooks).unwrap();
+    let state = root.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(
+        state.join("config.toml"),
+        "snapshot_interval_secs = 10\nscrollback_bytes = 2048\n[memory]\nsession_high_mb = 12288\n",
+    )
+    .unwrap();
 
     let out = Command::new(env!("CARGO_BIN_EXE_amber"))
         .args(["ctl", "doctor", "--root"])
@@ -302,6 +309,8 @@ fn ctl_doctor_reports_codex_hook_without_mutating_it() {
         stdout.contains("codex-hook: ⚠ unsafe or conflicting"),
         "{stdout}"
     );
+    assert!(stdout.contains("\nsession_high_mb is no longer used; panes now have a hard limit"), "{stdout}");
+    assert!(stdout.contains("\npane limits: "), "{stdout}");
     assert!(
         !stdout.contains("do-not-print"),
         "hooks contents must not leak: {stdout}"

@@ -7,9 +7,9 @@ export interface BudgetView {
   configuredMb: number | null
   /** What the guardian actually uses right now; 0 = none/parking disabled. */
   effectiveKb: number
-  /** The live amber.service MemoryHigh cap; 0 = none. */
+  /** The lowest memory limit systemd puts on amber.service; 0 = none. */
   cgroupLimitKb: number
-  /** Each pane leaf's soft ceiling. */
+  /** The hard limit a pane gets by default; 0 = off. */
   sessionHighKb: number
 }
 
