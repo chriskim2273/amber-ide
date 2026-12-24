@@ -4784,6 +4784,34 @@ mod tests {
     }
 
     #[test]
+    fn embedded_mobile_client_lists_tasks_and_acts_on_them() {
+        let js = include_str!("../assets/app.js");
+        let html = include_str!("../assets/index.html");
+        for id in ["tasks-open", "view-tasks", "task-list", "task-sheet", "task-tree-on"] {
+            assert!(html.contains(&format!(r#"id="{id}""#)), "the page needs #{id}");
+        }
+        assert_eq!(js.matches("t: 'tasks'").count(), 1);
+        assert_eq!(js.matches("t: 'task-action'").count(), 1);
+        for field in ["startTime: ", "wholeTree: ", "action: "] {
+            assert!(js.contains(field));
+        }
+        for (action, label) in [
+            ("interrupt", "Interrupt"),
+            ("pause", "Pause"),
+            ("continue", "Continue"),
+            ("end", "End"),
+            ("force-end", "Force end"),
+        ] {
+            assert!(js.contains(&format!("'{action}', '{label}'")), "no {label}");
+        }
+        assert!(js.contains("document.hidden"), "nobody sees the list then");
+        // Programs choose their own names.
+        for unsafe_way in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"] {
+            assert!(!js.contains(unsafe_way), "{unsafe_way} would run what a name contains");
+        }
+    }
+
+    #[test]
     fn session_json_emits_protection_for_the_web_ui() {
         let mut guarded = s("amber-1-1-0-a", "pi");
         guarded.protected = true;

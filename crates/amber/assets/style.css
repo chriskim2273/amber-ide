@@ -245,7 +245,7 @@ html, body {
 .tile .branch { font: 12px var(--font-mono); color: var(--text-dim); direction: rtl; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .key:disabled { color: var(--text-dim); background: var(--bg); }
-@media (max-width: 360px) { #list-count { display: none; } }
+@media (max-width: 480px) { #list-count, #view-list .spacer { display: none; } }
 .tile.frozen { border-color: #4d9fff; }
 .tile-frozen { color: #4d9fff; font-size: 12px; }
 .tile-head { display: flex; align-items: center; gap: 6px; }
@@ -258,3 +258,34 @@ html, body {
   color: var(--text); background: transparent; border: 0; font-size: 18px;
 }
 .pill-add { border-style: dashed; }
+
+/* ---------- tasks ---------- */
+.task-machine { flex: 1; font-size: 13px; color: var(--text-dim); text-align: right; }
+.task-pane { margin-bottom: 8px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); }
+.task-pane > .row { margin: 0; background: none; border: 0; }
+.task-pane .row-title { overflow-wrap: anywhere; }
+.task-figures { flex: none; text-align: right; font-size: 13px; font-variant-numeric: tabular-nums; color: var(--text-dim); }
+.task-figures strong { display: block; color: var(--text); }
+.task-process {
+  display: flex; align-items: center; gap: 10px; width: 100%; min-height: 48px; padding: 6px 12px;
+  font: inherit; font-size: 14px; text-align: left; color: var(--text);
+  background: none; border: 0; border-top: 1px solid var(--border); cursor: pointer;
+}
+.task-process:active { background: var(--surface-2); }
+.task-process .row-mid > span:first-child { overflow-wrap: anywhere; }
+.task-note { margin: 0; padding: 12px; font-size: 13px; color: var(--text-faint); }
+
+.sheet {
+  width: 100%; max-width: 560px; max-height: 85vh; margin: auto auto 0;
+  padding: 16px 16px calc(16px + env(safe-area-inset-bottom));
+  color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: 14px 14px 0 0;
+}
+.sheet::backdrop { background: rgba(0, 0, 0, 0.6); }
+.sheet h2 { margin: 0; font-size: 17px; overflow-wrap: anywhere; }
+.sheet p { margin: 6px 0 12px; font-size: 14px; line-height: 1.45; color: var(--text-dim); overflow-wrap: anywhere; }
+.task-tree { display: flex; align-items: center; gap: 10px; min-height: var(--tap); font-size: 15px; }
+.task-tree input { width: 20px; height: 20px; accent-color: #7c6cff; }
+.sheet-actions { display: flex; flex-direction: column; gap: 8px; }
+.sheet-actions .btn { min-height: 48px; font-size: 15px; color: var(--text); }
+.sheet-actions .danger { color: var(--danger); }
+.sheet-actions .btn:disabled { color: var(--text-faint); opacity: 0.6; }

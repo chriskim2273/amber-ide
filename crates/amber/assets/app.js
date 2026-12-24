@@ -5,9 +5,12 @@
  *   GET  /api/sessions  -> {sessions:[{name, kind, cwd, run_state, alive, title?}], layout}
  *   GET  /ws            JSON TEXT control frames + raw BINARY pty bytes
  *     up:   {t:'open',name} | {t:'close',name} | {t:'set-title',name,title} | BINARY = input bytes
+ *           | {t:'tasks',id,open,history} | {t:'task-action',id,name,pid,startTime,wholeTree,action}
  *     down: BINARY = pty output | {t:'sessions',sessions} | {t:'exit',name,code}
  *           | {t:'error',msg} | correlated {t:'created',name} then
  *             {t:'titleSet',name,title}
+ *           | {t:'tasks',id,report} or {t:'tasks',id,unavailable:true}
+ *           | {t:'task-action-done',id,reached,error}
  *
  * HARD RULE (spec §4): the phone NEVER sends a resize — a pty's winsize is
  * shared with the desktop app, so a resize would reflow the user's live panes
@@ -88,6 +91,81 @@ function keyBytes(key, appMode, ctrl, shift) {
 
 function backoffMs(attempt) {
   return Math.min(10000, 500 * Math.pow(2, Math.min(attempt, 5)));
+}
+
+/* ---- tasks: the same words and figures as app/src/renderer/taskManager.ts ---- */
+
+var TASK_ACTIONS = [
+  ['interrupt', 'Interrupt'],
+  ['pause', 'Pause'],
+  ['continue', 'Continue'],
+  ['end', 'End'],
+  ['force-end', 'Force end']
+];
+
+// The program with its script.
+function taskLabel(process) {
+  return process.script === undefined ? process.name : process.name + ' ' + process.script;
+}
+
+// 1000 is one core fully busy.
+function taskCpu(cpu) {
+  return cpu === undefined ? '—' : Math.round(cpu / 10) + '%';
+}
+
+function taskSize(kb) {
+  var mb = Math.round(kb / 1024);
+  return mb < 1024 ? mb + ' MB' : Number((mb / 1024).toFixed(1)) + ' GB';
+}
+
+function taskMemory(usedKb, limitKb) {
+  if (usedKb === undefined || usedKb === null) return '—';
+  var used = taskSize(usedKb);
+  if (!limitKb) return used;
+  var limit = taskSize(limitKb);
+  return (used.slice(-2) === limit.slice(-2) ? used.slice(0, -3) : used) + ' of ' + limit;
+}
+
+// The busiest first; what wasn't measured comes last.
+function taskPanes(panes) {
+  function busy(pane) { return pane.cpu === undefined ? -1 : pane.cpu; }
+  return panes.slice().sort(function (a, b) { return busy(b) - busy(a) || a.slot - b.slot; });
+}
+
+// Each process below the one that started it, with the number of processes from
+// there on down.
+function taskTree(processes) {
+  var listed = {}, placed = {}, rows = [];
+  processes.forEach(function (p) { listed[p.pid] = true; });
+  function place(process, depth) {
+    placed[process.pid] = true;
+    var row = { process: process, depth: depth, size: 1 };
+    rows.push(row);
+    processes.forEach(function (child) {
+      if (child.parent === process.pid && !placed[child.pid]) row.size += place(child, depth + 1);
+    });
+    return row.size;
+  }
+  processes.forEach(function (p) { if (p.parent === p.pid || !listed[p.parent]) place(p, 0); });
+  // Only processes that name each other as parent are left.
+  processes.forEach(function (p) { if (!placed[p.pid]) place(p, 0); });
+  return rows;
+}
+
+function taskQuestion(action, process, pane, count) {
+  var it = taskLabel(process);
+  var verb = TASK_ACTIONS.filter(function (entry) { return entry[0] === action; })[0][1];
+  var main = pane.main && pane.main.pid === process.pid ? pane.main : null;
+  var ends = action !== 'interrupt';
+  var agent = !!main && main.is_agent;
+  var text = action === 'end' ? it + ' in ' + pane.title + ' is asked to finish.'
+    : action === 'force-end' ? it + ' in ' + pane.title + ' stops at once. Unsaved work is lost.'
+      : agent ? 'The agent quits and leaves a shell in ' + pane.title + '. Its conversation stays saved.'
+        : 'This is like pressing Ctrl-C in ' + pane.title + '.';
+  if (ends && agent) text += ' Amber then starts it again with the same conversation. To stop it and free its memory, freeze the pane instead.';
+  if (ends && main && !agent) text += " This is the pane's shell. Ending it closes the pane.";
+  if (count > 1) text += ' This affects ' + count + ' processes.';
+  return { title: verb + ' ' + it + '?', text: text, confirm: verb, offerFreeze: ends && agent };
 }
 
 /* ---------------- app ---------------- */
@@ -471,6 +549,210 @@ function main() {
     b.addEventListener('click', function () { openSession(s.name, b); });
     return b;
   }
+
+  /* ---------- tasks ---------- */
+
+  var TASKS_EVERY_MS = 3000;
+  var TASK_ANSWER_MS = 10000;
+  var tasksEl = $('view-tasks'), taskListEl = $('task-list'), sheetEl = $('task-sheet');
+  var treeEl = $('task-tree'), treeOnEl = $('task-tree-on');
+  var tasks = null;         // the last report
+  var tasksMissing = false; // the daemon is too old for it
+  var taskOpen = {};        // pane name -> true: its processes are shown
+  var taskTimer = 0;
+  var taskNoticeTimer = 0;
+  var taskId = 0;
+  var taskWaiting = {};     // request id -> {label, timer}
+  var taskHeld = false;     // a finger is down: a rebuilt row would lose the tap
+
+  function make(tag, className, text) {
+    var el = document.createElement(tag);
+    if (className) el.className = className;
+    if (text !== undefined) el.textContent = text;
+    return el;
+  }
+
+  function taskNotice(text) {
+    clearTimeout(taskNoticeTimer);
+    banner(text, 'warn');
+    taskNoticeTimer = setTimeout(function () { if (ready && bannerEl.textContent === text) banner(''); }, 6000);
+  }
+
+  function askTasks() {
+    clearTimeout(taskTimer);
+    if (tasksEl.hidden) return;
+    taskTimer = setTimeout(askTasks, TASKS_EVERY_MS);
+    if (!document.hidden && ready) send({ t: 'tasks', id: ++taskId, open: Object.keys(taskOpen), history: false });
+  }
+
+  function showTasks() {
+    history.pushState({ amberTasks: true }, '');
+    viewList.hidden = true;
+    tasksEl.hidden = false;
+    renderTasks();
+    askTasks();
+    $('tasks-back').focus({ preventScroll: true });
+  }
+
+  function leaveTasks() {
+    clearTimeout(taskTimer);
+    if (sheetEl.open) sheetEl.close();
+    tasksEl.hidden = true;
+    viewList.hidden = false;
+    tasks = null;
+    $('tasks-open').focus({ preventScroll: true });
+  }
+
+  function taskPaneTitle(pane) {
+    var s = sessionByName(pane.name);
+    return '#' + pane.slot + ' ' + (s ? sessionTitle(s) : pane.name);
+  }
+
+  function taskFigures(cpu, memory) {
+    var figures = make('span', 'task-figures');
+    figures.appendChild(make('strong', '', taskCpu(cpu)));
+    figures.appendChild(make('span', '', memory));
+    return figures;
+  }
+
+  function taskPaneEl(pane) {
+    var s = sessionByName(pane.name);
+    var box = make('div', 'task-pane');
+    var head = make('button', 'row');
+    head.type = 'button';
+    head.dataset.key = pane.name;
+    head.setAttribute('aria-expanded', String(!!taskOpen[pane.name]));
+    var mid = make('span', 'row-mid');
+    mid.appendChild(make('span', 'row-title', taskPaneTitle(pane)));
+    mid.appendChild(make('span', 'row-sub', (s ? stateLabel(s) + ' · ' : '') + pane.process_count + (pane.process_count === 1 ? ' process' : ' processes')));
+    head.appendChild(mid);
+    head.appendChild(taskFigures(pane.cpu, taskMemory(pane.memory_kb, s && s.memory_limit_kb)));
+    head.addEventListener('click', function () {
+      if (taskOpen[pane.name]) delete taskOpen[pane.name];
+      else { taskOpen[pane.name] = true; askTasks(); }
+      renderTasks();
+    });
+    box.appendChild(head);
+    if (!taskOpen[pane.name]) return box;
+    if (!pane.processes) { box.appendChild(make('p', 'task-note', 'Loading processes…')); return box; }
+    if (!pane.processes.length) box.appendChild(make('p', 'task-note', 'No processes.'));
+    taskTree(pane.processes).forEach(function (row) { box.appendChild(taskProcessEl(pane, row)); });
+    if (pane.not_listed) box.appendChild(make('p', 'task-note', pane.not_listed + ' more ' + (pane.not_listed === 1 ? 'process isn’t' : 'processes aren’t') + ' listed.'));
+    return box;
+  }
+
+  function taskProcessEl(pane, row) {
+    var process = row.process;
+    var el = make('button', 'task-process');
+    el.type = 'button';
+    el.dataset.key = pane.name + ' ' + process.pid + ' ' + process.start_time;
+    el.setAttribute('aria-haspopup', 'dialog');
+    el.style.paddingLeft = 12 + Math.min(row.depth, 8) * 14 + 'px';
+    var mid = make('span', 'row-mid');
+    mid.appendChild(make('span', '', taskLabel(process)));
+    var facts = [process.pid].concat((process.ports || []).map(function (port) { return ':' + port; }));
+    if (process.paused) facts.push('Paused');
+    if (process.left_behind) facts.push('left behind');
+    mid.appendChild(make('span', 'row-sub', facts.join(' · ')));
+    el.appendChild(mid);
+    el.appendChild(taskFigures(process.cpu, taskSize(process.memory_kb)));
+    el.addEventListener('click', function () { taskSheet(pane, row); });
+    return el;
+  }
+
+  function renderTasks() {
+    if (tasksEl.hidden || taskHeld) return;
+    var machine = tasks && tasks.machine;
+    $('task-machine').textContent = !machine ? '' : 'CPU ' + taskCpu(machine.cpu) +
+      (machine.total_kb && machine.available_kb !== undefined ? ' · Memory ' + taskMemory(machine.total_kb - machine.available_kb, machine.total_kb) : '');
+    var parts = tasksMissing ? [make('p', 'empty', 'Restart Amber to see CPU and processes here.')]
+      : !tasks ? [make('p', 'empty', ready ? 'Loading…' : 'Not connected.')]
+        : !tasks.panes.length ? [make('p', 'empty', 'No sessions. Start one from the desktop app.')]
+          : taskPanes(tasks.panes).map(taskPaneEl);
+    var focused = taskListEl.contains(document.activeElement) ? document.activeElement.dataset.key : undefined;
+    taskListEl.replaceChildren.apply(taskListEl, parts);
+    if (focused === undefined) return;
+    taskListEl.querySelectorAll('[data-key]').forEach(function (el) {
+      if (el.dataset.key === focused) el.focus({ preventScroll: true });
+    });
+  }
+
+  function sheetButton(label, className, click) {
+    var b = make('button', 'btn' + (className ? ' ' + className : ''), label);
+    b.type = 'button';
+    b.addEventListener('click', click);
+    $('task-sheet-actions').appendChild(b);
+    return b;
+  }
+
+  function fillSheet(title, text) {
+    $('task-sheet-title').textContent = title;
+    $('task-sheet-text').textContent = text;
+    $('task-sheet-actions').textContent = '';
+  }
+
+  function taskSheet(pane, row) {
+    var process = row.process;
+    var title = taskPaneTitle(pane);
+    var s = sessionByName(pane.name);
+    fillSheet(taskLabel(process), title + ' · process ' + process.pid + ' · ' + taskCpu(process.cpu) + ' · ' + taskSize(process.memory_kb));
+    treeEl.hidden = row.size < 2;
+    treeOnEl.checked = false;
+    $('task-tree-text').textContent = 'With everything it started (' + row.size + ')';
+    TASK_ACTIONS.forEach(function (entry) {
+      var action = entry[0];
+      if (action === (process.paused ? 'pause' : 'continue')) return;
+      var button = sheetButton(entry[1], action === 'force-end' ? 'danger' : '', function () {
+        var whole = row.size > 1 && treeOnEl.checked;
+        if (action === 'pause' || action === 'continue') { sheetEl.close(); taskAct(pane, process, action, whole); return; }
+        askBefore(pane, process, action, whole, taskQuestion(action, process, { title: title, main: pane.main }, whole ? row.size : 1));
+      });
+      // Other signals would take effect only after the pause.
+      button.disabled = !!(s && s.paused) && action !== 'end' && action !== 'force-end';
+    });
+    sheetButton('Cancel', '', function () { sheetEl.close(); });
+    if (!sheetEl.open) sheetEl.showModal();
+  }
+
+  function askBefore(pane, process, action, whole, question) {
+    fillSheet(question.title, question.text);
+    treeEl.hidden = true;
+    if (question.offerFreeze) sheetButton('Freeze the pane', '', function () { sheetEl.close(); setFrozen(pane.name, true); });
+    sheetButton(question.confirm, 'danger', function () { sheetEl.close(); taskAct(pane, process, action, whole); });
+    sheetButton('Cancel', '', function () { sheetEl.close(); }).focus();
+  }
+
+  function taskAct(pane, process, action, whole) {
+    if (!ready) { taskNotice("Amber isn't connected right now. Nothing was done."); return; }
+    var id = ++taskId;
+    taskWaiting[id] = {
+      label: taskLabel(process),
+      timer: setTimeout(function () { taskDone(id, "Amber didn't answer. Check whether it worked."); }, TASK_ANSWER_MS)
+    };
+    send({ t: 'task-action', id: id, name: pane.name, pid: process.pid, startTime: process.start_time, wholeTree: whole, action: action });
+  }
+
+  function taskDone(id, error) {
+    var waiting = taskWaiting[id];
+    if (!waiting) return;
+    clearTimeout(waiting.timer);
+    delete taskWaiting[id];
+    if (error) taskNotice(waiting.label + ': ' + error);
+    askTasks();
+  }
+
+  $('tasks-open').addEventListener('click', showTasks);
+  $('tasks-back').addEventListener('click', function () {
+    if (history.state && history.state.amberTasks) history.back();
+    else leaveTasks();
+  });
+  // A tap beside the sheet closes it.
+  sheetEl.addEventListener('click', function (ev) { if (ev.target === sheetEl) sheetEl.close(); });
+  taskListEl.addEventListener('pointerdown', function () { taskHeld = true; });
+  ['pointerup', 'pointercancel'].forEach(function (type) {
+    window.addEventListener(type, function () { taskHeld = false; });
+  });
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) askTasks(); });
 
   /* ---------- terminal ---------- */
 
@@ -876,6 +1158,14 @@ function main() {
       else if (msg.t === 'titleSet') {
         titleSet(msg.name, msg.title);
       }
+      else if (msg.t === 'tasks') {
+        tasks = msg.report || null;
+        tasksMissing = !!msg.unavailable;
+        renderTasks();
+      }
+      else if (msg.t === 'task-action-done') {
+        taskDone(msg.id, msg.error);
+      }
       else if (msg.t === 'upstream' && msg.fresh === false) {
         requiresFreshness = true;
         pauseUpstream();
@@ -949,7 +1239,10 @@ function main() {
     if (history.state && history.state.amberFixedGrid) history.back();
     else leave();
   });
-  window.addEventListener('popstate', function () { if (open) leave(); });
+  window.addEventListener('popstate', function () {
+    if (open) leave();
+    if (!tasksEl.hidden) leaveTasks();
+  });
   $('guide').addEventListener('click', function () {
     window.alert('This view keeps the host grid. Open /app for Amber Pocket, where Focus can resize it. Search by # or branch. Swipe with two fingers to scroll. Use Page Up and Page Down in full-screen apps. Ctrl applies to the next key. Back leaves the process running.');
   });

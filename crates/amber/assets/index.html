@@ -22,6 +22,7 @@
     <input id="session-filter" class="session-filter" type="search" placeholder="Find panes…" aria-label="Find panes">
     <span class="spacer"></span>
     <span id="list-count" class="dim"></span>
+    <button id="tasks-open" class="btn">Tasks</button>
     <button id="guide" class="btn" aria-label="Terminal help">?</button>
   </header>
   <div id="ws-bar" class="ws-bar" hidden></div>
@@ -29,6 +30,21 @@
   <div id="mosaic" class="mosaic" hidden></div>
   <div id="list" class="list"></div>
 </section>
+
+<!-- ---------- tasks ---------- -->
+<section id="view-tasks" class="view" aria-label="Tasks" hidden>
+  <header class="bar">
+    <button id="tasks-back" class="btn" aria-label="Back to session list">‹ Sessions</button>
+    <span id="task-machine" class="task-machine"></span>
+  </header>
+  <div id="task-list" class="list"></div>
+</section>
+<dialog id="task-sheet" class="sheet" aria-labelledby="task-sheet-title">
+  <h2 id="task-sheet-title"></h2>
+  <p id="task-sheet-text"></p>
+  <label id="task-tree" class="task-tree"><input id="task-tree-on" type="checkbox"><span id="task-tree-text"></span></label>
+  <div id="task-sheet-actions" class="sheet-actions"></div>
+</dialog>
 
 <!-- ---------- terminal ---------- -->
 <section id="view-term" class="view" aria-label="Fixed-grid terminal" hidden>
