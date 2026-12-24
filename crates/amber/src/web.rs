@@ -91,6 +91,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use amber_core::tasks::TaskSignal;
 use amber_core::proto::{self, ControlMsg, Decoded, Decoder, Frame, SessionInfo};
 use serde_json::Value;
 use crate::transport::{self, LocalReader};
@@ -504,6 +505,16 @@ pub enum BrowserMsg {
     ListClosed,
     ReopenClosed { id: String, name: String },
     ForgetClosed { id: String },
+    /// Panes and their processes. `id` is the browser's own number.
+    Tasks { id: u64, open: Vec<String>, history: bool },
+    TaskAction {
+        id: u64,
+        name: String,
+        pid: u32,
+        start_time: u64,
+        whole_tree: bool,
+        action: TaskSignal,
+    },
 }
 
 /// The limits a browser may ask for. The daemon has the final say, as it knows
@@ -669,6 +680,19 @@ pub fn parse_browser_msg(text: &str) -> Option<BrowserMsg> {
         "listClosed" => Some(BrowserMsg::ListClosed),
         "reopenClosed" => Some(BrowserMsg::ReopenClosed { id: f("id")?, name: f("name")? }),
         "forgetClosed" => Some(BrowserMsg::ForgetClosed { id: f("id")? }),
+        "tasks" => Some(BrowserMsg::Tasks {
+            id: v.get("id")?.as_u64()?,
+            open: text_array("open")?,
+            history: v.get("history")?.as_bool()?,
+        }),
+        "task-action" => Some(BrowserMsg::TaskAction {
+            id: v.get("id")?.as_u64()?,
+            name: f("name")?,
+            pid: v.get("pid")?.as_u64().and_then(|n| u32::try_from(n).ok())?,
+            start_time: v.get("startTime")?.as_u64()?,
+            whole_tree: v.get("wholeTree")?.as_bool()?,
+            action: serde_json::from_value(v.get("action")?.clone()).ok()?,
+        }),
         "resize" => Some(BrowserMsg::Resize {
             name: f("name")?,
             cols: v.get("cols")?.as_u64().and_then(|n| u16::try_from(n).ok())?,
@@ -966,6 +990,28 @@ pub fn map_browser_msg(
                 return Vec::new();
             }
             vec![ControlMsg::ReopenClosed { id: id.clone(), name: name.clone() }]
+        }
+        // The hub puts its own number in: all browsers share one connection.
+        BrowserMsg::Tasks { id, open, history } => {
+            let listed = sessions.iter().map(|s| &s.name).filter(|name| open.contains(name));
+            vec![ControlMsg::GetTasks {
+                request_id: *id,
+                open: listed.cloned().collect(),
+                history: *history,
+            }]
+        }
+        BrowserMsg::TaskAction { id, name, pid, start_time, whole_tree, action } => {
+            if !live(name) {
+                return Vec::new();
+            }
+            vec![ControlMsg::TaskAction {
+                request_id: *id,
+                pane: name.clone(),
+                pid: *pid,
+                start_time: *start_time,
+                whole_tree: *whole_tree,
+                action: *action,
+            }]
         }
         BrowserMsg::ForgetClosed { id } => {
             if !closed_id_ok(id) {
@@ -1402,6 +1448,21 @@ struct PendingTitle {
     since: Instant,
 }
 
+/// A request for the task manager that the daemon hasn't answered.
+struct TaskRequest {
+    client: u64,
+    /// The number the browser gave it.
+    id: u64,
+    is_action: bool,
+    since: Instant,
+}
+
+/// How many a browser may have open.
+const TASK_REQUESTS_PER_BROWSER: usize = 4;
+/// Longer than any client waits. The daemon leaves out answers when it has too
+/// much to do.
+const TASK_ANSWER_WITHIN: Duration = Duration::from_secs(15);
+
 struct Client {
     id: u64,
     /// The one terminal session this WebSocket has open, if any.
@@ -1456,6 +1517,11 @@ struct HubInner {
     /// The key is the daemon's normalized `(name, title)` pair; entries are
     /// bounded by `TITLE_ACK_TIMEOUT` and removed when their browser closes.
     title_pending: HashMap<(String, Option<String>), Vec<PendingTitle>>,
+    /// Open requests by the number the daemon got.
+    task_requests: HashMap<u64, TaskRequest>,
+    last_task_request: u64,
+    /// Whether the daemon on this link has a task manager.
+    task_manager: bool,
     /// Last `Usage` reply, already serialized for `GET /api/usage`. Empty
     /// until the 60 s quota tick has been answered once.
     usage: String,
@@ -1556,6 +1622,9 @@ impl Hub {
                 viewers: HashMap::new(),
                 dump_pending: HashMap::new(),
                 title_pending: HashMap::new(),
+                task_requests: HashMap::new(),
+                last_task_request: 0,
+                task_manager: false,
                 usage: String::new(),
                 borrows: HashMap::new(),
             }),
@@ -1714,6 +1783,7 @@ impl Hub {
         // lives server-side rather than in the shim (spec §2.2).
         Self::release_all(inner, client.id);
         Self::forget_title_client(inner, client.id);
+        inner.task_requests.retain(|_, request| request.client != client.id);
         Self::stop_viewer(inner, client.id, None);
     }
 
@@ -1875,10 +1945,70 @@ impl Hub {
         // the reader-loop teardown used to do alone. Nothing is retried.
         inner.dump_pending.clear();
         inner.title_pending.clear();
+        for request in std::mem::take(&mut inner.task_requests).into_values() {
+            if request.is_action {
+                let error = "The connection to Amber was lost. Check whether it worked.";
+                Self::answer_task_action(inner, request.client, request.id, 0, Some(error));
+            }
+        }
         if let Some(handle) = handle {
             handle.disconnect();
         }
         true
+    }
+
+    fn answer_task_action(
+        inner: &mut HubInner,
+        client: u64,
+        id: u64,
+        reached: u32,
+        error: Option<&str>,
+    ) {
+        let answer = serde_json::json!({
+            "t": "task-action-done", "id": id, "reached": reached, "error": error,
+        });
+        Self::queue(inner, |c| c.id == client, Out::Text(Arc::new(answer.to_string())));
+    }
+
+    /// Pass a request for the task manager on, or answer it here when the
+    /// daemon can't.
+    fn forward_task_request(inner: &mut HubInner, client: u64, control: Option<ControlMsg>, id: u64) {
+        let is_action = !matches!(control, Some(ControlMsg::GetTasks { .. }));
+        let error = if !Self::daemon_connected(inner) || !inner.snapshot_received {
+            Some("Amber isn't connected right now. Nothing was done.")
+        } else if !inner.task_manager {
+            if !is_action {
+                let answer = serde_json::json!({ "t": "tasks", "id": id, "unavailable": true });
+                Self::queue(inner, |c| c.id == client, Out::Text(Arc::new(answer.to_string())));
+            }
+            Some("This version of Amber has no task manager yet.")
+        } else if control.is_none() {
+            Some("That pane is closed.")
+        } else {
+            None
+        };
+        let Some(mut control) = control.filter(|_| error.is_none()) else {
+            // A list is asked for again anyway.
+            if is_action {
+                Self::answer_task_action(inner, client, id, 0, error);
+            }
+            return;
+        };
+        inner.task_requests.retain(|_, request| request.since.elapsed() < TASK_ANSWER_WITHIN);
+        let open = inner.task_requests.values().filter(|request| request.client == client).count();
+        if open >= TASK_REQUESTS_PER_BROWSER {
+            return;
+        }
+        inner.last_task_request += 1;
+        let number = inner.last_task_request;
+        if let ControlMsg::GetTasks { request_id, .. } | ControlMsg::TaskAction { request_id, .. } =
+            &mut control
+        {
+            *request_id = number;
+        }
+        let request = TaskRequest { client, id, is_action, since: Instant::now() };
+        inner.task_requests.insert(number, request);
+        Self::write_daemon(inner, &Frame::Control(control));
     }
 
     fn prune_title_pending(inner: &mut HubInner) {
@@ -2162,6 +2292,12 @@ impl Hub {
         let mut inner = self.inner.lock().unwrap();
         let Some(pos) = inner.clients.iter().position(|c| c.id == id) else { return };
         let previous = inner.clients[pos].open.clone();
+        if let BrowserMsg::Tasks { id: number, .. } | BrowserMsg::TaskAction { id: number, .. } = &msg
+        {
+            let control = map_browser_msg(&msg, None, &inner.sessions).pop();
+            Self::forward_task_request(&mut inner, id, control, *number);
+            return;
+        }
         // A semantic command may target only the Pi session this WebSocket
         // opened. Authentication grants Amber access, not cross-pane message
         // confusion when several phone panes are connected concurrently.
@@ -2288,6 +2424,8 @@ impl Hub {
             | BrowserMsg::ListClosed
             | BrowserMsg::ReopenClosed { .. }
             | BrowserMsg::ForgetClosed { .. }
+            | BrowserMsg::Tasks { .. }
+            | BrowserMsg::TaskAction { .. }
             | BrowserMsg::Resize { .. } => previous,
         };
         for control in controls {
@@ -2515,6 +2653,21 @@ impl Hub {
                 ));
                 Self::queue(&mut inner, |_| true, out);
             }
+            Frame::Control(ControlMsg::Capabilities { features }) => {
+                inner.task_manager = features.iter().any(|f| f == proto::FEATURE_TASK_MANAGER);
+            }
+            Frame::Control(ControlMsg::Tasks { request_id, report }) => {
+                let Some(request) = inner.task_requests.remove(&request_id) else { return };
+                let answer = serde_json::json!({ "t": "tasks", "id": request.id, "report": report });
+                let answer = Out::Text(Arc::new(answer.to_string()));
+                Self::queue(&mut inner, |c| c.id == request.client, answer);
+            }
+            Frame::Control(ControlMsg::TaskActionDone { request_id, reached, error }) => {
+                let Some(request) = inner.task_requests.remove(&request_id) else { return };
+                Self::answer_task_action(
+                    &mut inner, request.client, request.id, reached, error.as_deref(),
+                );
+            }
             // Other acks (Killed/SessionList/…): nothing the UI needs.
             _ => {}
         }
@@ -2606,6 +2759,9 @@ fn run_daemon_link(hub: Arc<Hub>) {
                     inner.daemon = Some(handle);
                     // The next full snapshot must be published even if unchanged.
                     inner.snapshot_received = false;
+                    // Answered before the sessions, as it's asked first.
+                    inner.task_manager = false;
+                    Hub::write_daemon(&mut inner, &Frame::Control(ControlMsg::GetCapabilities));
                     if watch_sessions {
                         Hub::write_daemon(&mut inner, &Frame::Control(ControlMsg::WatchSessions));
                     }
@@ -5033,6 +5189,16 @@ mod tests {
             r#"{"t":"piPrompt","name":"pi","message":"hi","delivery":"later"}"#,
             r#"{"t":"piSubagentControl","name":"pi","requestId":"x","action":"spawn","runId":"run"}"#,
             r#"{"t":"piSubagentTranscript","name":"pi","requestId":"x","runId":"run","index":-1}"#,
+            r#"{"t":"tasks","open":[],"history":true}"#,
+            r#"{"t":"tasks","id":-1,"open":[],"history":true}"#,
+            r#"{"t":"tasks","id":1,"open":[1],"history":true}"#,
+            r#"{"t":"task-action","id":2,"name":"s","pid":-1,"startTime":7,"wholeTree":false,"action":"end"}"#,
+            r#"{"t":"task-action","id":2,"name":"s","pid":"1","startTime":7,"wholeTree":false,"action":"end"}"#,
+            r#"{"t":"task-action","id":2,"name":"s","pid":4294967337,"startTime":7,"wholeTree":false,"action":"end"}"#,
+            r#"{"t":"task-action","id":2,"name":"s","pid":41,"wholeTree":false,"action":"end"}"#,
+            r#"{"t":"task-action","id":2,"name":"s","pid":41,"startTime":7,"action":"end"}"#,
+            r#"{"t":"task-action","id":2,"name":"s","pid":41,"startTime":7,"wholeTree":false,"action":"kill"}"#,
+            r#"{"t":"task-action","name":"s","pid":41,"startTime":7,"wholeTree":false,"action":"end"}"#,
         ] {
             assert_eq!(parse_browser_msg(junk), None, "must ignore {junk:?}");
         }
@@ -5563,6 +5729,9 @@ mod tests {
             r#"{"t":"set-memory-limit","name":"s","mb":600}"#,
             r#"{"t":"set-memory-limit","name":"s","mb":9000000}"#,
             r#"{"t":"set-memory-limit","name":"s","mb":null}"#,
+            r#"{"t":"tasks","id":1,"open":["s","ghost"],"history":true}"#,
+            r#"{"t":"task-action","id":2,"name":"s","pid":41,"startTime":7,"wholeTree":true,"action":"force-end"}"#,
+            r#"{"t":"task-action","id":2,"name":"ghost","pid":41,"startTime":7,"wholeTree":true,"action":"end"}"#,
             r#"{"t":"agent-turn","name":"s"}"#,
             r#"{"t":"watch-memory-guard","version":1}"#,
             r#"{"t":"snapshot"}"#,
@@ -5592,6 +5761,8 @@ mod tests {
                                     | ControlMsg::PiBridgeCommand { .. }
                                     | ControlMsg::ResolvePause { .. }
                                     | ControlMsg::SetPaneMemoryLimit { mb: None | Some(512..=1_048_576), .. }
+                                    | ControlMsg::GetTasks { .. }
+                                    | ControlMsg::TaskAction { .. }
                             ),
                             "{text:?} produced non-whitelisted {out:?}"
                         );
@@ -5784,7 +5955,9 @@ mod tests {
         conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let (mut conn_read, _conn_write) = conn.into_split().unwrap();
         let mut reader = FrameReader::new(&mut conn_read);
-        let frames = [reader.next(), reader.next(), reader.next()];
+        let frames = [reader.next(), reader.next(), reader.next(), reader.next()];
+        // Asked first, so that its answer is there before the sessions are.
+        assert_eq!(frames[0], Frame::Control(ControlMsg::GetCapabilities));
         for wanted in [
             ControlMsg::WatchSessions,
             ControlMsg::WatchMemoryPressure { version: 2 },
@@ -5792,6 +5965,225 @@ mod tests {
         ] {
             assert!(frames.contains(&Frame::Control(wanted.clone())), "no {wanted:?} in {frames:?}");
         }
+    }
+
+    #[test]
+    fn task_messages_reach_only_live_sessions() {
+        let live = [s("a", "shell"), s("b", "claude")];
+        let ask = |text: &str| map_browser_msg(&parse_browser_msg(text).unwrap(), None, &live);
+        assert_eq!(
+            ask(r#"{"t":"tasks","id":1,"open":["b","ghost","b"],"history":true}"#),
+            [ControlMsg::GetTasks { request_id: 1, open: vec!["b".into()], history: true }]
+        );
+        assert_eq!(
+            ask(r#"{"t":"task-action","id":2,"name":"a","pid":41,"startTime":7,"wholeTree":true,"action":"force-end"}"#),
+            [ControlMsg::TaskAction {
+                request_id: 2,
+                pane: "a".into(),
+                pid: 41,
+                start_time: 7,
+                whole_tree: true,
+                action: amber_core::tasks::TaskSignal::ForceEnd,
+            }]
+        );
+        let ghost = r#"{"t":"task-action","id":2,"name":"ghost","pid":41,"startTime":7,"wholeTree":true,"action":"end"}"#;
+        assert!(ask(ghost).is_empty());
+    }
+
+    /// A hub with a daemon that the test plays.
+    #[cfg(unix)]
+    struct PlayedDaemon {
+        hub: Arc<Hub>,
+        frames: Receiver<Frame>,
+        out: LocalWriter,
+        _dir: tempfile::TempDir,
+    }
+
+    #[cfg(unix)]
+    impl PlayedDaemon {
+        /// One session, `a`, which every browser already knows about.
+        fn with_features(features: &[&str]) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("fake-daemon.sock");
+            let listener = transport::bind(&sock).unwrap();
+            let hub = Hub::new(sock, dir.path().to_path_buf());
+            {
+                let hub = Arc::clone(&hub);
+                thread::spawn(move || run_daemon_link(hub));
+            }
+            let (mut read, mut out) = listener.accept().unwrap().into_split().unwrap();
+            let (tx, frames) = std::sync::mpsc::channel();
+            thread::spawn(move || {
+                let (mut dec, mut buf) = (Decoder::new(), [0u8; 4096]);
+                loop {
+                    match read.read_with_timeout(&mut buf, Duration::from_secs(60)) {
+                        Ok(n @ 1..) => dec.feed(&buf[..n]),
+                        _ => return,
+                    }
+                    while let Some(frame) = dec.next_frame().unwrap() {
+                        let _ = tx.send(frame);
+                    }
+                }
+            });
+            let features = features.iter().map(|f| f.to_string()).collect();
+            conn_write(&mut out, &Frame::Control(ControlMsg::Capabilities { features }));
+            conn_write(&mut out, &Frame::Control(ControlMsg::Sessions { sessions: vec![s("a", "shell")] }));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !hub.inner.lock().unwrap().snapshot_received {
+                assert!(Instant::now() < deadline, "the hub never got the sessions");
+                thread::sleep(Duration::from_millis(5));
+            }
+            Self { hub, frames, out, _dir: dir }
+        }
+
+        fn browser(&self) -> (u64, Receiver<Out>) {
+            let (id, rx) = self.hub.add_client();
+            let _sessions = recv_out(&rx);
+            (id, rx)
+        }
+
+        /// The number of the next request for the task manager.
+        fn next_request(&self) -> u64 {
+            loop {
+                let frame = self.frames.recv_timeout(Duration::from_secs(5)).expect("no request came");
+                if let Frame::Control(
+                    ControlMsg::GetTasks { request_id, .. } | ControlMsg::TaskAction { request_id, .. },
+                ) = frame
+                {
+                    return request_id;
+                }
+            }
+        }
+
+        fn requests_so_far(&self) -> usize {
+            thread::sleep(Duration::from_millis(100));
+            let is_request = |frame: &Frame| {
+                matches!(
+                    frame,
+                    Frame::Control(ControlMsg::GetTasks { .. } | ControlMsg::TaskAction { .. })
+                )
+            };
+            self.frames.try_iter().filter(is_request).count()
+        }
+
+        fn list(&mut self, request_id: u64, source: &str) {
+            let report = amber_core::tasks::TasksReport { source: source.into(), ..Default::default() };
+            conn_write(&mut self.out, &Frame::Control(ControlMsg::Tasks { request_id, report }));
+        }
+    }
+
+    fn json_out(rx: &Receiver<Out>) -> serde_json::Value {
+        let Out::Text(text) = recv_out(rx) else { panic!("expected text") };
+        serde_json::from_str(&text).unwrap()
+    }
+
+    const ASK_TASKS: &str = r#"{"t":"tasks","id":1,"open":["a"],"history":false}"#;
+    const END_TASK: &str = r#"{"t":"task-action","id":1,"name":"a","pid":41,"startTime":7,"wholeTree":false,"action":"end"}"#;
+
+    #[cfg(unix)]
+    #[test]
+    fn each_browser_gets_only_its_own_task_answers() {
+        let mut daemon = PlayedDaemon::with_features(&[proto::FEATURE_TASK_MANAGER]);
+        let ((one, one_rx), (two, two_rx), (gone, gone_rx)) =
+            (daemon.browser(), daemon.browser(), daemon.browser());
+        // All of them use the same number.
+        daemon.hub.handle_browser(one, ASK_TASKS);
+        let first = daemon.next_request();
+        daemon.hub.handle_browser(two, ASK_TASKS);
+        let second = daemon.next_request();
+        daemon.hub.handle_browser(gone, ASK_TASKS);
+        let third = daemon.next_request();
+        daemon.hub.remove_client(gone);
+
+        daemon.list(third, "for nobody");
+        daemon.list(second, "for two");
+        daemon.list(first, "for one");
+        for (rx, source) in [(&one_rx, "for one"), (&two_rx, "for two")] {
+            let answer = json_out(rx);
+            assert_eq!((&answer["t"], &answer["id"]), (&"tasks".into(), &1.into()));
+            assert_eq!(answer["report"]["source"], source);
+            assert!(rx.try_recv().is_err(), "someone else's answer");
+        }
+        assert!(gone_rx.try_recv().is_err());
+
+        daemon.hub.handle_browser(two, END_TASK);
+        let request_id = daemon.next_request();
+        let done = ControlMsg::TaskActionDone { request_id, reached: 1, error: None };
+        conn_write(&mut daemon.out, &Frame::Control(done));
+        assert_eq!(
+            json_out(&two_rx),
+            serde_json::json!({ "t": "task-action-done", "id": 1, "reached": 1, "error": null })
+        );
+        assert!(one_rx.try_recv().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_browser_has_at_most_four_task_requests_open() {
+        let mut daemon = PlayedDaemon::with_features(&[proto::FEATURE_TASK_MANAGER]);
+        let ((busy, busy_rx), (other, _other_rx)) = (daemon.browser(), daemon.browser());
+        let first = {
+            daemon.hub.handle_browser(busy, ASK_TASKS);
+            daemon.next_request()
+        };
+        for _ in 0..5 {
+            daemon.hub.handle_browser(busy, ASK_TASKS);
+        }
+        assert_eq!(daemon.requests_so_far(), 3);
+        daemon.hub.handle_browser(other, ASK_TASKS);
+        assert_eq!(daemon.requests_so_far(), 1, "others aren't held up");
+        daemon.list(first, "x");
+        json_out(&busy_rx);
+        daemon.hub.handle_browser(busy, ASK_TASKS);
+        assert_eq!(daemon.requests_so_far(), 1, "an answer makes room");
+
+        // So does time: the daemon leaves out answers when it has too much to do.
+        for request in daemon.hub.inner.lock().unwrap().task_requests.values_mut() {
+            request.since = Instant::now().checked_sub(TASK_ANSWER_WITHIN).unwrap();
+        }
+        daemon.hub.handle_browser(busy, ASK_TASKS);
+        assert_eq!(daemon.requests_so_far(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_daemon_without_a_task_manager_is_not_asked() {
+        let daemon = PlayedDaemon::with_features(&["capabilities"]);
+        let (browser, rx) = daemon.browser();
+        daemon.hub.handle_browser(browser, ASK_TASKS);
+        assert_eq!(json_out(&rx), serde_json::json!({ "t": "tasks", "id": 1, "unavailable": true }));
+        daemon.hub.handle_browser(browser, END_TASK);
+        assert_eq!(json_out(&rx)["error"], "This version of Amber has no task manager yet.");
+        assert_eq!(daemon.requests_so_far(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_action_is_answered_when_the_daemon_goes_away() {
+        let mut daemon = PlayedDaemon::with_features(&[proto::FEATURE_TASK_MANAGER]);
+        let (browser, rx) = daemon.browser();
+        daemon.hub.handle_browser(browser, END_TASK.replace(r#""name":"a""#, r#""name":"closed""#).as_str());
+        assert_eq!(json_out(&rx)["error"], "That pane is closed.");
+
+        daemon.hub.handle_browser(browser, ASK_TASKS);
+        daemon.next_request();
+        daemon.hub.handle_browser(browser, END_TASK);
+        daemon.next_request();
+        daemon.out.shutdown().unwrap();
+        assert_eq!(json_out(&rx), serde_json::json!({ "t": "upstream", "fresh": false }));
+        assert_eq!(
+            json_out(&rx),
+            serde_json::json!({
+                "t": "task-action-done",
+                "id": 1,
+                "reached": 0,
+                "error": "The connection to Amber was lost. Check whether it worked.",
+            })
+        );
+        // Nothing is sent while there is no connection, and that is said.
+        daemon.hub.handle_browser(browser, END_TASK);
+        assert_eq!(json_out(&rx)["error"], "Amber isn't connected right now. Nothing was done.");
+        assert!(daemon.hub.inner.lock().unwrap().task_requests.is_empty());
     }
 
     #[cfg(unix)]
@@ -5814,6 +6206,7 @@ mod tests {
         conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let (mut conn_read, mut daemon_tx) = conn.into_split().unwrap();
         let mut reader = FrameReader::new(&mut conn_read);
+        let _ = reader.next();
         let _ = reader.next();
         let _ = reader.next();
         conn_write(
@@ -5845,8 +6238,9 @@ mod tests {
         let mut reader2 = FrameReader::new(&mut conn2_read);
         let mut saw_watch = false;
         let mut saw_pressure = false;
-        for _ in 0..3 {
+        for _ in 0..4 {
             match reader2.next() {
+                Frame::Control(ControlMsg::GetCapabilities) => {}
                 Frame::Control(ControlMsg::WatchSessions) => saw_watch = true,
                 Frame::Control(ControlMsg::WatchMemoryPressure { version: 2 }) => saw_pressure = true,
                 Frame::Control(ControlMsg::WatchMemoryGuard { version: 1 }) => {}

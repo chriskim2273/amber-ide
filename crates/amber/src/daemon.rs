@@ -1411,6 +1411,7 @@ fn handle_control(
         ControlMsg::TaskAction { request_id, pane, pid, start_time, whole_tree, action } => {
             let Some(permit) = tasks.admit(Arc::as_ptr(writer) as usize) else { return };
             let (manager, writer) = (Arc::clone(manager), Arc::clone(writer));
+            let tasks = Arc::clone(tasks);
             thread::spawn(move || {
                 let request =
                     crate::task_actions::Request { pane, pid, start_time, whole_tree, action };
@@ -1418,6 +1419,7 @@ fn handle_control(
                     Ok(reached) => (reached, None),
                     Err(error) => (0, Some(error)),
                 };
+                tasks.look_again();
                 let reply = ControlMsg::TaskActionDone { request_id, reached, error };
                 let _ = write_frame(&writer, &Frame::Control(reply));
                 drop(permit);

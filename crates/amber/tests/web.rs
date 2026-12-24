@@ -1423,3 +1423,46 @@ fn cursor_viewer_reattaches_with_empty_delta() {
     assert_eq!(b2.log.backlog_markers(&name).len(), 1, "live output arrived re-tagged");
     b2.disconnect();
 }
+
+#[test]
+fn a_signed_in_browser_lists_and_ends_a_process() {
+    let f = fixture();
+    let cookie = f.login();
+    let name = f.create_session();
+    let mut ws = ws_connect(&f, &cookie);
+    let mut ask = |request: serde_json::Value| -> serde_json::Value {
+        ws.send(tungstenite::Message::Text(request.to_string().into())).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            let Ok(tungstenite::Message::Text(text)) = ws.read() else { continue };
+            let answer: serde_json::Value = serde_json::from_str(&text).unwrap();
+            if answer["t"] == "tasks" || answer["t"] == "task-action-done" {
+                return answer;
+            }
+        }
+        panic!("no answer");
+    };
+    // The hub learns about the new session within a second.
+    let sessions = || f.get("/api/sessions", Some(&cookie)).2;
+    assert!(wait_until(Duration::from_secs(5), || sessions().contains(&name)));
+
+    let list = ask(serde_json::json!({ "t": "tasks", "id": 5, "open": [name], "history": true }));
+    assert_eq!(list["id"], 5);
+    let pane = &list["report"]["panes"][0];
+    assert_eq!(pane["name"], name);
+    assert!(pane["history"].is_object());
+    let shell = &pane["processes"][0];
+    let end = |start_time: u64| {
+        serde_json::json!({
+            "t": "task-action", "id": 6, "name": name, "pid": shell["pid"],
+            "startTime": start_time, "wholeTree": false, "action": "force-end",
+        })
+    };
+    let start_time = shell["start_time"].as_u64().unwrap();
+    let refused = ask(end(start_time + 1));
+    assert_eq!(refused["error"], "That process has already ended.");
+    let done = ask(end(start_time));
+    assert_eq!((&done["id"], &done["reached"], &done["error"]), (&6.into(), &1.into(), &().into()));
+    // Nothing removes ended panes in this fixture.
+    assert!(wait_until(Duration::from_secs(5), || sessions().contains(r#""alive":false"#)));
+}

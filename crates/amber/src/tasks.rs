@@ -67,6 +67,7 @@ struct List {
     before: Look,
     now: Look,
     asked_at: Instant,
+    outdated: bool,
     /// Slow to find out, so kept for everyone who asks for this list.
     details: HashMap<(u32, u64), (Details, Vec<u16>)>,
 }
@@ -188,24 +189,36 @@ impl Tasks {
         report
     }
 
-    /// A list that isn't older than [`LIST_MAX_AGE`].
+    /// A list that isn't older than [`LIST_MAX_AGE`] or the last action.
     fn refresh<'a>(&self, slot: &'a mut Option<List>) -> &'a mut List {
         let recent = slot.take().filter(|list| list.now.at.elapsed() < WATCH_FOR);
         let list = match recent {
-            Some(list) if list.now.at.elapsed() < LIST_MAX_AGE => list,
+            Some(list) if !list.outdated && list.now.at.elapsed() < LIST_MAX_AGE => list,
             recent => {
                 let asked_at = recent.as_ref().map(|list| list.asked_at);
-                let before = recent.map(|list| list.now).unwrap_or_else(|| {
-                    let first = self.look();
-                    thread::sleep(SECOND_LOOK_AFTER);
-                    first
-                });
+                let before = match recent {
+                    // Too short ago to measure CPU use from there.
+                    Some(list) if list.now.at.elapsed() < SECOND_LOOK_AFTER => list.before,
+                    Some(list) => list.now,
+                    None => {
+                        let first = self.look();
+                        thread::sleep(SECOND_LOOK_AFTER);
+                        first
+                    }
+                };
                 let now = self.look();
                 let asked_at = asked_at.unwrap_or(now.at);
-                List { before, now, asked_at, details: HashMap::new() }
+                List { before, now, asked_at, outdated: false, details: HashMap::new() }
             }
         };
         slot.insert(list)
+    }
+
+    /// Something was done to a process: the next list has to show it.
+    pub fn look_again(&self) {
+        if let Some(list) = lock(&self.list).as_mut() {
+            list.outdated = true;
+        }
     }
 
     fn forget_unwatched(&self, now: Instant) {
@@ -722,6 +735,20 @@ mod tests {
         assert!(second.panes[0].processes.is_some());
         std::thread::sleep(LIST_MAX_AGE);
         assert!(bench.tasks.answer(&[], false).sampled_at_ms > first.sampled_at_ms);
+    }
+
+    #[test]
+    fn the_list_after_an_action_is_a_new_one() {
+        let bench = bench(&["amber-1-1-0-a"]);
+        let first = bench.tasks.answer(&[], false).sampled_at_ms;
+        std::thread::sleep(Duration::from_millis(5));
+        bench.tasks.look_again();
+        let second = bench.tasks.answer(&[], false).sampled_at_ms;
+        assert!(second > first);
+        let between = lock(&bench.tasks.list).as_ref().map(|list| list.now.at - list.before.at);
+        // CPU use over a few milliseconds would be a random number.
+        assert!(between.unwrap() >= SECOND_LOOK_AFTER);
+        assert_eq!(bench.tasks.answer(&[], false).sampled_at_ms, second, "only once");
     }
 
     #[test]
