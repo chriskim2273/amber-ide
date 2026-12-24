@@ -62,7 +62,7 @@ pub fn start(
     if !manager.cgroup_memory_enabled() {
         return PauseSwitch::default();
     }
-    let (mut watch, mut guard, switch) = connect(manager, watchers, meminfo);
+    let (mut watch, guard, switch) = connect(manager, watchers, meminfo);
     let watching = thread::Builder::new().name("pane-watch".into()).spawn(move || {
         let mut next = Instant::now() + WATCH_EVERY;
         loop {
@@ -79,9 +79,7 @@ pub fn start(
             watch.tick(crate::pty::monotonic_ms());
         }
     });
-    let guarding = thread::Builder::new().name("guard".into()).spawn(move || loop {
-        thread::sleep(guard.tick(crate::pty::monotonic_ms()));
-    });
+    let guarding = guard.spawn(crate::pause_guard::lock_guard_memory);
     for error in [watching.err(), guarding.err()].into_iter().flatten() {
         eprintln!("amber daemon: could not start a memory guard thread: {error}");
     }

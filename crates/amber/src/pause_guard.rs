@@ -20,9 +20,12 @@ use crate::headroom::{parse_meminfo, GuardAction, HeadroomGuard, HostMemory, Pan
 use crate::pty::PtySession;
 
 const IDLE: Duration = Duration::from_secs(1);
+/// How much of its stack the guard keeps in memory. It uses far less.
+#[cfg(target_os = "linux")]
+const STACK_BYTES: usize = 256 * 1024;
 
 /// The control files of one pane, opened while there was memory to do so.
-pub(crate) struct PaneFiles {
+pub struct PaneFiles {
     stat: File,
     /// Missing when the kernel doesn't account swap.
     swap: Option<File>,
@@ -65,7 +68,7 @@ fn read_again<'b>(mut file: &File, buf: &'b mut Vec<u8>) -> Option<&'b str> {
     std::str::from_utf8(buf).ok()
 }
 
-pub(crate) struct Pane {
+pub struct Pane {
     pub slot: u32,
     /// Tells a pane apart from an earlier one in the same slot.
     pub epoch: u64,
@@ -75,7 +78,7 @@ pub(crate) struct Pane {
 }
 
 #[derive(Default)]
-pub(crate) struct Table {
+pub struct Table {
     /// Pause below, and resume above, these percentages of free memory. `None`
     /// when pausing is switched off.
     pub lines: Option<(u8, u8)>,
@@ -83,10 +86,10 @@ pub(crate) struct Table {
 }
 
 /// Replaced as a whole once a second, so the lock is only ever held briefly.
-pub(crate) type SharedTable = Arc<Mutex<Arc<Table>>>;
+pub type SharedTable = Arc<Mutex<Arc<Table>>>;
 
 /// What the pane watcher has to tell the user about.
-pub(crate) enum PauseEvent {
+pub enum PauseEvent {
     Paused { slot: u32, epoch: u64 },
     Resumed { slot: u32, epoch: u64 },
     Outside,
@@ -108,7 +111,7 @@ impl PauseSwitch {
     }
 }
 
-pub(crate) struct PauseGuard {
+pub struct PauseGuard {
     table: SharedTable,
     meminfo_path: PathBuf,
     meminfo: Option<File>,
@@ -141,6 +144,24 @@ impl PauseGuard {
             events,
             switch,
         }
+    }
+
+    /// Run for as long as the daemon lives, on a thread that `lock` keeps in
+    /// memory. Without that it still works, only slower when memory is short.
+    pub fn spawn(
+        mut self,
+        lock: impl FnOnce() -> io::Result<u64> + Send + 'static,
+    ) -> io::Result<()> {
+        let body = move || {
+            if let Err(error) = lock() {
+                eprintln!("amber daemon: could not keep the memory guard in memory: {error}");
+            }
+            loop {
+                let wait = self.tick(crate::pty::monotonic_ms());
+                std::thread::sleep(wait);
+            }
+        };
+        std::thread::Builder::new().name("guard".into()).spawn(body).map(|_| ())
     }
 
     /// Look once and act. Returns how long to wait before looking again.
@@ -246,5 +267,115 @@ impl PauseGuard {
         // Nobody listens any more when the watcher has died. Panes still have
         // to be paused and resumed.
         let _ = self.events.send(event);
+    }
+}
+
+/// Keep Amber's own program and this thread's stack from being dropped or
+/// swapped out: reading them back could take minutes when it matters. Returns
+/// how many bytes that is. Not the whole daemon, whose hundreds of threads
+/// would go over what a user may lock.
+#[cfg(target_os = "linux")]
+pub fn lock_guard_memory() -> io::Result<u64> {
+    let maps = std::fs::read_to_string("/proc/self/maps")?;
+    // Address range and file of each part of this process.
+    let parts: Vec<(usize, usize, &str)> = maps
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let (start, end) = fields.next()?.split_once('-')?;
+            let parse = |hex| usize::from_str_radix(hex, 16).ok();
+            Some((parse(start)?, parse(end)?, fields.nth(4).unwrap_or("")))
+        })
+        .collect();
+    let part_with = |address: usize| {
+        let found = parts.iter().find(|(start, end, _)| (*start..*end).contains(&address));
+        found.copied().ok_or_else(|| io::Error::other("unknown memory layout"))
+    };
+
+    let on_stack = 0u8;
+    let (start, end, _) = part_with(&raw const on_stack as usize)?;
+    // The stack grows down from here, past a little that is in use already.
+    let end = end.min((&raw const on_stack as usize).next_multiple_of(64 * 1024));
+    let mut ranges = vec![(start.max(end.saturating_sub(STACK_BYTES)), end)];
+    let (_, _, program) = part_with(lock_guard_memory as fn() -> io::Result<u64> as usize)?;
+    if program.is_empty() {
+        return Err(io::Error::other("unknown memory layout"));
+    }
+    ranges.extend(parts.iter().filter(|(_, _, file)| *file == program).map(|(a, b, _)| (*a, *b)));
+
+    let mut locked = 0;
+    for (start, end) in ranges {
+        // Safety: the range is mapped, and locking doesn't change its contents.
+        if unsafe { libc::mlock(start as *const libc::c_void, end - start) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        locked += (end - start) as u64;
+    }
+    Ok(locked)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn lock_guard_memory() -> io::Result<u64> {
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn guard_locks_its_code_but_not_the_whole_daemon() {
+        let locked_kb = || {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let line = status.lines().find_map(|line| line.strip_prefix("VmLck:")).unwrap();
+            line.trim().trim_end_matches(" kB").parse::<u64>().unwrap()
+        };
+        let before = locked_kb();
+        let result = std::thread::spawn(lock_guard_memory).join().unwrap();
+        let after = locked_kb();
+        assert!(after > before, "{before} -> {after}");
+        assert!(after < 64 * 1024, "{after} kB");
+        match result {
+            Ok(bytes) => assert!(bytes > STACK_BYTES as u64 * 2, "{bytes}"),
+            // A debug build can be larger than an ordinary user may lock.
+            Err(error) => assert_eq!(error.raw_os_error(), Some(libc::ENOMEM), "{error}"),
+        }
+    }
+
+    #[test]
+    fn a_refused_lock_is_logged_and_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        for file in ["memory.stat", "cgroup.freeze"] {
+            std::fs::write(dir.path().join(file), "1").unwrap();
+        }
+        let command = portable_pty::CommandBuilder::new("cat");
+        let session = Arc::new(PtySession::spawn(command, 24, 80, 4096).unwrap());
+        let info = PauseInfo {
+            since: 1,
+            grew_kb: 1,
+            over_ms: 1,
+            current_kb: 1,
+            biggest: None,
+            can_freeze: false,
+            auto_resume: true,
+        };
+        session.pause_with(info, || Ok(())).unwrap();
+        let pane = Pane {
+            slot: 1,
+            epoch: 1,
+            session: Arc::clone(&session),
+            files: Arc::new(PaneFiles::open(dir.path()).unwrap()),
+            can_freeze: false,
+        };
+        // Pausing is switched off, so a working guard resumes the pane at once.
+        let table = SharedTable::default();
+        *table.lock().unwrap() = Arc::new(Table { lines: None, panes: vec![pane] });
+        let (tell, events) = std::sync::mpsc::channel();
+        let guard = PauseGuard::new(table, "/nonexistent".into(), tell, PauseSwitch::default());
+        guard.spawn(|| Err(io::ErrorKind::PermissionDenied.into())).unwrap();
+        let event = events.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(event, PauseEvent::Resumed { slot: 1, epoch: 1 }));
+        session.kill().unwrap();
     }
 }
