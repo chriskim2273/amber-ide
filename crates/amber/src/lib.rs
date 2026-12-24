@@ -32,10 +32,12 @@ pub mod layout_cas;
 pub mod layout_file;
 pub mod manager;
 pub mod memory_details;
+pub mod memory_guard;
 pub mod memory_guardian;
 pub mod mosaic;
 pub mod muse;
 pub mod opencode;
+pub mod pane_jobs;
 pub mod pane_limit;
 pub mod pi;
 pub mod pi_bridge;
@@ -170,6 +172,7 @@ pub fn daemon_main(root: Option<PathBuf>, socket: Option<PathBuf>) -> anyhow::Re
         memory_config,
         pressure_config,
     );
+    memory_guard::start(Arc::clone(&manager));
 
     #[cfg(unix)]
     {

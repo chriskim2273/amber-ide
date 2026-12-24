@@ -22,6 +22,7 @@ use amber_core::state::{
 use portable_pty::CommandBuilder;
 
 use crate::cgroup::{CgroupManager, CgroupRole, LimitOutcome};
+use crate::memory_guard::PaneRef;
 use crate::memory_guardian::{
     BoundCandidate, Candidate, HostPressureCandidate, ShadowCandidate, RECENT_USE_MS,
 };
@@ -40,7 +41,7 @@ const MAX_TITLE_BYTES: usize = 120;
 /// Process names that can own an Amber agent recording. Hook validation uses
 /// the nearest one, not any arbitrary descendant, to keep nested Pi workers
 /// from overwriting the parent pane's conversation.
-const AGENT_PROCESS_NAMES: [&str; 6] = ["claude", "pi", "codex", "opencode", "hermes", "grok"];
+pub(crate) const AGENT_PROCESS_NAMES: [&str; 6] = ["claude", "pi", "codex", "opencode", "hermes", "grok"];
 /// A just-spawned supervisor can beat its SessionManager registration to the
 /// first Pi hook. The hook client retries only this transient condition; other
 /// validation failures are permanent and fail closed.
@@ -423,6 +424,8 @@ pub struct BudgetStatus {
 /// Hard memory limits: the settings they follow and what is in force.
 struct PaneLimits {
     config: MemoryConfig,
+    /// The config file those settings came from, to notice edits.
+    config_stamp: Option<(SystemTime, u64)>,
     /// By slot. Missing or 0 means the pane runs without a limit.
     in_force_kb: HashMap<u32, u64>,
     /// One journal entry per daemon run is enough: when a write is refused
@@ -611,6 +614,7 @@ impl SessionManager {
         let root = root.into();
         let pane_limits = Mutex::new(PaneLimits {
             config: cfg.memory.clone(),
+            config_stamp: StateStore::new(&root).config_stamp(),
             in_force_kb: HashMap::new(),
             failure_reported: false,
         });
@@ -3443,6 +3447,50 @@ impl SessionManager {
             .into_iter()
             .find(|info| info.name == name)
             .ok_or_else(|| anyhow::anyhow!("session {name} vanished after its limit changed"))
+    }
+
+    /// Pick up edits to `[memory]` in the config file. A file that can't be
+    /// read, such as one saved halfway, keeps the last good settings.
+    pub(crate) fn reload_memory_settings(&self) {
+        let stamp = self.store.config_stamp();
+        {
+            let mut limits = self.pane_limits.lock().unwrap();
+            if limits.config_stamp == stamp {
+                return;
+            }
+            limits.config_stamp = stamp;
+        }
+        match self.store.load_config() {
+            Ok(config) => self.reapply_pane_limits(&config.memory),
+            Err(error) => eprintln!("amber daemon: keeping the memory settings in use: {error}"),
+        }
+    }
+
+    /// Every live pane, for the memory guard threads.
+    pub(crate) fn guard_panes(&self) -> Vec<PaneRef> {
+        let sessions: Vec<_> = {
+            let sessions = self.sessions.lock().unwrap();
+            sessions.iter().map(|(name, session)| (name.clone(), Arc::clone(session))).collect()
+        };
+        sessions
+            .into_iter()
+            .filter(|(_, session)| session.is_alive())
+            .filter_map(|(name, session)| {
+                let slot = self.effective_meta_for(&name, &session).ok()??.slot;
+                let limit_kb = Some(self.pane_limit_in_force_kb(slot)).filter(|kb| *kb > 0);
+                Some(PaneRef { slot, name, session, limit_kb })
+            })
+            .collect()
+    }
+
+    /// See [`CgroupManager::workload_held_kb`].
+    pub(crate) fn pane_held_kb(&self, slot: u32) -> Option<u64> {
+        self.cgroups.workload_held_kb(slot).ok().flatten()
+    }
+
+    /// Every process in a pane's workload.
+    pub(crate) fn pane_pids(&self, slot: u32) -> Vec<u32> {
+        self.cgroups.workload_pids(slot).unwrap_or_default()
     }
 
     /// Follow changed `[memory]` settings on every live pane.

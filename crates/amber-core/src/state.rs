@@ -1520,6 +1520,12 @@ impl StateStore {
         }
     }
 
+    /// Changes whenever the config file does. `None` when there is no file.
+    pub fn config_stamp(&self) -> Option<(std::time::SystemTime, u64)> {
+        let meta = fs::metadata(self.config_path()).ok()?;
+        Some((meta.modified().ok()?, meta.len()))
+    }
+
     /// Load configuration plus a one-shot startup diagnostic indicating that
     /// explicit pressure values were clamped or replaced with safe defaults.
     /// The diagnostic is kept outside [`Config`] so its public data shape and
