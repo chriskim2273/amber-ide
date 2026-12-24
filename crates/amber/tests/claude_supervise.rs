@@ -378,6 +378,9 @@ fn start_required_delegated_daemon_with_programs(
             "--unit",
             &unit,
             "--property=Delegate=cpu memory",
+            // As in amber.service, but quicker.
+            "--property=Restart=on-failure",
+            "--property=TimeoutStopSec=3",
             "--collect",
             "--quiet",
         ])
@@ -387,6 +390,9 @@ fn start_required_delegated_daemon_with_programs(
         .arg(root)
         .arg("--socket")
         .arg(socket)
+        .args(root.join("meminfo").exists().then(|| root.join("meminfo")).iter().flat_map(
+            |meminfo| [OsStr::new("--meminfo"), meminfo.as_os_str()],
+        ))
         .output()
         .expect("systemd-run must be invokable for delegated cgroup proof");
     let daemon = PrivateSystemdDaemon {
@@ -1394,6 +1400,232 @@ fn an_agent_killed_by_its_limit_resumes_the_same_conversation() {
     };
     assert!(shown.contains("agent-run-1") && shown.contains("agent-run-2"), "{shown}");
     send_control(&socket, ControlMsg::Kill { name: "grow".into() });
+}
+
+/// Tell a daemon started after the first call how much memory is left on a
+/// machine of 32 GiB. Always the same length and never empty, so the daemon
+/// can't read half of it.
+#[cfg(target_os = "linux")]
+fn set_free_mib(root: &Path, mib: u64) {
+    let body = format!("MemTotal: 33554432 kB\nMemAvailable: {:>9} kB\n", mib * 1024);
+    let mut options = fs::OpenOptions::new();
+    let options = options.create(true).truncate(false).write(true);
+    let mut file = options.open(root.join("meminfo")).unwrap();
+    file.write_all(body.as_bytes()).unwrap();
+}
+
+/// Let the machine run out of memory exactly as fast as the pane grows, until
+/// the pane is paused.
+#[cfg(target_os = "linux")]
+fn run_low_until_paused(root: &Path, socket: &Path, workload: &Path, name: &str) -> SessionInfo {
+    let used_mib = || {
+        let bytes = fs::read_to_string(workload.join("memory.current")).unwrap();
+        bytes.trim().parse::<u64>().unwrap() >> 20
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    // The pause line is at 2,621 MiB.
+    let free_mib = 3_000 + used_mib();
+    loop {
+        set_free_mib(root, free_mib.saturating_sub(used_mib()));
+        let sessions = detailed_sessions(socket);
+        if let Some(info) = sessions.into_iter().find(|s| s.name == name && s.paused.is_some()) {
+            return info;
+        }
+        assert!(Instant::now() < deadline, "the pane was never paused, at {} MiB", used_mib());
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_frozen(workload: &Path) -> bool {
+    fs::read_to_string(workload.join("cgroup.freeze")).unwrap().trim() == "1"
+}
+
+/// Grows by about 200 MB/s to 900 MB and then stays there.
+#[cfg(target_os = "linux")]
+const GROW: &str = "import time\nkeep = []\nfor _ in range(90):\n    \
+    keep.append(bytearray(b'x') * (10 << 20))\n    time.sleep(0.05)\ntime.sleep(60)\n";
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires user systemd with delegated cgroup controllers; run explicitly for private Linux proof"]
+fn a_runaway_pane_is_paused_and_goes_on_without_its_biggest_job() {
+    let _exec_guard = exec_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    mark_private_test_root(&root);
+    let socket = root.join("amberd.sock");
+    set_free_mib(&root, 16_000);
+    fs::write(root.join("grow.py"), GROW).unwrap();
+
+    let daemon = start_required_delegated_daemon(&root, &socket);
+    let service_root = daemon.delegated_root.as_ref().unwrap();
+    create_private_session_of_kind(&root, &socket, "grow", "shell");
+    let info = wait_for_session(&socket, "grow", |info| info.alive);
+    let workload = service_root.join(format!("session-{}/workload", info.slot));
+    let mut events = UnixStream::connect(&socket).unwrap();
+    events
+        .write_all(&proto::encode(&Frame::Control(ControlMsg::WatchMemoryGuard { version: 1 })))
+        .unwrap();
+    type_line(&socket, "grow", "python3 -I grow.py; echo ended-$? > ended");
+    run_low_until_paused(&root, &socket, &workload, "grow");
+    assert!(is_frozen(&workload));
+
+    let ControlMsg::MemoryGuard { kind, name, job, .. } =
+        wait_for_guard_event(&mut events, Duration::from_secs(5))
+    else {
+        unreachable!()
+    };
+    assert_eq!((kind, name.as_deref()), (proto::MemoryGuardKind::Paused, Some("grow")));
+    assert!(job.unwrap().label.starts_with("python"));
+    let info = wait_for_session(&socket, "grow", |_| true).paused.unwrap();
+    println!("paused: {info:?}");
+    assert!(info.grew_kb >= 256 * 1024 && info.auto_resume && !info.can_freeze, "{info:?}");
+    assert!(info.biggest.unwrap().rss_kb >= 256 * 1024);
+
+    // Really stopped: it would have grown by 200 MB otherwise.
+    let used_mib = || {
+        let bytes = fs::read_to_string(workload.join("memory.current")).unwrap();
+        bytes.trim().parse::<u64>().unwrap() >> 20
+    };
+    let before = used_mib();
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(used_mib() < before + 10, "{before} -> {}", used_mib());
+    assert!(!root.join("ended").exists());
+
+    let action = proto::PauseAction::StopBiggestJob;
+    send_control(&socket, ControlMsg::ResolvePause { name: "grow".into(), action });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fs::read_to_string(root.join("ended")).ok().as_deref() != Some("ended-137\n") {
+        assert!(Instant::now() < deadline, "the shell did not go on without its job");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!is_frozen(&workload));
+    assert_eq!(wait_for_session(&socket, "grow", |_| true).paused, None);
+
+    // A paused process can't act on being asked to stop, so the daemon has to
+    // resume it first or systemd waits in vain.
+    fs::write(workload.join("cgroup.freeze"), "1").unwrap();
+    let TestDaemon::PrivateSystemd(unit) = &daemon._handle else { unreachable!() };
+    let systemctl = |action| Command::new("systemctl").args(["--user", action, &unit.unit]).status();
+    assert!(systemctl("stop").unwrap().success());
+    let log = Command::new("journalctl")
+        .args(["--user", "--no-pager", "--output=cat", "--user-unit", &unit.unit])
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&log.stdout).into_owned();
+    assert!(log.contains("Stopped") && !log.contains("timed out"), "{log}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires user systemd with delegated cgroup controllers; run explicitly for private Linux proof"]
+fn freezing_a_paused_agent_then_unfreezing_starts_it_running() {
+    let _exec_guard = exec_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    mark_private_test_root(&root);
+    let socket = root.join("amberd.sock");
+    let store = StateStore::new(&root);
+    let mut config = store.load_config().unwrap();
+    config.claude_path = Some(write_growing_fake_claude(&root));
+    store.save_config(&config).unwrap();
+    set_free_mib(&root, 16_000);
+
+    let daemon = start_required_delegated_daemon(&root, &socket);
+    let service_root = daemon.delegated_root.as_ref().unwrap();
+    create_private_session(&root, &socket, "agent");
+    let info =
+        wait_for_session(&socket, "agent", |info| info.run_state.as_deref() == Some("claude"));
+    let workload = service_root.join(format!("session-{}/workload", info.slot));
+    store
+        .write_claude(
+            "agent",
+            &ClaudeMeta {
+                session_file: None,
+                agent_kind: None,
+                session_id: "the-conversation".into(),
+                cwd: root.clone(),
+                updated: 1,
+            },
+        )
+        .unwrap();
+    // The daemon looks once a second whether there is a conversation.
+    std::thread::sleep(Duration::from_millis(1_500));
+    fs::write(root.join("grow"), "").unwrap();
+    let info = run_low_until_paused(&root, &socket, &workload, "agent");
+    assert!(info.paused.unwrap().can_freeze);
+
+    let action = proto::PauseAction::Freeze;
+    send_control(&socket, ControlMsg::ResolvePause { name: "agent".into(), action });
+    let info =
+        wait_for_session(&socket, "agent", |info| info.run_state.as_deref() == Some("suspended"));
+    assert_eq!(info.paused, None);
+    assert!(!is_frozen(&workload), "the next agent would never run");
+    assert_eq!(workload_populated(&workload), Some(false));
+
+    set_free_mib(&root, 16_000);
+    let runs = log_lines(&root).len();
+    send_control(&socket, ControlMsg::Resume { name: "agent".into() });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while log_lines(&root).len() == runs {
+        assert!(Instant::now() < deadline, "the agent did not run again");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let last = log_lines(&root).pop().unwrap();
+    assert!(last.contains("--resume the-conversation"), "{last}");
+    assert!(!is_frozen(&workload));
+    send_control(&socket, ControlMsg::Kill { name: "agent".into() });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires user systemd with delegated cgroup controllers; run explicitly for private Linux proof"]
+fn a_daemon_killed_while_a_pane_is_paused_restarts_clean() {
+    let _exec_guard = exec_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    mark_private_test_root(&root);
+    let socket = root.join("amberd.sock");
+    set_free_mib(&root, 16_000);
+    fs::write(root.join("grow.py"), GROW).unwrap();
+
+    let daemon = start_required_delegated_daemon(&root, &socket);
+    let service_root = daemon.delegated_root.as_ref().unwrap();
+    create_private_session_of_kind(&root, &socket, "pane", "shell");
+    let info = wait_for_session(&socket, "pane", |info| info.alive);
+    let workload = service_root.join(format!("session-{}/workload", info.slot));
+    type_line(&socket, "pane", "python3 -I grow.py");
+    run_low_until_paused(&root, &socket, &workload, "pane");
+    set_free_mib(&root, 16_000);
+
+    let TestDaemon::PrivateSystemd(unit) = &daemon._handle else { unreachable!() };
+    let pid_of_daemon = || fs::read_to_string(service_root.join("_daemon/cgroup.procs"));
+    let first = pid_of_daemon().unwrap();
+    let killed = Command::new("systemctl")
+        .args(["--user", "kill", "--signal=KILL", "--kill-whom=main", &unit.unit])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while pid_of_daemon().ok().is_none_or(|pid| pid.is_empty() || pid == first)
+        || UnixStream::connect(&socket).is_err()
+    {
+        assert!(Instant::now() < deadline, "the daemon did not come back");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let info = wait_for_session(&socket, "pane", |info| info.alive);
+    assert_eq!(info.paused, None);
+    let workload = service_root.join(format!("session-{}/workload", info.slot));
+    assert!(!is_frozen(&workload));
+    type_line(&socket, "pane", "echo back > back");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fs::read_to_string(root.join("back")).ok().as_deref() != Some("back\n") {
+        assert!(Instant::now() < deadline, "the restored pane does not run");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    send_control(&socket, ControlMsg::Kill { name: "pane".into() });
 }
 
 /// Quitting an agent leaves a shell. What the user runs in that shell must be

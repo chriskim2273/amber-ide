@@ -21,5 +21,5 @@ fn main() -> anyhow::Result<()> {
     amber::platform::redirect_standard_handles_to_null()?;
     let root = std::env::var_os("AMBER_STATE_DIR").map(std::path::PathBuf::from);
     let socket = std::env::var_os("AMBER_SOCK").map(std::path::PathBuf::from);
-    amber::daemon_main(root, socket)
+    amber::daemon_main(root, socket, "/proc/meminfo".into())
 }

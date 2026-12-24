@@ -31,6 +31,21 @@ pub struct JobTree {
     pub pids: Vec<(u32, u64)>,
 }
 
+/// Kill every process of a job at once. An id that belongs to another process
+/// by now is left alone.
+pub fn stop(job: &JobTree) {
+    for &(pid, start_time) in &job.pids {
+        if crate::procinfo::process_start_time(pid) != Some(start_time) {
+            continue;
+        }
+        #[cfg(unix)]
+        // Safety: kill(2) with the id of a process that exists.
+        unsafe {
+            nix::libc::kill(pid as nix::libc::pid_t, nix::libc::SIGKILL);
+        }
+    }
+}
+
 /// Look up processes by id. Ones that ended, or are ending, are left out.
 #[cfg(target_os = "linux")]
 pub fn sample(pids: &[u32]) -> Vec<JobProcess> {

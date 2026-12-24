@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
-use amber_core::proto::{self, validate_pi_command, ControlMsg, Decoded, Decoder, Frame};
+use amber_core::proto::{
+    self, validate_pi_command, ControlMsg, Decoded, Decoder, Frame, MemoryGuardKind, PauseAction,
+};
 #[cfg(test)]
 use amber_core::proto::PiCommand;
 use amber_core::state::SessionKind;
@@ -1840,6 +1842,17 @@ fn handle_control(
                 added: vec![info],
                 removed: vec![],
             });
+        }
+        ControlMsg::ResolvePause { name, action } => {
+            if let Err(e) = manager.resolve_pause(&name, action) {
+                let _ = write_frame(
+                    writer,
+                    &Frame::Control(ControlMsg::Error { msg: e.to_string() }),
+                );
+                return;
+            }
+            let kind = (action != PauseAction::Freeze).then_some(MemoryGuardKind::Resumed);
+            crate::memory_guard::publish_pause_change(manager, watchers, &name, kind, None);
         }
         ControlMsg::ListClosed => {
             let reply = match manager.list_closed() {

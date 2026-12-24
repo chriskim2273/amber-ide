@@ -12,7 +12,9 @@ use std::thread;
 use std::time::Duration;
 
 use crate::input_queue::{InputQueue, TicketOutcome};
+use crate::pane_jobs::JobTree;
 use amber_core::modes::TerminalModes;
+use amber_core::proto::{JobInfo, PauseInfo};
 use amber_core::ring::{HistoryStamp, Ring};
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 
@@ -111,6 +113,11 @@ impl SuspendOrigin {
     pub const Memory: Self = Self::Pressure;
 }
 
+struct Pause {
+    info: PauseInfo,
+    job: Option<JobTree>,
+}
+
 /// Rounds of [`STALL_POLL`] a full subscriber is tolerated for WHILE other
 /// subscribers are making progress (~300 ms). Spec §9 isolation: when every
 /// subscriber is saturated the reader blocks (true backpressure — the child
@@ -188,6 +195,10 @@ pub struct PtySession {
     /// supervisor. Zero is the legacy, unversioned mode.
     run_state_seq: AtomicU64,
     suspend_origin: AtomicU8,
+    /// Set exactly while the pane's processes are paused for lack of memory.
+    paused: Mutex<Option<Pause>>,
+    /// The user wants a paused pane to go on; the guard hasn't seen it yet.
+    continued: AtomicBool,
     last_user_ms: AtomicU64,
     memory_suspend_started_ms: AtomicU64,
     /// A renamed, initially parked supervisor has not reported that its signal
@@ -572,6 +583,8 @@ impl PtySession {
             run_state: Mutex::new(None),
             run_state_seq: AtomicU64::new(0),
             suspend_origin: AtomicU8::new(SuspendOrigin::None as u8),
+            paused: Mutex::new(None),
+            continued: AtomicBool::new(false),
             last_user_ms: AtomicU64::new(monotonic_ms().max(1)),
             memory_suspend_started_ms: AtomicU64::new(0),
             initial_suspend_ready: AtomicBool::new(true),
@@ -604,6 +617,63 @@ impl PtySession {
 
     pub(crate) fn set_run_state_seq(&self, seq: u64) {
         self.run_state_seq.store(seq, Ordering::SeqCst);
+    }
+
+    pub fn pause_info(&self) -> Option<PauseInfo> {
+        self.paused.lock().unwrap().as_ref().map(|pause| pause.info.clone())
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.lock().unwrap().is_some()
+    }
+
+    /// Pause the pane. `freeze` runs under the lock that guards the state, so
+    /// that a pane is never stopped without saying so.
+    pub fn pause_with(
+        &self,
+        info: PauseInfo,
+        freeze: impl FnOnce() -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let mut paused = self.paused.lock().unwrap();
+        freeze()?;
+        *paused = Some(Pause { info, job: None });
+        Ok(())
+    }
+
+    /// Let a paused pane go on. `Ok(false)`, without calling `thaw`, when it
+    /// isn't paused: whoever comes first does it, and only once.
+    pub fn resume_with(
+        &self,
+        thaw: impl FnOnce() -> std::io::Result<()>,
+    ) -> std::io::Result<bool> {
+        let mut paused = self.paused.lock().unwrap();
+        if paused.is_none() {
+            return Ok(false);
+        }
+        thaw()?;
+        *paused = None;
+        Ok(true)
+    }
+
+    /// The job to offer to stop. Ignored once the pane goes on.
+    pub fn set_pause_job(&self, job: JobTree) {
+        if let Some(pause) = self.paused.lock().unwrap().as_mut() {
+            pause.info.biggest =
+                Some(JobInfo { label: job.label.clone(), rss_kb: job.rss_kb, certain: true });
+            pause.job = Some(job);
+        }
+    }
+
+    pub fn pause_job(&self) -> Option<JobTree> {
+        self.paused.lock().unwrap().as_ref()?.job.clone()
+    }
+
+    pub fn set_continued(&self) {
+        self.continued.store(true, Ordering::SeqCst);
+    }
+
+    pub fn take_continued(&self) -> bool {
+        self.continued.swap(false, Ordering::SeqCst)
     }
 
     pub fn suspend_origin(&self) -> SuspendOrigin {

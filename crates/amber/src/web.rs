@@ -4216,6 +4216,7 @@ mod tests {
             protected: false,
             memory_limit_kb: 0,
             memory_limit_custom: false,
+            paused: None,
         }
     }
 

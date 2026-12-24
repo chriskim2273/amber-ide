@@ -31,6 +31,9 @@ enum Command {
         root: Option<PathBuf>,
         #[arg(long)]
         socket: Option<PathBuf>,
+        /// Read the machine's free memory from here instead (for tests).
+        #[arg(long, hide = true, default_value = "/proc/meminfo")]
+        meminfo: PathBuf,
     },
     /// Raw-mode terminal client — the `tmux attach` replacement. Detach with
     /// the prefix key then `d` (default `Ctrl-b`; remap via `AMBER_PREFIX=C-a`,
@@ -275,6 +278,9 @@ enum CtlAction {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
+    /// Resume every pane that was paused for lack of memory. Works without the
+    /// daemon, so it helps when that is what went wrong.
+    ThawAll,
     /// Ask the running daemon to flush a snapshot to the state store now.
     SnapshotNow {
         #[arg(long)]
@@ -437,7 +443,7 @@ fn main() -> anyhow::Result<()> {
         return run_new(&resolve_socket(None)?);
     };
     match command {
-        Command::Daemon { root, socket } => amber::daemon_main(root, socket),
+        Command::Daemon { root, socket, meminfo } => amber::daemon_main(root, socket, meminfo),
         Command::Attach { name, no_prefix, no_status, force, socket } => {
             run_attach(&resolve_socket(socket)?, name, no_prefix, no_status, force)
         }
@@ -478,6 +484,7 @@ fn main() -> anyhow::Result<()> {
             CtlAction::Memory { summary: _, details, json, socket } => {
                 run_memory(details, json, &resolve_socket(socket)?)
             }
+            CtlAction::ThawAll => run_thaw_all(),
             CtlAction::SnapshotNow { socket } => run_snapshot_now(&resolve_socket(socket)?),
             CtlAction::Install { dry_run, web } => run_install(dry_run, web),
             CtlAction::Uninstall { dry_run, purge_binary, purge_state, web } => {
@@ -497,6 +504,25 @@ fn main() -> anyhow::Result<()> {
             CtlAction::InstallPiExtension => run_install_pi_extension(),
         },
     }
+}
+
+fn run_thaw_all() -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let output = std::process::Command::new("systemctl")
+            .args(["--user", "show", "amber.service", "-p", "ControlGroup", "--value"])
+            .output()
+            .map_err(|e| anyhow::anyhow!("could not run systemctl: {e}"))?;
+        if !output.status.success() {
+            anyhow::bail!("systemctl: {}", String::from_utf8_lossy(&output.stderr).trim());
+        }
+        let group = String::from_utf8_lossy(&output.stdout);
+        let thawed = amber::cgroup::thaw_service(Path::new("/sys/fs/cgroup"), &group)?;
+        println!("thawed {thawed} pane(s)");
+    }
+    #[cfg(not(target_os = "linux"))]
+    println!("nothing to thaw on this system");
+    Ok(())
 }
 
 /// Resolve the agent binaries via the login shell and persist their paths in
@@ -2570,6 +2596,9 @@ fn ls_status(s: &proto::SessionInfo) -> String {
             notes.push(state.as_str());
         }
     }
+    if s.paused.is_some() {
+        notes.push("paused");
+    }
     if s.protected {
         notes.push("protected");
     }
@@ -3667,6 +3696,7 @@ mod tests {
             protected: false,
             memory_limit_kb: 0,
             memory_limit_custom: false,
+            paused: None,
         }
     }
 
@@ -3791,6 +3821,17 @@ mod tests {
         let mut guarded_parked = info("claude", true, Some("suspended"));
         guarded_parked.protected = true;
         assert_eq!(ls_status(&guarded_parked), "  (suspended, protected)");
+        let mut paused = info("shell", true, None);
+        paused.paused = Some(proto::PauseInfo {
+            since: 1,
+            grew_kb: 1,
+            over_ms: 1,
+            current_kb: 1,
+            biggest: None,
+            can_freeze: false,
+            auto_resume: true,
+        });
+        assert_eq!(ls_status(&paused), "  (paused)");
     }
 
     use amber_core::proto::Gauge;

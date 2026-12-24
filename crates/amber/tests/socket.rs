@@ -597,6 +597,59 @@ fn set_protected_persists_and_broadcasts_authoritative_delta() {
 }
 
 #[test]
+fn resolving_a_pause_tells_every_client_and_refuses_what_makes_no_sense() {
+    let (socket_path, manager, _dir) = start_daemon_with_manager();
+    let kind = amber_core::state::SessionKind::Shell;
+    let session = manager.create("paused-pane", "/tmp", kind).unwrap();
+    let info = amber_core::proto::PauseInfo {
+        since: 1,
+        grew_kb: 1,
+        over_ms: 1,
+        current_kb: 1,
+        biggest: None,
+        can_freeze: false,
+        auto_resume: true,
+    };
+    session.pause_with(info, || Ok(())).unwrap();
+
+    let mut watcher = connect_with_retry(&socket_path);
+    let mut watched = Decoder::new();
+    send(&mut watcher, &Frame::Control(ControlMsg::WatchSessions));
+    let is_paused = |frame: &Frame, expected: bool| match frame {
+        Frame::Control(
+            ControlMsg::Sessions { sessions }
+            | ControlMsg::SessionsChanged { added: sessions, .. },
+        ) => sessions.iter().any(|s| s.name == "paused-pane" && s.paused.is_some() == expected),
+        _ => false,
+    };
+    let patience = Duration::from_secs(5);
+    read_frame_until(&mut watcher, &mut watched, |frame| is_paused(frame, true), patience);
+
+    let mut stream = connect_with_retry(&socket_path);
+    let mut decoder = Decoder::new();
+    let mut resolve = |action| {
+        let name = "paused-pane".to_string();
+        send(&mut stream, &Frame::Control(ControlMsg::ResolvePause { name, action }));
+    };
+    resolve(amber_core::proto::PauseAction::Freeze);
+    resolve(amber_core::proto::PauseAction::Continue);
+    resolve(amber_core::proto::PauseAction::Continue);
+    read_frame_until(&mut watcher, &mut watched, |frame| is_paused(frame, false), patience);
+    for expected in ["only an agent", "session is not paused: paused-pane"] {
+        let error = read_frame_until(
+            &mut stream,
+            &mut decoder,
+            |frame| matches!(frame, Frame::Control(ControlMsg::Error { .. })),
+            patience,
+        );
+        assert!(
+            matches!(&error, Frame::Control(ControlMsg::Error { msg }) if msg.contains(expected)),
+            "{error:?}",
+        );
+    }
+}
+
+#[test]
 fn socket_create_pi_reports_pi_session_kind() {
     let (socket_path, _dir) = start_daemon();
     let mut stream = connect_with_retry(&socket_path);

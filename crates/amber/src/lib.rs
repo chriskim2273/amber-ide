@@ -41,6 +41,7 @@ pub mod muse;
 pub mod opencode;
 pub mod pane_jobs;
 pub mod pane_limit;
+pub mod pause_guard;
 pub mod pi;
 pub mod pi_bridge;
 pub mod platform;
@@ -64,7 +65,14 @@ pub mod winlifecycle;
 ///
 /// This shared entry point is used by the CLI and platform-specific daemon
 /// binaries. Supplying neither path preserves the CLI's platform defaults.
-pub fn daemon_main(root: Option<PathBuf>, socket: Option<PathBuf>) -> anyhow::Result<()> {
+///
+/// `meminfo` tells how much memory the machine has left: `/proc/meminfo`, or a
+/// stand-in that is rewritten in place.
+pub fn daemon_main(
+    root: Option<PathBuf>,
+    socket: Option<PathBuf>,
+    meminfo: PathBuf,
+) -> anyhow::Result<()> {
     let (root, socket_path) = platform::resolve_paths(root, socket)?;
     std::fs::create_dir_all(&root)?;
     #[cfg(unix)]
@@ -137,6 +145,9 @@ pub fn daemon_main(root: Option<PathBuf>, socket: Option<PathBuf>) -> anyhow::Re
     if refresh_pi_extension {
         pi::ensure_global_pi_extension();
     }
+    // A daemon that was killed can leave a pane paused, and whatever starts in
+    // a paused group never runs.
+    manager.thaw_all_workloads();
     manager.restore()?;
 
     #[cfg(windows)]
@@ -174,7 +185,9 @@ pub fn daemon_main(root: Option<PathBuf>, socket: Option<PathBuf>) -> anyhow::Re
         memory_config,
         pressure_config,
     );
-    memory_guard::start(Arc::clone(&manager), Arc::clone(&watchers));
+    let pausing = memory_guard::start(Arc::clone(&manager), Arc::clone(&watchers), meminfo);
+    #[cfg(not(unix))]
+    let _ = pausing;
 
     #[cfg(unix)]
     {
@@ -182,6 +195,9 @@ pub fn daemon_main(root: Option<PathBuf>, socket: Option<PathBuf>) -> anyhow::Re
         let mut signals = Signals::new([SIGTERM, SIGINT])?;
         thread::spawn(move || {
             if signals.forever().next().is_some() {
+                // First: a paused process can't act on being asked to stop.
+                pausing.stop();
+                manager.thaw_all_workloads();
                 // Clean marker ONLY after a successful final capture: a
                 // partial final snapshot must leave the next boot seeing
                 // an incomplete shutdown (crash reporting armed), never a
@@ -213,6 +229,7 @@ mod tests {
 
     #[test]
     fn daemon_entrypoint_is_available_to_secondary_binaries() {
-        let _: fn(Option<PathBuf>, Option<PathBuf>) -> anyhow::Result<()> = super::daemon_main;
+        let _: fn(Option<PathBuf>, Option<PathBuf>, PathBuf) -> anyhow::Result<()> =
+            super::daemon_main;
     }
 }

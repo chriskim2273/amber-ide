@@ -5,20 +5,25 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use amber_core::proto::{ControlMsg, JobInfo, MemoryGuardKind};
 
 use crate::manager::SessionManager;
 use crate::memory_history::{self, HistoryRecord, HistoryWriter, PaneRecord};
 use crate::pane_jobs::{self, JobProcess};
-use crate::pane_limit;
+use crate::pane_limit::{self, format_memory};
+use crate::pause_guard::{
+    Pane, PaneFiles, PauseEvent, PauseGuard, PauseSwitch, SharedTable, Table,
+};
 use crate::procinfo::parse_meminfo_kb;
 use crate::pty::{PtySession, SuspendOrigin};
 use crate::watchers::Watchers;
 
+const WATCH_EVERY: Duration = Duration::from_secs(1);
 const CONFIG_CHECK_MS: u64 = 5_000;
 const MARK_EVERY_MS: u64 = 2_000;
 /// An agent that dies twice within this time won't fit: stop restarting it.
@@ -29,6 +34,12 @@ const PARK_PATIENCE_MS: u64 = 10_000;
 const HISTORY_EVERY_MS: u64 = 30_000;
 /// How many apps outside Amber a record names.
 const OUTSIDE_GROUPS: usize = 5;
+/// How long a pane may say it is paused while it is running, as when its
+/// supervisor just started a new agent.
+const STALE_PAUSE_MS: u64 = 1_000;
+/// How long a pane may be paused without saying so. Freezing an agent leaves it
+/// like that until its supervisor has stopped everything.
+const STRAY_FREEZE_MS: u64 = 5_000;
 
 /// One live pane, as the guard threads see it.
 pub struct PaneRef {
@@ -37,23 +48,57 @@ pub struct PaneRef {
     pub session: Arc<PtySession>,
     /// The limit in force. `None` when the pane runs without one.
     pub limit_kb: Option<u64>,
+    /// An agent whose conversation can be resumed later.
+    pub can_freeze: bool,
+    pub workload: Option<PathBuf>,
 }
 
-/// Start the pane watcher. Does nothing where panes can't be contained.
-pub fn start(manager: Arc<SessionManager>, watchers: Arc<Watchers>) {
+/// Start the guard threads. Does nothing where panes can't be contained.
+pub fn start(
+    manager: Arc<SessionManager>,
+    watchers: Arc<Watchers>,
+    meminfo: PathBuf,
+) -> PauseSwitch {
     if !manager.cgroup_memory_enabled() {
-        return;
+        return PauseSwitch::default();
     }
-    let spawned = thread::Builder::new().name("pane-watch".into()).spawn(move || {
-        let mut watch = PaneWatch::new(manager, watchers);
+    let (mut watch, mut guard, switch) = connect(manager, watchers, meminfo);
+    let watching = thread::Builder::new().name("pane-watch".into()).spawn(move || {
+        let mut next = Instant::now() + WATCH_EVERY;
         loop {
-            thread::sleep(Duration::from_secs(1));
+            let wait = next.saturating_duration_since(Instant::now());
+            match watch.events.recv_timeout(wait) {
+                Ok(event) => {
+                    watch.explain(event);
+                    continue;
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => thread::sleep(wait),
+            }
+            next = Instant::now() + WATCH_EVERY;
             watch.tick(crate::pty::monotonic_ms());
         }
     });
-    if let Err(error) = spawned {
-        eprintln!("amber daemon: could not start the pane watcher: {error}");
+    let guarding = thread::Builder::new().name("guard".into()).spawn(move || loop {
+        thread::sleep(guard.tick(crate::pty::monotonic_ms()));
+    });
+    for error in [watching.err(), guarding.err()].into_iter().flatten() {
+        eprintln!("amber daemon: could not start a memory guard thread: {error}");
     }
+    switch
+}
+
+/// The two halves: one that acts, and one that prepares and explains.
+fn connect(
+    manager: Arc<SessionManager>,
+    watchers: Arc<Watchers>,
+    meminfo: PathBuf,
+) -> (PaneWatch, PauseGuard, PauseSwitch) {
+    let table = SharedTable::default();
+    let switch = PauseSwitch::default();
+    let (tell, events) = mpsc::channel();
+    let guard = PauseGuard::new(Arc::clone(&table), meminfo.clone(), tell, switch.clone());
+    (PaneWatch::new(manager, watchers, meminfo, table, events), guard, switch)
 }
 
 /// What the watcher remembers about one pane between looks.
@@ -72,6 +117,12 @@ struct Seen {
     last_agent_death_ms: Option<u64>,
     /// The agent died again. Give up parking its pane at this time.
     park: Option<(u64, Kill)>,
+    /// Handed to the guard thread, which can't open files when it matters.
+    files: Option<Arc<PaneFiles>>,
+    /// Since when the pane has been saying "paused" (`true`) or "running"
+    /// while the opposite was true.
+    contradiction: Option<(bool, u64)>,
+    pause_failed: bool,
 }
 
 /// What was killed, and the limit it was killed for (0: the whole machine).
@@ -83,10 +134,11 @@ struct Kill {
 struct PaneWatch {
     manager: Arc<SessionManager>,
     watchers: Arc<Watchers>,
+    table: SharedTable,
+    events: Receiver<PauseEvent>,
     next_config_check_ms: u64,
     next_mark_ms: u64,
     seen: HashMap<u32, Seen>,
-    /// `/proc/meminfo`, except in tests.
     meminfo: PathBuf,
     history: HistoryWriter,
     next_history_ms: u64,
@@ -95,15 +147,23 @@ struct PaneWatch {
 }
 
 impl PaneWatch {
-    fn new(manager: Arc<SessionManager>, watchers: Arc<Watchers>) -> Self {
+    fn new(
+        manager: Arc<SessionManager>,
+        watchers: Arc<Watchers>,
+        meminfo: PathBuf,
+        table: SharedTable,
+        events: Receiver<PauseEvent>,
+    ) -> Self {
         let history = HistoryWriter::new(manager.root().join("memory-history"));
         Self {
             manager,
             watchers,
+            table,
+            events,
             next_config_check_ms: 0,
             next_mark_ms: 0,
             seen: HashMap::new(),
-            meminfo: "/proc/meminfo".into(),
+            meminfo,
             history,
             next_history_ms: 0,
             history_failed: false,
@@ -121,10 +181,148 @@ impl PaneWatch {
         }
         let panes = self.manager.guard_panes();
         self.seen.retain(|slot, _| panes.iter().any(|pane| pane.slot == *slot));
+        while let Ok(event) = self.events.try_recv() {
+            self.explain(event);
+        }
         for pane in &panes {
             self.look_at(pane, mark_due, now_ms);
+            self.settle_contradiction(pane, now_ms);
         }
+        self.prepare_guard(&panes);
         self.record_history(&panes, now_ms);
+    }
+
+    /// Give the guard thread what it needs for the next second.
+    fn prepare_guard(&mut self, panes: &[PaneRef]) {
+        let settings = self.manager.memory_settings().normalized();
+        let lines = (settings.pause_below_pct, settings.clear_above_pct);
+        let mut table =
+            Table { lines: settings.emergency_pause.then_some(lines), panes: Vec::new() };
+        for pane in panes {
+            let Some(seen) = self.seen.get_mut(&pane.slot) else { continue };
+            if seen.files.is_none() {
+                let opened = pane.workload.as_ref().map(|workload| PaneFiles::open(workload));
+                seen.files = opened.and_then(Result::ok).map(Arc::new);
+            }
+            let Some(files) = &seen.files else { continue };
+            table.panes.push(Pane {
+                slot: pane.slot,
+                epoch: seen.epoch,
+                session: Arc::clone(&pane.session),
+                files: Arc::clone(files),
+                can_freeze: pane.can_freeze,
+            });
+        }
+        // The old table is dropped, and its files closed, outside the lock.
+        let old = std::mem::replace(&mut *self.table.lock().unwrap(), Arc::new(table));
+        drop(old);
+    }
+
+    /// Whatever goes wrong, no pane may stay paused without the user knowing,
+    /// or say that it is paused when it isn't.
+    fn settle_contradiction(&mut self, pane: &PaneRef, now_ms: u64) {
+        let Some(seen) = self.seen.get_mut(&pane.slot) else { return };
+        let says_paused = pane.session.is_paused();
+        if says_paused == self.manager.pane_frozen(pane.slot) {
+            seen.contradiction = None;
+            return;
+        }
+        let since = match seen.contradiction {
+            Some((said, since)) if said == says_paused => since,
+            _ => now_ms,
+        };
+        seen.contradiction = Some((says_paused, since));
+        let patience = if says_paused { STALE_PAUSE_MS } else { STRAY_FREEZE_MS };
+        if now_ms - since < patience {
+            return;
+        }
+        seen.contradiction = None;
+        if says_paused {
+            if let Ok(true) = pane.session.resume_with(|| Ok(())) {
+                self.tell_resumed(&pane.name, "continued: it was resumed from outside");
+            }
+        } else {
+            let result = self.manager.thaw_stray(pane.slot);
+            eprintln!("amber daemon: resumed {}, paused for no known reason: {result:?}", pane.name);
+        }
+    }
+
+    /// Tell the user what the guard thread did.
+    fn explain(&mut self, event: PauseEvent) {
+        let (slot, epoch) = match event {
+            PauseEvent::Outside => return self.tell_outside_pressure(),
+            PauseEvent::Paused { slot, epoch }
+            | PauseEvent::Resumed { slot, epoch }
+            | PauseEvent::Failed { slot, epoch, .. } => (slot, epoch),
+        };
+        let panes = self.manager.guard_panes();
+        let is_it = |pane: &&PaneRef| {
+            pane.slot == slot && pane.session.scrollback_epoch() == epoch
+        };
+        // Closed in the meantime: nothing left to explain.
+        let Some(pane) = panes.iter().find(is_it) else { return };
+        match event {
+            PauseEvent::Paused { .. } => self.tell_paused(pane),
+            PauseEvent::Resumed { .. } => {
+                self.tell_resumed(&pane.name, "continued: there is enough memory again");
+            }
+            PauseEvent::Failed { error, .. } => {
+                let seen = self.seen.entry(slot).or_default();
+                if !std::mem::replace(&mut seen.pause_failed, true) {
+                    eprintln!("amber daemon: could not pause or resume {}: {error}", pane.name);
+                }
+            }
+            PauseEvent::Outside => {}
+        }
+    }
+
+    fn tell_paused(&self, pane: &PaneRef) {
+        let members = pane_jobs::sample(&self.manager.pane_pids(pane.slot));
+        let principal =
+            pane.session.pid().and_then(|pid| pane_jobs::principal_pid(pid, &members));
+        if let Some(job) = principal.and_then(|pid| pane_jobs::biggest_job(pid, &members)) {
+            pane.session.set_pause_job(job);
+        }
+        // Already going again.
+        let Some(info) = pane.session.pause_info() else { return };
+        let mut detail = format!(
+            "paused because the machine is almost out of memory: it grew {} in {} s and holds {}",
+            format_memory(info.grew_kb),
+            info.over_ms.div_ceil(1_000),
+            format_memory(info.current_kb),
+        );
+        if let Some(job) = &info.biggest {
+            detail += &format!("; biggest job {}, {}", job.label, format_memory(job.rss_kb));
+        }
+        let name = Some(pane.name.as_str());
+        self.manager.record_recovery_event("warn", "memory.paused", name, detail, None);
+        self.publish(&pane.name, MemoryGuardKind::Paused, info.biggest);
+    }
+
+    fn tell_resumed(&self, name: &str, detail: &str) {
+        self.manager.record_recovery_event("info", "memory.resumed", Some(name), detail, None);
+        self.publish(name, MemoryGuardKind::Resumed, None);
+    }
+
+    fn publish(&self, name: &str, kind: MemoryGuardKind, job: Option<JobInfo>) {
+        publish_pause_change(&self.manager, &self.watchers, name, Some(kind), job);
+    }
+
+    fn tell_outside_pressure(&self) {
+        let largest = self.manager.cgroup_location().and_then(|(mount, own)| {
+            memory_history::outside_groups(mount, own, current_uid(), 1).pop()
+        });
+        // The largest is only the most likely cause.
+        let job =
+            largest.map(|app| JobInfo { label: app.label, rss_kb: app.kb, certain: false });
+        let mut detail =
+            "the machine is almost out of memory because of something outside Amber".to_string();
+        if let Some(job) = &job {
+            detail += &format!("; the largest is {}, {}", job.label, format_memory(job.rss_kb));
+        }
+        self.manager.record_recovery_event("warn", "memory.outside_pressure", None, detail, None);
+        let event = guard_event(MemoryGuardKind::OutsidePressure, None, job);
+        self.watchers.broadcast_guard(&event);
     }
 
     /// Every 30 s, and every second while less than a fifth of the memory is
@@ -255,6 +453,34 @@ fn is_among(process: &JobProcess, others: &[JobProcess]) -> bool {
     others.iter().any(|o| (o.pid, o.start_time) == (process.pid, process.start_time))
 }
 
+/// A guard event that has nothing to do with a pane's own limit.
+fn guard_event(kind: MemoryGuardKind, name: Option<&str>, job: Option<JobInfo>) -> ControlMsg {
+    ControlMsg::MemoryGuard {
+        kind,
+        name: name.map(str::to_string),
+        job,
+        limit_kb: 0,
+        suggested_limit_kb: 0,
+        at: unix_now(),
+    }
+}
+
+/// Send every client the pane as it is now, and what just happened to it.
+pub(crate) fn publish_pause_change(
+    manager: &SessionManager,
+    watchers: &Watchers,
+    name: &str,
+    kind: Option<MemoryGuardKind>,
+    job: Option<JobInfo>,
+) {
+    if let Ok(info) = manager.session_info(name) {
+        watchers.broadcast(&ControlMsg::SessionsChanged { added: vec![info], removed: vec![] });
+    }
+    if let Some(kind) = kind {
+        watchers.broadcast_guard(&guard_event(kind, Some(name), job));
+    }
+}
+
 /// Tell the user what was stopped and why.
 fn report(
     manager: &SessionManager,
@@ -301,7 +527,7 @@ fn report(
     });
 }
 
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
@@ -342,6 +568,7 @@ mod tests {
     use super::*;
     use crate::cgroup::CgroupManager;
     use crate::pty::SuspendOrigin;
+    use amber_core::proto::PauseAction;
     use amber_core::state::{Config, MemoryConfig, SessionKind, StateStore};
 
     #[cfg(target_os = "linux")]
@@ -383,6 +610,9 @@ mod tests {
         cgroups: tempfile::TempDir,
         manager: Arc<SessionManager>,
         watch: PaneWatch,
+        guard: PauseGuard,
+        stop: PauseSwitch,
+        now: u64,
         client: crate::transport::LocalStream,
         decoder: amber_core::proto::Decoder,
         _writer: Arc<std::sync::Mutex<crate::transport::LocalWriter>>,
@@ -410,6 +640,7 @@ mod tests {
                 );
             });
             std::fs::create_dir_all(bench.workload()).unwrap();
+            std::fs::write(bench.workload().join("cgroup.freeze"), "0").unwrap();
             let supervisor = bench.pane().session.pid().unwrap();
             let path = format!("/proc/{supervisor}/task/{supervisor}/children");
             let children = std::fs::read_to_string(path).unwrap();
@@ -455,9 +686,71 @@ mod tests {
             let (client, server) = crate::transport::test_pair().unwrap();
             let writer = Arc::new(std::sync::Mutex::new(server.into_split().unwrap().1));
             watchers.register_guard(&writer, 1);
-            let watch = PaneWatch::new(Arc::clone(&manager), watchers);
+            let meminfo = dir.path().join("meminfo");
+            std::fs::write(&meminfo, "MemTotal: 33554432 kB\nMemAvailable: 16777216 kB\n").unwrap();
+            let (watch, guard, stop) = connect(Arc::clone(&manager), watchers, meminfo);
             let decoder = amber_core::proto::Decoder::new();
-            Bench { dir, cgroups, manager, watch, client, decoder, _writer: writer }
+            let now = 1_000_000;
+            Bench {
+                dir,
+                cgroups,
+                manager,
+                watch,
+                guard,
+                stop,
+                now,
+                client,
+                decoder,
+                _writer: writer,
+            }
+        }
+
+        fn set_free_mib(&self, mib: u64) {
+            let body = format!("MemTotal: 33554432 kB\nMemAvailable: {} kB\n", mib * 1024);
+            std::fs::write(self.dir.path().join("meminfo"), body).unwrap();
+        }
+
+        fn set_private_mib(&self, mib: u64) {
+            let body = format!("anon {}\nfile 99999999999\nshmem 0\n", mib << 20);
+            std::fs::write(self.workload().join("memory.stat"), body).unwrap();
+        }
+
+        /// The pane grows by 256 MiB four times a second, until it is paused
+        /// or little is left.
+        fn fill_up(&mut self) {
+            for step in 0..10 {
+                if self.frozen() {
+                    return;
+                }
+                self.set_free_mib(3_600 - 256 * step);
+                self.set_private_mib(1_024 + 256 * step);
+                self.now += 250;
+                self.guard.tick(self.now);
+            }
+        }
+
+        /// A pane that the guard has just paused.
+        fn pause(&mut self) -> Arc<PtySession> {
+            let session = self.pane().session;
+            self.set_private_mib(1_024);
+            self.watch.tick(self.now);
+            self.fill_up();
+            assert!(session.pause_info().is_some(), "not paused");
+            session
+        }
+
+        fn frozen(&self) -> bool {
+            self.manager.pane_frozen(1)
+        }
+
+        fn resolve(&self, action: PauseAction) -> Result<(), String> {
+            self.manager.resolve_pause("amber-1-1-0-pane", action).map_err(|e| e.to_string())
+        }
+
+        fn resume(&mut self) {
+            self.resolve(PauseAction::Continue).unwrap();
+            self.now += 250;
+            self.guard.tick(self.now);
         }
 
         fn workload(&self) -> std::path::PathBuf {
@@ -670,7 +963,6 @@ mod tests {
             );
             std::fs::write(&meminfo, body).unwrap();
         };
-        bench.watch.meminfo = meminfo.clone();
         std::fs::write(bench.workload().join("memory.current"), "2048000\n").unwrap();
         std::fs::write(bench.workload().join("memory.swap.current"), "1024\n").unwrap();
 
@@ -699,6 +991,325 @@ mod tests {
         bench.watch.tick(65_000);
         bench.watch.tick(66_000);
         assert_eq!(history(&bench).len(), 7);
+        bench.manager.remove("amber-1-1-0-pane").unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_guard_pauses_the_growing_pane_and_says_why() {
+        let mut bench = Bench::new();
+        let session = bench.pause();
+        assert!(bench.frozen());
+        let info = session.pause_info().unwrap();
+        assert!(info.grew_kb >= 256 * 1024 && info.over_ms <= 3_000, "{info:?}");
+        assert!(info.current_kb >= 1_280 * 1024, "{info:?}");
+        assert!(info.auto_resume && !info.can_freeze && info.since > 1_700_000_000, "{info:?}");
+        assert_eq!(bench.manager.session_infos().unwrap()[0].paused, Some(info));
+
+        assert_eq!(bench.event(), None, "the guard thread itself tells nobody");
+        bench.watch.tick(bench.now);
+        let Some(ControlMsg::MemoryGuard { kind, name, limit_kb, .. }) = bench.event() else {
+            panic!("no guard event");
+        };
+        assert_eq!((kind, limit_kb), (MemoryGuardKind::Paused, 0));
+        assert_eq!(name.as_deref(), Some("amber-1-1-0-pane"));
+        let details = bench.recorded("memory.paused");
+        assert!(details.len() == 1 && details[0].contains("grew"), "{details:?}");
+        bench.manager.remove("amber-1-1-0-pane").unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_guard_works_while_the_manager_is_locked() {
+        let mut bench = Bench::new();
+        let session = bench.pane().session;
+        bench.set_private_mib(1_024);
+        bench.watch.tick(bench.now);
+        let manager = Arc::clone(&bench.manager);
+        let (locked, is_locked) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let holder = thread::spawn(move || {
+            crate::manager::tests::while_sessions_are_locked(&manager, || {
+                locked.send(()).unwrap();
+                // Dropping the sender lets go, so a failure can't hang here.
+                let _ = released.recv_timeout(Duration::from_secs(2));
+            })
+        });
+        is_locked.recv().unwrap();
+        let started = std::time::Instant::now();
+        bench.fill_up();
+        assert!(session.pause_info().is_some() && bench.frozen());
+        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+        assert!(!holder.is_finished());
+        drop(release);
+        holder.join().unwrap();
+        bench.manager.remove("amber-1-1-0-pane").unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn typing_into_a_paused_pane_is_refused() {
+        let mut bench = Bench::new();
+        bench.pause();
+        let type_x = |bench: &Bench| bench.manager.admit_input("amber-1-1-0-pane", b"x");
+        let error = type_x(&bench).err().unwrap().to_string();
+        assert_eq!(error, "session is paused: the machine is low on memory");
+        bench.resolve(PauseAction::Continue).unwrap();
+        assert!(type_x(&bench).is_ok());
+        bench.manager.remove("amber-1-1-0-pane").unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn continue_thaws_and_tells_the_policy() {
+        let mut bench = Bench::new();
+        let session = bench.pause();
+        bench.resume();
+        assert!(!bench.frozen() && session.pause_info().is_none());
+        assert_eq!(bench.recorded("memory.resumed").len(), 1);
+
+        bench.now += 40_000;
+        bench.fill_up();
+        assert!(!bench.frozen(), "left alone for a minute");
+        bench.now += 30_000;
+        bench.fill_up();
+        assert!(bench.frozen());
+        bench.manager.remove("amber-1-1-0-pane").unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_paused_pane_goes_on_by_itself_once_there_is_memory() {
+        let mut bench = Bench::new();
+        let session = bench.pause();
+        bench.watch.tick(bench.now);
+        assert_eq!(kind_of(bench.event()), Some(MemoryGuardKind::Paused));
+        bench.set_free_mib(9_000);
+        for _ in 0..11 {
+            bench.now += 1_000;
+            bench.guard.tick(bench.now);
+        }
+        assert!(!bench.frozen() && session.pause_info().is_none());
+        bench.watch.tick(bench.now);
+        assert_eq!(kind_of(bench.event()), Some(MemoryGuardKind::Resumed));
+        assert_eq!(bench.recorded("memory.resumed").len(), 1);
+        bench.manager.remove("amber-1-1-0-pane").unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn sleeping() -> std::process::Child {
+        std::process::Command::new("sleep").arg("30").spawn().unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn job_of(pids: Vec<(u32, u64)>) -> pane_jobs::JobTree {
+        pane_jobs::JobTree { label: "vitest".into(), rss_kb: 5 << 20, pids }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stop_biggest_job_kills_only_the_job_that_was_shown() {
+        let mut bench = Bench::new();
+        let session = bench.pause();
+        assert_eq!(bench.resolve(PauseAction::StopBiggestJob).unwrap_err(), "there is no job to stop");
+        assert!(bench.frozen());
+
+        let (mut shown, mut other) = (sleeping(), sleeping());
+        let started = |child: &std::process::Child| {
+            crate::procinfo::process_start_time(child.id()).unwrap()
+        };
+        // The second pid now belongs to another process than the one shown.
+        let pids = vec![(shown.id(), started(&shown)), (other.id(), started(&other) - 1)];
+        session.set_pause_job(job_of(pids));
+        let biggest = session.pause_info().unwrap().biggest.unwrap();
+        assert_eq!((biggest.label.as_str(), biggest.rss_kb), ("vitest", 5 << 20));
+
+        bench.resolve(PauseAction::StopBiggestJob).unwrap();
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(shown.wait().unwrap().signal(), Some(9));
+        assert!(other.try_wait().unwrap().is_none(), "killed a process nobody asked to stop");
+        assert!(!bench.frozen() && session.pause_info().is_none());
+        assert!(bench.recorded("memory.resumed")[0].contains("vitest"));
+        other.kill().unwrap();
+        other.wait().unwrap();
+        bench.manager.remove("amber-1-1-0-pane").unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stop_biggest_job_when_it_already_ended_just_resumes() {
+        let mut bench = Bench::new();
+        let session = bench.pause();
+        let mut job = sleeping();
+        let started = crate::procinfo::process_start_time(job.id()).unwrap();
+        session.set_pause_job(job_of(vec![(job.id(), started)]));
+        job.kill().unwrap();
+        job.wait().unwrap();
+        bench.resolve(PauseAction::StopBiggestJob).unwrap();
+        assert!(!bench.frozen() && session.pause_info().is_none());
+        bench.manager.remove("amber-1-1-0-pane").unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn freeze_is_refused_for_shells_and_agents_without_a_conversation() {
+        let refusal = "only an agent with a recorded conversation can be frozen";
+        let mut shell = Bench::new();
+        shell.pause();
+        assert_eq!(shell.resolve(PauseAction::Freeze).unwrap_err(), refusal);
+        assert!(shell.frozen());
+        shell.manager.remove("amber-1-1-0-pane").unwrap();
+
+        let (mut bench, _) = Bench::with_agent();
+        let session = bench.pause();
+        assert!(!session.pause_info().unwrap().can_freeze);
+        assert_eq!(bench.resolve(PauseAction::Freeze).unwrap_err(), refusal);
+        bench.resume();
+
+        StateStore::new(bench.dir.path())
+            .write_claude(
+                "amber-1-1-0-pane",
+                &amber_core::state::ClaudeMeta {
+                    session_file: None,
+                    agent_kind: None,
+                    session_id: "a-conversation".into(),
+                    cwd: bench.dir.path().into(),
+                    updated: 1,
+                },
+            )
+            .unwrap();
+        bench.now += 61_000;
+        bench.pause();
+        assert!(session.pause_info().unwrap().can_freeze);
+        bench.resolve(PauseAction::Freeze).unwrap();
+        assert_eq!(session.pause_info(), None);
+        assert_eq!(session.suspend_origin(), SuspendOrigin::Manual);
+        assert!(bench.frozen(), "the supervisor thaws it once nothing is left to grow");
+        session.kill().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resolving_a_pane_that_is_not_paused_is_a_clear_error() {
+        let bench = Bench::new();
+        for action in [PauseAction::Continue, PauseAction::StopBiggestJob, PauseAction::Freeze] {
+            let error = bench.resolve(action).unwrap_err();
+            assert_eq!(error, "session is not paused: amber-1-1-0-pane");
+        }
+        let error = bench.manager.resolve_pause("nobody", PauseAction::Continue).unwrap_err();
+        assert_eq!(error.to_string(), "no such session: nobody");
+        bench.manager.remove("amber-1-1-0-pane").unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn closing_or_renaming_a_paused_pane_leaves_nothing_frozen() {
+        let mut bench = Bench::new();
+        bench.pause();
+        let renamed = bench.manager.rename("amber-1-1-0-pane", "amber-1-2-0-pane").unwrap();
+        assert_eq!(renamed.paused, None);
+        assert!(!bench.frozen());
+        bench.manager.remove("amber-1-2-0-pane").unwrap();
+
+        let mut bench = Bench::new();
+        bench.pause();
+        bench.manager.remove("amber-1-1-0-pane").unwrap();
+        assert!(!bench.workload().exists());
+        // The guard still has the old pane in its table for a moment.
+        bench.set_free_mib(9_000);
+        for _ in 0..12 {
+            bench.now += 1_000;
+            bench.guard.tick(bench.now);
+        }
+        bench.watch.tick(bench.now);
+        assert!(!bench.workload().exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn turning_emergency_pause_off_resumes_every_pane() {
+        let mut bench = Bench::new();
+        let session = bench.pause();
+        let memory = MemoryConfig { emergency_pause: false, ..Default::default() };
+        let config = Config { memory, ..Default::default() };
+        StateStore::new(bench.dir.path()).save_config(&config).unwrap();
+        bench.now += 5_000;
+        bench.watch.tick(bench.now);
+        bench.guard.tick(bench.now);
+        assert!(!bench.frozen() && session.pause_info().is_none());
+        bench.fill_up();
+        assert!(!bench.frozen());
+        bench.manager.remove("amber-1-1-0-pane").unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn daemon_start_and_shutdown_thaw_everything() {
+        // Left behind by a daemon that was killed.
+        let mut bench = Bench::new();
+        std::fs::write(bench.workload().join("cgroup.freeze"), "1").unwrap();
+        bench.manager.thaw_all_workloads();
+        assert!(!bench.frozen());
+
+        let session = bench.pause();
+        bench.stop.stop();
+        bench.manager.thaw_all_workloads();
+        assert!(!bench.frozen() && session.pause_info().is_none());
+        bench.now += 5_000;
+        bench.fill_up();
+        assert!(!bench.frozen(), "paused again on the way out");
+        bench.manager.remove("amber-1-1-0-pane").unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_freeze_nobody_accounts_for_is_undone() {
+        let mut bench = Bench::new();
+        std::fs::write(bench.workload().join("cgroup.freeze"), "1").unwrap();
+        // Freezing an agent leaves its group paused until that is emptied.
+        for second in 0..5 {
+            bench.watch.tick(second * 1_000);
+            assert!(bench.frozen(), "after {second} s");
+        }
+        bench.watch.tick(5_000);
+        assert!(!bench.frozen());
+        bench.manager.remove("amber-1-1-0-pane").unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pane_resumed_behind_our_back_is_not_shown_as_paused() {
+        // By `amber ctl thaw-all`, or by a supervisor that started a new agent.
+        let mut bench = Bench::new();
+        let session = bench.pause();
+        bench.watch.tick(bench.now);
+        assert_eq!(kind_of(bench.event()), Some(MemoryGuardKind::Paused));
+        std::fs::write(bench.workload().join("cgroup.freeze"), "0").unwrap();
+        bench.watch.tick(bench.now + 1_000);
+        bench.watch.tick(bench.now + 2_000);
+        assert_eq!(session.pause_info(), None);
+        assert_eq!(kind_of(bench.event()), Some(MemoryGuardKind::Resumed));
+        bench.manager.remove("amber-1-1-0-pane").unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pressure_from_outside_is_reported_without_pausing_anyone() {
+        let mut bench = Bench::new();
+        bench.set_private_mib(1_024);
+        bench.watch.tick(bench.now);
+        for step in 0..10 {
+            bench.set_free_mib(3_600 - 256 * step);
+            bench.now += 250;
+            bench.guard.tick(bench.now);
+        }
+        assert!(!bench.frozen());
+        bench.watch.tick(bench.now);
+        let Some(ControlMsg::MemoryGuard { kind, name, .. }) = bench.event() else {
+            panic!("no guard event");
+        };
+        assert_eq!((kind, name), (MemoryGuardKind::OutsidePressure, None));
+        assert_eq!(bench.recorded("memory.outside_pressure").len(), 1);
         bench.manager.remove("amber-1-1-0-pane").unwrap();
     }
 

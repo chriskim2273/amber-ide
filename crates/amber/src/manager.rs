@@ -12,7 +12,8 @@ use std::sync::mpsc::SyncSender;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use amber_core::proto::{
-    ClosedSessionInfo, ControlMsg, MemoryDetailsReport, RecoveryEvent, SearchResult, SessionInfo,
+    ClosedSessionInfo, ControlMsg, MemoryDetailsReport, PauseAction, RecoveryEvent, SearchResult,
+    SessionInfo,
 };
 use amber_core::ring::HistoryStamp;
 use amber_core::state::{
@@ -3443,10 +3444,92 @@ impl SessionManager {
             self.apply_pane_limit(slot, previous_mb);
             return Err(error);
         }
+        self.session_info(name)
+    }
+
+    pub fn session_info(&self, name: &str) -> anyhow::Result<SessionInfo> {
         self.session_infos()?
             .into_iter()
             .find(|info| info.name == name)
-            .ok_or_else(|| anyhow::anyhow!("session {name} vanished after its limit changed"))
+            .ok_or_else(|| anyhow::anyhow!("no such session: {name}"))
+    }
+
+    /// Let a pane go on that was paused for lack of memory. `Ok(false)` when it
+    /// wasn't, or someone else just did.
+    fn thaw_paused(&self, slot: u32, session: &PtySession) -> std::io::Result<bool> {
+        session.resume_with(|| self.cgroups.set_workload_frozen(slot, false).map(|_| ()))
+    }
+
+    /// Resume every paused pane, including any left behind by another daemon.
+    pub fn thaw_all_workloads(&self) {
+        for pane in self.guard_panes() {
+            // `thaw_all` covers the ones that fail here.
+            let _ = self.thaw_paused(pane.slot, &pane.session);
+        }
+        if let Err(error) = self.cgroups.thaw_all() {
+            eprintln!("amber daemon: could not resume a paused pane: {error}");
+        }
+    }
+
+    /// Resume whatever is paused in a pane without anyone knowing why.
+    pub(crate) fn thaw_stray(&self, slot: u32) -> std::io::Result<()> {
+        self.cgroups.set_workload_frozen(slot, false).map(|_| ())
+    }
+
+    pub(crate) fn pane_frozen(&self, slot: u32) -> bool {
+        self.cgroups.workload_frozen(slot)
+    }
+
+    /// Do what the user chose for a pane that is paused for lack of memory.
+    pub fn resolve_pause(&self, name: &str, action: PauseAction) -> anyhow::Result<()> {
+        let session = self
+            .session(name)
+            .ok_or_else(|| anyhow::anyhow!("no such session: {name}"))?;
+        let not_paused = || anyhow::anyhow!("session is not paused: {name}");
+        let Some(info) = session.pause_info() else { return Err(not_paused()) };
+        let detail = match action {
+            PauseAction::Freeze => {
+                let meta = self.effective_meta_for(name, &session)?;
+                if !meta.is_some_and(|meta| self.can_freeze(&meta)) {
+                    anyhow::bail!("only an agent with a recorded conversation can be frozen");
+                }
+                self.suspend(name, SuspendOrigin::Manual)?;
+                let detail = "manually suspended while paused for lack of memory";
+                self.record_recovery_event("info", "session.suspended", Some(name), detail, None);
+                return Ok(());
+            }
+            PauseAction::Continue => "continued by the user".to_string(),
+            PauseAction::StopBiggestJob => {
+                let (Some(job), Some(shown)) = (session.pause_job(), &info.biggest) else {
+                    anyhow::bail!("there is no job to stop");
+                };
+                crate::pane_jobs::stop(&job);
+                let size = pane_limit::format_memory(shown.rss_kb);
+                format!("continued after the user stopped {} ({size})", shown.label)
+            }
+        };
+        let _transition = session.lock_suspend_transition();
+        self.ensure_current_session(name, &session)?;
+        let meta = self
+            .effective_meta_for(name, &session)?
+            .ok_or_else(|| anyhow::anyhow!("session {name} vanished from the store"))?;
+        if action == PauseAction::Continue {
+            session.set_continued();
+        }
+        match self.thaw_paused(meta.slot, &session) {
+            Ok(true) => {}
+            // It went on by itself just now, which is what the user wanted.
+            Ok(false) => return Ok(()),
+            Err(error) => anyhow::bail!("could not resume {name}: {error}"),
+        }
+        self.record_recovery_event("info", "memory.resumed", Some(name), detail, None);
+        Ok(())
+    }
+
+    /// Whether freezing would lose nothing: there is a conversation to resume.
+    fn can_freeze(&self, meta: &SessionMeta) -> bool {
+        let recorded = || self.store.read_claude(&meta.name).ok().flatten();
+        meta.kind.is_agent() && recorded().is_some_and(|claude| !claude.session_id.is_empty())
     }
 
     /// Pick up edits to `[memory]` in the config file. A file that can't be
@@ -3491,9 +3574,12 @@ impl SessionManager {
             .into_iter()
             .filter(|(_, session)| session.is_alive())
             .filter_map(|(name, session)| {
-                let slot = self.effective_meta_for(&name, &session).ok()??.slot;
+                let meta = self.effective_meta_for(&name, &session).ok()??;
+                let slot = meta.slot;
                 let limit_kb = Some(self.pane_limit_in_force_kb(slot)).filter(|kb| *kb > 0);
-                Some(PaneRef { slot, name, session, limit_kb })
+                let can_freeze = self.can_freeze(&meta);
+                let workload = self.cgroups.workload_path(slot);
+                Some(PaneRef { slot, name, session, limit_kb, can_freeze, workload })
             })
             .collect()
     }
@@ -3680,12 +3766,14 @@ impl SessionManager {
     }
 
     fn suspend_supervisor(&self, name: &str, session: &PtySession) -> anyhow::Result<()> {
-        #[cfg(unix)] return Self::signal_supervisor(name, session, nix::libc::SIGUSR1);
+        #[cfg(unix)]
+        Self::signal_supervisor(name, session, nix::libc::SIGUSR1)?;
         #[cfg(not(unix))]
-        {
-            let _ = session;
-            self.send_supervisor_command(name, true)
-        }
+        self.send_supervisor_command(name, true)?;
+        // A paused pane is no longer just paused. Its group stays that way
+        // until the supervisor has emptied it, so that nothing grows meanwhile.
+        let _ = session.resume_with(|| Ok(()));
+        Ok(())
     }
 
     fn resume_supervisor(&self, name: &str, session: &PtySession) -> anyhow::Result<()> {
@@ -4094,6 +4182,7 @@ impl SessionManager {
                     protected: meta.protected,
                     memory_limit_kb: limits.get(&meta.slot).copied().unwrap_or(0),
                     memory_limit_custom: meta.memory_limit_mb.is_some(),
+                    paused: sess.pause_info(),
                 })
             })
             .collect();
@@ -4155,6 +4244,9 @@ impl SessionManager {
                 // `suspended` yet, or the initial suspend is not
                 // ready — the bytes would cross the freeze into the
                 // next phase, so they are refused whole, never queued.
+                if session.is_paused() {
+                    anyhow::bail!("session is paused: the machine is low on memory");
+                }
                 match session.suspend_origin() {
                     SuspendOrigin::Manual => {
                         anyhow::bail!("session is manually suspended: {name}")
@@ -4303,6 +4395,8 @@ impl SessionManager {
         let suspension = (sess.suspend_origin() != SuspendOrigin::None)
             .then(|| (sess.suspend_origin(), sess.memory_suspend_started_ms()));
 
+        // If this fails the pane still says that it is paused.
+        let _ = self.thaw_paused(old_meta.slot, &sess);
         if old_meta.kind.is_agent() {
             self.stop_session_locked(old_meta.slot, Some(&sess))?;
         }
@@ -4406,6 +4500,7 @@ impl SessionManager {
             protected: meta.protected,
             memory_limit_kb: self.pane_limit_in_force_kb(meta.slot),
             memory_limit_custom: meta.memory_limit_mb.is_some(),
+            paused: sess.pause_info(),
         })
     }
 
@@ -4908,6 +5003,12 @@ pub(crate) mod tests {
             .unwrap()
             .insert(name.to_string(), Arc::clone(&session));
         session
+    }
+
+    /// Run `body` while nobody can use the session table.
+    pub(crate) fn while_sessions_are_locked(mgr: &SessionManager, body: impl FnOnce()) {
+        let _sessions = mgr.sessions.lock().unwrap();
+        body();
     }
 
     fn record_resume_id(mgr: &SessionManager, name: &str, cwd: &Path) {

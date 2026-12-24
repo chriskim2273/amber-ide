@@ -48,7 +48,8 @@ pub struct HistoryRecord {
 }
 
 /// The largest groups on this machine that aren't Amber's: the user's apps and
-/// login sessions, and system services including containers.
+/// login sessions, and system services including containers. Cached files are
+/// left out: a service that read a large file isn't what fills the machine.
 pub fn outside_groups(
     cgroup_mount: &Path,
     own_root: &Path,
@@ -74,8 +75,10 @@ pub fn outside_groups(
         .filter(|path| !own_root.starts_with(path))
         .filter_map(|path| {
             let bytes = fs::read_to_string(path.join("memory.current")).ok()?;
-            let kb = bytes.trim().parse::<u64>().ok()? / 1024;
-            Some(GroupSample { label: group_label(path.file_name()?.to_str()?), kb })
+            let bytes = bytes.trim().parse::<u64>().ok()?;
+            let cached = crate::cgroup::cached_bytes(&path);
+            let label = group_label(path.file_name()?.to_str()?);
+            Some(GroupSample { label, kb: bytes.saturating_sub(cached) / 1024 })
         })
         .collect();
     samples.sort_by(|a, b| b.kb.cmp(&a.kb).then_with(|| a.label.cmp(&b.label)));
@@ -351,6 +354,11 @@ mod tests {
         add(&user.join("session-4.scope"), 200);
         add(&mount.path().join("system.slice/docker.service"), 600);
         add(&mount.path().join("system.slice/cron.service"), 1);
+        // Large only because of files the kernel can drop.
+        let reader = mount.path().join("system.slice/backup.service");
+        add(&reader, 7_000);
+        let stat = "anon 0\ninactive_file 5120000\nactive_file 2048000\n";
+        std::fs::write(reader.join("memory.stat"), stat).unwrap();
         // Someone else's, and one without a readable figure.
         add(&mount.path().join("user.slice/user-1001.slice/session-9.scope"), 8_000);
         std::fs::create_dir_all(mount.path().join("system.slice/odd.service")).unwrap();

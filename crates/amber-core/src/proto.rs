@@ -83,6 +83,9 @@ pub struct SessionInfo {
     /// Whether the user chose a limit for this pane.
     #[serde(default)]
     pub memory_limit_custom: bool,
+    /// Set while the pane is paused because the machine is low on memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<PauseInfo>,
 }
 
 /// One bounded, printable hit from a daemon-side retained-scrollback search.
@@ -135,6 +138,42 @@ pub struct JobInfo {
     /// Whether this is surely the one. If not, say "likely".
     #[serde(default)]
     pub certain: bool,
+}
+
+/// Why a pane is paused, and what can be done about it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PauseInfo {
+    /// Unix seconds.
+    pub since: u64,
+    /// How much the pane grew before it was paused, and over how long.
+    #[serde(default)]
+    pub grew_kb: u64,
+    #[serde(default)]
+    pub over_ms: u64,
+    /// What it holds now, in RAM and swap.
+    #[serde(default)]
+    pub current_kb: u64,
+    /// What [`PauseAction::StopBiggestJob`] would stop.
+    #[serde(default)]
+    pub biggest: Option<JobInfo>,
+    /// Whether [`PauseAction::Freeze`] is possible.
+    #[serde(default)]
+    pub can_freeze: bool,
+    /// Whether it goes on by itself once there is enough memory again.
+    #[serde(default)]
+    pub auto_resume: bool,
+}
+
+/// What the user wants to happen with a paused pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PauseAction {
+    /// Go on, and don't pause it again for a minute.
+    Continue,
+    /// Kill the job that was shown, then go on.
+    StopBiggestJob,
+    /// Stop the agent to free its memory, as with [`ControlMsg::Suspend`].
+    Freeze,
 }
 
 /// What a [`ControlMsg::MemoryGuard`] event reports.
@@ -785,6 +824,10 @@ pub enum ControlMsg {
         #[serde(default)]
         mb: Option<u64>,
     },
+    /// Client -> daemon: act on a pane that is paused for lack of memory
+    /// ([`SessionInfo::paused`]). The change is published through
+    /// `SessionsChanged`. Replies `Error` when it can't be done.
+    ResolvePause { name: String, action: PauseAction },
     /// Ask the daemon to flush a snapshot to the state store now.
     Snapshot,
     /// Daemon reply: the snapshot completed successfully.
@@ -1064,6 +1107,7 @@ fn known_control_variant(name: &str) -> bool {
             | "Resume"
             | "SetProtected"
             | "SetPaneMemoryLimit"
+            | "ResolvePause"
             | "Snapshot"
             | "SnapshotOk"
             | "AgentHook"
@@ -1910,6 +1954,7 @@ mod tests {
             protected: false,
             memory_limit_kb: 0,
             memory_limit_custom: false,
+            paused: None,
         };
         let full = Frame::Control(ControlMsg::Sessions { sessions: vec![info.clone()] });
         assert_eq!(roundtrip(&full), full);
@@ -1942,6 +1987,40 @@ mod tests {
             serde_json::from_str(r#"{"name":"s","cwd":"/","kind":"shell","alive":true}"#).unwrap();
         assert_eq!(old.memory_limit_kb, 0);
         assert!(!old.memory_limit_custom);
+    }
+
+    #[test]
+    fn a_paused_pane_is_additive_on_the_wire() {
+        let old: SessionInfo =
+            serde_json::from_str(r#"{"name":"s","cwd":"/","kind":"shell","alive":true}"#).unwrap();
+        assert_eq!(old.paused, None);
+        assert!(!serde_json::to_string(&old).unwrap().contains("paused"));
+
+        let paused = SessionInfo {
+            paused: Some(PauseInfo {
+                since: 1,
+                grew_kb: 2,
+                over_ms: 3,
+                current_kb: 4,
+                biggest: Some(JobInfo { label: "node".into(), rss_kb: 5, certain: true }),
+                can_freeze: true,
+                auto_resume: true,
+            }),
+            ..old
+        };
+        let frame = Frame::Control(ControlMsg::Sessions { sessions: vec![paused] });
+        assert_eq!(roundtrip(&frame), frame);
+
+        for (action, wire) in [
+            (PauseAction::Continue, "continue"),
+            (PauseAction::StopBiggestJob, "stop-biggest-job"),
+            (PauseAction::Freeze, "freeze"),
+        ] {
+            assert_eq!(serde_json::to_string(&action).unwrap(), format!("\"{wire}\""));
+            let frame = Frame::Control(ControlMsg::ResolvePause { name: "s".into(), action });
+            assert_eq!(roundtrip(&frame), frame);
+        }
+        assert!(known_control_variant("ResolvePause"));
     }
 
     #[test]
@@ -2067,6 +2146,7 @@ mod tests {
             protected: false,
             memory_limit_kb: 0,
             memory_limit_custom: false,
+            paused: None,
         };
         let f = Frame::Control(ControlMsg::Sessions { sessions: vec![info] });
         assert_eq!(roundtrip(&f), f);

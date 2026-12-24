@@ -510,12 +510,7 @@ impl CgroupManager {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
-        let stat = fs::read_to_string(workload.join("memory.stat"))
-            .map(|body| parse_memory_stat_by_key(&body))
-            .unwrap_or_default();
-        let cached: u64 =
-            ["active_file", "inactive_file"].iter().filter_map(|key| stat.get(*key)).sum();
-        Ok(Some(current.saturating_sub(cached) / 1024))
+        Ok(Some(current.saturating_sub(cached_bytes(&workload)) / 1024))
     }
 
     /// Pause or resume everything in a pane's workload. `Ok(false)` when there
@@ -525,6 +520,11 @@ impl CgroupManager {
             Some(workload) => write_freeze(&workload, frozen),
             None => Ok(false),
         }
+    }
+
+    /// Whether a pane's workload is paused.
+    pub fn workload_frozen(&self, slot: u32) -> bool {
+        self.workload_path(slot).is_some_and(|workload| is_frozen(&workload))
     }
 
     /// Resume every paused workload. Returns how many were paused.
@@ -973,6 +973,18 @@ fn read_user_xattr(path: &Path, name: &str) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+/// Files a group has cached, which the kernel can drop. 0 when it doesn't say.
+pub fn cached_bytes(group: &Path) -> u64 {
+    let stat = fs::read_to_string(group.join("memory.stat"))
+        .map(|body| parse_memory_stat_by_key(&body))
+        .unwrap_or_default();
+    ["active_file", "inactive_file"].iter().filter_map(|key| stat.get(*key)).sum()
+}
+
+fn is_frozen(group: &Path) -> bool {
+    fs::read_to_string(group.join("cgroup.freeze")).is_ok_and(|value| value.trim() == "1")
+}
+
 fn write_freeze(group: &Path, frozen: bool) -> io::Result<bool> {
     match write_control(&group.join("cgroup.freeze"), if frozen { "1" } else { "0" }) {
         Ok(()) => Ok(true),
@@ -992,9 +1004,7 @@ pub fn thaw_all_in(root: &Path) -> io::Result<usize> {
             continue;
         }
         let workload = entry.path().join("workload");
-        let frozen = fs::read_to_string(workload.join("cgroup.freeze"))
-            .is_ok_and(|value| value.trim() == "1");
-        if !frozen {
+        if !is_frozen(&workload) {
             continue;
         }
         match write_freeze(&workload, false) {
@@ -1005,6 +1015,19 @@ pub fn thaw_all_in(root: &Path) -> io::Result<usize> {
         }
     }
     first_error.map_or(Ok(thawed), Err)
+}
+
+/// [`thaw_all_in`] for a service, given its group as systemd prints it. That is
+/// empty when the service isn't running.
+pub fn thaw_service(mount: &Path, control_group: &str) -> io::Result<usize> {
+    let group = Path::new(control_group.trim().trim_start_matches('/'));
+    if group.as_os_str().is_empty() {
+        return Ok(0);
+    }
+    if !group.components().all(|part| matches!(part, std::path::Component::Normal(_))) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a control group path"));
+    }
+    thaw_all_in(&mount.join(group))
 }
 
 fn read_kills(workload: &Path) -> io::Result<Option<u64>> {
@@ -1308,6 +1331,20 @@ mod tests {
             assert_eq!(body(&freeze), "0");
         }
         assert_eq!(m.thaw_all().unwrap(), 0);
+    }
+
+    #[test]
+    fn thawing_a_service_needs_only_its_control_group() {
+        let (temp, m) = fake(3);
+        let mount = temp.path().parent().unwrap();
+        let group = format!("/{}", temp.path().file_name().unwrap().to_str().unwrap());
+        m.set_workload_frozen(3, true).unwrap();
+        assert_eq!(thaw_service(mount, &format!("{group}\n")).unwrap(), 1);
+        assert_eq!(body(&temp.path().join("session-3/workload/cgroup.freeze")), "0");
+        assert_eq!(thaw_service(mount, &group).unwrap(), 0);
+        // systemd prints nothing for a unit that isn't running.
+        assert_eq!(thaw_service(mount, "\n").unwrap(), 0);
+        assert!(thaw_service(mount, "/../../etc").is_err());
     }
 
     #[test]
