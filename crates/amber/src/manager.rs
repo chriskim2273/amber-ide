@@ -3466,6 +3466,21 @@ impl SessionManager {
         }
     }
 
+    /// The `[memory]` settings in force.
+    pub(crate) fn memory_settings(&self) -> MemoryConfig {
+        self.pane_limits.lock().unwrap().config.clone()
+    }
+
+    /// See [`CgroupManager::location`].
+    pub(crate) fn cgroup_location(&self) -> Option<(&Path, &Path)> {
+        self.cgroups.location()
+    }
+
+    /// See [`CgroupManager::workload_usage_kb`].
+    pub(crate) fn pane_usage_kb(&self, slot: u32) -> Option<(u64, u64)> {
+        self.cgroups.workload_usage_kb(slot)
+    }
+
     /// Every live pane, for the memory guard threads.
     pub(crate) fn guard_panes(&self) -> Vec<PaneRef> {
         let sessions: Vec<_> = {

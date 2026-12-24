@@ -486,6 +486,19 @@ impl CgroupManager {
         })
     }
 
+    /// Where control groups are mounted, and the daemon's own group.
+    pub fn location(&self) -> Option<(&Path, &Path)> {
+        Some((self.mount_point.as_deref()?, self.root.as_deref()?))
+    }
+
+    /// Everything charged to a pane's workload, cached files included, and
+    /// its swap.
+    pub fn workload_usage_kb(&self, slot: u32) -> Option<(u64, u64)> {
+        let workload = self.workload_path(slot)?;
+        let kb = |file| read_u64_control(&workload.join(file)).ok().map(|bytes| bytes / 1024);
+        Some((kb("memory.current")?, kb("memory.swap.current").unwrap_or(0)))
+    }
+
     /// Memory in a pane's workload that the kernel can't simply drop: what it
     /// uses now, minus cached files. A limit below this kills something.
     pub fn workload_held_kb(&self, slot: u32) -> io::Result<Option<u64>> {

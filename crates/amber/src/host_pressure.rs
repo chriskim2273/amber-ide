@@ -175,6 +175,14 @@ pub fn sample_linux() -> Option<HostPressureSample> {
     })
 }
 
+/// Share of the last 10 s in which nothing could run for lack of memory.
+pub fn memory_full_avg10() -> Option<f64> {
+    #[cfg(target_os = "linux")]
+    return parse_psi_kind(&std::fs::read_to_string("/proc/pressure/memory").ok()?, "full");
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
 #[cfg(not(target_os = "linux"))]
 pub fn sample_linux() -> Option<HostPressureSample> {
     None

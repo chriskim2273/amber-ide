@@ -1255,6 +1255,15 @@ fn a_runaway_job_is_killed_and_named_while_its_shell_lives() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(wait_for_session(&socket, "leak", |_| true).alive);
+
+    // The recorder runs in the same daemon and sees the real system.
+    let history = fs::read_dir(root.join("memory-history")).unwrap().next().unwrap().unwrap();
+    let body = fs::read_to_string(history.path()).unwrap();
+    let record: amber::memory_history::HistoryRecord =
+        serde_json::from_str(body.lines().next().unwrap()).unwrap();
+    assert!(record.total_kb > record.available_kb && record.available_kb > 0, "{record:?}");
+    assert!(!record.outside.is_empty(), "{record:?}");
+    println!("recorded: {record:?}");
     send_control(&socket, ControlMsg::Kill { name: "leak".into() });
 }
 

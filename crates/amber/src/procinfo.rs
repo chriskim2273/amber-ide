@@ -286,9 +286,14 @@ pub fn is_growing(samples: &[u64], min_growth_kb: u64, noise_kb: u64) -> bool {
 
 #[cfg(any(target_os = "linux", test))]
 fn parse_memtotal_kb(meminfo: &str) -> Option<u64> {
+    parse_meminfo_kb(meminfo, "MemTotal")
+}
+
+/// One line of `/proc/meminfo`, such as `MemAvailable`.
+pub(crate) fn parse_meminfo_kb(meminfo: &str, key: &str) -> Option<u64> {
     let fields = meminfo
         .lines()
-        .find_map(|line| line.strip_prefix("MemTotal:"))?;
+        .find_map(|line| line.strip_prefix(key)?.strip_prefix(':'))?;
     let mut fields = fields.split_whitespace();
     let kb = fields.next()?.parse().ok()?;
     (fields.next() == Some("kB")).then_some(kb)

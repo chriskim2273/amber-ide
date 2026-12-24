@@ -34,6 +34,7 @@ pub mod manager;
 pub mod memory_details;
 pub mod memory_guard;
 pub mod memory_guardian;
+pub mod memory_history;
 pub mod mosaic;
 pub mod muse;
 pub mod opencode;

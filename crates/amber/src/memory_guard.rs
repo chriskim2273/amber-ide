@@ -1,9 +1,10 @@
 //! Keeps one pane from taking the machine down: marks each pane's jobs so
-//! that Linux kills them before the agent, says what was killed, and follows
-//! changed settings.
+//! that Linux kills them before the agent, says what was killed, records who
+//! uses the memory, and follows changed settings.
 
 use std::collections::HashMap;
 use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -11,8 +12,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use amber_core::proto::{ControlMsg, JobInfo, MemoryGuardKind};
 
 use crate::manager::SessionManager;
+use crate::memory_history::{self, HistoryRecord, HistoryWriter, PaneRecord};
 use crate::pane_jobs::{self, JobProcess};
 use crate::pane_limit;
+use crate::procinfo::parse_meminfo_kb;
 use crate::pty::{PtySession, SuspendOrigin};
 use crate::watchers::Watchers;
 
@@ -22,6 +25,10 @@ const MARK_EVERY_MS: u64 = 2_000;
 const AGENT_DEATH_WINDOW_MS: u64 = 600_000;
 /// Parking only works while an agent runs, and it is being restarted.
 const PARK_PATIENCE_MS: u64 = 10_000;
+/// How often to record who uses the memory while there is enough of it.
+const HISTORY_EVERY_MS: u64 = 30_000;
+/// How many apps outside Amber a record names.
+const OUTSIDE_GROUPS: usize = 5;
 
 /// One live pane, as the guard threads see it.
 pub struct PaneRef {
@@ -79,11 +86,28 @@ struct PaneWatch {
     next_config_check_ms: u64,
     next_mark_ms: u64,
     seen: HashMap<u32, Seen>,
+    /// `/proc/meminfo`, except in tests.
+    meminfo: PathBuf,
+    history: HistoryWriter,
+    next_history_ms: u64,
+    /// So that a full disk is logged once.
+    history_failed: bool,
 }
 
 impl PaneWatch {
     fn new(manager: Arc<SessionManager>, watchers: Arc<Watchers>) -> Self {
-        Self { manager, watchers, next_config_check_ms: 0, next_mark_ms: 0, seen: HashMap::new() }
+        let history = HistoryWriter::new(manager.root().join("memory-history"));
+        Self {
+            manager,
+            watchers,
+            next_config_check_ms: 0,
+            next_mark_ms: 0,
+            seen: HashMap::new(),
+            meminfo: "/proc/meminfo".into(),
+            history,
+            next_history_ms: 0,
+            history_failed: false,
+        }
     }
 
     fn tick(&mut self, now_ms: u64) {
@@ -99,6 +123,51 @@ impl PaneWatch {
         self.seen.retain(|slot, _| panes.iter().any(|pane| pane.slot == *slot));
         for pane in &panes {
             self.look_at(pane, mark_due, now_ms);
+        }
+        self.record_history(&panes, now_ms);
+    }
+
+    /// Every 30 s, and every second while less than a fifth of the memory is
+    /// free: that is when it matters who took it.
+    fn record_history(&mut self, panes: &[PaneRef], now_ms: u64) {
+        if !self.manager.memory_settings().history {
+            return;
+        }
+        let Ok(meminfo) = std::fs::read_to_string(&self.meminfo) else { return };
+        let read = |key| parse_meminfo_kb(&meminfo, key);
+        let (Some(total_kb), Some(available_kb)) = (read("MemTotal"), read("MemAvailable")) else {
+            return;
+        };
+        let low = available_kb < total_kb / 5;
+        if !low && now_ms < self.next_history_ms {
+            return;
+        }
+        self.next_history_ms = now_ms + HISTORY_EVERY_MS;
+
+        let running = panes.iter().filter(|p| p.session.run_state().as_deref() != Some("suspended"));
+        let record = HistoryRecord {
+            at: unix_now(),
+            total_kb,
+            available_kb,
+            swap_free_kb: read("SwapFree").unwrap_or(0),
+            memory_full_avg10: crate::host_pressure::memory_full_avg10(),
+            panes: running
+                .filter_map(|pane| {
+                    let (kb, swap_kb) = self.manager.pane_usage_kb(pane.slot)?;
+                    Some(PaneRecord { slot: pane.slot, name: pane.name.clone(), kb, swap_kb })
+                })
+                .collect(),
+            outside: self.manager.cgroup_location().map_or_else(Vec::new, |(mount, own)| {
+                memory_history::outside_groups(mount, own, current_uid(), OUTSIDE_GROUPS)
+            }),
+        };
+        match self.history.append(&record, low) {
+            Ok(()) => self.history_failed = false,
+            Err(error) => {
+                if !std::mem::replace(&mut self.history_failed, true) {
+                    eprintln!("amber daemon: could not record memory history: {error}");
+                }
+            }
         }
     }
 
@@ -228,8 +297,20 @@ fn report(
         job: Some(job),
         limit_kb,
         suggested_limit_kb,
-        at: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
+        at: unix_now(),
     });
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn current_uid() -> u32 {
+    #[cfg(unix)]
+    // Safety: getuid has no preconditions and can't fail.
+    return unsafe { nix::libc::getuid() };
+    #[cfg(not(unix))]
+    0
 }
 
 /// Raise the kill priority of every job above the principal's. Never lowers
@@ -566,6 +647,136 @@ mod tests {
         bench.watch.tick(14_000);
         assert_eq!(bench.event(), None);
         session.kill().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn history(bench: &Bench) -> Vec<crate::memory_history::HistoryRecord> {
+        let dir = bench.dir.path().join("memory-history");
+        let Ok(files) = std::fs::read_dir(dir) else { return Vec::new() };
+        let bodies = files.map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap());
+        let body: String = bodies.collect();
+        body.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn history_is_recorded_twice_a_minute_and_every_second_when_low() {
+        let mut bench = Bench::new();
+        let meminfo = bench.dir.path().join("meminfo");
+        let free = |percent: u64| {
+            let body = format!(
+                "MemTotal: 1000 kB\nMemAvailable: {} kB\nSwapFree: 7 kB\n",
+                percent * 10
+            );
+            std::fs::write(&meminfo, body).unwrap();
+        };
+        bench.watch.meminfo = meminfo.clone();
+        std::fs::write(bench.workload().join("memory.current"), "2048000\n").unwrap();
+        std::fs::write(bench.workload().join("memory.swap.current"), "1024\n").unwrap();
+
+        free(50);
+        for second in 0..60 {
+            bench.watch.tick(second * 1_000);
+        }
+        let records = history(&bench);
+        assert_eq!(records.len(), 2);
+        assert_eq!((records[0].total_kb, records[0].available_kb), (1000, 500));
+        assert_eq!(records[0].swap_free_kb, 7);
+        let pane = &records[0].panes[0];
+        assert_eq!((pane.slot, pane.name.as_str()), (1, "amber-1-1-0-pane"));
+        assert_eq!((pane.kb, pane.swap_kb), (2000, 1));
+
+        free(19);
+        for second in 60..65 {
+            bench.watch.tick(second * 1_000);
+        }
+        assert_eq!(history(&bench).len(), 7);
+
+        // Switched off in the settings.
+        let memory = MemoryConfig { history: false, ..Default::default() };
+        let config = Config { memory, ..Default::default() };
+        StateStore::new(bench.dir.path()).save_config(&config).unwrap();
+        bench.watch.tick(65_000);
+        bench.watch.tick(66_000);
+        assert_eq!(history(&bench).len(), 7);
+        bench.manager.remove("amber-1-1-0-pane").unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_parked_pane_is_left_out_of_the_history() {
+        let (mut bench, _) = Bench::with_agent();
+        std::fs::write(bench.workload().join("memory.current"), "2048000\n").unwrap();
+        let session = bench.pane().session;
+        session.set_run_state(Some("suspended".into()));
+        bench.watch.tick(0);
+        assert!(history(&bench)[0].panes.is_empty());
+        session.set_run_state(Some("claude".into()));
+        bench.watch.tick(30_000);
+        assert_eq!(history(&bench)[1].panes.len(), 1);
+        session.kill().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_full_disk_never_stops_the_watch_thread() {
+        let mut bench = Bench::new();
+        // A file where the folder should be fails the same way for everyone.
+        let blocked = bench.dir.path().join("memory-history");
+        std::fs::write(&blocked, "").unwrap();
+        bench.watch.tick(0);
+        assert!(bench.watch.history_failed);
+        bench.set_kills(0, 1);
+        bench.watch.tick(30_000);
+        assert_eq!(kind_of(bench.event()), Some(MemoryGuardKind::JobKilled));
+
+        std::fs::remove_file(&blocked).unwrap();
+        bench.watch.tick(60_000);
+        assert!(!bench.watch.history_failed);
+        assert_eq!(history(&bench).len(), 1);
+        bench.manager.remove("amber-1-1-0-pane").unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn records_carry_no_command_lines() {
+        let mut bench = Bench::new();
+        let mut job = std::process::Command::new("sh")
+            .args(["-c", "sleep 30; :", "secret-looking-argument"])
+            .env("SECRET_LOOKING_VARIABLE", "secret-looking-value")
+            .spawn()
+            .unwrap();
+        bench.set_members(&[job.id()]);
+        let limit_kb = bench.pane().limit_kb.unwrap();
+        let held = (limit_kb * 1024 * 3 / 4).to_string();
+        std::fs::write(bench.workload().join("memory.current"), held).unwrap();
+        bench.watch.tick(0);
+        job.kill().unwrap();
+        job.wait().unwrap();
+        bench.set_members(&[]);
+        bench.set_kills(1, 1);
+        bench.watch.tick(30_000);
+        assert_eq!(history(&bench).len(), 2);
+        assert_eq!(bench.recorded("memory.job_killed").len(), 1);
+        for entry in walk(bench.dir.path()) {
+            let body = String::from_utf8_lossy(&std::fs::read(&entry).unwrap()).to_lowercase();
+            assert!(!body.contains("secret"), "{} has it", entry.display());
+        }
+        bench.manager.remove("amber-1-1-0-pane").unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                found.extend(walk(&entry.path()));
+            } else if kind.is_file() {
+                found.push(entry.path());
+            }
+        }
+        found
     }
 
     #[cfg(target_os = "linux")]
