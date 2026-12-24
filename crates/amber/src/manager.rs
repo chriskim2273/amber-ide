@@ -1049,6 +1049,7 @@ impl SessionManager {
             run_state: None,
             slot,
             protected: false,
+            memory_limit_mb: None,
         };
         if let Err(error) = self.store.write_session(&meta) {
             if seeded {
@@ -3248,7 +3249,9 @@ impl SessionManager {
                 anyhow::bail!("budget {mb} MiB exceeds the sanity ceiling of {MAX_BUDGET_MB} MiB");
             }
         }
-        let mut cfg = self.cfg.clone();
+        // The file, not the startup copy: saving that back would undo any
+        // setting edited since the daemon started.
+        let mut cfg = self.store.load_config()?;
         cfg.memory.budget_mb = mb;
         self.store.save_config(&cfg)?;
         let status = self.get_memory_budget()?;
@@ -4413,6 +4416,23 @@ mod tests {
     }
 
     #[test]
+    fn budget_change_keeps_settings_edited_on_disk() {
+        let dir = tempdir().unwrap();
+        let mgr = SessionManager::new(dir.path()).unwrap();
+        let store = StateStore::new(dir.path());
+        // Someone edits config.toml while the daemon is running.
+        let mut edited = store.load_config().unwrap();
+        edited.memory.emergency_pause = false;
+        store.save_config(&edited).unwrap();
+
+        mgr.set_memory_budget(Some(4096)).unwrap();
+
+        let after = store.load_config().unwrap().memory;
+        assert!(!after.emergency_pause, "a budget change must not undo the edit");
+        assert_eq!(after.budget_mb, Some(4096));
+    }
+
+    #[test]
     #[cfg(unix)]
     fn set_memory_budget_persists_and_moves_the_live_handle_and_leaves() {
         // The whole feature: a budget change survives (config write) AND takes
@@ -4667,6 +4687,7 @@ mod tests {
                 run_state: None,
                 slot,
                 protected: false,
+                memory_limit_mb: None,
             })
             .unwrap();
         session.set_run_state(Some("claude".into()));
@@ -4762,6 +4783,7 @@ mod tests {
                 run_state: None,
                 slot: 1,
                 protected: false,
+                memory_limit_mb: None,
             })
             .unwrap();
         store.write_scrollback(name, b"junk").unwrap();
@@ -5097,6 +5119,7 @@ mod tests {
             run_state: None,
             slot: 4,
             protected: false,
+            memory_limit_mb: None,
         }
     }
 
@@ -6285,6 +6308,7 @@ mod tests {
             run_state: Some("suspended".into()),
             slot: 1,
             protected: false,
+            memory_limit_mb: None,
         };
         assert_eq!(
             SessionManager::manual_restore_suspension(&base),
@@ -6327,6 +6351,7 @@ mod tests {
                 run_state: run_state.map(str::to_string),
                 slot,
                 protected: false,
+                memory_limit_mb: None,
             }).unwrap();
         };
         write("parked-agent", SessionKind::Pi, Some("suspended"), 1);
@@ -6366,6 +6391,7 @@ mod tests {
             run_state: None,
             slot: 1,
             protected: false,
+            memory_limit_mb: None,
         };
         store.write_session(&source).unwrap();
         store
@@ -6414,6 +6440,7 @@ mod tests {
             run_state: None,
             slot: 0,
             protected: false,
+            memory_limit_mb: None,
         };
         store.write_session(&source).unwrap();
         store
@@ -6462,6 +6489,7 @@ mod tests {
             run_state: None,
             slot: 1,
             protected: false,
+            memory_limit_mb: None,
         };
         store
             .write_session(&SessionMeta {
@@ -6525,6 +6553,7 @@ mod tests {
             run_state: None,
             slot: 1,
             protected: false,
+            memory_limit_mb: None,
         };
         store.write_session(&source).unwrap();
         store
@@ -6619,6 +6648,7 @@ mod tests {
                 run_state: None,
                 slot: 1,
                 protected: false,
+                memory_limit_mb: None,
             })
             .unwrap();
 
@@ -6910,6 +6940,7 @@ mod tests {
                     run_state: None,
                     slot: 1,
                     protected: false,
+                    memory_limit_mb: None,
                 })
                 .unwrap();
         };
@@ -7189,6 +7220,7 @@ mod tests {
                 run_state: None,
                 slot: 1,
                 protected: false,
+                memory_limit_mb: None,
             })
             .unwrap();
         let sessions_dir = dir.path().join("sessions");
@@ -7890,6 +7922,7 @@ mod tests {
                 run_state: None,
                 slot: 1,
                 protected: false,
+                memory_limit_mb: None,
             })
             .unwrap();
         session.set_run_state(Some("claude".into()));
@@ -8441,6 +8474,7 @@ mod tests {
                     run_state: None,
                     slot: 0,
                     protected: false,
+                    memory_limit_mb: None,
                 })
                 .unwrap();
         }
@@ -8484,6 +8518,7 @@ mod tests {
                 run_state: None,
                 slot: 0,
                 protected: false,
+                memory_limit_mb: None,
             })
             .unwrap();
 
@@ -9262,6 +9297,7 @@ mod tests {
                 run_state: None,
                 slot: 1,
                 protected: false,
+                memory_limit_mb: None,
             })
             .unwrap();
         store
@@ -9277,6 +9313,7 @@ mod tests {
                 run_state: None,
                 slot: 2,
                 protected: false,
+                memory_limit_mb: None,
             })
             .unwrap();
         store
@@ -9292,6 +9329,7 @@ mod tests {
                 run_state: None,
                 slot: 3,
                 protected: false,
+                memory_limit_mb: None,
             })
             .unwrap();
         let mgr = SessionManager::new(dir.path()).unwrap();
@@ -9329,6 +9367,7 @@ mod tests {
                     run_state: None,
                     slot,
                     protected: false,
+                    memory_limit_mb: None,
                 })
                 .unwrap()
         };

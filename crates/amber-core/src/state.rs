@@ -180,6 +180,9 @@ pub struct SessionMeta {
     /// restarts and renames. Older records omit it and deserialize as false.
     #[serde(default)]
     pub protected: bool,
+    /// Hard memory limit the user chose for this pane. `None` = the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_limit_mb: Option<u64>,
 }
 
 /// Metadata for a Claude sub-session, persisted as `claude/<name>.json`.
@@ -342,7 +345,21 @@ pub struct Config {
 pub struct MemoryConfig {
     pub enabled: bool,
     pub budget_mb: Option<u64>,
+    /// No longer used: panes have a hard limit (`pane_max_mb`) instead of a
+    /// soft one. Still parsed so existing files load and doctor can say so.
     pub session_high_mb: u64,
+    /// Give every pane a hard memory limit.
+    pub pane_limit: bool,
+    /// Default hard limit per pane. `None` = 25% of RAM.
+    pub pane_max_mb: Option<u64>,
+    /// Pause the pane that is exhausting the machine's memory.
+    pub emergency_pause: bool,
+    /// Free memory, in percent, below which a pane may be paused.
+    pub pause_below_pct: u8,
+    /// Free memory, in percent, above which paused panes resume.
+    pub clear_above_pct: u8,
+    /// Record per-pane memory history.
+    pub history: bool,
 }
 
 impl Default for MemoryConfig {
@@ -351,11 +368,38 @@ impl Default for MemoryConfig {
             enabled: true,
             budget_mb: None,
             session_high_mb: 4096,
+            pane_limit: true,
+            pane_max_mb: None,
+            emergency_pause: true,
+            pause_below_pct: 8,
+            clear_above_pct: 25,
+            history: true,
         }
     }
 }
 
 impl MemoryConfig {
+    /// Replace values that would pause or kill everything with safe ones. A
+    /// typo in a hand-edited file must never take the panes down.
+    pub fn normalized(&self) -> MemoryConfig {
+        let defaults = MemoryConfig::default();
+        let pause_below_pct = match self.pause_below_pct {
+            pct @ 2..=30 => pct,
+            _ => defaults.pause_below_pct,
+        };
+        let clear_above_pct = match self.clear_above_pct {
+            pct @ 10..=60 => pct,
+            _ => defaults.clear_above_pct,
+        }
+        .max(pause_below_pct + 5);
+        MemoryConfig {
+            pause_below_pct,
+            clear_above_pct,
+            pane_max_mb: self.pane_max_mb.filter(|mb| *mb >= 512),
+            ..self.clone()
+        }
+    }
+
     pub fn budget_kb(&self, physical_kb: Option<u64>, cgroup_limit_kb: Option<u64>) -> Option<u64> {
         let requested = self
             .budget_mb
@@ -1544,6 +1588,7 @@ mod tests {
             run_state: None,
             slot: 1,
             protected: false,
+            memory_limit_mb: None,
         }
     }
 
@@ -2389,6 +2434,39 @@ mod tests {
         assert!(!cfg.memory.enabled);
         assert_eq!(cfg.memory.budget_mb, None);
         assert_eq!(cfg.memory.session_high_mb, 4096);
+    }
+
+    #[test]
+    fn memory_guard_settings_default_on_and_load_from_old_files() {
+        let cfg: MemoryConfig = toml::from_str("budget_mb = 28672\nsession_high_mb = 12288\n").unwrap();
+        assert!(cfg.pane_limit && cfg.emergency_pause && cfg.history);
+        assert_eq!((cfg.pause_below_pct, cfg.clear_above_pct, cfg.pane_max_mb), (8, 25, None));
+        assert_eq!(cfg.normalized(), cfg, "defaults are already safe");
+    }
+
+    #[test]
+    fn nonsense_guard_settings_become_safe_ones() {
+        let bad = MemoryConfig {
+            pause_below_pct: 90,
+            clear_above_pct: 5,
+            pane_max_mb: Some(10),
+            ..Default::default()
+        };
+        let ok = bad.normalized();
+        assert_eq!((ok.pause_below_pct, ok.clear_above_pct, ok.pane_max_mb), (8, 25, None));
+        let edge = MemoryConfig { pause_below_pct: 20, clear_above_pct: 22, ..Default::default() }.normalized();
+        assert_eq!((edge.pause_below_pct, edge.clear_above_pct), (20, 25));
+        let high = MemoryConfig { pause_below_pct: 30, clear_above_pct: 31, ..Default::default() }.normalized();
+        assert_eq!((high.pause_below_pct, high.clear_above_pct), (30, 35));
+    }
+
+    #[test]
+    fn session_metadata_without_a_custom_limit_is_unchanged_on_disk() {
+        let mut meta = sample_session("s");
+        assert!(!serde_json::to_string(&meta).unwrap().contains("memory_limit_mb"));
+        meta.memory_limit_mb = Some(3072);
+        let back: SessionMeta = serde_json::from_str(&serde_json::to_string(&meta).unwrap()).unwrap();
+        assert_eq!(back.memory_limit_mb, Some(3072));
     }
 
     #[test]

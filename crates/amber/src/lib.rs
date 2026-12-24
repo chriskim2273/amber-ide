@@ -36,6 +36,7 @@ pub mod memory_guardian;
 pub mod mosaic;
 pub mod muse;
 pub mod opencode;
+pub mod pane_limit;
 pub mod pi;
 pub mod pi_bridge;
 pub mod platform;

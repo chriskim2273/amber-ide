@@ -863,6 +863,7 @@ mod tests {
                 run_state: None,
                 slot: 1,
                 protected: false,
+                memory_limit_mb: None,
             })
             .unwrap();
         record_session(&store, "work", r#"{"session_id":"real-id","cwd":"/home/u/amber-ide"}"#)
@@ -899,6 +900,7 @@ mod tests {
                 run_state: None,
                 slot: 1,
                 protected: false,
+                memory_limit_mb: None,
             })
             .unwrap();
         record_session(&store, "work", r#"{"session_id":"first","cwd":"/home/u/amber-ide"}"#)
@@ -942,6 +944,7 @@ mod tests {
                 run_state: None,
                 slot: 1,
                 protected: false,
+                memory_limit_mb: None,
             })
             .unwrap();
         record_session(&store, "agent", r#"{"session_id":"real-id","cwd":"/home/u/amber-ide"}"#)
@@ -984,6 +987,7 @@ mod tests {
                 run_state: None,
                 slot: 1,
                 protected: false,
+                memory_limit_mb: None,
             })
             .unwrap();
         let result =
