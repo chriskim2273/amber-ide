@@ -1,0 +1,35 @@
+{
+  "shape": 1,
+  "baseline": true,
+  "amber_sha256": "4f396103434844af971ed1c83739cb12005dc36999148e978de457364f482033",
+  "box_gb": 6,
+  "pane_mb": 1536,
+  "passed": false,
+  "checks": {
+    "desktop_gap_ms": false,
+    "outside_kills": false,
+    "agent_survived": false,
+    "scrollback_kept": true,
+    "report_correct": false
+  },
+  "figures": {
+    "desktop_gap_ms": 26813,
+    "pause_latency_ms": null,
+    "outside_lost": [
+      "desktop"
+    ],
+    "agent_launches": 3,
+    "workers_killed": null,
+    "seconds": 45.0,
+    "peak_mib": 1851,
+    "cut_short": false,
+    "stalled_percent": 71.72,
+    "session_stalled_percent": 45.33,
+    "oomd_killed": [
+      "desktop",
+      "the pane",
+      "the pane"
+    ],
+    "events": []
+  }
+}

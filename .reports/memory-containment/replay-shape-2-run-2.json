@@ -1,0 +1,51 @@
+{
+  "shape": 2,
+  "baseline": false,
+  "amber_sha256": "e33750f33b5906cafa0e4b3d3aedbbb325f5123fd17b23f9fc55721bd0289a94",
+  "box_gb": 6,
+  "pane_mb": 1536,
+  "passed": true,
+  "checks": {
+    "desktop_gap_ms": true,
+    "outside_kills": true,
+    "agent_survived": true,
+    "scrollback_kept": true,
+    "report_correct": true,
+    "pause_latency_ms": true
+  },
+  "figures": {
+    "desktop_gap_ms": 56,
+    "pause_latency_ms": 41,
+    "outside_lost": [],
+    "agent_launches": 1,
+    "workers_killed": 0,
+    "seconds": 18.5,
+    "peak_mib": 5667,
+    "cut_short": false,
+    "stalled_percent": 0.0,
+    "session_stalled_percent": 6.35,
+    "oomd_killed": [],
+    "events": [
+      {
+        "kind": "paused",
+        "name": "amber-1-1-0-guilty",
+        "job": {
+          "label": "replay-worker",
+          "rss_kb": 2359208,
+          "certain": true
+        },
+        "limit_kb": 0
+      },
+      {
+        "kind": "resumed",
+        "name": "amber-1-1-0-guilty",
+        "job": {
+          "label": "replay-worker",
+          "rss_kb": 2359208,
+          "certain": true
+        },
+        "limit_kb": 0
+      }
+    ]
+  }
+}

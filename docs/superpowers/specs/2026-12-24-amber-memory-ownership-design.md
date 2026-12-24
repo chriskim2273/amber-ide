@@ -427,7 +427,11 @@ agent frozen mid-turn, and free memory not trending down across days in the reco
   the limit.
 - Docker containers and `systemd-run` jobs aren't contained. The history shows them as outside
   groups.
-- The experiments used 400 MB groups. Stall times at 8 GB are estimates until the replay runs.
+- The experiments used 400 MB groups. A replay with the real 8 GB limit on 2026-12-24 (20 workers that
+  wanted 16 GB, in a 10 GB box) held the pane at its limit. The longest gap of the stand-in desktop was
+  69 ms, and the box was stalled for at most 4% of the time.
+- The replay plays the part of `systemd-oomd` itself, by the same rules and with times scaled to the
+  box. The real one watches the whole login session and might kill the user's own apps.
 - Very sudden growth could beat the 250 ms check. The hard limit is the backstop.
 
 ## Calls made in this document
