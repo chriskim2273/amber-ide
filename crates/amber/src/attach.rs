@@ -426,13 +426,13 @@ pub fn nest_refusal(amber_session: Option<&str>, force: bool) -> Option<String> 
 /// panic unwind, so a crashing client never leaves the user's shell in raw
 /// mode.
 #[cfg(unix)]
-struct RawModeGuard {
+pub(crate) struct RawModeGuard {
     original: Termios,
 }
 
 #[cfg(unix)]
 impl RawModeGuard {
-    fn enable() -> anyhow::Result<Self> {
+    pub(crate) fn enable() -> anyhow::Result<Self> {
         let stdin = io::stdin();
         let original = termios::tcgetattr(&stdin)?;
         let mut raw = original.clone();
@@ -453,7 +453,7 @@ impl Drop for RawModeGuard {
 /// Current terminal size, falling back to 80x24 if it cannot be determined
 /// (e.g. stdout is not a tty).
 #[cfg(unix)]
-fn current_size() -> (u16, u16) {
+pub(crate) fn current_size() -> (u16, u16) {
     match terminal_size::terminal_size() {
         Some((terminal_size::Width(w), terminal_size::Height(h))) => (w, h),
         None => (80, 24),

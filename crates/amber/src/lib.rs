@@ -57,6 +57,7 @@ pub mod tailscale;
 pub mod task_actions;
 pub mod task_model;
 pub mod tasks;
+pub mod top;
 pub mod transport;
 pub mod usage;
 pub mod watchers;

@@ -113,6 +113,17 @@ enum Command {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
+    /// Show what every pane uses, and end single processes.
+    Top {
+        /// Print one table and exit.
+        #[arg(long, conflicts_with = "json")]
+        once: bool,
+        /// Print one report with all processes and exit.
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
     /// Clear a session's automatic-suspend protection.
     Unprotect {
         /// Session to unprotect: a name, or the slot number `amber ls` prints.
@@ -458,6 +469,7 @@ fn main() -> anyhow::Result<()> {
         Command::Limit { name, size, socket } => {
             run_limit(&resolve_socket(socket)?, &name, size.as_deref())
         }
+        Command::Top { once, json, socket } => run_top(&resolve_socket(socket)?, once, json),
         Command::Unprotect { name, socket } => run_protect(&resolve_socket(socket)?, &name, false),
         Command::Rename { from, to, socket } => {
             run_rename(&resolve_socket(socket)?, &from, &to)
@@ -1652,6 +1664,7 @@ fn read_memory_reply(
             ControlMsg::Capabilities { .. } => "Capabilities",
             ControlMsg::MemoryDetails { .. } => "MemoryDetails",
             ControlMsg::Sessions { .. } => "Sessions",
+            ControlMsg::Tasks { .. } => "Tasks",
             ControlMsg::Error { .. } => "Error",
             _ => "",
         }
@@ -3108,6 +3121,52 @@ fn run_limit(socket: &Path, arg: &str, size: Option<&str>) -> anyhow::Result<()>
         _ => None,
     };
     println!("{}", render_pane_limit(session, used_kb));
+    Ok(())
+}
+
+/// `amber top`. Without a terminal it prints one table, like `--once`.
+fn run_top(socket: &Path, once: bool, json: bool) -> anyhow::Result<()> {
+    let mut stream = connect_daemon(socket)?;
+    let features = fetch_features(&mut stream, std::time::Duration::from_secs(3));
+    // A daemon from before capabilities doesn't answer at all.
+    if !features.is_ok_and(|all| all.iter().any(|f| f == proto::FEATURE_TASK_MANAGER)) {
+        anyhow::bail!("this daemon has no task manager yet. Restart amber to use it");
+    }
+    let mut ask = |open: Vec<String>, history| {
+        let request = ControlMsg::GetTasks { request_id: 1, open, history };
+        stream.write_all(&proto::encode(&Frame::Control(request)))?;
+        match read_memory_reply(&mut stream, DAEMON_REPLY_TIMEOUT, &["Tasks"])? {
+            ControlMsg::Tasks { report, .. } => Ok(report),
+            other => anyhow::bail!("unexpected reply: {other:?}"),
+        }
+    };
+    let report = ask(Vec::new(), false)?;
+    if report.source == amber_core::tasks::TASKS_SOURCE_UNAVAILABLE {
+        anyhow::bail!("this system can't list processes");
+    }
+    if json {
+        let all = report.panes.into_iter().map(|pane| pane.name).collect();
+        println!("{}", serde_json::to_string_pretty(&ask(all, true)?)?);
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::io::IsTerminal;
+        if !once && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+            return amber::top::run(stream);
+        }
+    }
+    let _ = once;
+    stream.write_all(&proto::encode(&Frame::Control(ControlMsg::ListSessionsDetailed)))?;
+    let mut view = amber::top::View::default();
+    if let ControlMsg::Sessions { sessions } =
+        read_memory_reply(&mut stream, DAEMON_REPLY_TIMEOUT, &["Sessions"])?
+    {
+        view.titles = sessions.into_iter().filter_map(|s| Some((s.name, s.title?))).collect();
+    }
+    for line in amber::top::table(&report, &view) {
+        println!("{}", line.trim_end());
+    }
     Ok(())
 }
 

@@ -353,6 +353,140 @@ fn the_daemon_announces_the_task_manager() {
     assert!(features.iter().any(|feature| feature == proto::FEATURE_TASK_MANAGER), "{features:?}");
 }
 
+fn amber_top(socket: &Path, argument: &str) -> std::process::Output {
+    let amber = env!("CARGO_BIN_EXE_amber");
+    Command::new(amber).args(["top", argument, "--socket"]).arg(socket).output().unwrap()
+}
+
+#[test]
+fn amber_top_prints_one_table_or_report() {
+    let daemon = daemon_inside();
+    let mut client = Client::connect(&daemon.socket);
+    client.create("amber-1-1-0-a", daemon.dir.path());
+    client.type_line("amber-1-1-0-a", "sleep 300");
+    client.pane_when("amber-1-1-0-a", |pane| pane.process_count == 2);
+
+    let table = amber_top(&daemon.socket, "--once");
+    let table = String::from_utf8(table.stdout).unwrap();
+    assert!(table.lines().last().unwrap().ends_with("+ #1 amber-1-1-0-a"), "{table}");
+    let json = amber_top(&daemon.socket, "--json");
+    let report: TasksReport = serde_json::from_slice(&json.stdout).unwrap();
+    assert!(named(&report.panes[0], "sleep").is_some());
+}
+
+#[test]
+fn amber_top_says_that_the_daemon_is_too_old() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("s");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || {
+        for features in [Some(vec!["capabilities".to_string()]), None] {
+            let (mut stream, _) = listener.accept().unwrap();
+            if let Some(features) = features {
+                let reply = Frame::Control(ControlMsg::Capabilities { features });
+                stream.write_all(&proto::encode(&reply)).unwrap();
+            }
+            // Until the client gives up.
+            let _ = std::io::copy(&mut stream, &mut std::io::sink());
+        }
+    });
+    for _ in 0..2 {
+        let output = amber_top(&socket, "--once");
+        assert_eq!(output.status.code(), Some(1));
+        let error = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(error.contains("this daemon has no task manager yet. Restart amber to use it"), "{error}");
+    }
+}
+
+/// `amber top` in a terminal of its own, and everything it has printed.
+struct Window {
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    master: Box<dyn portable_pty::MasterPty + Send>,
+    keys: Box<dyn Write + Send>,
+    printed: Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+impl Window {
+    fn open(socket: &Path) -> Self {
+        let size = portable_pty::PtySize { rows: 20, cols: 100, ..Default::default() };
+        let pair = portable_pty::native_pty_system().openpty(size).unwrap();
+        let mut command = portable_pty::CommandBuilder::new(env!("CARGO_BIN_EXE_amber"));
+        command.args(["top", "--socket", socket.to_str().unwrap()]);
+        let child = pair.slave.spawn_command(command).unwrap();
+        let printed: Arc<std::sync::Mutex<Vec<u8>>> = Arc::default();
+        let (mut output, seen) = (pair.master.try_clone_reader().unwrap(), Arc::clone(&printed));
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(count @ 1..) = output.read(&mut buf) {
+                seen.lock().unwrap().extend_from_slice(&buf[..count]);
+            }
+        });
+        let keys = pair.master.take_writer().unwrap();
+        Self { child, master: pair.master, keys, printed }
+    }
+
+    fn press(&mut self, keys: &[u8]) {
+        self.keys.write_all(keys).unwrap();
+    }
+
+    fn wait_for(&self, text: &str) {
+        let shown = || String::from_utf8_lossy(&self.printed.lock().unwrap()).into_owned();
+        eventually(&format!("{text:?} in the window"), || shown().contains(text));
+        self.printed.lock().unwrap().clear();
+    }
+
+    /// It has ended and put the terminal back.
+    fn check_closed(mut self) -> u32 {
+        eventually("it ends", || self.child.try_wait().unwrap().is_some());
+        eventually("the old screen is back", || {
+            self.printed.lock().unwrap().windows(14).any(|part| part == b"\x1b[?25h\x1b[?1049l")
+        });
+        let settings = self.master.get_termios().unwrap();
+        let line_mode = settings.local_flags.bits() & nix::libc::ICANON;
+        assert_ne!(line_mode, 0, "the terminal is usable again");
+        self.child.wait().unwrap().exit_code()
+    }
+}
+
+#[test]
+fn amber_top_ends_a_process_after_a_question() {
+    let daemon = daemon_inside();
+    let mut client = Client::connect(&daemon.socket);
+    client.create("amber-1-1-0-a", daemon.dir.path());
+    client.type_line("amber-1-1-0-a", "sleep 300");
+    let pane = client.pane_when("amber-1-1-0-a", |pane| named(pane, "sleep").is_some());
+    let sleep = named(&pane, "sleep").map(|p| (p.pid, p.start_time)).unwrap();
+
+    let mut window = Window::open(&daemon.socket);
+    window.wait_for("+ #1 amber-1-1-0-a");
+    window.press(b"\r");
+    window.wait_for("sleep");
+    window.press(b"s\x1b[B\x1b[B");
+    window.press(b"e");
+    window.wait_for("End sleep? sleep in amber-1-1-0-a is asked to finish.");
+    assert!(is_running(sleep));
+    window.press(b"y");
+    window.wait_for("Done.");
+    eventually("it ends", || !is_running(sleep));
+    window.press(b"q");
+    assert_eq!(window.check_closed(), 0);
+}
+
+#[test]
+fn amber_top_puts_the_terminal_back_when_it_is_stopped() {
+    let daemon = daemon_inside();
+    let window = Window::open(&daemon.socket);
+    window.wait_for("No panes.");
+    let pid = nix::unistd::Pid::from_raw(window.child.process_id().unwrap() as i32);
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+    assert_eq!(window.check_closed(), 0);
+
+    let mut window = Window::open(&daemon.socket);
+    window.wait_for("No panes.");
+    window.press(b"\x03");
+    assert_eq!(window.check_closed(), 0);
+}
+
 /// A daemon inside the test, without control groups.
 struct Inside {
     dir: tempfile::TempDir,

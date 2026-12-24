@@ -28,6 +28,7 @@ const ENDED: &str = "That process has already ended.";
 const NOT_IN_PANE: &str = "That process doesn't belong to this pane.";
 const NOT_ALLOWED: &str = "Amber isn't allowed to do that to this process.";
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     pub pane: String,
     pub pid: u32,
