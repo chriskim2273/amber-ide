@@ -1,4 +1,5 @@
 import { useEffect, useRef, type ReactNode } from 'react'
+import { SheetFrame } from './PocketSheets'
 
 export interface MenuPlace {
   right: number
@@ -39,5 +40,24 @@ export function TaskMenu({ label, place, onClose, children }: {
         {children}
       </div>
     </>
+  )
+}
+
+/** The same items on a phone, from the bottom edge. */
+export function TaskSheet({ label, title, detail, onClose, children }: {
+  label: string
+  title: string
+  detail: string
+  onClose: () => void
+  children: ReactNode
+}): JSX.Element {
+  return (
+    <SheetFrame label={label} onDismiss={onClose}>
+      <header className="pocket-sheet-head">
+        <span><strong>{title}</strong><small>{detail}</small></span>
+        <button type="button" data-dismiss data-initial-focus onClick={onClose}>Back</button>
+      </header>
+      <div className="pocket-sheet-actions task-sheet" role="menu" aria-label={label}>{children}</div>
+    </SheetFrame>
   )
 }

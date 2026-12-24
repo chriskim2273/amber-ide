@@ -286,3 +286,25 @@ export async function withFakeDom<T>(body: (dom: FakeDomHandle) => Promise<T>, c
   const dom = installFakeDom(coarse)
   try { return await body(dom) } finally { dom.restore() }
 }
+
+/** A browser history: moving takes a moment, then `popstate` follows. */
+export class FakeHistory {
+  entries: Array<Record<string, unknown> | null> = [null]
+  at = 0
+  constructor(private readonly target: { dispatchEvent: (event: FakeEvent) => unknown; document?: unknown }) {}
+  get state(): Record<string, unknown> | null { return this.entries[this.at]! }
+  pushState(state: Record<string, unknown> | null): void {
+    this.entries = [...this.entries.slice(0, this.at + 1), state]
+    this.at += 1
+  }
+  replaceState(state: Record<string, unknown> | null): void { this.entries[this.at] = state }
+  go(steps: number): void {
+    setTimeout(() => {
+      const to = this.at + steps
+      if (to < 0 || to >= this.entries.length) return
+      this.at = to
+      this.target.dispatchEvent(Object.assign(new FakeEvent('popstate', { target: document as unknown as FakeNode }), { state: this.state }))
+    }, 0)
+  }
+  back(): void { this.go(-1) }
+}

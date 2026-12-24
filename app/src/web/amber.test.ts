@@ -68,6 +68,32 @@ describe('parseServerMsg', () => {
   })
 })
 
+describe('the task manager messages', () => {
+  const report = { sampled_at_ms: 1, source: 'cgroup2', machine: { cores: 8 }, panes: [], outside: [] }
+
+  it('reads a list, the lack of one, and what an action reached', () => {
+    expect(parseServerMsg(JSON.stringify({ t: 'tasks', id: 7, report }))).toMatchObject({ t: 'tasks', id: 7, report: { source: 'cgroup2' } })
+    expect(parseServerMsg('{"t":"tasks","id":7,"unavailable":true}')).toEqual({ t: 'tasks', id: 7, report: null })
+    expect(parseServerMsg('{"t":"task-action-done","id":8,"reached":3,"error":null}'))
+      .toEqual({ t: 'task-action-done', id: 8, reached: 3, error: null })
+    expect(parseServerMsg('{"t":"task-action-done","id":8,"reached":0,"error":"no"}'))
+      .toEqual({ t: 'task-action-done', id: 8, reached: 0, error: 'no' })
+  })
+
+  it('drops one without a number to match it to', () => {
+    for (const text of ['{"t":"tasks","unavailable":true}', '{"t":"tasks","id":"7"}', '{"t":"task-action-done","reached":1}']) {
+      expect(parseServerMsg(text)).toBeNull()
+    }
+  })
+
+  it('become the events the desktop gets', () => {
+    expect(toDaemonEvent({ t: 'tasks', id: 7, report: null }))
+      .toEqual({ frame: { type: 'control', msg: { kind: 'Tasks', request_id: 7, report: null } } })
+    expect(toDaemonEvent({ t: 'task-action-done', id: 8, reached: 0, error: 'no' }))
+      .toEqual({ frame: { type: 'control', msg: { kind: 'TaskActionDone', request_id: 8, reached: 0, error: 'no' } } })
+  })
+})
+
 describe('toDaemonEvent', () => {
   it('maps title acknowledgements and creates to the frame shape main.tsx expects', () => {
     expect(toDaemonEvent({ t: 'titleSet', name: 's', title: 'Build' }))
@@ -1122,6 +1148,34 @@ describe('createAmber', () => {
     socket.sent.length = 0
     amber.focusSession('live')
     expect(socket.sent).toEqual([JSON.stringify({ t: 'focus', name: 'live' })])
+  })
+
+  it('asks for tasks and passes an action on, or says why it did not', () => {
+    const socket = new FakeSocket()
+    const amber = createAmber(deps({ connectSocket: () => socket }))
+    const events: unknown[] = []
+    amber.onDaemonEvent((event) => events.push(event))
+    const act = (pane: string): void => amber.taskAction!(8, { pane, pid: 12, start_time: 120, whole_tree: true, action: 'end' })
+    const failed = (error: string): unknown =>
+      ({ frame: { type: 'control', msg: { kind: 'TaskActionDone', request_id: 8, reached: 0, error } } })
+    socket.open()
+    amber.getTasks!(6, [], false)
+    act('n')
+    expect(socket.sent).toEqual([])
+    expect(events).toEqual([failed("Amber isn't connected right now. Nothing was done.")])
+
+    socket.emit(JSON.stringify({ t: 'sessions', sessions: [{ name: 'n' }] }))
+    events.length = 0
+    amber.getTasks!(7, ['n'], true)
+    act('n')
+    expect(socket.sent.map((text) => JSON.parse(String(text)))).toEqual([
+      { t: 'tasks', id: 7, open: ['n'], history: true },
+      { t: 'task-action', id: 8, name: 'n', pid: 12, startTime: 120, wholeTree: true, action: 'end' },
+    ])
+    expect(events).toEqual([])
+    act('gone')
+    expect(socket.sent).toHaveLength(2)
+    expect(events).toEqual([failed('That pane is closed.')])
   })
 
   it('createSession/killSession/renameSession/suspendSession/resumeSession/dumpBacklog send the whitelist shapes', () => {

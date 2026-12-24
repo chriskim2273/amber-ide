@@ -17,6 +17,7 @@ export interface PocketCommandCenterProps {
   active?: boolean
   result?: { message: string; item: CommandCenterItem; dismiss: () => void } | undefined
   onHistory?: () => void
+  onTasks?: () => void
   onHelp?: () => void
   offlineSince?: number | undefined
   model: CommandCenterModel
@@ -191,7 +192,7 @@ function highlight(text: string, words: string[]): React.ReactNode {
 export function PocketCommandCenter({
   model,
   active = true, result,
-  onHistory, onHelp, offlineSince,
+  onHistory, onTasks, onHelp, offlineSince,
   loading,
   machineName,
   connected,
@@ -270,6 +271,7 @@ export function PocketCommandCenter({
           <span className="pocket-machine-usage" aria-label="Agent plan usage">{usageLine(usage)}</span>
         )}
         {!loading && <span role="status" className="pocket-session-count">{rows.length === model.count ? '' : rows.length + ' / '}{model.count} session{model.count === 1 ? '' : 's'}</span>}
+        {onTasks && <button type="button" className="pocket-history" onClick={onTasks} aria-label="Task manager">Tasks</button>}
         {onHistory && <button type="button" className="pocket-history" onClick={onHistory} aria-label="Closed panes">Closed</button>}
       </header>
 

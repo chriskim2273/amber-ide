@@ -37,6 +37,7 @@
 // (session must be live, cols/rows within sane bounds); this file just
 // forwards, it does not validate.
 
+import { decodeTasksReport, type TasksReport } from '../shared/tasks'
 import type { LoadLayoutResult, SaveLayoutResult, LayoutVersion } from '../shared/layoutFile'
 import { decodeMemoryGuardEvent, decodeProviderUsage, type MemoryGuardEvent } from '../shared/proto'
 import type { WebStatus } from '../shared/webStatus'
@@ -105,6 +106,9 @@ export type ServerMsg =
   | { t: 'memoryPressure'; level: 'normal' | 'warning' | 'critical'; current_kb: number; budget_kb: number; blocked: boolean }
   | { t: 'resourcePressure'; level: 'normal' | 'critical'; causes: Array<'cpu' | 'io' | 'memory'>; blocked: boolean }
   | { t: 'memoryGuard'; event: MemoryGuardEvent }
+  // The report is null when the daemon has no task manager.
+  | { t: 'tasks'; id: number; report: TasksReport | null }
+  | { t: 'task-action-done'; id: number; reached: number; error: string | null }
   | { t: 'titleSet'; name: string; title: string | null }
   | { t: 'created'; name: string }
   | { t: 'closedSessions'; sessions: ClosedWebSession[] }
@@ -228,6 +232,16 @@ export function parseServerMsg(text: string): ServerMsg | null {
       const event = decodeMemoryGuardEvent(raw)
       return event && { t: 'memoryGuard', event }
     }
+    case 'tasks':
+      if (typeof raw['id'] !== 'number') return null
+      return { t: 'tasks', id: raw['id'], report: decodeTasksReport(raw['report']) }
+    case 'task-action-done':
+      if (typeof raw['id'] !== 'number') return null
+      return {
+        t: 'task-action-done', id: raw['id'],
+        reached: typeof raw['reached'] === 'number' ? raw['reached'] : 0,
+        error: typeof raw['error'] === 'string' ? raw['error'] : null,
+      }
     case 'titleSet':
       if (typeof raw['name'] !== 'string' || (raw['title'] !== null && typeof raw['title'] !== 'string')) return null
       return { t: 'titleSet', name: raw['name'], title: raw['title'] as string | null }
@@ -258,7 +272,7 @@ export function parseServerMsg(text: string): ServerMsg | null {
  * arrives in a separate frame — see `ControlLink`. Created/titleSet replies
  * are forwarded only when the web server correlates them to this operation. */
 export function toDaemonEvent(
-  m: Extract<ServerMsg, { t: 'sessions' | 'error' | 'activity' | 'memory' | 'memoryPressure' | 'resourcePressure' | 'memoryGuard' | 'titleSet' | 'created' | 'closedSessions' }>,
+  m: Extract<ServerMsg, { t: 'sessions' | 'error' | 'activity' | 'memory' | 'memoryPressure' | 'resourcePressure' | 'memoryGuard' | 'tasks' | 'task-action-done' | 'titleSet' | 'created' | 'closedSessions' }>,
 ): unknown {
   switch (m.t) {
     case 'sessions':
@@ -296,6 +310,10 @@ export function toDaemonEvent(
       }
     case 'memoryGuard':
       return { frame: { type: 'control', msg: { kind: 'MemoryGuard', event: m.event } } }
+    case 'tasks':
+      return { frame: { type: 'control', msg: { kind: 'Tasks', request_id: m.id, report: m.report } } }
+    case 'task-action-done':
+      return { frame: { type: 'control', msg: { kind: 'TaskActionDone', request_id: m.id, reached: m.reached, error: m.error } } }
     case 'titleSet':
       return { frame: { type: 'control', msg: { kind: 'TitleSet', name: m.name, title: m.title } } }
     case 'created':
@@ -1348,6 +1366,18 @@ export function createAmber(deps: AmberDeps): WebAmber {
     setSessionProtected: (name, protect): void => control.send({ t: 'set-protected', name, protected: protect }),
     resolvePause: (name, action, since): void => control.send({ t: 'resolve-pause', name, action, since }),
     setPaneMemoryLimit: (name, mb): void => control.send({ t: 'set-memory-limit', name, mb }),
+    // Asked every two seconds: silent while there is nobody to ask.
+    getTasks: (requestId, open, history): void => {
+      if (control.ready) control.send({ t: 'tasks', id: requestId, open, history })
+    },
+    taskAction: (requestId, { pane, pid, start_time, whole_tree, action }): void => {
+      if (control.hasTarget(pane)) {
+        control.send({ t: 'task-action', id: requestId, name: pane, pid, startTime: start_time, wholeTree: whole_tree, action })
+        return
+      }
+      const error = control.ready ? 'That pane is closed.' : "Amber isn't connected right now. Nothing was done."
+      dispatch(toDaemonEvent({ t: 'task-action-done', id: requestId, reached: 0, error }))
+    },
     focusSession: (name): void => control.send({ t: 'focus', name }),
     dumpBacklog: (name): void => control.send({ t: 'dumpBacklog', name }),
     listClosedSessions: (): void => control.send({ t: 'listClosed' }),

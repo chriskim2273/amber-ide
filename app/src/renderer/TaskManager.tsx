@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type PointerEvent } from 'react'
 import type { MemoryDetailsReport } from '../shared/proto'
 import type { TaskProcess, TaskRequest, TaskSignal, TasksReport } from '../shared/tasks'
+import { useBackLevel } from './backLevels'
 import { Icon } from './Icon'
 import { formatGb } from './memoryGuard'
 import { MemoryReview } from './MemoryReview'
@@ -24,7 +25,7 @@ import {
   cpuLabel, findPane, findTasks, holdOrder, memoryOf, needsQuestion, processesBelow, programLabel, question, sizeLabel, sortProcesses, sortTasks, taskRows, treeSize,
   type AskedSignal, type TaskFilter, type TaskRow, type TaskSort,
 } from './taskManager'
-import { menuPlace, TaskMenu, type MenuPlace } from './TaskMenu'
+import { menuPlace, TaskMenu, TaskSheet, type MenuPlace } from './TaskMenu'
 import { processKey, TaskProcesses } from './TaskProcesses'
 import { TaskQuestion } from './TaskQuestion'
 import type { TaskAnswer } from './useTasks'
@@ -54,6 +55,8 @@ export interface TaskManagerProps {
   report: TasksReport | null
   missing: boolean
   readOnly?: boolean
+  /** Cards and sheets for a finger, with a way back through each. */
+  mobile?: boolean
   home?: string
   /** Solicited detailed-memory snapshot, already matched to live rows by
    *  name+slot. Absent = legacy daemon: the streamed readings stand alone. */
@@ -191,7 +194,7 @@ function reportedSubtotals(rows: readonly TaskRow[]): string {
 }
 
 export function TaskManager({
-  rows, report, missing, readOnly = false, home = '', memoryDetails, memoryDetailsLoading, nowMs, onOpen, onAct, onClose, onShow, onLimit,
+  rows, report, missing, readOnly = false, mobile = false, home = '', memoryDetails, memoryDetailsLoading, nowMs, onOpen, onAct, onClose, onShow, onLimit,
   onFreeze, onUnfreeze, onProtect, onUnprotect, onKill, onFreezeTab, onUnfreezeTab,
 }: TaskManagerProps): JSX.Element {
   const [sortChoice, setSort] = useState<TaskSort | null>(null)
@@ -276,7 +279,11 @@ export function TaskManager({
 
   const goBack = (): void => { origin.current?.focus() }
   const closeMenu = (): void => { setMenu(null); goBack() }
-  const closeQuestion = (): void => { setAsked(null); goBack() }
+  const closeQuestion = (): void => { setAsked(null); setMenu(null); goBack() }
+  /** On a phone the question is the second page of the menu, which is still there. */
+  const cancelQuestion = (): void => { setAsked(null); if (!menu) goBack() }
+  useBackLevel(mobile && menu !== null, closeMenu)
+  useBackLevel(mobile && asked !== null, cancelQuestion)
   const openMenu = (target: Target, button: HTMLElement): void => {
     origin.current = button
     setMenu({ ...target, place: menuPlace(button), wholeTree: false })
@@ -349,7 +356,7 @@ export function TaskManager({
         return (
           <button key={action} type="button" role="menuitem" className={`ctx-item${action === 'force-end' ? ' danger' : ''}`}
             disabled={readOnly || later} title={later ? 'This pane is paused because memory is low' : undefined}
-            onClick={choose(() => act(row, process, signal, wholeTree))}>{signal === 'continue' ? 'Continue' : label}</button>
+            onClick={mobile && needsQuestion(signal) ? () => act(row, process, signal, wholeTree) : choose(() => act(row, process, signal, wholeTree))}>{signal === 'continue' ? 'Continue' : label}</button>
         )
       })}
     </>
@@ -408,7 +415,7 @@ export function TaskManager({
               {memoryOf(row.memoryKb, row.limitKb)}
               <Sparkline points={load.history?.memory_mb} top={(row.limitKb ?? 0) / 1024} title="Memory, last five minutes" />
             </span>}
-          {!missing && <span className="task-count">{load?.process_count ?? '—'}</span>}
+          {!missing && <span className="task-count">{load?.process_count ?? '—'}{mobile && load && (load.process_count === 1 ? ' process' : ' processes')}</span>}
           <button type="button" className="icon-btn task-more" aria-label={`Actions for ${title}`} aria-haspopup="menu"
             aria-expanded={menu !== null && !menu.process && findPane(menu.pane, rows)?.name === pane.name}
             onClick={(event) => openMenu({ pane: self }, event.currentTarget)}><Icon name="more" /></button>
@@ -455,6 +462,8 @@ export function TaskManager({
     <button type="button" className={`${className}${sort === value ? ' active' : ''}`} aria-pressed={sort === value} onClick={() => setSort(value)}>{label}</button>
   )
   const asking = askedNow ?? asked
+  const menuLabel = menuNow ? `Actions for ${menuNow.process ? programLabel(menuNow.process) : paneTitle(menuNow.row.pane, home)}` : ''
+  const menuItems = menuNow && (menuNow.process ? processMenu(menu!, menuNow.row, menuNow.process) : paneMenu(menuNow.row))
 
   return (
     <>
@@ -469,7 +478,7 @@ export function TaskManager({
           }}
           onClick={(event) => event.stopPropagation()}>
           {/* Escape presses the first of these: it closes the menu before the dialog. */}
-          {menu && <button type="button" hidden data-dismiss tabIndex={-1} onClick={closeMenu} />}
+          {menu && !mobile && <button type="button" hidden data-dismiss tabIndex={-1} onClick={closeMenu} />}
           <div className="help-head">
             <span className="help-title">Task manager ({rows.length})</span>
             <input className="router-input task-search" type="search" aria-label="Search panes and processes" value={query}
@@ -532,19 +541,24 @@ export function TaskManager({
               </section>
             )}
           </div>
-          {menu && menuNow && (menuNow.process
-            ? <TaskMenu label={`Actions for ${programLabel(menuNow.process)}`} place={menu.place} onClose={closeMenu}>{processMenu(menu, menuNow.row, menuNow.process)}</TaskMenu>
-            : <TaskMenu label={`Actions for ${paneTitle(menuNow.row.pane, home)}`} place={menu.place} onClose={closeMenu}>{paneMenu(menuNow.row)}</TaskMenu>)}
+          {menuNow && !mobile && <TaskMenu label={menuLabel} place={menu!.place} onClose={closeMenu}>{menuItems}</TaskMenu>}
         </div>
       </div>
+      {menuNow && mobile && !asked && (
+        <TaskSheet label={menuLabel} title={menuNow.process ? programLabel(menuNow.process) : paneTitle(menuNow.row.pane, home)}
+          detail={menuNow.process
+            ? `${paneTitle(menuNow.row.pane, home)} · ${cpuLabel(menuNow.process.cpu)} · ${sizeLabel(menuNow.process.memory_kb)}`
+            : `${menuNow.row.pane.kind} · ${shortCwd(menuNow.row.pane.cwd, home)}`}
+          onClose={closeMenu}>{menuItems}</TaskSheet>
+      )}
       {asked && asking?.process && !askedGone && (
         <TaskQuestion
-          readOnly={readOnly}
+          sheet={mobile} readOnly={readOnly}
           question={question(asked.action, asking.process, { title: paneTitle(asking.row.pane, home), main: asking.row.load?.main },
             asked.wholeTree ? treeSize(asking.row.load?.processes ?? [], asking.process.pid) : 1)}
           onConfirm={() => { closeQuestion(); void send(asking.row, asking.process ?? asked.process, asked.action, asked.wholeTree) }}
           onFreeze={() => { closeQuestion(); onFreeze(asking.row.pane.name) }}
-          onCancel={closeQuestion}
+          onCancel={cancelQuestion}
         />
       )}
     </>

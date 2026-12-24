@@ -9,14 +9,15 @@ import './PocketSheets.css'
 
 export type PocketSessionKind = DaemonPaneKind
 
-function SheetFrame({ label, onDismiss, children }: {
+export function SheetFrame({ label, describedBy, onDismiss, children }: {
   label: string
+  describedBy?: string
   onDismiss: () => void
   children: React.ReactNode
 }): JSX.Element {
   return (
     <div className="pocket-sheet-overlay" onClick={onDismiss}>
-      <section className="pocket-sheet" role="dialog" aria-modal="true" aria-label={label}
+      <section className="pocket-sheet" role="dialog" aria-modal="true" aria-label={label} aria-describedby={describedBy}
         onClick={(event) => event.stopPropagation()}>
         <div className="pocket-sheet-grip" aria-hidden="true" />
         {children}

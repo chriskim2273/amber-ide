@@ -2,7 +2,8 @@ import { act, createElement, type ReactElement } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ControlMsg } from '../shared/proto'
 import type { PaneTasks, TaskProcess, TaskRequest, TasksReport } from '../shared/tasks'
-import { FakeEvent, withFakeDom, type FakeElement } from './mountedTestDom'
+import { readFileSync } from 'node:fs'
+import { FakeEvent, FakeHistory, withFakeDom, type FakeElement } from './mountedTestDom'
 import { resourceRows, type ResourceSession } from './resourceManager'
 import { TaskManager, type TaskManagerProps } from './TaskManager'
 import { useTasks } from './useTasks'
@@ -564,6 +565,57 @@ describe('the task manager', () => {
       await escape(container)
       expect(onClose).toHaveBeenCalledTimes(1)
     })
+  })
+
+  it('puts the actions and the question into one sheet on a phone', async () => {
+    await mounted(async (container, render) => {
+      const history = new FakeHistory(window as never)
+      Object.assign(window, { history })
+      const settle = (): Promise<void> => act(async () => { await new Promise((resolve) => { setTimeout(resolve, 5) }) })
+      const back = async (): Promise<void> => { history.back(); await settle() }
+      const onAct = vi.fn(async () => ({ reached: 1, error: null }))
+      const more = 'Actions for node vite, process 12'
+      await render(createElement(TaskManager, props({ onAct, mobile: true })))
+      await openPane(container)
+      await press(labelled(container, more))
+      await settle()
+      expect(dialogs(container)).toEqual(['Task manager', 'Actions for node vite'])
+      expect(container.querySelector('.pocket-sheet')!.textContent).toContain('#3 api server')
+
+      await press(item(container, 'End'))
+      await settle()
+      expect(dialogs(container)).toEqual(['Task manager', 'End node vite?'])
+      await back()
+      expect(dialogs(container)).toEqual(['Task manager', 'Actions for node vite'])
+      await press(item(container, 'End'))
+      await press(item(container, 'Cancel'))
+      expect(dialogs(container)).toEqual(['Task manager', 'Actions for node vite'])
+      await settle()
+      await back()
+      expect(dialogs(container)).toEqual(['Task manager'])
+      expect(history.at).toBe(0)
+      expect(onAct).not.toHaveBeenCalled()
+
+      await press(labelled(container, more))
+      await press(item(container, 'End'))
+      await press(container.querySelector('.pocket-sheet')!.querySelectorAll('button').find((node) => node.textContent === 'End')!)
+      await settle()
+      expect(onAct).toHaveBeenCalledTimes(1)
+      expect(dialogs(container)).toEqual(['Task manager'])
+      expect(history.at).toBe(0)
+      expect(document.activeElement).toBe(labelled(container, more))
+    })
+  })
+
+  it('is large enough for a finger', () => {
+    const css = readFileSync(new URL('./theme.css', import.meta.url), 'utf8')
+    const start = css.indexOf('@media (max-width: 700px), (pointer: coarse) {')
+    const block = css.slice(start, css.indexOf('\n}', start))
+    const large = [...block.matchAll(/^ {2}([^{}]+)\{([^}]*)\}/gm)]
+      .filter(([, , rules]) => /min-height: (4[4-9]|[5-9]\d)px/.test(rules!)).flatMap(([, selectors]) => selectors!.split(',').map((one) => one.trim()))
+    for (const selector of ['.task-card button', '.task-card select', '.task-card summary', '.task-card label', '.task-card .task-search', '.task-question button', '.task-sheet button']) {
+      expect(large).toContain(selector)
+    }
   })
 
   it('does nothing without a connection', async () => {

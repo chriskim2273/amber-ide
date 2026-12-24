@@ -22,6 +22,7 @@ import { planFreezeRepair, pruneFrozenMap, tabSessionNames } from './freezeSync'
 import { FEATURE_MEMORY_DETAILS, hasDaemonCapability, type ClosedSessionInfo, type ControlMsg, type MemoryDetailsReport, type MemoryGuardEvent, type PauseAction } from '../shared/proto'
 import { FEATURE_TASK_MANAGER, type TaskRequest } from '../shared/tasks'
 import { sessionRows } from './sessionRows'
+import { backLevels, useBackLevel } from './backLevels'
 import { commandCenterModel, type CommandCenterItem } from './commandCenter'
 import { DesktopAttention, attentionNames } from './DesktopAttention'
 import { PocketCommandCenter, PocketFocusHeader, PocketNav, pocketSessionTitle } from './PocketCommandCenter'
@@ -565,7 +566,8 @@ function App(): JSX.Element {
   const [taskPanes, setTaskPanes] = useState<string[]>([])
   const tasks = useTasks({
     wanted: memoryDetailsWanted, connected,
-    supported: hasDaemonCapability(daemonFeatures, FEATURE_TASK_MANAGER),
+    // Where a daemon's features can't be asked for, it says so itself.
+    supported: window.amber.getCapabilities ? hasDaemonCapability(daemonFeatures, FEATURE_TASK_MANAGER) : !!window.amber.getTasks,
     open: resourcesOpen ? taskPanes : [],
   })
   const { onEvent: onTasksEvent } = tasks
@@ -1454,48 +1456,35 @@ function App(): JSX.Element {
 
   // Pocket sheets get their own history layer. Platform back dismisses the
   // sheet first; when a sheet sits over Focus, the tagged zoom entry remains.
-  const pocketSheetHistoryRef = useRef(false)
-  const pocketSheetAfterRef = useRef<(() => void) | null>(null)
   const pocketAction = pocketActionName ? pocketAll.groups.flatMap((group) => group.items)
     .find(({ pane }) => pane.name === pocketActionName) : undefined
   // A drawer can turn into New without closing its navigation layer. One
   // history owner avoids racing a Back from the drawer against the new sheet.
   const pocketSheetOpen = mobile && !!(pocketActionName || pocketNewOpen || killAsk || folderOpen
-    || drawerOpen || closedOpen || titleEditPane || showHelp || sessionsOpen || resourcesOpen || freezeTabAsk)
-  useEffect(() => {
-    if (pocketSheetOpen && !pocketSheetHistoryRef.current) {
-      pocketSheetHistoryRef.current = true
-      history.pushState({ ...(history.state as object | null), amberPocketSheet: true }, '')
-    } else if (!pocketSheetOpen && pocketSheetHistoryRef.current) {
-      pocketSheetHistoryRef.current = false
-      if (history.state?.amberPocketSheet) history.back()
-    }
-  }, [pocketSheetOpen])
-  useEffect(() => {
-    const onPop = (event: PopStateEvent): void => {
-      if (!pocketSheetHistoryRef.current
-        || (event.state as { amberPocketSheet?: boolean } | null)?.amberPocketSheet) return
-      pocketSheetHistoryRef.current = false
-      setKillAsk(null); setDrawerOpen(false); setFolderOpen(false); setClosedOpen(false); setTitleEditPane(null)
-      setShowHelp(false); setSessionsOpen(false); setResourcesOpen(false); setFreezeTabAsk(null)
-      setPocketAction(null)
-      setPocketNewOpen(false)
-      const after = pocketSheetAfterRef.current
-      pocketSheetAfterRef.current = null
-      after?.()
-    }
-    window.addEventListener('popstate', onPop)
-    return () => window.removeEventListener('popstate', onPop)
-  }, [])
-  const closePocketSheet = (after?: () => void): void => {
-    if (pocketSheetHistoryRef.current) {
-      pocketSheetAfterRef.current = after ?? null
-      history.back()
-      return
-    }
+    || drawerOpen || closedOpen || titleEditPane || showHelp || sessionsOpen || resourcesOpen || freezeTabAsk || limitPane)
+  useBackLevel(pocketSheetOpen, () => {
+    setKillAsk(null); setDrawerOpen(false); setFolderOpen(false); setClosedOpen(false); setTitleEditPane(null)
+    setShowHelp(false); setSessionsOpen(false); setResourcesOpen(false); setFreezeTabAsk(null); closeLimitDialog()
     setPocketAction(null)
     setPocketNewOpen(false)
-    after?.()
+  })
+  // The questions that open on top of the task manager.
+  useBackLevel(mobile && resourcesOpen && !!(killAsk || freezeTabAsk || limitPane), () => {
+    setKillAsk(null); setFreezeTabAsk(null); closeLimitDialog()
+  })
+  const closePocketSheet = (after?: () => void): void => {
+    backLevels().closeAll(() => {
+      setPocketAction(null)
+      setPocketNewOpen(false)
+      after?.()
+    })
+  }
+  /** From one sheet to the next. It keeps the level of the first: browsers
+   *  skip an entry that is added without a tap. */
+  const nextPocketSheet = (open: () => void): void => {
+    setPocketAction(null)
+    setPocketNewOpen(false)
+    open()
   }
   useEffect(() => {
     if (pocketActionName && !pocketAction) {
@@ -2978,6 +2967,7 @@ function App(): JSX.Element {
             dismiss: () => setConfirmed(undefined),
           } : undefined}
           onHistory={openClosedHistory}
+          onTasks={() => setResourcesOpen(true)}
           onHelp={() => setShowHelp(true)}
           model={pocketModel}
           loading={!(loaded && sawSessions)}
@@ -3485,9 +3475,9 @@ function App(): JSX.Element {
           })}
           isProtected={isProtected}
           onProtect={() => closePocketSheet(() => setProtected(name, !isProtected))}
-          onEdit={() => closePocketSheet(() => openPaneTitleEditor(name))}
+          onEdit={() => nextPocketSheet(() => openPaneTitleEditor(name))}
           onResolvePause={(action, since) => closePocketSheet(() => window.amber.resolvePause(name, action, since))}
-          {...(paneLimits && item.pane.alive ? { onMemoryLimit: () => closePocketSheet(() => setLimitPane(name)) } : {})}
+          {...(paneLimits && item.pane.alive ? { onMemoryLimit: () => nextPocketSheet(() => setLimitPane(name)) } : {})}
           {...(terminal && pocketFocused && name === zoomedPane && piViews[name] !== 'gui' ? {
             focus: {
               paused: paused.has(name) || item.pane.paused !== undefined,
@@ -3518,7 +3508,7 @@ function App(): JSX.Element {
             setActiveWs(item.ws); setActiveTab(item.tab); setPocketView('mosaic')
             setZoom((current) => { const next = { ...current }; delete next[`${item.ws}:${item.tab}`]; return next })
           })}
-          onCloseSession={() => closePocketSheet(() => setKillAsk([item.pane.name]))}
+          onCloseSession={() => nextPocketSheet(() => setKillAsk([item.pane.name]))}
         />
       })()}
       {mobile && pocketNewOpen && (
@@ -3583,7 +3573,7 @@ function App(): JSX.Element {
       {/* Before the questions it can lead to, which open on top of it. */}
       {resourcesOpen && (
         <TaskManager
-          readOnly={!connected} home={home}
+          readOnly={!connected} mobile={mobile} home={home}
           rows={resourceRows(sessions, state.mem, frozenSet, titles, paneLimits)}
           report={tasks.report} missing={tasks.missing}
           memoryDetails={memoryDetails} memoryDetailsLoading={memoryDetailsLoading}

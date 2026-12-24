@@ -52,6 +52,13 @@ function render(overrides: Partial<Parameters<typeof PocketCommandCenter>[0]> = 
   }))
 }
 
+describe('the task manager entry', () => {
+  it('is next to the closed panes, and only where there is one', () => {
+    expect(render({ onTasks: () => {} })).toContain('aria-label="Task manager"')
+    expect(render()).not.toContain('Task manager')
+  })
+})
+
 describe('pocketSessionTitle', () => {
   it('preserves U+FEFF in a valid friendly title', () => {
     const working = model.groups[1]!.items[0]!
