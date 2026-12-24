@@ -11,14 +11,14 @@ import { PANE_KIND_OPTIONS, continuityView, machineWindowTitle, type SnapshotSta
 import type { EditorApi } from './Editor'
 import { initialState, reduce, groupSessions, mergeBrowserRailTabs, mergeEditors, tabDot, hasActivity, isAgentKind, type DaemonEvent } from './store'
 import { ResourcePressureBanner, StatusBanners } from './PressureBanners'
-import { guardNotification, limitAnswer, noticeText, pruneNotices, type GuardNotices, type LimitRequest } from './memoryGuard'
+import { guardNotification, hasPaneLimits, limitAnswer, noticeText, pruneNotices, type GuardNotices, type LimitRequest } from './memoryGuard'
 import { MemoryLimitDialog } from './MemoryLimitDialog'
 import { sameMemoryBanner, sameResourceBanner, usePressureBanner } from './pressureBannerLatch'
 import { ResourceManager } from './ResourceManager'
 import { ClosedHistory } from './ClosedHistory'
 import { matchMemoryDetails, memoryDetailBreakdown, memoryDetailPrimaryKb, memorySourceLabel, resourceRows } from './resourceManager'
 import { planFreezeRepair, pruneFrozenMap, tabSessionNames } from './freezeSync'
-import { FEATURE_MEMORY_DETAILS, FEATURE_MEMORY_GUARD, hasDaemonCapability, type ClosedSessionInfo, type ControlMsg, type MemoryDetailsReport, type MemoryGuardEvent, type PauseAction } from '../shared/proto'
+import { FEATURE_MEMORY_DETAILS, hasDaemonCapability, type ClosedSessionInfo, type ControlMsg, type MemoryDetailsReport, type MemoryGuardEvent, type PauseAction } from '../shared/proto'
 import { sessionRows } from './sessionRows'
 import { commandCenterModel, type CommandCenterItem } from './commandCenter'
 import { DesktopAttention, attentionNames } from './DesktopAttention'
@@ -91,8 +91,8 @@ declare global {
       suspendSession: (name: string) => void
       resumeSession: (name: string) => void
       setSessionProtected: (name: string, protect: boolean) => void
-      setPaneMemoryLimit?: (name: string, mb: number | null) => void
-      resolvePause?: (name: string, action: PauseAction) => void
+      setPaneMemoryLimit: (name: string, mb: number | null) => void
+      resolvePause: (name: string, action: PauseAction) => void
       focusSession: (name: string) => void
       dumpBacklog: (name: string, requestId?: number) => void
       cancelDumpBacklog?: (requestId: number) => void
@@ -545,7 +545,6 @@ function App(): JSX.Element {
   // What the connected daemon can do. Empty until it answers; an older one
   // never does.
   const [daemonFeatures, setDaemonFeatures] = useState<readonly string[]>([])
-  const memoryGuard = hasDaemonCapability(daemonFeatures, FEATURE_MEMORY_GUARD)
   const [guardNotices, setGuardNotices] = useState<GuardNotices>({})
   const [outsidePressure, setOutsidePressure] = useState<MemoryGuardEvent | null>(null)
   // The pane whose limit is being changed, the size that was sent for it, and
@@ -756,6 +755,7 @@ function App(): JSX.Element {
   // authoritative live set) — without this the map grows without bound in a
   // long-lived renderer as sessions come and go.
   const sessions = state.sessions
+  const paneLimits = hasPaneLimits(daemonFeatures, sessions)
   const sessionsRef = useRef(sessions)
   sessionsRef.current = sessions
   useEffect(() => {
@@ -3348,12 +3348,12 @@ function App(): JSX.Element {
                           onUnfreeze={unfreezePane}
                           onProtect={(paneId) => setProtected(paneId, true)}
                           onUnprotect={(paneId) => setProtected(paneId, false)}
-                          onResolvePause={(paneId, action) => window.amber.resolvePause?.(paneId, action)}
+                          onResolvePause={(paneId, action) => window.amber.resolvePause(paneId, action)}
                           guardNotices={guardNotices} onDismissNotice={dismissGuardNotice}
-                          {...(memoryGuard && window.amber.setPaneMemoryLimit ? {
+                          {...(paneLimits ? {
                             onMemoryLimit: setLimitPane,
                             onSetMemoryLimit: (paneId: string, mb: number) => {
-                              window.amber.setPaneMemoryLimit?.(paneId, mb)
+                              window.amber.setPaneMemoryLimit(paneId, mb)
                               dismissGuardNotice(paneId)
                             },
                           } : {})}
@@ -3470,9 +3470,11 @@ function App(): JSX.Element {
           isProtected={isProtected}
           onProtect={() => closePocketSheet(() => setProtected(name, !isProtected))}
           onEdit={() => closePocketSheet(() => openPaneTitleEditor(name))}
+          onResolvePause={(action) => closePocketSheet(() => window.amber.resolvePause(name, action))}
+          {...(paneLimits && item.pane.alive ? { onMemoryLimit: () => closePocketSheet(() => setLimitPane(name)) } : {})}
           {...(terminal && pocketFocused && name === zoomedPane && piViews[name] !== 'gui' ? {
             focus: {
-              paused: paused.has(name),
+              paused: paused.has(name) || item.pane.paused !== undefined,
               readerMode,
               toggleReader: () => setReaderMode(value => !value),
               size: fontSize,
@@ -3627,7 +3629,7 @@ function App(): JSX.Element {
       })()}
       {resourcesOpen && (
         <ResourceManager
-          readOnly={!connected} rows={resourceRows(sessions, state.mem, frozenSet, titles, memoryGuard)}
+          readOnly={!connected} rows={resourceRows(sessions, state.mem, frozenSet, titles, paneLimits)}
           memoryDetails={memoryDetails} memoryDetailsLoading={memoryDetailsLoading}
           onClose={() => setResourcesOpen(false)}
           onFreeze={(name) => freezePane(name, '')}
@@ -3829,7 +3831,7 @@ function App(): JSX.Element {
                           title={isProtected ? 'Allow automatic suspension again' : 'Never park this session automatically'}
                           onClick={() => setProtected(r.name, !isProtected)}>{isProtected ? 'Unprotect' : 'Protect'}</button>
                       })()}
-                      {r.alive && memoryGuard && window.amber.setPaneMemoryLimit &&
+                      {r.alive && paneLimits &&
                         <button className="btn btn-ghost session-adopt" disabled={!connected}
                           onClick={() => { setSessionsOpen(false); setLimitPane(r.name) }}>Memory limit…</button>}
                       {productivityAvailable && <>
@@ -3866,7 +3868,7 @@ function App(): JSX.Element {
           onSubmit={(mb) => {
             setLimitError(null)
             setLimitSent({ name: session.name, mb })
-            window.amber.setPaneMemoryLimit?.(session.name, mb)
+            window.amber.setPaneMemoryLimit(session.name, mb)
           }}
           onClose={closeLimitDialog} />
       })()}

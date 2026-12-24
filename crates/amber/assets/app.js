@@ -132,7 +132,8 @@ function main() {
     }
     ready = next;
     var row = open && sessionByName(open);
-    var paused = !ready || !row || row.alive === false || row.run_state === 'suspended';
+    var paused = !ready || !row || row.alive === false || row.run_state === 'suspended' || !!row.paused;
+    $('pause').hidden = !ready || !row || row.alive === false || !row.paused;
     $('keybar').querySelectorAll('button').forEach(function (button) { button.disabled = paused; });
     if (term) term.options.disableStdin = !!paused;
   }
@@ -299,6 +300,7 @@ function main() {
 
   function stateLabel(s) {
     if (!s.alive) return 'Exited';
+    if (s.paused) return 'Paused: low memory';
     return ({ 'suspended': 'Frozen', 'memory-suspended': 'Parked', 'resource-suspended': 'Parked',
       'claude-retrying': 'Retrying', 'shell-fallback': 'In shell', 'suspend-failed': 'Freeze failed'
     })[s.run_state] || sessionKindLabel(s.kind);
@@ -813,6 +815,10 @@ function main() {
   function setFrozen(name, frozen) {
     control({ t: frozen ? 'suspend' : 'resume', name: name });
   }
+
+  $('pause-continue').addEventListener('click', function () {
+    if (ready && open) control({ t: 'resolve-pause', name: open, action: 'continue' });
+  });
 
   function connect() {
     clearTimeout(reconnectTimer);

@@ -67,6 +67,8 @@ function classify(
     return { group: 'needs-you', stateLabel: 'Session exited', urgency: 0 }
   }
 
+  if (pane.paused) return { group: 'needs-you', stateLabel: 'Paused: low memory', urgency: 0.5 }
+
   switch (pane.runState) {
     case 'claude-retrying':
       return { group: 'needs-you', stateLabel: `${kindLabel(pane.kind)} retrying`, urgency: 1 }

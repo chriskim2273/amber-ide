@@ -91,6 +91,18 @@ describe('toDaemonEvent', () => {
       .toEqual({ frame: { type: 'control', msg: { kind: 'ResourcePressure', level: 'critical', causes: ['memory'], blocked: false } } })
   })
 
+  it('hands a memory guard event over in the same shape as the desktop', () => {
+    const event = {
+      kind: 'job-killed', name: 's', job: { label: 'node', rss_kb: 5, certain: true },
+      limit_kb: 8, suggested_limit_kb: 16, at: 1,
+    }
+    const parsed = parseServerMsg(JSON.stringify({ t: 'memoryGuard', ...event }))
+    expect(parsed).toEqual({ t: 'memoryGuard', event })
+    expect(parsed?.t === 'memoryGuard' && toDaemonEvent(parsed))
+      .toEqual({ frame: { type: 'control', msg: { kind: 'MemoryGuard', event } } })
+    expect(parseServerMsg(JSON.stringify({ t: 'memoryGuard', ...event, kind: 'from-the-future' }))).toBeNull()
+  })
+
   it('maps closedSessions onto the desktop ClosedSessions frame', () => {
     const parsed = parseServerMsg(JSON.stringify({
       t: 'closedSessions',
@@ -1125,6 +1137,9 @@ describe('createAmber', () => {
     amber.suspendSession('n')
     amber.resumeSession('n')
     amber.setSessionProtected('n', true)
+    amber.resolvePause('n', 'stop-biggest-job')
+    amber.setPaneMemoryLimit('n', 6144)
+    amber.setPaneMemoryLimit('n', null)
     amber.dumpBacklog('n')
 
     expect(socket.sent).toEqual([
@@ -1134,6 +1149,9 @@ describe('createAmber', () => {
       JSON.stringify({ t: 'suspend', name: 'n' }),
       JSON.stringify({ t: 'resume', name: 'n' }),
       JSON.stringify({ t: 'set-protected', name: 'n', protected: true }),
+      JSON.stringify({ t: 'resolve-pause', name: 'n', action: 'stop-biggest-job' }),
+      JSON.stringify({ t: 'set-memory-limit', name: 'n', mb: 6144 }),
+      JSON.stringify({ t: 'set-memory-limit', name: 'n', mb: null }),
       JSON.stringify({ t: 'dumpBacklog', name: 'n' }),
     ])
     // None of the whitelist ever includes a resize — the daemon-facing gate

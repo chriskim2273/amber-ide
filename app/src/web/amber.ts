@@ -38,7 +38,7 @@
 // forwards, it does not validate.
 
 import type { LoadLayoutResult, SaveLayoutResult, LayoutVersion } from '../shared/layoutFile'
-import { decodeProviderUsage } from '../shared/proto'
+import { decodeMemoryGuardEvent, decodeProviderUsage, type MemoryGuardEvent } from '../shared/proto'
 import type { WebStatus } from '../shared/webStatus'
 import type { RouterSlot, RouterStatus } from '../shared/routerStatus'
 import { parseRouterStatus } from '../shared/routerStatus'
@@ -104,6 +104,7 @@ export type ServerMsg =
   | { t: 'memory'; name: string; rss_kb: number; growing: boolean }
   | { t: 'memoryPressure'; level: 'normal' | 'warning' | 'critical'; current_kb: number; budget_kb: number; blocked: boolean }
   | { t: 'resourcePressure'; level: 'normal' | 'critical'; causes: Array<'cpu' | 'io' | 'memory'>; blocked: boolean }
+  | { t: 'memoryGuard'; event: MemoryGuardEvent }
   | { t: 'titleSet'; name: string; title: string | null }
   | { t: 'created'; name: string }
   | { t: 'closedSessions'; sessions: ClosedWebSession[] }
@@ -223,6 +224,10 @@ export function parseServerMsg(text: string): ServerMsg | null {
         || !causes.every((cause) => cause === 'cpu' || cause === 'io' || cause === 'memory')) return null
       return { t: 'resourcePressure', level, causes: [...causes] as Array<'cpu' | 'io' | 'memory'>, blocked: (raw['blocked'] as boolean) ?? false }
     }
+    case 'memoryGuard': {
+      const event = decodeMemoryGuardEvent(raw)
+      return event && { t: 'memoryGuard', event }
+    }
     case 'titleSet':
       if (typeof raw['name'] !== 'string' || (raw['title'] !== null && typeof raw['title'] !== 'string')) return null
       return { t: 'titleSet', name: raw['name'], title: raw['title'] as string | null }
@@ -253,7 +258,7 @@ export function parseServerMsg(text: string): ServerMsg | null {
  * arrives in a separate frame — see `ControlLink`. Created/titleSet replies
  * are forwarded only when the web server correlates them to this operation. */
 export function toDaemonEvent(
-  m: Extract<ServerMsg, { t: 'sessions' | 'error' | 'activity' | 'memory' | 'memoryPressure' | 'resourcePressure' | 'titleSet' | 'created' | 'closedSessions' }>,
+  m: Extract<ServerMsg, { t: 'sessions' | 'error' | 'activity' | 'memory' | 'memoryPressure' | 'resourcePressure' | 'memoryGuard' | 'titleSet' | 'created' | 'closedSessions' }>,
 ): unknown {
   switch (m.t) {
     case 'sessions':
@@ -289,6 +294,8 @@ export function toDaemonEvent(
           msg: { kind: 'ResourcePressure', level: m.level, causes: m.causes, blocked: m.blocked },
         },
       }
+    case 'memoryGuard':
+      return { frame: { type: 'control', msg: { kind: 'MemoryGuard', event: m.event } } }
     case 'titleSet':
       return { frame: { type: 'control', msg: { kind: 'TitleSet', name: m.name, title: m.title } } }
     case 'created':
@@ -1339,6 +1346,8 @@ export function createAmber(deps: AmberDeps): WebAmber {
     suspendSession: (name): void => control.send({ t: 'suspend', name }),
     resumeSession: (name): void => control.send({ t: 'resume', name }),
     setSessionProtected: (name, protect): void => control.send({ t: 'set-protected', name, protected: protect }),
+    resolvePause: (name, action): void => control.send({ t: 'resolve-pause', name, action }),
+    setPaneMemoryLimit: (name, mb): void => control.send({ t: 'set-memory-limit', name, mb }),
     focusSession: (name): void => control.send({ t: 'focus', name }),
     dumpBacklog: (name): void => control.send({ t: 'dumpBacklog', name }),
     listClosedSessions: (): void => control.send({ t: 'listClosed' }),

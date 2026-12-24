@@ -54,6 +54,21 @@ describe('commandCenterModel', () => {
     expect(model.groups.flatMap((group) => group.items).every((item) => item.ws === 2 && item.tab === 3)).toBe(true)
   })
 
+  it('says that a paused session needs you, even when it is frozen or parked', () => {
+    const paused = { since: 1, grew_kb: 1, over_ms: 1, current_kb: 1, biggest: null, can_freeze: false, auto_resume: true }
+    const model = commandCenterModel({
+      workspaces: workspaces(
+        pane('retry', { kind: 'claude', runState: 'claude-retrying', slot: 1 }),
+        pane('paused', { paused, runState: 'resource-suspended', slot: 2 }),
+        pane('gone', { paused, alive: false, slot: 3 }),
+      ),
+      state: state(),
+      frozen: new Set(['paused']),
+    })
+    expect(names(model, 'needs-you')).toEqual(['gone', 'paused', 'retry'])
+    expect(model.groups[0]!.items[1]!.stateLabel).toBe('Paused: low memory')
+  })
+
   it('uses strict precedence: exit, then parked, then activity', () => {
     const model = commandCenterModel({
       workspaces: workspaces(

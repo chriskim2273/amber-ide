@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { MemoryGuardEvent, PauseInfo, SessionInfo } from '../shared/proto'
-import { formatGb, guardNotification, limitAnswer, noticeText, pauseText, pruneNotices } from './memoryGuard'
+import { FEATURE_MEMORY_GUARD } from '../shared/proto'
+import { formatGb, guardNotification, hasPaneLimits, limitAnswer, noticeText, pauseText, pruneNotices } from './memoryGuard'
 
 const GB = 1024 * 1024
 const PANE = 'amber-1-1-0-a'
@@ -129,6 +130,14 @@ describe('the answer to a new limit', () => {
   const session: SessionInfo = {
     name: PANE, cwd: '/', kind: 'shell', alive: true, memory_limit_kb: 8 * GB, memory_limit_custom: false,
   }
+
+  it('is possible when the daemon says so or a pane has a limit', () => {
+    expect(hasPaneLimits([], [])).toBe(false)
+    expect(hasPaneLimits([], [{ ...session, memory_limit_kb: 0 }])).toBe(false)
+    expect(hasPaneLimits([FEATURE_MEMORY_GUARD], [])).toBe(true)
+    // A browser doesn't learn what the daemon can do.
+    expect(hasPaneLimits([], [session])).toBe(true)
+  })
 
   it('is there once the listing shows it', () => {
     expect(limitAnswer({ name: PANE, mb: 4096 }, [session])).toBe('waiting')

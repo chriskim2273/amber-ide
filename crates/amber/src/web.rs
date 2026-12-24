@@ -73,7 +73,7 @@
 //! - **The browser can create/kill/move/suspend/resume/protect/resize panes,
 //!   validated at the boundary** (pane-parity pass, widened by the resize
 //!   reversal above): `Create`/`Kill`/`Rename`/`Suspend`/`Resume`/
-//!   `SetProtected`/`Resize` are reachable, but only ever CONSTRUCTED from
+//!   `SetProtected`/`Resize`/`ResolvePause`/`SetPaneMemoryLimit` are reachable, but only ever CONSTRUCTED from
 //!   validated parts — never passed through. `Snapshot` and `ReportRunState`
 //!   remain unreachable from [`map_browser_msg`] by construction (no
 //!   `BrowserMsg` variant parses to them).
@@ -442,6 +442,11 @@ pub enum BrowserMsg {
     Suspend { name: String },
     Resume { name: String },
     SetProtected { name: String, protected: bool },
+    /// What to do with a pane that is paused for lack of memory.
+    ResolvePause { name: String, action: proto::PauseAction },
+    /// A pane's memory limit in MiB, `None` for the default. Untrusted:
+    /// [`map_browser_msg`] checks the size.
+    SetMemoryLimit { name: String, mb: Option<u64> },
     /// One-shot scrollback dump request (spec §3 "Backlog" row). Reply rides
     /// its own `backlogReply` marker + a binary frame — see [`Hub::on_frame`].
     DumpBacklog { name: String },
@@ -499,6 +504,10 @@ pub enum BrowserMsg {
     ReopenClosed { id: String, name: String },
     ForgetClosed { id: String },
 }
+
+/// The limits a browser may ask for. The daemon has the final say, as it knows
+/// how much memory there is and what the pane uses.
+const MEMORY_LIMIT_MB: std::ops::RangeInclusive<u64> = 512..=1_048_576;
 
 /// A browser-presented delta-replay watermark: the ring `epoch` (decimal
 /// string on the wire, matching the daemon's `AttachResume` encoding) and
@@ -559,6 +568,17 @@ pub fn parse_browser_msg(text: &str) -> Option<BrowserMsg> {
         "suspend" => Some(BrowserMsg::Suspend { name: f("name")? }),
         "resume" => Some(BrowserMsg::Resume { name: f("name")? }),
         "set-protected" => Some(BrowserMsg::SetProtected { name: f("name")?, protected: v.get("protected")?.as_bool()? }),
+        "resolve-pause" => Some(BrowserMsg::ResolvePause {
+            name: f("name")?,
+            action: serde_json::from_value(v.get("action")?.clone()).ok()?,
+        }),
+        "set-memory-limit" => Some(BrowserMsg::SetMemoryLimit {
+            name: f("name")?,
+            mb: match v.get("mb")? {
+                serde_json::Value::Null => None,
+                size => Some(size.as_u64()?),
+            },
+        }),
         "dumpBacklog" => Some(BrowserMsg::DumpBacklog { name: f("name")? }),
         "piOpen" => Some(BrowserMsg::PiOpen { name: f("name")? }),
         "piClose" => Some(BrowserMsg::PiClose { name: f("name")? }),
@@ -788,6 +808,18 @@ pub fn map_browser_msg(
                 return Vec::new();
             }
             vec![ControlMsg::SetProtected { name: name.clone(), protected: *protected }]
+        }
+        BrowserMsg::ResolvePause { name, action } => {
+            if !live(name) {
+                return Vec::new();
+            }
+            vec![ControlMsg::ResolvePause { name: name.clone(), action: *action }]
+        }
+        BrowserMsg::SetMemoryLimit { name, mb } => {
+            if !live(name) || mb.is_some_and(|mb| !MEMORY_LIMIT_MB.contains(&mb)) {
+                return Vec::new();
+            }
+            vec![ControlMsg::SetPaneMemoryLimit { name: name.clone(), mb: *mb }]
         }
         BrowserMsg::DumpBacklog { name } => {
             if !live(name) {
@@ -1486,7 +1518,12 @@ fn session_json(s: &SessionInfo) -> serde_json::Value {
         // slot/cols/rows) so the web UI can label protected panes; the
         // desktop renderer reads the same field off SessionInfo.
         "protected": s.protected,
+        "memory_limit_kb": s.memory_limit_kb,
+        "memory_limit_custom": s.memory_limit_custom,
     });
+    if let Some(paused) = &s.paused {
+        out["paused"] = serde_json::json!(paused);
+    }
     // Keep the additive field absent for old/untitled sessions rather than
     // emitting a noisy JSON null. This mirrors SessionInfo's wire shape.
     if let Some(title) = s.title.as_deref() {
@@ -2168,7 +2205,13 @@ impl Hub {
             // `Release` legitimately maps to no control message — it acts on
             // Hub state only (handled below), so it is not "no such session".
             if !matches!(msg, BrowserMsg::Release | BrowserMsg::PiClose { .. }) {
-                let err = Self::error_msg("no such session");
+                let refused_size = matches!(&msg, BrowserMsg::SetMemoryLimit { name, .. }
+                    if inner.sessions.iter().any(|s| s.name == *name));
+                let err = Self::error_msg(if refused_size {
+                    "a limit must be between 512 MiB and 1 TiB"
+                } else {
+                    "no such session"
+                });
                 Self::queue(&mut inner, |c| c.id == id, err);
                 return;
             }
@@ -2224,6 +2267,8 @@ impl Hub {
             | BrowserMsg::Suspend { .. }
             | BrowserMsg::Resume { .. }
             | BrowserMsg::SetProtected { .. }
+            | BrowserMsg::ResolvePause { .. }
+            | BrowserMsg::SetMemoryLimit { .. }
             | BrowserMsg::DumpBacklog { .. }
             | BrowserMsg::PiClose { .. }
             | BrowserMsg::PiPrompt { .. }
@@ -2433,6 +2478,21 @@ impl Hub {
                 ));
                 Self::queue(&mut inner, Self::wants_ui_telemetry, out);
             }
+            Frame::Control(ControlMsg::MemoryGuard { kind, name, job, limit_kb, suggested_limit_kb, at }) => {
+                let out = Out::Text(Arc::new(
+                    serde_json::json!({
+                        "t": "memoryGuard",
+                        "kind": kind,
+                        "name": name,
+                        "job": job,
+                        "limit_kb": limit_kb,
+                        "suggested_limit_kb": suggested_limit_kb,
+                        "at": at,
+                    })
+                    .to_string(),
+                ));
+                Self::queue(&mut inner, Self::wants_ui_telemetry, out);
+            }
             Frame::Control(ControlMsg::ClosedSessions { sessions }) => {
                 let rows: Vec<_> = sessions
                     .iter()
@@ -2551,6 +2611,7 @@ fn run_daemon_link(hub: Arc<Hub>) {
                         &mut inner,
                         &Frame::Control(ControlMsg::WatchMemoryPressure { version: 2 }),
                     );
+                    Hub::write_daemon(&mut inner, &Frame::Control(ControlMsg::WatchMemoryGuard { version: 1 }));
                     let mut pi_sessions: Vec<String> =
                         inner.clients.iter().filter_map(|c| c.pi.clone()).collect();
                     pi_sessions.sort();
@@ -3738,6 +3799,7 @@ fn ws_session(stream: TcpStream, hub: &Arc<Hub>) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use amber_core::proto::{JobInfo, MemoryGuardKind, PauseAction, PauseInfo};
 
     #[test]
     fn ui_telemetry_stays_on_the_control_socket() {
@@ -3788,15 +3850,32 @@ mod tests {
             causes: Vec::new(),
             blocked: false,
         }));
+        hub.on_frame(Frame::Control(ControlMsg::MemoryGuard {
+            kind: MemoryGuardKind::JobKilled,
+            name: Some("amber-1-1-0-a".into()),
+            job: Some(JobInfo { label: "node".into(), rss_kb: 5, certain: false }),
+            limit_kb: 8,
+            suggested_limit_kb: 16,
+            at: 1,
+        }));
 
         let mut kinds = Vec::new();
+        let mut last = serde_json::Value::Null;
         while let Ok(Out::Text(text)) = rx_control.try_recv() {
-            let json: serde_json::Value = serde_json::from_str(&text).unwrap();
-            kinds.push(json["t"].as_str().unwrap().to_string());
+            last = serde_json::from_str(&text).unwrap();
+            kinds.push(last["t"].as_str().unwrap().to_string());
         }
         assert_eq!(
             kinds,
-            vec!["activity", "memory", "memoryPressure", "resourcePressure"]
+            vec!["activity", "memory", "memoryPressure", "resourcePressure", "memoryGuard"]
+        );
+        assert_eq!(
+            last,
+            serde_json::json!({
+                "t": "memoryGuard", "kind": "job-killed", "name": "amber-1-1-0-a",
+                "job": { "label": "node", "rss_kb": 5, "certain": false },
+                "limit_kb": 8, "suggested_limit_kb": 16, "at": 1,
+            })
         );
         assert!(rx_pane.try_recv().is_err(), "pane socket took chrome telemetry");
         assert!(rx_pi.try_recv().is_err(), "pi socket took chrome telemetry");
@@ -4440,6 +4519,111 @@ mod tests {
     }
 
     #[test]
+    fn session_json_emits_the_limit_and_the_pause() {
+        let plain = session_json(&s("amber-1-1-0-a", "pi"));
+        assert_eq!(plain["memory_limit_kb"], 0);
+        assert_eq!(plain["memory_limit_custom"], false);
+        assert!(plain.get("paused").is_none());
+        let mut paused = s("amber-1-1-0-a", "pi");
+        paused.memory_limit_kb = 8 << 20;
+        paused.memory_limit_custom = true;
+        paused.paused = Some(PauseInfo {
+            since: 1,
+            grew_kb: 2,
+            over_ms: 3,
+            current_kb: 4,
+            biggest: Some(JobInfo { label: "node".into(), rss_kb: 5, certain: true }),
+            can_freeze: true,
+            auto_resume: false,
+        });
+        let json = session_json(&paused);
+        assert_eq!(json["memory_limit_kb"], 8 << 20);
+        assert_eq!(json["memory_limit_custom"], true);
+        assert_eq!(
+            json["paused"],
+            serde_json::json!({
+                "since": 1, "grew_kb": 2, "over_ms": 3, "current_kb": 4,
+                "biggest": { "label": "node", "rss_kb": 5, "certain": true },
+                "can_freeze": true, "auto_resume": false,
+            })
+        );
+    }
+
+    #[test]
+    fn pause_and_limit_messages_need_a_live_session_and_a_sane_value() {
+        let live = [s("s", "shell")];
+        let map = |text: &str| {
+            parse_browser_msg(text).map_or(Vec::new(), |msg| map_browser_msg(&msg, None, &live))
+        };
+        for (text, action) in [
+            ("continue", PauseAction::Continue),
+            ("stop-biggest-job", PauseAction::StopBiggestJob),
+            ("freeze", PauseAction::Freeze),
+        ] {
+            assert_eq!(
+                map(&format!(r#"{{"t":"resolve-pause","name":"s","action":"{text}"}}"#)),
+                [ControlMsg::ResolvePause { name: "s".into(), action }]
+            );
+        }
+        for (text, mb) in [("null", None), ("512", Some(512)), ("1048576", Some(1_048_576))] {
+            assert_eq!(
+                map(&format!(r#"{{"t":"set-memory-limit","name":"s","mb":{text}}}"#)),
+                [ControlMsg::SetPaneMemoryLimit { name: "s".into(), mb }]
+            );
+        }
+        for refused in [
+            r#"{"t":"resolve-pause","name":"ghost","action":"continue"}"#,
+            r#"{"t":"resolve-pause","name":"s","action":"kill-everything"}"#,
+            r#"{"t":"resolve-pause","name":"s"}"#,
+            r#"{"t":"set-memory-limit","name":"ghost","mb":600}"#,
+            r#"{"t":"set-memory-limit","name":"ghost","mb":null}"#,
+            // Leaving the size out must not mean "back to the default".
+            r#"{"t":"set-memory-limit","name":"s"}"#,
+            r#"{"t":"set-memory-limit","name":"s","mb":"600"}"#,
+            r#"{"t":"set-memory-limit","name":"s","mb":0}"#,
+            r#"{"t":"set-memory-limit","name":"s","mb":511}"#,
+            r#"{"t":"set-memory-limit","name":"s","mb":1048577}"#,
+            r#"{"t":"set-memory-limit","name":"s","mb":-600}"#,
+            r#"{"t":"set-memory-limit","name":"s","mb":600.5}"#,
+            // Only for the daemon's own helpers.
+            r#"{"t":"agent-turn","name":"s","state":"idle"}"#,
+            r#"{"t":"watch-memory-guard","version":1}"#,
+        ] {
+            assert_eq!(map(refused), [], "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_refused_limit_is_not_reported_as_a_missing_session() {
+        let hub = borrow_hub(vec![s("amber-1-1-0-a", "shell")]);
+        let (id, rx) = hub.add_client();
+        while rx.try_recv().is_ok() {}
+        for (name, answer) in [
+            ("amber-1-1-0-a", "a limit must be between 512 MiB and 1 TiB"),
+            ("amber-1-1-0-gone", "no such session"),
+        ] {
+            hub.handle_browser(id, &format!(r#"{{"t":"set-memory-limit","name":"{name}","mb":100}}"#));
+            let Out::Text(text) = recv_out(&rx) else { panic!("expected a refusal") };
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+                serde_json::json!({ "t": "error", "msg": answer })
+            );
+        }
+    }
+
+    #[test]
+    fn embedded_mobile_client_says_paused_and_can_continue() {
+        let js = include_str!("../assets/app.js");
+        let html = include_str!("../assets/index.html");
+        assert!(html.contains("Paused: low memory"));
+        assert!(html.contains(r#"id="pause-continue""#));
+        assert!(js.contains("if (s.paused) return 'Paused: low memory';"));
+        assert!(js.contains("{ t: 'resolve-pause', name: open, action: 'continue' }"));
+        // Nothing can be typed into a paused program.
+        assert!(js.contains("|| !!row.paused"));
+    }
+
+    #[test]
     fn session_json_emits_protection_for_the_web_ui() {
         let mut guarded = s("amber-1-1-0-a", "pi");
         guarded.protected = true;
@@ -4867,6 +5051,7 @@ mod tests {
                 | ControlMsg::ReportRunState { .. }
                 | ControlMsg::SupervisorHello { .. }
                 | ControlMsg::SupervisorCommand { .. }
+                | ControlMsg::WatchMemoryGuard { .. }
         )
     }
 
@@ -5370,6 +5555,12 @@ mod tests {
             r#"{"t":"piPrompt","name":"pi","message":"hi","delivery":"now"}"#,
             r#"{"t":"piAbort","name":"pi"}"#,
             r#"{"t":"piThinking","name":"pi","level":"high"}"#,
+            r#"{"t":"resolve-pause","name":"s","action":"stop-biggest-job"}"#,
+            r#"{"t":"set-memory-limit","name":"s","mb":600}"#,
+            r#"{"t":"set-memory-limit","name":"s","mb":9000000}"#,
+            r#"{"t":"set-memory-limit","name":"s","mb":null}"#,
+            r#"{"t":"agent-turn","name":"s"}"#,
+            r#"{"t":"watch-memory-guard","version":1}"#,
             r#"{"t":"snapshot"}"#,
             r#"{"t":"input","name":"s","data":"eA=="}"#,
             "garbage",
@@ -5395,6 +5586,8 @@ mod tests {
                                     | ControlMsg::Resize { .. }
                                     | ControlMsg::WatchPiEvents { .. }
                                     | ControlMsg::PiBridgeCommand { .. }
+                                    | ControlMsg::ResolvePause { .. }
+                                    | ControlMsg::SetPaneMemoryLimit { mb: None | Some(512..=1_048_576), .. }
                             ),
                             "{text:?} produced non-whitelisted {out:?}"
                         );
@@ -5573,7 +5766,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn daemon_link_subscribes_to_resource_pressure_version_two() {
+    fn daemon_link_subscribes_to_sessions_pressure_and_the_memory_guard() {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("fake-daemon.sock");
         let listener = transport::bind(&sock).unwrap();
@@ -5587,13 +5780,14 @@ mod tests {
         conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let (mut conn_read, _conn_write) = conn.into_split().unwrap();
         let mut reader = FrameReader::new(&mut conn_read);
-        let first = reader.next();
-        let second = reader.next();
-        assert!(matches!(
-            [first, second].as_slice(),
-            [Frame::Control(ControlMsg::WatchSessions), Frame::Control(ControlMsg::WatchMemoryPressure { version: 2 })]
-                | [Frame::Control(ControlMsg::WatchMemoryPressure { version: 2 }), Frame::Control(ControlMsg::WatchSessions)]
-        ));
+        let frames = [reader.next(), reader.next(), reader.next()];
+        for wanted in [
+            ControlMsg::WatchSessions,
+            ControlMsg::WatchMemoryPressure { version: 2 },
+            ControlMsg::WatchMemoryGuard { version: 1 },
+        ] {
+            assert!(frames.contains(&Frame::Control(wanted.clone())), "no {wanted:?} in {frames:?}");
+        }
     }
 
     #[cfg(unix)]
@@ -5647,10 +5841,11 @@ mod tests {
         let mut reader2 = FrameReader::new(&mut conn2_read);
         let mut saw_watch = false;
         let mut saw_pressure = false;
-        for _ in 0..2 {
+        for _ in 0..3 {
             match reader2.next() {
                 Frame::Control(ControlMsg::WatchSessions) => saw_watch = true,
                 Frame::Control(ControlMsg::WatchMemoryPressure { version: 2 }) => saw_pressure = true,
+                Frame::Control(ControlMsg::WatchMemoryGuard { version: 1 }) => {}
                 other => panic!("unexpected second-link frame: {other:?}"),
             }
         }
@@ -5705,6 +5900,7 @@ mod tests {
             )),
             "third link dropped pressure watch: {frames:?}"
         );
+        assert!(frames.contains(&Frame::Control(ControlMsg::WatchMemoryGuard { version: 1 })), "{frames:?}");
         assert!(
             !frames.iter().any(|frame| matches!(frame, Frame::Control(ControlMsg::WatchSessions))),
             "third link still subscribed to session events: {frames:?}"

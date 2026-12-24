@@ -46,7 +46,7 @@ export function MemoryLimitDialog({ title, usedKb, limitKb, custom, saving, erro
             <input className="router-input" data-initial-focus aria-label="New limit" placeholder="6G" value={text}
               onChange={(e) => { setText(e.target.value); setUnreadable(false) }}
               onKeyDown={(e) => { if (e.key === 'Enter' && !blocked) submit() }} />
-            <button type="button" className="btn btn-accent" disabled={blocked} onClick={submit}>Set limit</button>
+            <button type="button" className="btn btn-accent" style={{ whiteSpace: 'nowrap' }} disabled={blocked} onClick={submit}>Set limit</button>
             <button type="button" className="btn" style={{ whiteSpace: 'nowrap' }} disabled={blocked || !custom} onClick={() => onSubmit(null)}>Use default</button>
           </div>
           {problem && <p className="dialog-text dialog-error" role="alert">{problem}</p>}

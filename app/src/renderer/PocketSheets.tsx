@@ -2,6 +2,8 @@ import { useState } from 'react'
 import type { CommandCenterItem } from './commandCenter'
 import { isAgentKind } from './store'
 import { DAEMON_PANE_KIND_OPTIONS, type DaemonPaneKind } from './uiModel'
+import type { PauseAction } from '../shared/proto'
+import { formatGb, pauseText } from './memoryGuard'
 import { HostFolder, validHostFolder } from './HostFolder'
 import './PocketSheets.css'
 
@@ -31,6 +33,7 @@ export function PocketSessionSheet({
   onOpen,
   onTogglePark,
   onEdit, onProtect, isProtected, focus,
+  onResolvePause, onMemoryLimit,
   onCopyCwd,
   onShowMosaic,
   onCloseSession,
@@ -45,6 +48,8 @@ export function PocketSessionSheet({
   onEdit?: () => void
   onProtect?: () => void
   isProtected?: boolean
+  onResolvePause?: (action: PauseAction) => void
+  onMemoryLimit?: () => void
   focus?: {
     onFind: () => void
     onPaste: () => void
@@ -61,7 +66,8 @@ export function PocketSessionSheet({
   onDismiss: () => void
 }): JSX.Element {
   const [excerpt, setExcerpt] = useState<string>()
-  const canTogglePark = isAgentKind(item.pane.kind)
+  const pause = item.pane.paused
+  const canTogglePark = !pause && isAgentKind(item.pane.kind)
     && (parked || (item.pane.runState !== 'shell-fallback' && item.pane.runState !== 'suspend-failed'))
   return (
     <SheetFrame label={`Actions for ${title}`} onDismiss={onDismiss}>
@@ -78,6 +84,17 @@ export function PocketSessionSheet({
         <code>{item.pane.cwd}</code>
       </div>
       <div className="pocket-sheet-actions">
+        {pause && onResolvePause && <>
+          <button type="button" disabled={readOnly} onClick={() => onResolvePause('continue')}>
+            <strong>Continue</strong><span>{pauseText(pause).detail}</span>
+          </button>
+          {pause.biggest && <button type="button" disabled={readOnly} onClick={() => onResolvePause('stop-biggest-job')}>
+            <strong>Stop biggest job</strong><span>{pause.biggest.label}, {formatGb(pause.biggest.rss_kb)}</span>
+          </button>}
+          {pause.can_freeze && <button type="button" disabled={readOnly} onClick={() => onResolvePause('freeze')}>
+            <strong>Freeze</strong><span>Free agent memory now</span>
+          </button>}
+        </>}
         {focus ? <>
           <button type="button" disabled={readOnly || focus.paused} onClick={focus.onPaste}>
             <strong>Paste</strong><span>Send clipboard contents to this terminal</span>
@@ -106,6 +123,9 @@ export function PocketSessionSheet({
         {onProtect && <button type="button" disabled={readOnly} onClick={onProtect}>
           <strong>{isProtected ? 'Unprotect' : 'Protect'}</strong>
           <span>{isProtected ? 'Allow automatic parking under pressure' : 'Skip automatic parking under pressure. Manual close still works.'}</span>
+        </button>}
+        {onMemoryLimit && <button type="button" disabled={readOnly} onClick={onMemoryLimit}>
+          <strong>Memory limit…</strong>
         </button>}
         {canTogglePark && (
           <button type="button" disabled={readOnly} onClick={onTogglePark}>

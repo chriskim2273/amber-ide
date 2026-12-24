@@ -1,6 +1,8 @@
 // What the app says when the daemon protects the machine's memory: a pane was
 // paused, or a job, an agent or an app outside Amber was the cause.
-import type { JobInfo, MemoryGuardEvent, PauseInfo, SessionInfo } from '../shared/proto'
+import {
+  FEATURE_MEMORY_GUARD, hasDaemonCapability, type JobInfo, type MemoryGuardEvent, type PauseInfo, type SessionInfo,
+} from '../shared/proto'
 import { isAgentKind } from './store'
 
 const GB_IN_KB = 1024 * 1024
@@ -103,6 +105,11 @@ export function pruneNotices(
     return event.kind !== 'agent-parked' || isParked(session) || !isParked(find(before, name))
   })
   return kept.length === Object.keys(notices).length ? notices : Object.fromEntries(kept)
+}
+
+/** Whether the daemon limits the memory of panes. */
+export function hasPaneLimits(features: readonly string[], sessions: readonly SessionInfo[]): boolean {
+  return hasDaemonCapability(features, FEATURE_MEMORY_GUARD) || sessions.some((session) => !!session.memory_limit_kb)
 }
 
 export interface LimitRequest {

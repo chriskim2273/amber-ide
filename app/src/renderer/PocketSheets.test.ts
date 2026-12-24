@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { PocketNewSessionSheet, PocketSessionSheet } from './PocketSheets'
 import type { CommandCenterItem } from './commandCenter'
+import type { PauseInfo } from '../shared/proto'
 
 const item: CommandCenterItem = {
   pane: {
@@ -36,6 +37,30 @@ describe('PocketSessionSheet', () => {
     expect(html.indexOf('Freeze session')).toBeLessThan(html.indexOf('Copy working directory'))
     expect(html.indexOf('Copy working directory')).toBeLessThan(html.indexOf('Close session'))
     expect(html).toContain('/home/u/api')
+  })
+
+  it('puts what a paused session needs first', () => {
+    const sheet = (paused: PauseInfo | undefined): string => renderToStaticMarkup(createElement(PocketSessionSheet, {
+      item: { ...item, pane: { ...item.pane, paused } }, title: 'api', parked: false,
+      onOpen: () => {}, onTogglePark: () => {}, onCopyCwd: () => {}, onShowMosaic: () => {},
+      onCloseSession: () => {}, onDismiss: () => {}, onResolvePause: () => {}, onMemoryLimit: () => {},
+    }))
+    const info: PauseInfo = {
+      since: 1, grew_kb: 1, over_ms: 1, current_kb: 7.4 * 1024 * 1024, can_freeze: true, auto_resume: true,
+      biggest: { label: 'vitest', rss_kb: 5.1 * 1024 * 1024, certain: true },
+    }
+    const html = sheet(info)
+    const order = ['<strong>Continue', '<strong>Stop biggest job', '<strong>Freeze<', '<strong>Open terminal'].map((label) => html.indexOf(label))
+    expect(order).toEqual([...order].sort((a, b) => a - b))
+    expect(order[0]).toBeGreaterThan(0)
+    expect(html).toContain('vitest, 5.1 GB')
+    // One freeze is enough.
+    expect(html).not.toContain('Freeze session')
+    expect(html).toContain('Memory limit')
+    const shell = sheet({ ...info, biggest: null, can_freeze: false })
+    expect(shell).not.toContain('Stop biggest job')
+    expect(shell).not.toContain('<strong>Freeze<')
+    expect(sheet(undefined)).not.toContain('<strong>Continue')
   })
 
   it('does not offer freeze to a shell or an agent that already fell back to one', () => {
