@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use amber_core::proto::JobInfo;
 
+use crate::proc_facts::ProcSample;
 use crate::procinfo::{ProcEntry, ProcessIndex};
 
 /// Trees smaller than this are ordinary helpers, not worth stopping.
@@ -21,6 +22,12 @@ pub struct JobProcess {
     pub start_time: u64,
     pub comm: String,
     pub rss_kb: u64,
+}
+
+impl From<&ProcSample> for JobProcess {
+    fn from(p: &ProcSample) -> Self {
+        Self { pid: p.pid, ppid: p.ppid, start_time: p.start_time, comm: p.name.clone(), rss_kb: p.rss_kb }
+    }
 }
 
 /// A job as the user sees it: one command and everything it started.
@@ -65,16 +72,7 @@ pub fn with_new_children(mut job: JobTree, members: &[JobProcess]) -> JobTree {
 /// Look up processes by id. Ones that ended, or are ending, are left out.
 #[cfg(target_os = "linux")]
 pub fn sample(pids: &[u32]) -> Vec<JobProcess> {
-    crate::proc_facts::sample(pids)
-        .into_iter()
-        .map(|p| JobProcess {
-            pid: p.pid,
-            ppid: p.ppid,
-            start_time: p.start_time,
-            comm: p.name,
-            rss_kb: p.rss_kb,
-        })
-        .collect()
+    crate::proc_facts::sample(pids).iter().map(JobProcess::from).collect()
 }
 
 #[cfg(not(target_os = "linux"))]
