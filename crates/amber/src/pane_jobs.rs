@@ -65,43 +65,21 @@ pub fn with_new_children(mut job: JobTree, members: &[JobProcess]) -> JobTree {
 /// Look up processes by id. Ones that ended, or are ending, are left out.
 #[cfg(target_os = "linux")]
 pub fn sample(pids: &[u32]) -> Vec<JobProcess> {
-    pids.iter().filter_map(|&pid| sample_one(pid)).collect()
+    crate::proc_facts::sample(pids)
+        .into_iter()
+        .map(|p| JobProcess {
+            pid: p.pid,
+            ppid: p.ppid,
+            start_time: p.start_time,
+            comm: p.name,
+            rss_kb: p.rss_kb,
+        })
+        .collect()
 }
 
 #[cfg(not(target_os = "linux"))]
 pub fn sample(_pids: &[u32]) -> Vec<JobProcess> {
     Vec::new()
-}
-
-#[cfg(target_os = "linux")]
-fn sample_one(pid: u32) -> Option<JobProcess> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // The name is in brackets and may itself contain brackets and spaces.
-    let (open, close) = (stat.find('(')?, stat.rfind(')')?);
-    let mut comm = stat.get(open + 1..close)?.to_string();
-    let mut fields = stat[close + 1..].split_whitespace().skip(1);
-    let ppid = fields.next()?.parse().ok()?;
-    let start_time = fields.nth(17)?.parse().ok()?;
-    // Resident pages. `smaps_rollup` is exact but far too slow every second.
-    let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
-    let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
-    if pages == 0 {
-        return None; // Already dying, or dead and not collected yet.
-    }
-    // Safety: sysconf only reads a constant.
-    let page_kb = match unsafe { libc::sysconf(libc::_SC_PAGESIZE) } {
-        bytes if bytes > 0 => bytes as u64 / 1024,
-        _ => 4,
-    };
-    // Node names its main thread, so the process looks like "MainThread".
-    if comm == "MainThread" {
-        if let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) {
-            if let Some(name) = exe.file_name() {
-                comm = name.to_string_lossy().trim_end_matches(" (deleted)").to_string();
-            }
-        }
-    }
-    Some(JobProcess { pid, ppid, start_time, comm, rss_kb: pages * page_kb })
 }
 
 /// Which job was killed, judging by who is gone since the last look. Linux

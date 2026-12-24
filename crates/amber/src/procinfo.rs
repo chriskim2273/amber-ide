@@ -393,9 +393,7 @@ fn read_ppid_linux(pid: u32) -> Option<u32> {
 /// Linux reports clock ticks since boot in `/proc/<pid>/stat` field 22.
 #[cfg(target_os = "linux")]
 pub fn process_start_time(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let close = stat.rfind(')')?;
-    stat[close + 1..].split_whitespace().nth(19)?.parse::<u64>().ok()
+    crate::proc_facts::read_stat(pid).map(|stat| stat.start_time)
 }
 
 #[cfg(target_os = "linux")]
@@ -439,7 +437,7 @@ pub fn total_memory_kb() -> Option<u64> {
 
 /// Read a NUL-terminated C char array into a String (lossy).
 #[cfg(target_os = "macos")]
-fn cstr_field(buf: &[libc::c_char]) -> String {
+pub(crate) fn cstr_field(buf: &[libc::c_char]) -> String {
     let bytes: Vec<u8> = buf.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
     String::from_utf8_lossy(&bytes).into_owned()
 }
@@ -450,7 +448,7 @@ const PROC_ALL_PIDS: u32 = 1;
 
 /// Fetch a process's BSD info (ppid + comm) in one `proc_pidinfo` call.
 #[cfg(target_os = "macos")]
-fn bsdinfo(pid: u32) -> Option<libc::proc_bsdinfo> {
+pub(crate) fn bsdinfo(pid: u32) -> Option<libc::proc_bsdinfo> {
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let sz = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
     let r = unsafe {
@@ -531,6 +529,12 @@ pub fn process_rss_kb(pid: u32) -> Option<u64> {
 
 #[cfg(target_os = "macos")]
 fn read_rss_kb_macos_opt(pid: u32) -> Option<u64> {
+    taskinfo(pid).map(|info| info.pti_resident_size / 1024)
+}
+
+/// Memory and CPU counters of one process. `None` when dead or denied.
+#[cfg(target_os = "macos")]
+pub(crate) fn taskinfo(pid: u32) -> Option<libc::proc_taskinfo> {
     let mut ti: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
     let sz = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
     let r = unsafe {
@@ -543,7 +547,7 @@ fn read_rss_kb_macos_opt(pid: u32) -> Option<u64> {
         )
     };
     if r == sz {
-        Some(ti.pti_resident_size / 1024)
+        Some(ti)
     } else {
         None
     }

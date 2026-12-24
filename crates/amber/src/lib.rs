@@ -45,6 +45,7 @@ pub mod pause_guard;
 pub mod pi;
 pub mod pi_bridge;
 pub mod platform;
+pub mod proc_facts;
 pub mod procinfo;
 pub mod pty;
 pub mod router_ops;
