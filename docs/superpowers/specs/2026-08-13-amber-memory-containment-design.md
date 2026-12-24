@@ -7,6 +7,10 @@ pending
 **Supersedes:** The deferred Slice 2 and Slice 3 designs in
 `2026-07-17-memory-monitor-throttle-design.md`. The shipped Slice 1 memory
 monitor remains compatible.
+**Partly replaced:** by `2026-12-24-amber-memory-ownership-design.md` (2026-12-24). Panes now
+have a hard limit, and a job that reaches it is stopped and reported. The soft
+limits (`MemoryHigh=50%`, `session_high_mb`) and the rule "no default `MemoryMax`"
+no longer apply.
 
 ## Problem
 

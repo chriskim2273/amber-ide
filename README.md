@@ -134,6 +134,33 @@ single xterm.js emulator.
 - Restore points recreate session structure and replay scrollback; they are not
   process-memory checkpoints and arbitrary programs do not resume after reboot.
 
+**Memory limits (Linux)** — one pane can't take the machine down
+- Every pane has a hard memory limit: a quarter of RAM by default, at least
+  2 GiB. When it is reached, Linux stops the biggest job in that pane. The agent,
+  its conversation, the scrollback and every other pane go on, and Amber says
+  what was stopped.
+- Raise it for a big build in the pane menu, or with `amber limit 2 12G`.
+  `amber limit 2` shows the limit, `amber limit 2 default` goes back.
+- When the whole machine is almost out of memory, Amber pauses the pane that is
+  growing fastest and offers **Continue**, **Stop biggest job** and, for agents,
+  **Freeze**. The pane resumes by itself once there is room. If Amber itself is
+  what failed, `amber ctl thaw-all` resumes every paused pane.
+- Two weeks of memory use per pane and app are kept in the state folder, under
+  `memory-history/`. It holds program names only, never command lines.
+- Settings, in `config.toml` under `[memory]`. Changes take effect within seconds:
+
+  | Key | Default | |
+  |---|---|---|
+  | `pane_limit` | `true` | Give every pane a hard limit |
+  | `pane_max_mb` | a quarter of RAM | The default limit, 512 or more |
+  | `emergency_pause` | `true` | Pause the fastest-growing pane when memory runs out |
+  | `pause_below_pct` | `8` | Free memory, in percent, below which that happens |
+  | `clear_above_pct` | `25` | Free memory, in percent, above which panes resume |
+  | `history` | `true` | Record memory use |
+
+- Containers and `systemd-run` jobs started from a pane run outside it, so these
+  limits don't cover them. macOS and Windows have no pane limits.
+
 **CLI (`amber`)** — works standalone from any terminal
 - `ls`, `create`, `attach` (newest or by name), `kill`, `rename`.
 - `handoff <CLAUDE_SESSION_ID>` prints a read-only Claude-to-Codex task handoff.
@@ -332,6 +359,7 @@ amber attach <name>         # attach a specific one  (Ctrl-b d to detach)
 amber attach 2              # attach by the slot `amber ls` prints
 amber kill 2                # kill by slot or name
 amber freeze 2              # park an agent session (unfreeze to resume)
+amber limit 2 12G           # let pane 2 use up to 12 GiB
 amber ctl status            # daemon health
 ```
 

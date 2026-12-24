@@ -3,6 +3,9 @@
 **Date:** 2026-08-23
 **Status:** Approved for implementation planning
 **Extends:** `2026-08-13-amber-memory-containment-design.md`
+**Partly replaced:** by `2026-12-24-amber-memory-ownership-design.md` (2026-12-24). Amber itself
+now owns the memory limits, so no balancer script should set them. CPU and I/O
+pressure still work as described here.
 
 ## Problem
 

@@ -38,8 +38,10 @@ snapshot on `SIGTERM`. State lives under `$XDG_STATE_HOME/amber-ide/`.
 
 ## Memory containment checks (Linux)
 
-The installed unit uses delegated cgroup v2 memory accounting with an aggregate
-soft boundary. It has no default hard OOM limit:
+The installed unit uses delegated cgroup v2 memory accounting. All of Amber may
+use up to `MemoryMax=85%` of RAM, and each pane has its own hard limit below it.
+There is no soft limit (`MemoryHigh`): it stalls the whole machine instead of
+stopping the job that caused the shortage.
 
 ```sh
 systemctl --user show amber.service \
@@ -59,15 +61,21 @@ root="${cgroup2_mount%/}${cg}"
 test -d "$root"
 find "$root" -maxdepth 3 \
   \( -name cgroup.procs -o -name cgroup.events -o -name memory.current \
-     -o -name memory.high -o -name memory.events \) -print
+     -o -name memory.max -o -name memory.events \) -print
 ```
 
 The daemon PID belongs only in `_daemon/cgroup.procs`. Agent supervisors belong
 in `session-<slot>/supervisor/cgroup.procs`; agent workloads, shells, and all
-their descendants belong in `session-<slot>/workload/cgroup.procs`. The session
-parent's `memory.high` is the configured per-session boundary clamped to the
-aggregate service boundary. `memory.events` reports reclaim pressure (`high`)
-and must not gain `oom` or `oom_kill` events during normal soft throttling.
+their descendants belong in `session-<slot>/workload/cgroup.procs`. The pane's
+limit is `memory.max` of its `workload`, with one eighth of it as
+`memory.swap.max`; `amber limit <slot>` shows and changes it. `memory.high` of the
+session is `max`. On the workload it sits 16 to 32 MiB below the limit, which only
+gives Linux time to write files out. `oom_kill` in `memory.events` counts the
+processes stopped at the limit.
+
+`python3 scripts/memory-replay.py --amber <binary> --shape 1 --output report.json`
+replays a runaway job against a private daemon in a 6 GB box, without touching the
+running one. Shape 2 does the same with half of that memory in use outside Amber.
 
 Session metadata, stable slots, agent resume ids, and scrollback remain in the
 state root. Before an upgrade or rollback, flush it and confirm the daemon is
@@ -80,9 +88,11 @@ amber ls
 ```
 
 `[memory] enabled = false` disables automatic parking after restart without a
-state migration. To remove Linux soft containment too, snapshot again and
-restore the pre-containment `amber.service` file, which omitted `Delegate=`,
-`MemoryAccounting=`, `MemoryHigh=`, and `OOMPolicy=`. If replacing the unit is
+state migration. `pane_limit = false` and `emergency_pause = false` in the same
+section switch off the limits and the pause within seconds, without a restart. To
+remove containment altogether, snapshot again and restore the pre-containment
+`amber.service` file, which omitted `Delegate=`, `MemoryAccounting=`,
+`MemoryMax=`, and `OOMPolicy=`. If replacing the unit is
 not practical, create `~/.config/systemd/user/amber.service.d/90-memory-rollback.conf`
 with explicit neutral values:
 
@@ -98,8 +108,7 @@ OOMPolicy=stop
 Then run `systemctl --user daemon-reload` and restart `amber.service`. Do not
 use an empty `Delegate=` assignment: systemd defines that as delegation enabled
 with the controller list reset, not delegation disabled. `MemoryHigh=infinity`
-means no throttling and `MemoryMax=infinity` removes any administrator hard cap.
-Amber never installs a default `MemoryMax`.
+means no throttling and `MemoryMax=infinity` removes the hard cap.
 
 ## Reboot torture test (Slice 3 exit test)
 
