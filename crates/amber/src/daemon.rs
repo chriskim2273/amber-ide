@@ -472,11 +472,14 @@ pub struct Daemon {
     /// Bounded admission for scrollback-search workers, shared by every
     /// connection this daemon serves.
     search_gate: Arc<SearchGate>,
+    tasks: Arc<crate::tasks::Tasks>,
 }
 
 impl Daemon {
     pub fn new(manager: Arc<SessionManager>, watchers: Arc<crate::watchers::Watchers>) -> Self {
+        let tasks = crate::tasks::Tasks::new(Arc::clone(&manager), "/proc/meminfo".into());
         Daemon {
+            tasks,
             manager,
             watchers,
             pi_bridges: Arc::new(crate::pi_bridge::PiBridges::new()),
@@ -488,6 +491,12 @@ impl Daemon {
     /// Attach the usage poller's cache (the daemon's only quota source).
     pub fn with_usage(mut self, cache: Arc<crate::usage::UsageCache>) -> Self {
         self.usage = cache;
+        self
+    }
+
+    /// Use a collector that also records the history of each pane.
+    pub fn with_tasks(mut self, tasks: Arc<crate::tasks::Tasks>) -> Self {
+        self.tasks = tasks;
         self
     }
 
@@ -503,10 +512,11 @@ impl Daemon {
                     let usage = Arc::clone(&self.usage);
                     let pi_bridges = Arc::clone(&self.pi_bridges);
                     let search_gate = Arc::clone(&self.search_gate);
+                    let tasks = Arc::clone(&self.tasks);
                     thread::spawn(move || {
-                        if let Err(e) =
-                            handle_connection(manager, watchers, usage, pi_bridges, search_gate, stream)
-                        {
+                        if let Err(e) = handle_connection(
+                            manager, watchers, usage, pi_bridges, search_gate, tasks, stream,
+                        ) {
                             eprintln!("amber daemon: connection error: {e}");
                         }
                     });
@@ -524,6 +534,7 @@ impl Daemon {
             Arc::clone(&self.usage),
             Arc::clone(&self.pi_bridges),
             Arc::clone(&self.search_gate),
+            Arc::clone(&self.tasks),
             stream,
         )
     }
@@ -733,6 +744,7 @@ struct ConnectionDeps<'a> {
     usage: &'a Arc<crate::usage::UsageCache>,
     pi_bridges: &'a Arc<crate::pi_bridge::PiBridges>,
     search_gate: &'a Arc<SearchGate>,
+    tasks: &'a Arc<crate::tasks::Tasks>,
 }
 
 /// Per-connection loop: decode frames from the read half, dispatch each one,
@@ -743,6 +755,7 @@ fn handle_connection(
     usage: Arc<crate::usage::UsageCache>,
     pi_bridges: Arc<crate::pi_bridge::PiBridges>,
     search_gate: Arc<SearchGate>,
+    tasks: Arc<crate::tasks::Tasks>,
     stream: LocalStream,
 ) -> anyhow::Result<()> {
     let (read_half, writer) = stream.into_split()?;
@@ -760,6 +773,7 @@ fn handle_connection(
         usage: &usage,
         pi_bridges: &pi_bridges,
         search_gate: &search_gate,
+        tasks: &tasks,
     };
     let result = connection_loop(
         deps,
@@ -911,6 +925,7 @@ fn handle_control(
         usage,
         pi_bridges,
         search_gate,
+        tasks,
     } = deps;
     match msg {
         ControlMsg::Create { name, cwd, kind, title } => {
@@ -1381,6 +1396,17 @@ fn handle_control(
                 Err(e) => ControlMsg::Error { msg: e.to_string() },
             };
             let _ = write_frame(writer, &Frame::Control(reply));
+        }
+        ControlMsg::GetTasks { request_id, open, history } => {
+            // A client asks again when it gets no answer.
+            let Some(permit) = tasks.admit(Arc::as_ptr(writer) as usize) else { return };
+            let (tasks, writer) = (Arc::clone(tasks), Arc::clone(writer));
+            thread::spawn(move || {
+                let report = tasks.answer(&open, history);
+                let reply = ControlMsg::Tasks { request_id, report };
+                let _ = write_frame(&writer, &Frame::Control(reply));
+                drop(permit);
+            });
         }
         ControlMsg::Focus { name } => {
             if let Err(e) = manager.focus_session(&name) {

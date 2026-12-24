@@ -55,6 +55,7 @@ pub mod search;
 pub mod supervisor;
 pub mod tailscale;
 pub mod task_model;
+pub mod tasks;
 pub mod transport;
 pub mod usage;
 pub mod watchers;
@@ -190,6 +191,7 @@ pub fn daemon_main(
         memory_config,
         pressure_config,
     );
+    let tasks = tasks::Tasks::start(Arc::clone(&manager), meminfo.clone());
     let pausing = memory_guard::start(Arc::clone(&manager), Arc::clone(&watchers), meminfo);
     #[cfg(not(unix))]
     let _ = pausing;
@@ -224,7 +226,8 @@ pub fn daemon_main(
     usage::start(Arc::clone(&usage_cache), codex_path);
 
     let daemon = daemon::Daemon::new(Arc::clone(&manager), Arc::clone(&watchers))
-        .with_usage(Arc::clone(&usage_cache));
+        .with_usage(Arc::clone(&usage_cache))
+        .with_tasks(tasks);
     daemon.serve(listener)
 }
 

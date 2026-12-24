@@ -499,6 +499,11 @@ impl CgroupManager {
         Some((kb("memory.current")?, kb("memory.swap.current").unwrap_or(0)))
     }
 
+    /// CPU time a pane's workload has used so far, in microseconds.
+    pub fn workload_cpu_usec(&self, slot: u32) -> Option<u64> {
+        cpu_usec(&self.workload_path(slot)?)
+    }
+
     /// Memory in a pane's workload that the kernel can't simply drop: what it
     /// uses now, minus cached files. A limit below this kills something.
     pub fn workload_held_kb(&self, slot: u32) -> io::Result<Option<u64>> {
@@ -982,6 +987,12 @@ pub fn cached_bytes(group: &Path) -> u64 {
     ["active_file", "inactive_file", "slab_reclaimable"].iter().filter_map(|key| stat.get(*key)).sum()
 }
 
+/// CPU time a group has used so far, in microseconds.
+pub fn cpu_usec(group: &Path) -> Option<u64> {
+    let stat = fs::read_to_string(group.join("cpu.stat")).ok()?;
+    parse_memory_stat_by_key(&stat).get("usage_usec").copied()
+}
+
 fn is_frozen(group: &Path) -> bool {
     fs::read_to_string(group.join("cgroup.freeze")).is_ok_and(|value| value.trim() == "1")
 }
@@ -1280,6 +1291,16 @@ mod tests {
             LimitOutcome::AppliedWithoutSwapCap
         );
         assert_eq!(body(&w.join("memory.max")), "2147483648");
+    }
+
+    #[test]
+    fn a_workloads_cpu_time_is_read_and_a_missing_one_is_not_zero() {
+        let (temp, m) = fake(3);
+        let stat = temp.path().join("session-3/workload/cpu.stat");
+        assert_eq!(m.workload_cpu_usec(3), None);
+        fs::write(&stat, "usage_usec 1234567\nuser_usec 1000000\nsystem_usec 234567\n").unwrap();
+        assert_eq!(m.workload_cpu_usec(3), Some(1_234_567));
+        assert_eq!(CgroupManager::disabled().workload_cpu_usec(3), None);
     }
 
     #[test]

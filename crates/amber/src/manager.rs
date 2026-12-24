@@ -3617,6 +3617,11 @@ impl SessionManager {
         self.cgroups.workload_held_kb(slot).ok().flatten()
     }
 
+    /// See [`CgroupManager::workload_cpu_usec`].
+    pub(crate) fn pane_cpu_usec(&self, slot: u32) -> Option<u64> {
+        self.cgroups.workload_cpu_usec(slot)
+    }
+
     /// Kills in a pane's workload so far, and how often its own limit was hit.
     pub(crate) fn pane_kills(&self, slot: u32) -> Option<(u64, u64)> {
         let kills = self.cgroups.workload_kills(slot).ok().flatten()?;

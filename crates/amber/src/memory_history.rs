@@ -49,15 +49,49 @@ pub struct HistoryRecord {
     pub outside: Vec<GroupSample>,
 }
 
-/// The largest groups on this machine that aren't Amber's: the user's apps and
-/// login sessions, and system services including containers. Cached files are
-/// left out: a service that read a large file isn't what fills the machine.
+/// What a group of processes outside Amber uses now.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutsideUsage {
+    pub path: PathBuf,
+    pub label: String,
+    pub kb: u64,
+    /// CPU time used so far. `None` when the system doesn't count it.
+    pub cpu_usec: Option<u64>,
+}
+
+/// The largest groups of [`outside_usage`].
 pub fn outside_groups(
     cgroup_mount: &Path,
     own_root: &Path,
     uid: u32,
     limit: usize,
 ) -> Vec<GroupSample> {
+    let mut samples: Vec<GroupSample> = outside_memory(cgroup_mount, own_root, uid)
+        .map(|(_, label, kb)| GroupSample { label, kb })
+        .collect();
+    samples.sort_by(|a, b| b.kb.cmp(&a.kb).then_with(|| a.label.cmp(&b.label)));
+    samples.truncate(limit);
+    samples
+}
+
+/// Every group on this machine that isn't Amber's: the user's apps and login
+/// sessions, and system services including containers.
+pub fn outside_usage(cgroup_mount: &Path, own_root: &Path, uid: u32) -> Vec<OutsideUsage> {
+    outside_memory(cgroup_mount, own_root, uid)
+        .map(|(path, label, kb)| {
+            let cpu_usec = crate::cgroup::cpu_usec(&path);
+            OutsideUsage { path, label, kb, cpu_usec }
+        })
+        .collect()
+}
+
+/// Cached files are left out: a service that read a large file isn't what
+/// fills the machine.
+fn outside_memory<'a>(
+    cgroup_mount: &Path,
+    own_root: &'a Path,
+    uid: u32,
+) -> impl Iterator<Item = (PathBuf, String, u64)> + 'a {
     let children = |dir: PathBuf| -> Vec<PathBuf> {
         let entries = fs::read_dir(dir).into_iter().flatten().flatten();
         entries.map(|entry| entry.path()).filter(|path| path.is_dir()).collect()
@@ -72,20 +106,16 @@ pub fn outside_groups(
             groups.extend(children(slice));
         }
     }
-    let mut samples: Vec<GroupSample> = groups
+    groups
         .into_iter()
-        .filter(|path| !own_root.starts_with(path))
+        .filter(move |path| !own_root.starts_with(path))
         .filter_map(|path| {
             let bytes = fs::read_to_string(path.join("memory.current")).ok()?;
             let bytes = bytes.trim().parse::<u64>().ok()?;
             let cached = crate::cgroup::cached_bytes(&path);
             let label = group_label(path.file_name()?.to_str()?);
-            Some(GroupSample { label, kb: bytes.saturating_sub(cached) / 1024 })
+            Some((path, label, bytes.saturating_sub(cached) / 1024))
         })
-        .collect();
-    samples.sort_by(|a, b| b.kb.cmp(&a.kb).then_with(|| a.label.cmp(&b.label)));
-    samples.truncate(limit);
-    samples
 }
 
 /// A readable name for a systemd unit's group.
@@ -455,6 +485,24 @@ mod tests {
                 ("session-4", 200),
             ]
         );
+    }
+
+    #[test]
+    fn outside_usage_adds_cpu_time_where_it_is_known() {
+        let mount = tempfile::tempdir().unwrap();
+        for (unit, cpu) in [("a.service", Some("usage_usec 5000\n")), ("b.service", None)] {
+            let group = mount.path().join("system.slice").join(unit);
+            std::fs::create_dir_all(&group).unwrap();
+            std::fs::write(group.join("memory.current"), "1048576\n").unwrap();
+            if let Some(cpu) = cpu {
+                std::fs::write(group.join("cpu.stat"), cpu).unwrap();
+            }
+        }
+        let mut usage = outside_usage(mount.path(), &mount.path().join("x"), 1000);
+        usage.sort_by(|a, b| a.label.cmp(&b.label));
+        let seen: Vec<_> = usage.iter().map(|u| (u.label.as_str(), u.kb, u.cpu_usec)).collect();
+        assert_eq!(seen, [("a", 1024, Some(5000)), ("b", 1024, None)]);
+        assert_eq!(usage[0].path, mount.path().join("system.slice/a.service"));
     }
 
     #[test]
