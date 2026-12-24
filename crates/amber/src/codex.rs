@@ -393,7 +393,7 @@ fn hook_registered(bytes: &[u8], expected: Option<&str>) -> Result<bool, HookDia
 }
 
 /// String-only twin of the dangling-hook check in `claude`: `"<path> hook"`
-/// whose file name is `amber`/`amber.exe`. No filesystem probe, so doctor
+/// whose file name is one amber is built or installed as. No filesystem probe, so doctor
 /// can classify a registered hook without touching the path it names.
 fn is_amber_hook_command(command: &str) -> bool {
     let Some(raw_path) = command.strip_suffix(" hook") else {
@@ -408,9 +408,7 @@ fn is_amber_hook_command(command: &str) -> bool {
     Path::new(path)
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| {
-            name.eq_ignore_ascii_case("amber") || name.eq_ignore_ascii_case("amber.exe")
-        })
+        .is_some_and(crate::claude::is_amber_executable_name)
 }
 
 /// Journal a failed Codex hook installation to the bounded recovery journal

@@ -410,7 +410,8 @@ pub fn ensure_global_claude_hook(hook_command: &str) {
 /// disk any more — i.e. a hook left behind by an amber that has been deleted
 /// (typically a dev build in a removed git worktree). Deliberately narrow: the
 /// command must end in exactly ` hook`; its path is either one unquoted word or
-/// one double-quoted path, and its filename must be `amber` or `amber.exe`.
+/// one double-quoted path, and its filename must be one amber is built or
+/// installed as (see [`is_amber_executable_name`]).
 /// Shared with the codex global-hook installer.
 pub(crate) fn is_dangling_amber_hook(command: &str) -> bool {
     let Some(raw_path) = command.strip_suffix(" hook") else {
@@ -425,8 +426,25 @@ pub(crate) fn is_dangling_amber_hook(command: &str) -> bool {
     let is_amber = Path::new(path)
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| name.eq_ignore_ascii_case("amber") || name.eq_ignore_ascii_case("amber.exe"));
+        .is_some_and(is_amber_executable_name);
     is_amber && !Path::new(path).exists()
+}
+
+/// File names the amber CLI is installed under or built as. The longer names
+/// are the artifacts `scripts/dist.sh` writes; a daemon run straight from
+/// `dist/` registers its hook under that name. Exact names only, so
+/// `amber-router` and unrelated `amber-*` programs never match.
+pub(crate) fn is_amber_executable_name(name: &str) -> bool {
+    [
+        "amber",
+        "amber.exe",
+        "amber-linux-x86_64",
+        "amber-macos-universal",
+        "amber-x86_64-apple-darwin",
+        "amber-windows-x86_64.exe",
+    ]
+    .iter()
+    .any(|known| name.eq_ignore_ascii_case(known))
 }
 
 fn add_global_hook_in(config: &Path, hook_command: &str) {
@@ -479,12 +497,15 @@ fn add_global_hook_in(config: &Path, hook_command: &str) {
     // instead: drop `<path> hook` entries whose `<path>` is an amber binary
     // that no longer exists. Anything that isn't ours, and any amber binary
     // still on disk, is left strictly alone.
+    let mut pruned = false;
     for group in arr.iter_mut() {
         let Some(hooks) = group.get_mut("hooks").and_then(|h| h.as_array_mut()) else { continue };
+        let before = hooks.len();
         hooks.retain(|h| {
             let Some(cmd) = h.get("command").and_then(|c| c.as_str()) else { return true };
             !is_dangling_amber_hook(cmd)
         });
+        pruned |= hooks.len() != before;
     }
     // A group emptied by that sweep was ours alone — drop the husk.
     arr.retain(|group| {
@@ -495,7 +516,7 @@ fn add_global_hook_in(config: &Path, hook_command: &str) {
             .unwrap_or(true)
     });
 
-    // Already installed? Don't duplicate.
+    // Already installed? Don't duplicate, but still save what was pruned.
     let present = arr.iter().any(|group| {
         group
             .get("hooks")
@@ -503,10 +524,12 @@ fn add_global_hook_in(config: &Path, hook_command: &str) {
             .map(|hs| hs.iter().any(|h| h.get("command").and_then(|c| c.as_str()) == Some(hook_command)))
             .unwrap_or(false)
     });
-    if present {
+    if present && !pruned {
         return;
     }
-    arr.push(serde_json::json!({ "hooks": [ { "type": "command", "command": hook_command } ] }));
+    if !present {
+        arr.push(serde_json::json!({ "hooks": [ { "type": "command", "command": hook_command } ] }));
+    }
 
     if let Some(dir) = config.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -1057,6 +1080,54 @@ mod tests {
             cmds.iter().any(|c| c == "~/.claude/hooks/unrelated"),
             "a hook that is not ours is never touched, got {cmds:?}"
         );
+    }
+
+    #[test]
+    fn add_global_hook_saves_the_cleanup_when_the_current_hook_is_already_installed() {
+        // The usual state: the installed amber's hook is present and a build
+        // from a since-deleted worktree left a second one behind.
+        let dir = tempdir().unwrap();
+        let config = dir.path().join("settings.json");
+        let gone = dir.path().join("worktree/dist/amber-linux-x86_64");
+        std::fs::write(
+            &config,
+            serde_json::to_string(&serde_json::json!({
+                "hooks": { "SessionStart": [
+                    { "hooks": [ { "type": "command", "command": "/usr/local/bin/amber-current hook" } ] },
+                    { "hooks": [ { "type": "command", "command": format!("{} hook", gone.display()) } ] }
+                ] } }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        add_global_hook_in(&config, "/usr/local/bin/amber-current hook");
+
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            after["hooks"]["SessionStart"],
+            serde_json::json!([
+                { "hooks": [ { "type": "command", "command": "/usr/local/bin/amber-current hook" } ] }
+            ])
+        );
+    }
+
+    #[test]
+    fn dangling_hook_recognizes_release_artifact_names_only() {
+        let dir = tempdir().unwrap();
+        let hook = |name: &str| format!("{} hook", dir.path().join("gone").join(name).display());
+        for name in [
+            "amber",
+            "amber-linux-x86_64",
+            "amber-macos-universal",
+            "amber-x86_64-apple-darwin",
+            "amber-windows-x86_64.exe",
+        ] {
+            assert!(is_dangling_amber_hook(&hook(name)), "{name} is an amber build");
+        }
+        for name in ["amber-router-linux-x86_64", "amber-notes", "ambergris"] {
+            assert!(!is_dangling_amber_hook(&hook(name)), "{name} is not ours to remove");
+        }
     }
 
     #[test]
