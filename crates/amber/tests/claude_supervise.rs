@@ -782,6 +782,65 @@ fn resume_after_first_run() {
     assert!(lines[1].contains("sid-9"));
 }
 
+/// Ended from the task manager, an agent isn't broken: it comes back with its
+/// conversation as often as that happens, however it ends.
+#[cfg(unix)]
+#[test]
+fn an_agent_ended_on_purpose_resumes_its_conversation() {
+    let _exec_guard = exec_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    // Ends the way the test tells it to.
+    let agent = write_fake_claude(&root, 0);
+    fs::write(
+        &agent,
+        "#!/bin/sh\necho \"$@\" >> \"$AMBER_STATE_DIR/claude_argv.log\"\n\
+         how=\"$AMBER_STATE_DIR/end-$(wc -l < \"$AMBER_STATE_DIR/claude_argv.log\")\"\n\
+         while [ ! -e \"$how\" ]; do sleep 0.02; done\n\
+         [ \"$(cat \"$how\")\" = kill ] && kill -9 $$\nexit \"$(cat \"$how\")\"\n",
+    )
+    .unwrap();
+    let conversation = ClaudeMeta {
+        session_file: None,
+        agent_kind: None,
+        session_id: "the-conversation".into(),
+        cwd: root.clone(),
+        updated: 1,
+    };
+    StateStore::new(&root).write_claude("work", &conversation).unwrap();
+
+    let ctl = SuspendControl::new();
+    let supervisor = {
+        let (root, ctl) = (root.clone(), ctl.clone());
+        std::thread::spawn(move || {
+            let kind = Agent::Claude { settings: root.join("settings.json") };
+            supervise_agent(&kind, &agent, &root, "work", &root, 3, |_| {}, &ctl, None).unwrap()
+        })
+    };
+    let end_run = |run: usize, how: &str, on_purpose: bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while log_lines(&root).len() < run {
+            assert!(Instant::now() < deadline, "no start {run}: {:?}", log_lines(&root));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        ctl.ending.store(on_purpose, Ordering::SeqCst);
+        // Written elsewhere first, so that it's never seen empty.
+        fs::write(root.join("how"), how).unwrap();
+        fs::rename(root.join("how"), root.join(format!("end-{run}"))).unwrap();
+    };
+    // Some agents clean up and then report that all is well.
+    for (index, how) in ["143", "kill", "0", "kill", "143"].into_iter().enumerate() {
+        end_run(index + 1, how, true);
+    }
+    // One crash is a crash again: the next start is a new conversation.
+    end_run(6, "143", false);
+    end_run(7, "0", false);
+    assert!(matches!(supervisor.join().unwrap(), SuperviseOutcome::CleanExit));
+    let resumed: Vec<bool> =
+        log_lines(&root).iter().map(|line| line.contains("--resume the-conversation")).collect();
+    assert_eq!(resumed, [true, true, true, true, true, true, false]);
+}
+
 #[test]
 fn crash_exhausts_to_outcome() {
     let _exec_guard = exec_guard();
@@ -1516,6 +1575,78 @@ fn a_runaway_pane_is_paused_and_goes_on_without_its_biggest_job() {
         .unwrap();
     let log = String::from_utf8_lossy(&log.stdout).into_owned();
     assert!(log.contains("Stopped") && !log.contains("timed out"), "{log}");
+}
+
+/// Other signals would take effect whenever the pane goes on, when nobody
+/// expects them any more.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires user systemd with delegated cgroup controllers; run explicitly for private Linux proof"]
+fn a_process_in_a_paused_pane_can_only_be_ended() {
+    use amber_core::tasks::TaskSignal;
+    let _exec_guard = exec_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    mark_private_test_root(&root);
+    let socket = root.join("amberd.sock");
+    set_free_mib(&root, 16_000);
+    fs::write(root.join("grow.py"), GROW).unwrap();
+    let daemon = start_required_delegated_daemon(&root, &socket);
+    create_private_session_of_kind(&root, &socket, "grow", "shell");
+    let info = wait_for_session(&socket, "grow", |info| info.alive);
+    let workload = daemon.delegated_root.as_ref().unwrap();
+    let workload = workload.join(format!("session-{}/workload", info.slot));
+    type_line(&socket, "grow", "python3 -I grow.py");
+    run_low_until_paused(&root, &socket, &workload, "grow");
+
+    let pids = fs::read_to_string(workload.join("cgroup.procs")).unwrap();
+    let mut pids = pids.lines().map(|pid| pid.parse::<u32>().unwrap());
+    let is_python = |pid: &u32| {
+        fs::read_to_string(format!("/proc/{pid}/comm")).unwrap().starts_with("python")
+    };
+    let pid = pids.find(is_python).unwrap();
+    let start_time = amber::procinfo::process_start_time(pid).unwrap();
+    let act = |action, whole_tree| {
+        let mut stream = UnixStream::connect(&socket).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let pane = "grow".to_string();
+        let request =
+            ControlMsg::TaskAction { request_id: 1, pane, pid, start_time, whole_tree, action };
+        stream.write_all(&proto::encode(&Frame::Control(request))).unwrap();
+        let mut decoder = Decoder::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match decoder.next_frame().unwrap() {
+                Some(Frame::Control(ControlMsg::TaskActionDone { reached, error, .. })) => {
+                    return error.map_or(Ok(reached), Err);
+                }
+                Some(_) => {}
+                None => {
+                    let read = stream.read(&mut buf).unwrap();
+                    assert!(read > 0, "the daemon closed the connection");
+                    decoder.feed(&buf[..read]);
+                }
+            }
+        }
+    };
+    let refused = "This pane is paused because memory is low. Continue it first.";
+    for action in [TaskSignal::Pause, TaskSignal::Continue, TaskSignal::Interrupt] {
+        assert_eq!(act(action, false), Err(refused.into()));
+    }
+    assert!(is_frozen(&workload));
+    assert_eq!(act(TaskSignal::ForceEnd, true), Ok(1));
+    // Its shell is paused and can't clean up after it, but its memory is free.
+    let used_mib = || {
+        let bytes = fs::read_to_string(workload.join("memory.current")).unwrap();
+        bytes.trim().parse::<u64>().unwrap() >> 20
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while used_mib() > 100 {
+        assert!(Instant::now() < deadline, "{} MiB are still in use", used_mib());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(is_frozen(&workload), "ending one process doesn't continue the others");
+    assert_eq!(act(TaskSignal::ForceEnd, false), Err("That process has already ended.".into()));
 }
 
 #[cfg(target_os = "linux")]

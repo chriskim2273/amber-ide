@@ -232,6 +232,7 @@ pub fn supported_features() -> Vec<String> {
         FEATURE_CAPABILITIES.to_string(),
         FEATURE_MEMORY_DETAILS.to_string(),
         FEATURE_MEMORY_GUARD.to_string(),
+        FEATURE_TASK_MANAGER.to_string(),
     ]
 }
 

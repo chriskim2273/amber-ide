@@ -54,6 +54,7 @@ pub mod routerctl;
 pub mod search;
 pub mod supervisor;
 pub mod tailscale;
+pub mod task_actions;
 pub mod task_model;
 pub mod tasks;
 pub mod transport;

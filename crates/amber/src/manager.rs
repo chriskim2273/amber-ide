@@ -3592,6 +3592,22 @@ impl SessionManager {
         self.cgroups.workload_usage_kb(slot)
     }
 
+    /// The control group number of a live pane.
+    pub(crate) fn session_slot(&self, name: &str, session: &Arc<PtySession>) -> Option<u32> {
+        self.effective_meta_for(name, session).ok().flatten().map(|meta| meta.slot)
+    }
+
+    /// Tell `amber run` that its agent is about to be ended on purpose. Every
+    /// other program ignores this signal.
+    pub(crate) fn announce_agent_end(&self, session: &PtySession) {
+        #[cfg(unix)]
+        if let Err(error) = Self::signal_supervisor("of this agent", session, libc::SIGURG) {
+            eprintln!("amber daemon: ending an agent will look like a crash: {error}");
+        }
+        #[cfg(not(unix))]
+        let _ = session;
+    }
+
     /// Every live pane, for the memory guard threads.
     pub(crate) fn guard_panes(&self) -> Vec<PaneRef> {
         let sessions: Vec<_> = {

@@ -1408,6 +1408,21 @@ fn handle_control(
                 drop(permit);
             });
         }
+        ControlMsg::TaskAction { request_id, pane, pid, start_time, whole_tree, action } => {
+            let Some(permit) = tasks.admit(Arc::as_ptr(writer) as usize) else { return };
+            let (manager, writer) = (Arc::clone(manager), Arc::clone(writer));
+            thread::spawn(move || {
+                let request =
+                    crate::task_actions::Request { pane, pid, start_time, whole_tree, action };
+                let (reached, error) = match crate::task_actions::act(&manager, &request) {
+                    Ok(reached) => (reached, None),
+                    Err(error) => (0, Some(error)),
+                };
+                let reply = ControlMsg::TaskActionDone { request_id, reached, error };
+                let _ = write_frame(&writer, &Frame::Control(reply));
+                drop(permit);
+            });
+        }
         ControlMsg::Focus { name } => {
             if let Err(e) = manager.focus_session(&name) {
                 let _ = write_frame(

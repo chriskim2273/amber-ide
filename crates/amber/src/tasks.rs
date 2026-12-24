@@ -288,7 +288,7 @@ impl Tasks {
             .map(|pane| {
                 let session_pid = pane.session.pid();
                 let members = if self.grouped {
-                    proc_facts::sample(&self.manager.pane_pids(pane.slot))
+                    members_of_group(&self.manager, pane.slot)
                 } else {
                     session_pid.map(|pid| members_below(pid, &index)).unwrap_or_default()
                 };
@@ -401,6 +401,19 @@ impl Look {
     fn pane(&self, pane: &PaneLook) -> Option<&PaneLook> {
         self.panes.iter().find(|p| (p.slot, p.epoch) == (pane.slot, pane.epoch))
     }
+}
+
+/// The processes of one pane.
+pub(crate) fn members(manager: &SessionManager, slot: u32, session_pid: u32) -> Vec<ProcSample> {
+    if manager.cgroup_memory_enabled() {
+        members_of_group(manager, slot)
+    } else {
+        members_below(session_pid, &ProcessIndex::new(&procinfo::process_table_lite()))
+    }
+}
+
+fn members_of_group(manager: &SessionManager, slot: u32) -> Vec<ProcSample> {
+    proc_facts::sample(&manager.pane_pids(slot))
 }
 
 /// The processes of a pane without control groups. `amber run` isn't one of

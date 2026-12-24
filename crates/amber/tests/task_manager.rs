@@ -15,7 +15,8 @@ use amber::daemon::{prepare_socket, Daemon};
 use amber::manager::SessionManager;
 use amber::watchers::Watchers;
 use amber_core::proto::{self, ControlMsg, Decoder, Frame};
-use amber_core::tasks::{PaneTasks, TaskProcess, TasksReport};
+use amber_core::state::{ClaudeMeta, StateStore};
+use amber_core::tasks::{PaneTasks, TaskProcess, TaskSignal, TasksReport};
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -66,10 +67,14 @@ impl Client {
     }
 
     fn create(&mut self, name: &str, cwd: &Path) {
+        self.create_kind(name, cwd, "shell");
+    }
+
+    fn create_kind(&mut self, name: &str, cwd: &Path, kind: &str) {
         self.send(Frame::Control(ControlMsg::Create {
             name: name.into(),
             cwd: cwd.to_str().unwrap().into(),
-            kind: "shell".into(),
+            kind: kind.into(),
             title: None,
         }));
         self.until(|msg| match msg {
@@ -99,6 +104,25 @@ impl Client {
         })
     }
 
+    fn act(&mut self, pane: &str, id: (u32, u64), action: TaskSignal, tree: bool) -> Result<u32, String> {
+        self.last_id += 1;
+        let request = self.last_id;
+        self.send(Frame::Control(ControlMsg::TaskAction {
+            request_id: request,
+            pane: pane.into(),
+            pid: id.0,
+            start_time: id.1,
+            whole_tree: tree,
+            action,
+        }));
+        self.until(|msg| match msg {
+            ControlMsg::TaskActionDone { request_id, reached, error } if request_id == request => {
+                Some(error.map_or(Ok(reached), Err))
+            }
+            _ => None,
+        })
+    }
+
     /// The pane once `ready` holds for it.
     fn pane_when(&mut self, name: &str, ready: impl Fn(&PaneTasks) -> bool) -> PaneTasks {
         let end = Instant::now() + WAIT;
@@ -116,6 +140,217 @@ impl Client {
 
 fn named<'a>(pane: &'a PaneTasks, name: &str) -> Option<&'a TaskProcess> {
     pane.processes.as_ref()?.iter().find(|process| process.name == name)
+}
+
+/// Writes every signal it gets into the file named by its first argument, and
+/// starts a copy of itself for each of the others.
+const RECORDER: &str = r#"
+import signal, subprocess, sys
+def note(text):
+    with open(sys.argv[1], "a") as out:
+        out.write(text + "\n")
+def got(number, _):
+    note(signal.Signals(number).name)
+    if number == signal.SIGTERM:
+        sys.exit()
+for number in (signal.SIGINT, signal.SIGTERM, signal.SIGCONT):
+    signal.signal(number, got)
+children = [subprocess.Popen([sys.executable, sys.argv[0], name]) for name in sys.argv[2:]]
+note("ready")
+while True:
+    signal.pause()
+"#;
+
+fn eventually(what: &str, mut check: impl FnMut() -> bool) {
+    let end = Instant::now() + WAIT;
+    while !check() {
+        assert!(Instant::now() < end, "{what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// What the recorder with this name got, in order.
+fn wait_for_signals(dir: &Path, name: &str, wanted: &[&str]) {
+    let read = || std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+    let wanted: String = wanted.iter().map(|line| format!("{line}\n")).collect();
+    eventually(&format!("{name}: {:?}, not {wanted:?}", read()), || read() == wanted);
+}
+
+/// The process that has `text` among its arguments. Only the test looks there.
+fn with_argument(pane: &PaneTasks, text: &str) -> Option<(u32, u64)> {
+    pane.processes.iter().flatten().find_map(|process| {
+        let line = std::fs::read(format!("/proc/{}/cmdline", process.pid)).ok()?;
+        let found = line.split(|byte| *byte == 0).nth(2)? == text.as_bytes();
+        found.then_some((process.pid, process.start_time))
+    })
+}
+
+fn is_running(id: (u32, u64)) -> bool {
+    std::fs::read_to_string(format!("/proc/{}/stat", id.0)).is_ok_and(|stat| {
+        let fields: Vec<&str> = stat.rsplit(')').next().unwrap().split_whitespace().collect();
+        fields[0] != "Z" && fields[19] == id.1.to_string()
+    })
+}
+
+const ENDED: &str = "That process has already ended.";
+const NOT_IN_PANE: &str = "That process doesn't belong to this pane.";
+
+fn check_that_actions_reach_only_what_was_chosen(client: &mut Client, dir: &Path) {
+    use TaskSignal::*;
+    let pane = "amber-1-1-0-act";
+    std::fs::write(dir.join("rec.py"), RECORDER).unwrap();
+    client.create(pane, dir);
+    client.type_line(pane, "python3 rec.py other & python3 rec.py top left right");
+    for name in ["top", "left", "right", "other"] {
+        wait_for_signals(dir, name, &["ready"]);
+    }
+    let listed = client.pane_when(pane, |pane| pane.process_count == 5);
+    let id = |name: &str| with_argument(&listed, name).unwrap();
+    let (top, left, right, other) = (id("top"), id("left"), id("right"), id("other"));
+
+    assert_eq!(client.act(pane, left, Pause, false), Ok(1));
+    let paused = |pane: &PaneTasks| {
+        let paused = pane.processes.iter().flatten().filter(|p| p.paused);
+        paused.map(|p| p.pid).collect::<Vec<_>>()
+    };
+    client.pane_when(pane, |pane| paused(pane) == [left.0] && pane.paused_count == 1);
+    assert_eq!(client.act(pane, left, Continue, false), Ok(1));
+    client.pane_when(pane, |pane| paused(pane).is_empty());
+    wait_for_signals(dir, "left", &["ready", "SIGCONT"]);
+
+    // An interrupt that Ctrl-C would send to all of them reaches one.
+    assert_eq!(client.act(pane, top, Interrupt, false), Ok(1));
+    wait_for_signals(dir, "top", &["ready", "SIGINT", "SIGCONT"]);
+
+    // A paused process has to be able to react to being ended.
+    assert_eq!(client.act(pane, left, Pause, false), Ok(1));
+    assert_eq!(client.act(pane, left, End, false), Ok(1));
+    eventually("the paused process ends", || !is_running(left));
+    let log = std::fs::read_to_string(dir.join("left")).unwrap();
+    assert!(log.contains("SIGTERM"), "it could clean up: {log}");
+
+    assert_eq!(client.act(pane, top, End, true), Ok(2));
+    eventually("the tree ends", || !is_running(top) && !is_running(right));
+    assert!(std::fs::read_to_string(dir.join("right")).unwrap().contains("SIGTERM"));
+    wait_for_signals(dir, "other", &["ready"]);
+    assert_eq!(client.act(pane, top, ForceEnd, false), Err(ENDED.into()));
+
+    assert_eq!(client.act(pane, other, ForceEnd, false), Ok(1));
+    eventually("it is gone", || !is_running(other));
+    wait_for_signals(dir, "other", &["ready"]);
+    client.pane_when(pane, |pane| pane.process_count == 1);
+}
+
+fn check_that_nothing_outside_the_pane_is_reached(client: &mut Client, dir: &Path) {
+    let (pane, neighbour) = ("amber-1-1-0-act", "amber-1-1-1-next");
+    for name in [pane, neighbour] {
+        client.create(name, dir);
+    }
+    let shell = |client: &mut Client, name: &str| {
+        let listed = client.pane_when(name, |pane| pane.process_count == 1);
+        let shell = &listed.processes.as_ref().unwrap()[0];
+        (shell.pid, shell.start_time)
+    };
+    let (own, next) = (shell(client, pane), shell(client, neighbour));
+    let this_test = std::process::id();
+    let started = amber::procinfo::process_start_time(this_test).unwrap();
+    for (name, id, text) in [
+        (pane, next, NOT_IN_PANE),
+        (pane, (this_test, started), NOT_IN_PANE),
+        (pane, (1, amber::procinfo::process_start_time(1).unwrap()), NOT_IN_PANE),
+        (pane, (own.0, own.1 + 1), ENDED),
+        (pane, (0, 0), ENDED),
+        (pane, (u32::MAX, 0), ENDED),
+        ("amber-9-9-9-gone", own, "That pane is closed."),
+    ] {
+        for tree in [false, true] {
+            assert_eq!(client.act(name, id, TaskSignal::ForceEnd, tree), Err(text.into()), "{id:?}");
+        }
+    }
+    assert!(is_running(own) && is_running(next));
+}
+
+fn check_that_a_program_cannot_outrun_being_ended(client: &mut Client, dir: &Path) {
+    let pane = "amber-1-1-0-act";
+    let program = "import subprocess, time\nfor _ in range(2000):\n    \
+        subprocess.Popen(['sleep', '300'])\n    time.sleep(0.01)\n";
+    std::fs::write(dir.join("many.py"), program).unwrap();
+    client.create(pane, dir);
+    client.type_line(pane, "python3 many.py");
+    let listed = client.pane_when(pane, |pane| pane.process_count > 10);
+    let top = named(&listed, "python3").unwrap();
+    let reached = client.act(pane, (top.pid, top.start_time), TaskSignal::ForceEnd, true).unwrap();
+    assert!(reached > 10, "{reached}");
+    let left = client.pane_when(pane, |pane| pane.process_count == 1);
+    assert_eq!(left.processes.unwrap()[0].pid, left.main.unwrap().pid, "only the shell is left");
+}
+
+fn check_that_ending_the_shell_closes_the_pane(client: &mut Client, dir: &Path) {
+    let pane = "amber-1-1-0-act";
+    client.create(pane, dir);
+    let listed = client.pane_when(pane, |pane| pane.process_count == 1);
+    let shell = &listed.processes.as_ref().unwrap()[0];
+    assert_eq!(client.act(pane, (shell.pid, shell.start_time), TaskSignal::End, false), Ok(1));
+    eventually("the pane closes", || client.tasks(&[]).panes.is_empty());
+}
+
+#[test]
+fn actions_reach_only_what_was_chosen() {
+    let daemon = daemon_inside();
+    check_that_actions_reach_only_what_was_chosen(&mut Client::connect(&daemon.socket), daemon.dir.path());
+}
+
+#[test]
+fn nothing_outside_the_pane_is_reached() {
+    let daemon = daemon_inside();
+    check_that_nothing_outside_the_pane_is_reached(&mut Client::connect(&daemon.socket), daemon.dir.path());
+}
+
+#[test]
+fn a_program_cannot_outrun_being_ended() {
+    let daemon = daemon_inside();
+    check_that_a_program_cannot_outrun_being_ended(&mut Client::connect(&daemon.socket), daemon.dir.path());
+}
+
+#[test]
+fn ending_the_shell_closes_the_pane() {
+    let daemon = daemon_inside();
+    check_that_ending_the_shell_closes_the_pane(&mut Client::connect(&daemon.socket), daemon.dir.path());
+}
+
+#[test]
+fn every_action_is_in_the_event_journal_and_refusals_are_not() {
+    let daemon = daemon_inside();
+    let mut client = Client::connect(&daemon.socket);
+    let pane = "amber-1-1-0-act";
+    client.create(pane, daemon.dir.path());
+    client.type_line(pane, "bash -c 'sleep 301 & sleep 302 & wait'");
+    let listed = client.pane_when(pane, |pane| pane.process_count == 4);
+    let shell = listed.main.unwrap().pid;
+    let job = listed.processes.iter().flatten().find(|p| p.parent == shell).unwrap();
+    let id = (job.pid, job.start_time);
+    client.act(pane, (id.0, id.1 + 1), TaskSignal::Pause, false).unwrap_err();
+    assert_eq!(client.act(pane, id, TaskSignal::Pause, false), Ok(1));
+    assert_eq!(client.act(pane, id, TaskSignal::ForceEnd, true), Ok(3));
+    let journal = StateStore::new(daemon.dir.path().join("state")).list_recovery_events(100).unwrap();
+    let written: Vec<_> = journal
+        .iter()
+        .filter(|event| event.event == "task.signal")
+        .map(|event| (event.session.as_deref(), event.detail.as_str()))
+        .collect();
+    assert_eq!(written, [(Some(pane), "Pause: bash"), (Some(pane), "Force end: bash and 2 it started")]);
+}
+
+#[test]
+fn the_daemon_announces_the_task_manager() {
+    let daemon = daemon_inside();
+    let mut client = Client::connect(&daemon.socket);
+    client.send(Frame::Control(ControlMsg::GetCapabilities));
+    let features = client.until(|msg| match msg {
+        ControlMsg::Capabilities { features, .. } => Some(features),
+        _ => None,
+    });
+    assert!(features.iter().any(|feature| feature == proto::FEATURE_TASK_MANAGER), "{features:?}");
 }
 
 /// A daemon inside the test, without control groups.
@@ -227,11 +462,17 @@ impl Drop for Delegated {
 }
 
 fn delegated_daemon() -> Delegated {
+    delegated_daemon_with(|_| {})
+}
+
+/// `prepare` gets the state folder before the daemon starts.
+fn delegated_daemon_with(prepare: impl FnOnce(&Path)) -> Delegated {
     static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let number = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let unit = format!("amber-tasks-test-{}-{number}.service", std::process::id());
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("s");
+    prepare(&dir.path().join("state"));
     let started = Command::new("systemd-run")
         .args(["--user", "--unit", &unit, "--property=Delegate=yes", "--collect", "--quiet"])
         .args(["/usr/bin/env", "-u", "CODEX_HOME", "-u", "AMBER_SESSION", "-u", "AMBER_STATE_DIR"])
@@ -333,4 +574,71 @@ fn an_argument_that_looks_like_a_password_goes_nowhere() {
         .output()
         .unwrap();
     assert!(!String::from_utf8_lossy(&log.stdout).contains(&secret));
+}
+
+#[test]
+#[ignore = "requires user systemd with delegated cgroup controllers"]
+fn actions_are_the_same_with_control_groups() {
+    for check in [
+        check_that_actions_reach_only_what_was_chosen,
+        check_that_nothing_outside_the_pane_is_reached,
+        check_that_a_program_cannot_outrun_being_ended,
+        check_that_ending_the_shell_closes_the_pane,
+    ] {
+        let daemon = delegated_daemon();
+        check(&mut Client::connect(&daemon.socket), daemon.dir.path());
+    }
+}
+
+#[test]
+#[ignore = "requires user systemd with delegated cgroup controllers"]
+fn an_agent_ended_here_comes_back_with_its_conversation() {
+    let daemon = delegated_daemon_with(|state| {
+        let agent = state.parent().unwrap().join("claude");
+        let log = "import sys, os\nopen(os.environ['HOME'] + '/starts', 'a').write(' '.join(sys.argv[1:]) + '\\n')";
+        let body = format!("#!/usr/bin/env python3\n{log}\nsys.argv[1:] = ['/dev/null']\n{RECORDER}");
+        std::fs::write(&agent, body).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let store = StateStore::new(state);
+        let mut config = store.load_config().unwrap();
+        config.claude_path = Some(agent);
+        store.save_config(&config).unwrap();
+    });
+    let dir = daemon.dir.path();
+    let starts = || {
+        let log = std::fs::read_to_string(dir.join("starts")).unwrap_or_default();
+        log.lines().map(str::to_string).collect::<Vec<_>>()
+    };
+    let mut client = Client::connect(&daemon.socket);
+    client.create_kind(PANE, dir, "claude");
+    eventually("the agent starts", || starts().len() == 1);
+    let conversation = ClaudeMeta {
+        session_file: None,
+        agent_kind: None,
+        session_id: "the-conversation".into(),
+        cwd: dir.into(),
+        updated: 1,
+    };
+    StateStore::new(dir.join("state")).write_claude(PANE, &conversation).unwrap();
+
+    let mut last = 0;
+    // More often than an agent may crash.
+    for run in 2..=6 {
+        let pane = client.pane_when(PANE, |pane| {
+            pane.main.is_some_and(|main| main.is_agent && main.pid != last)
+        });
+        last = pane.main.unwrap().pid;
+        let agent = pane.processes.iter().flatten().find(|p| p.pid == last).unwrap();
+        let supervisor = agent.parent;
+        let started = amber::procinfo::process_start_time(supervisor).unwrap();
+        let refused = client.act(PANE, (supervisor, started), TaskSignal::End, false);
+        assert_eq!(refused, Err(NOT_IN_PANE.into()));
+
+        let action = if run % 2 == 0 { TaskSignal::End } else { TaskSignal::ForceEnd };
+        assert_eq!(client.act(PANE, (last, agent.start_time), action, false), Ok(1));
+        eventually("the agent starts again", || starts().len() == run);
+        let line = starts().pop().unwrap();
+        assert!(line.contains("--resume the-conversation"), "start {run}: {line}");
+    }
 }

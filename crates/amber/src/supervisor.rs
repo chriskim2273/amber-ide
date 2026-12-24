@@ -54,6 +54,9 @@ const KILL_IS_RECENT: Duration = Duration::from_secs(5);
 const MEMORY_RETRY_DELAY: Duration = Duration::from_secs(1);
 const FREE_MEMORY_RETRIES: usize = 3;
 const FREE_MEMORY_RETRY_WINDOW: Duration = Duration::from_secs(600);
+/// An agent that quits this soon after it was asked to end did so for that
+/// reason. Later, the user has quit it in the pane.
+const END_IS_RECENT: Duration = Duration::from_secs(10);
 
 /// A request delivered only to a supervised agent. Unix signal handlers and
 /// the Windows supervisor-control link apply the same two-state command.
@@ -70,6 +73,8 @@ pub enum SupervisorCommand {
 pub struct SupervisorControl {
     pub suspend: Arc<AtomicBool>,
     pub resume: Arc<AtomicBool>,
+    /// The user is ending the agent from the task manager. It isn't a crash.
+    pub ending: Arc<AtomicBool>,
 }
 
 impl SupervisorControl {
@@ -90,6 +95,10 @@ impl SupervisorControl {
 
     pub fn take_resume(&self) -> bool {
         self.resume.swap(false, Ordering::SeqCst)
+    }
+
+    pub fn take_ending(&self) -> bool {
+        self.ending.swap(false, Ordering::SeqCst)
     }
 }
 
@@ -281,6 +290,9 @@ pub fn supervise_agent(
             command.env("SSH_CONNECTION", "amber-daemon");
         }
         let mut out_of_memory = false;
+        let mut ending = EndRequest::default();
+        // One that came too late for the agent before this one.
+        ctl.take_ending();
         kills.observe(workload_kills(slot), Instant::now());
         let outcome = match spawn_agent(&mut command, slot) {
             Err(e) => Err(e),
@@ -293,7 +305,9 @@ pub fn supervise_agent(
                 let outcome = 'wait: loop {
                     // Prefer a real exit over a coincident suspend: if claude has
                     // already exited (e.g. a user quit), handle that normally.
-                    match child.try_wait() {
+                    let exited = child.try_wait();
+                    ending.observe(ctl.take_ending(), Instant::now());
+                    match exited {
                         Ok(Some(status)) => break 'wait Ok(status),
                         Ok(None) => {}
                         Err(e) => break 'wait Err(e),
@@ -337,7 +351,7 @@ pub fn supervise_agent(
                     }
                     std::thread::sleep(WAIT_POLL);
                 };
-                if was_killed(&outcome) {
+                if !ending.explains(classify_run(&outcome), Instant::now()) && was_killed(&outcome) {
                     let now = Instant::now();
                     kills.observe(workload_kills(slot), now);
                     out_of_memory = kills.take_recent(now) && memory_deaths.allow_free_retry(now);
@@ -363,6 +377,14 @@ pub fn supervise_agent(
         }
 
         let class = classify_run(&outcome);
+        if ending.explains(class, Instant::now()) {
+            eprintln!("amber: {} was ended; resuming its conversation", agent.label());
+            report("claude-retrying");
+            escalation = 0;
+            prev_recording = None;
+            std::thread::sleep(backoff_delay(1));
+            continue 'sup;
+        }
         if class.is_user_quit() {
             // A raw-mode TUI turns ISIG off and exits 130 on its own. A resume
             // splash has not done that yet, so Ctrl-C is a real SIGINT. Say
@@ -802,6 +824,29 @@ fn was_killed(outcome: &std::io::Result<std::process::ExitStatus>) -> bool {
     {
         let _ = status;
         false
+    }
+}
+
+/// When the user last ended this agent from the task manager.
+#[derive(Default)]
+struct EndRequest(Option<Instant>);
+
+impl EndRequest {
+    fn observe(&mut self, requested: bool, now: Instant) {
+        if requested {
+            self.0 = Some(now);
+        }
+    }
+
+    /// Whether the agent ended because of it. Some clean up first and then
+    /// report success, like after quitting.
+    fn explains(&self, class: RunClass, now: Instant) -> bool {
+        let Some(at) = self.0 else { return false };
+        match class {
+            RunClass::Success => now.duration_since(at) <= END_IS_RECENT,
+            RunClass::UserInterrupt | RunClass::LaunchFailed => false,
+            _ => true,
+        }
     }
 }
 
@@ -1282,6 +1327,7 @@ impl Drop for TerminalInterruptGuard {
 ) -> anyhow::Result<()> {
     register(signal_hook::consts::SIGUSR1, Arc::clone(&ctl.suspend))?;
     register(signal_hook::consts::SIGUSR2, Arc::clone(&ctl.resume))?;
+    register(signal_hook::consts::SIGURG, Arc::clone(&ctl.ending))?;
     Ok(())
 }
 
@@ -2222,6 +2268,20 @@ mod tests {
         assert!(!was_killed(&Ok(ExitStatus::from_raw(15))));
         assert!(!was_killed(&Ok(ExitStatus::from_raw(1 << 8))));
         assert!(!was_killed(&Err(std::io::Error::other("no such agent"))));
+    }
+
+    #[test]
+    fn quitting_long_after_an_end_that_was_ignored_still_leaves_a_shell() {
+        let at = Instant::now();
+        let mut ending = EndRequest::default();
+        assert!(!ending.explains(RunClass::Nonzero, at), "nobody asked");
+        ending.observe(true, at);
+        ending.observe(false, at + END_IS_RECENT);
+        assert!(ending.explains(RunClass::Success, at + END_IS_RECENT));
+        assert!(!ending.explains(RunClass::Success, at + END_IS_RECENT * 2));
+        assert!(!ending.explains(RunClass::UserInterrupt, at));
+        // A paused agent reacts whenever its pane goes on.
+        assert!(ending.explains(RunClass::Signaled, at + END_IS_RECENT * 100));
     }
 
     #[test]
