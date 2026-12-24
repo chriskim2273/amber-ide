@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest'
 import { encode, Decoder, hasDaemonCapability, FEATURE_MEMORY_DETAILS, type Frame } from './proto'
+import { decodeTasksReport } from './tasks'
 
 function roundtrip(f: Frame): Frame {
   const d = new Decoder()
@@ -481,6 +482,61 @@ describe('proto', () => {
     decoder.feed(wire('{"MemoryGuard":{"kind":"from-the-future","name":"s"}}'))
     decoder.feed(wire('{"Activity":{"name":"s"}}'))
     expect(decoder.next()).toEqual({ type: 'control', msg: { kind: 'Activity', name: 's' } })
+  })
+
+  it('encodes the task manager requests as the daemon expects them', () => {
+    const json = (frame: Frame): string => new TextDecoder().decode(encode(frame).slice(5))
+    expect(json({ type: 'control', msg: { kind: 'GetTasks', request_id: 7, open: ['s'], history: true } }))
+      .toBe('{"GetTasks":{"request_id":7,"open":["s"],"history":true}}')
+    expect(json({
+      type: 'control',
+      msg: { kind: 'TaskAction', request_id: 8, pane: 's', pid: 5, start_time: 6, whole_tree: false, action: 'force-end' },
+    })).toBe('{"TaskAction":{"request_id":8,"pane":"s","pid":5,"start_time":6,"whole_tree":false,"action":"force-end"}}')
+  })
+
+  const task = { pid: 5133, parent: 5120, start_time: 9, name: 'node', memory_kb: 100, paused: false, left_behind: false }
+  const tasksFrame = (report: unknown): string => JSON.stringify({ Tasks: { request_id: 7, report } })
+  const oneProcessReport = (process: unknown): unknown => ({
+    sampled_at_ms: 5, source: 'cgroup2', machine: { cores: 16, cpu: 0 },
+    panes: [{ name: 's', slot: 3, process_count: 2, paused_count: 0, left_behind_count: 0, not_listed: 0, processes: [process, { ...task, pid: 2 }] }],
+    outside: [{ label: 'firefox', memory_kb: 9 }],
+  })
+
+  it('decodes a tasks report and keeps unmeasured values apart from zero', () => {
+    const frame = decodeControlJson(tasksFrame(oneProcessReport({ ...task, script: 'vite.js', ports: [5173], cpu: 2080 })))
+    if (frame.type !== 'control' || frame.msg.kind !== 'Tasks') throw new Error('expected Tasks')
+    expect(frame.msg.request_id).toBe(7)
+    const report = frame.msg.report!
+    expect(report.machine.cpu).toBe(0)
+    expect(report.machine.total_kb).toBeUndefined()
+    expect(report.outside).toEqual([{ label: 'firefox', memory_kb: 9 }])
+    const pane = report.panes[0]!
+    expect(pane.cpu).toBeUndefined()
+    expect(pane.main).toBeUndefined()
+    expect(pane.processes![0]).toEqual({ ...task, script: 'vite.js', ports: [5173], cpu: 2080 })
+    expect(pane.processes![1]).toEqual({ ...task, pid: 2, ports: [] })
+  })
+
+  it('drops a broken process and keeps the rest of the report', () => {
+    const { pid: _pid, ...withoutPid } = task
+    for (const broken of [withoutPid, { ...task, cpu: '1' }, null, 5]) {
+      const frame = decodeControlJson(tasksFrame(oneProcessReport(broken)))
+      if (frame.type !== 'control' || frame.msg.kind !== 'Tasks') throw new Error('expected Tasks')
+      expect(frame.msg.report!.panes[0]!.processes!.map((p) => p.pid)).toEqual([2])
+    }
+  })
+
+  it('answers null for a tasks report that is not a report', () => {
+    for (const report of [null, 5, 'x', []]) expect(decodeTasksReport(report)).toBeNull()
+    expect(decodeControlJson('{"Tasks":{"request_id":7,"report":5}}'))
+      .toEqual({ type: 'control', msg: { kind: 'Tasks', request_id: 7, report: null } })
+  })
+
+  it('decodes the result of a task action, with and without an error', () => {
+    expect(decodeControlJson('{"TaskActionDone":{"request_id":8,"reached":3}}'))
+      .toEqual({ type: 'control', msg: { kind: 'TaskActionDone', request_id: 8, reached: 3, error: null } })
+    expect(decodeControlJson('{"TaskActionDone":{"request_id":8,"reached":0,"error":"no"}}'))
+      .toEqual({ type: 'control', msg: { kind: 'TaskActionDone', request_id: 8, reached: 0, error: 'no' } })
   })
 
   it('rejects an unknown MemoryPressure level', () => {

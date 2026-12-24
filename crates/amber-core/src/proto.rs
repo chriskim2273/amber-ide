@@ -9,6 +9,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::tasks::{TaskSignal, TasksReport};
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionInfo {
     pub name: String,
@@ -207,6 +209,10 @@ pub const FEATURE_MEMORY_DETAILS: &str = "memory-details";
 /// Feature string for hard pane limits, kill reports and pausing under memory
 /// pressure ([`ControlMsg::SetPaneMemoryLimit`] and its companions).
 pub const FEATURE_MEMORY_GUARD: &str = "memory-guard";
+
+/// Feature string for listing the processes of every pane and acting on one of
+/// them ([`ControlMsg::GetTasks`] and [`ControlMsg::TaskAction`]).
+pub const FEATURE_TASK_MANAGER: &str = "task-manager";
 
 /// Memory counters came from each session leaf's cgroup2 `memory.current` /
 /// `memory.stat` (parent-level charges, counted once per session).
@@ -1032,6 +1038,40 @@ pub enum ControlMsg {
     /// Daemon -> client: the detailed memory snapshot (see
     /// [`MemoryDetailsReport`]).
     MemoryDetails { report: MemoryDetailsReport },
+    /// Client -> daemon: list all panes, with the processes of the panes in
+    /// `open`. Answered with [`ControlMsg::Tasks`] on this connection only.
+    /// `request_id` comes back unchanged: one connection can serve several
+    /// browsers. An overloaded daemon may not answer, so clients ask again.
+    GetTasks {
+        request_id: u64,
+        #[serde(default)]
+        open: Vec<String>,
+        #[serde(default)]
+        history: bool,
+    },
+    Tasks { request_id: u64, report: TasksReport },
+    /// Client -> daemon: act on one process of one pane. `pid` and
+    /// `start_time` come from the list, so that a process that took over the
+    /// number is never reached.
+    TaskAction {
+        request_id: u64,
+        pane: String,
+        pid: u32,
+        start_time: u64,
+        /// Also everything it started.
+        #[serde(default)]
+        whole_tree: bool,
+        action: TaskSignal,
+    },
+    /// Daemon -> client: how many processes the action reached. With `error`,
+    /// nothing was done and the text says why.
+    TaskActionDone {
+        request_id: u64,
+        #[serde(default)]
+        reached: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     /// Client -> daemon: report each agent provider's plan-quota snapshot.
     /// Answered from the daemon's 60 s poller cache — NEVER a live fetch on the
     /// connection read thread, behind which every multiplexed control frame
@@ -1146,6 +1186,10 @@ fn known_control_variant(name: &str) -> bool {
             | "Capabilities"
             | "GetMemoryDetails"
             | "MemoryDetails"
+            | "GetTasks"
+            | "Tasks"
+            | "TaskAction"
+            | "TaskActionDone"
             | "SessionList"
             | "Created"
             | "Killed"
@@ -1298,6 +1342,7 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tasks::*;
 
     fn roundtrip(f: &Frame) -> Frame {
         let mut d = Decoder::new();
@@ -1971,6 +2016,131 @@ mod tests {
             let f = Frame::Control(unit);
             assert_eq!(roundtrip(&f), f);
         }
+    }
+
+    fn full_tasks_report() -> TasksReport {
+        TasksReport {
+            sampled_at_ms: 1_798_100_000_000,
+            source: TASKS_SOURCE_CGROUP2.into(),
+            machine: MachineLoad {
+                cores: 16,
+                cpu: Some(410),
+                total_kb: Some(32_000_000),
+                available_kb: Some(12_000_000),
+                swap_total_kb: Some(8_000_000),
+                swap_free_kb: Some(7_600_000),
+            },
+            panes: vec![PaneTasks {
+                name: "amber-1-1-0-a".into(),
+                slot: 3,
+                cpu: Some(2120),
+                memory_kb: Some(2_200_000),
+                swap_kb: Some(0),
+                process_count: 14,
+                paused_count: 1,
+                left_behind_count: 1,
+                main: Some(MainProcess { pid: 4101, is_agent: true }),
+                history: Some(PaneHistory { cpu: vec![0, 2120], memory_mb: vec![2100, 2148] }),
+                processes: Some(vec![TaskProcess {
+                    pid: 5133,
+                    parent: 5120,
+                    start_time: 123_456,
+                    name: "node".into(),
+                    script: Some("vite.js".into()),
+                    folder: Some("/home/u/api".into()),
+                    ports: vec![5173],
+                    age_s: Some(720),
+                    cpu: Some(2080),
+                    memory_kb: 1_500_000,
+                    paused: false,
+                    left_behind: false,
+                }]),
+                not_listed: 0,
+            }],
+            outside: vec![OutsideLoad { label: "firefox".into(), cpu: Some(380), memory_kb: 3_400_000 }],
+        }
+    }
+
+    #[test]
+    fn task_messages_round_trip() {
+        let mut messages = vec![
+            ControlMsg::GetTasks { request_id: 7, open: vec!["amber-1-1-0-a".into()], history: true },
+            ControlMsg::Tasks { request_id: 7, report: full_tasks_report() },
+            ControlMsg::TaskActionDone { request_id: 8, reached: 3, error: None },
+            ControlMsg::TaskActionDone { request_id: 8, reached: 0, error: Some("no".into()) },
+        ];
+        for action in [
+            TaskSignal::Interrupt,
+            TaskSignal::Pause,
+            TaskSignal::Continue,
+            TaskSignal::End,
+            TaskSignal::ForceEnd,
+        ] {
+            messages.push(ControlMsg::TaskAction {
+                request_id: 8,
+                pane: "amber-1-1-0-a".into(),
+                pid: 5133,
+                start_time: 123_456,
+                whole_tree: true,
+                action,
+            });
+        }
+        for message in messages {
+            let frame = Frame::Control(message);
+            assert_eq!(roundtrip(&frame), frame);
+        }
+        // The exact shapes app/src/shared/proto.test.ts expects.
+        assert_eq!(
+            serde_json::to_string(&ControlMsg::GetTasks {
+                request_id: 7,
+                open: vec!["s".into()],
+                history: true,
+            })
+            .unwrap(),
+            r#"{"GetTasks":{"request_id":7,"open":["s"],"history":true}}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ControlMsg::TaskAction {
+                request_id: 8,
+                pane: "s".into(),
+                pid: 5,
+                start_time: 6,
+                whole_tree: false,
+                action: TaskSignal::ForceEnd,
+            })
+            .unwrap(),
+            r#"{"TaskAction":{"request_id":8,"pane":"s","pid":5,"start_time":6,"whole_tree":false,"action":"force-end"}}"#
+        );
+    }
+
+    #[test]
+    fn task_messages_are_known_variants() {
+        for name in ["GetTasks", "Tasks", "TaskAction", "TaskActionDone"] {
+            assert!(known_control_variant(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn unmeasured_task_values_are_absent_on_the_wire() {
+        let mut report = full_tasks_report();
+        report.machine = MachineLoad { cores: 16, ..MachineLoad::default() };
+        report.outside[0].cpu = None;
+        let pane = &mut report.panes[0];
+        pane.cpu = None;
+        pane.memory_kb = None;
+        pane.swap_kb = None;
+        pane.main = None;
+        pane.history = None;
+        let process = &mut pane.processes.as_mut().unwrap()[0];
+        process.script = None;
+        process.folder = None;
+        process.age_s = None;
+        process.cpu = None;
+        let message = ControlMsg::Tasks { request_id: 1, report };
+        let json = serde_json::to_string(&message).unwrap();
+        assert!(!json.contains("null"), "{json}");
+        assert!(!json.contains("\"cpu\""), "{json}");
+        assert_eq!(serde_json::from_str::<ControlMsg>(&json).unwrap(), message);
     }
 
     #[test]

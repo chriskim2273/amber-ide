@@ -12,3 +12,4 @@ pub mod modes;
 pub mod proto;
 pub mod ring;
 pub mod state;
+pub mod tasks;

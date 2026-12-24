@@ -2,6 +2,8 @@
 // tag 0 = Control (JSON of ControlMsg, serde externally-tagged).
 // tag 1 = Data ([u16 BE name_len][name utf8][raw bytes]).
 
+import { decodeTasksReport, type TaskRequest, type TasksReport } from './tasks'
+
 export type DaemonSessionKind = 'shell' | 'claude' | 'grok' | 'codex' | 'opencode' | 'hermes' | 'pi' | 'muse'
 
 export function isDaemonSessionKind(kind: unknown): kind is DaemonSessionKind {
@@ -305,6 +307,12 @@ export type ControlMsg =
   | { kind: 'Capabilities'; features: string[] }
   | { kind: 'GetMemoryDetails' }
   | { kind: 'MemoryDetails'; report: MemoryDetailsReport }
+  // `request_id` comes back unchanged. `report` is null when it can't be read.
+  | { kind: 'GetTasks'; request_id: number; open: string[]; history: boolean }
+  | { kind: 'Tasks'; request_id: number; report: TasksReport | null }
+  | ({ kind: 'TaskAction'; request_id: number } & TaskRequest)
+  // With `error`, nothing was done.
+  | { kind: 'TaskActionDone'; request_id: number; reached: number; error: string | null }
   | { kind: 'SessionList'; names: string[] }
   | { kind: 'Sessions'; sessions: SessionInfo[] }
   | { kind: 'SessionsChanged'; added: SessionInfo[]; removed: string[] }
@@ -449,6 +457,19 @@ function msgToJson(m: ControlMsg): unknown {
       return { Capabilities: { features: m.features } }
     case 'MemoryDetails':
       return { MemoryDetails: { report: m.report } }
+    case 'GetTasks':
+      return { GetTasks: { request_id: m.request_id, open: m.open, history: m.history } }
+    case 'Tasks':
+      return { Tasks: { request_id: m.request_id, report: m.report } }
+    case 'TaskAction':
+      return {
+        TaskAction: {
+          request_id: m.request_id, pane: m.pane, pid: m.pid, start_time: m.start_time,
+          whole_tree: m.whole_tree, action: m.action,
+        },
+      }
+    case 'TaskActionDone':
+      return { TaskActionDone: { request_id: m.request_id, reached: m.reached, error: m.error } }
     case 'SessionList':
       return { SessionList: { names: m.names } }
     case 'Sessions':
@@ -826,6 +847,15 @@ function jsonToMsg(v: unknown): ControlMsg | null {
         return { kind: 'Capabilities', features: stringArrayField(body, 'features', []) }
       case 'MemoryDetails':
         return { kind: 'MemoryDetails', report: decodeMemoryDetailsReport(body['report']) }
+      case 'Tasks':
+        return { kind: 'Tasks', request_id: numberField(body, 'request_id'), report: decodeTasksReport(body['report']) }
+      case 'TaskActionDone':
+        return {
+          kind: 'TaskActionDone',
+          request_id: numberField(body, 'request_id'),
+          reached: optionalNumberField(body, 'reached', 0),
+          error: typeof body['error'] === 'string' ? body['error'] : null,
+        }
       case 'SessionList': return { kind: 'SessionList', names: body['names'] as string[] }
       case 'Sessions': return { kind: 'Sessions', sessions: decodeSessionInfos(body['sessions']) }
       case 'SessionsChanged': return { kind: 'SessionsChanged', added: decodeSessionInfos(body['added']), removed: body['removed'] as string[] }
