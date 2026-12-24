@@ -200,3 +200,28 @@ Fields that a platform can't measure are left out, never shown as zero.
   than before.
 - Live checks on a private daemon: desktop, a 390×844 touch browser, the simple
   page, `amber top`, and old and new versions mixed.
+
+## Changes made while planning
+
+Reading the code showed that some details above don't work as written. Where
+they differ, this section applies.
+
+- **Ending an agent.** Today Amber treats an agent that is ended by a signal as
+  crashed and starts a new conversation. It has to learn the difference, so that
+  the same conversation continues as promised above.
+- **Interrupting an agent** makes it quit and leaves a shell in the pane, as
+  Ctrl-C does. The question says so.
+- **Ending a pane's shell** uses `SIGHUP`, as when a terminal closes.
+  Interactive shells ignore `SIGTERM`.
+- **Ending or interrupting a paused process** also continues it. Otherwise it
+  couldn't react.
+- **Memory.** The limit dialog currently includes cached files. It will show the
+  number without them, the same as the task manager.
+- **Messages** carry a request number, because all browsers share one connection
+  to the daemon. `TaskActionDone` also carries the error, so that it reaches only
+  the client that asked.
+- **Processes** are sent only for panes the client has opened. A search opens
+  the panes it has to look into.
+- **Without control groups** the history covers only the time the window has
+  been open. Recording it all the time would mean reading every process on the
+  machine every five seconds.
