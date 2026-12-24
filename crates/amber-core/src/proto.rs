@@ -76,6 +76,13 @@ pub struct SessionInfo {
     /// back-compatible: peers that omit it decode as false.
     #[serde(default)]
     pub protected: bool,
+    /// The hard memory limit in force for this pane, 0 when there is none
+    /// (no containment here, or limits are off). Additive like `slot`.
+    #[serde(default)]
+    pub memory_limit_kb: u64,
+    /// Whether the user chose a limit for this pane.
+    #[serde(default)]
+    pub memory_limit_custom: bool,
 }
 
 /// One bounded, printable hit from a daemon-side retained-scrollback search.
@@ -126,6 +133,10 @@ pub const FEATURE_CAPABILITIES: &str = "capabilities";
 /// ([`ControlMsg::GetMemoryDetails`] / [`ControlMsg::MemoryDetails`]).
 pub const FEATURE_MEMORY_DETAILS: &str = "memory-details";
 
+/// Feature string for hard pane limits, kill reports and pausing under memory
+/// pressure ([`ControlMsg::SetPaneMemoryLimit`] and its companions).
+pub const FEATURE_MEMORY_GUARD: &str = "memory-guard";
+
 /// Memory counters came from each session leaf's cgroup2 `memory.current` /
 /// `memory.stat` (parent-level charges, counted once per session).
 pub const MEMORY_SOURCE_CGROUP2: &str = "cgroup2";
@@ -143,6 +154,7 @@ pub fn supported_features() -> Vec<String> {
     vec![
         FEATURE_CAPABILITIES.to_string(),
         FEATURE_MEMORY_DETAILS.to_string(),
+        FEATURE_MEMORY_GUARD.to_string(),
     ]
 }
 
@@ -732,6 +744,15 @@ pub enum ControlMsg {
     /// `Suspend` still applies; protection only blocks the automatic path.
     /// Unknown sessions reply `Error`.
     SetProtected { name: String, protected: bool },
+    /// Client -> daemon: set one pane's hard memory limit in MiB, or go back
+    /// to the default (`None`). Takes effect at once, is stored with the
+    /// session, and is published through `SessionsChanged`. Replies `Error`
+    /// when the value is refused.
+    SetPaneMemoryLimit {
+        name: String,
+        #[serde(default)]
+        mb: Option<u64>,
+    },
     /// Ask the daemon to flush a snapshot to the state store now.
     Snapshot,
     /// Daemon reply: the snapshot completed successfully.
@@ -988,6 +1009,7 @@ fn known_control_variant(name: &str) -> bool {
             | "Suspend"
             | "Resume"
             | "SetProtected"
+            | "SetPaneMemoryLimit"
             | "Snapshot"
             | "SnapshotOk"
             | "AgentHook"
@@ -1830,6 +1852,8 @@ mod tests {
             rows: 40,
             slot: 3,
             protected: false,
+            memory_limit_kb: 0,
+            memory_limit_custom: false,
         };
         let full = Frame::Control(ControlMsg::Sessions { sessions: vec![info.clone()] });
         assert_eq!(roundtrip(&full), full);
@@ -1844,6 +1868,24 @@ mod tests {
             let f = Frame::Control(unit);
             assert_eq!(roundtrip(&f), f);
         }
+    }
+
+    #[test]
+    fn pane_memory_limit_is_additive_on_the_wire() {
+        for mb in [Some(3072), None] {
+            let set = Frame::Control(ControlMsg::SetPaneMemoryLimit { name: "s".into(), mb });
+            assert_eq!(roundtrip(&set), set);
+        }
+        let short: ControlMsg =
+            serde_json::from_str(r#"{"SetPaneMemoryLimit":{"name":"s"}}"#).unwrap();
+        assert_eq!(short, ControlMsg::SetPaneMemoryLimit { name: "s".into(), mb: None });
+        assert!(known_control_variant("SetPaneMemoryLimit"));
+        assert!(supported_features().iter().any(|f| f == FEATURE_MEMORY_GUARD));
+
+        let old: SessionInfo =
+            serde_json::from_str(r#"{"name":"s","cwd":"/","kind":"shell","alive":true}"#).unwrap();
+        assert_eq!(old.memory_limit_kb, 0);
+        assert!(!old.memory_limit_custom);
     }
 
     #[test]
@@ -1936,6 +1978,8 @@ mod tests {
             rows: 24,
             slot: 1,
             protected: false,
+            memory_limit_kb: 0,
+            memory_limit_custom: false,
         };
         let f = Frame::Control(ControlMsg::Sessions { sessions: vec![info] });
         assert_eq!(roundtrip(&f), f);

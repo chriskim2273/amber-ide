@@ -127,7 +127,10 @@ Set on `session-<slot>/workload`, so the supervisor and the daemon are outside i
 - `memory.max` = the pane's limit. Default is 25% of RAM rounded to the nearest GiB, at least 2 GiB.
   That is 8 GiB here.
 - `memory.swap.max` = one eighth of the limit (1 GiB here).
-- `memory.high` = `max` on the session and its children, which removes today's soft limit.
+- `memory.high` = `max` on the session and its supervisor, which removes today's soft limit. On the
+  workload it sits 16 to 32 MiB below the limit. Without that sliver, a job writing a file quickly
+  fills the limit with unsaved data and something gets killed although nothing leaked (8 of 14 runs
+  at 0.5 to 1 GiB, 0 of 16 with it). A real runaway is still stopped within about two seconds.
 - `memory.oom.group` = 0, so Linux kills one job rather than the whole pane.
 
 If a kernel or systemd version refuses any of these writes, the pane still starts, runs without a

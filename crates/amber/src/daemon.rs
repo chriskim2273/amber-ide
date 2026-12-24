@@ -1813,6 +1813,33 @@ fn handle_control(
                 removed: vec![],
             });
         }
+        ControlMsg::SetPaneMemoryLimit { name, mb } => {
+            let info = match manager.set_pane_memory_limit(&name, mb) {
+                Ok(info) => info,
+                Err(e) => {
+                    let _ = write_frame(
+                        writer,
+                        &Frame::Control(ControlMsg::Error { msg: e.to_string() }),
+                    );
+                    return;
+                }
+            };
+            manager.record_recovery_event(
+                "info",
+                "memory.limit_changed",
+                Some(&name),
+                format!(
+                    "memory limit {} ({})",
+                    crate::pane_limit::format_memory(info.memory_limit_kb),
+                    if info.memory_limit_custom { "custom" } else { "default" }
+                ),
+                None,
+            );
+            watchers.broadcast(&ControlMsg::SessionsChanged {
+                added: vec![info],
+                removed: vec![],
+            });
+        }
         ControlMsg::ListClosed => {
             let reply = match manager.list_closed() {
                 Ok(sessions) => ControlMsg::ClosedSessions { sessions },

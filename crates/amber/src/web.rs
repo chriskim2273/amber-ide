@@ -4214,6 +4214,8 @@ mod tests {
             rows: 24,
             slot: 1,
             protected: false,
+            memory_limit_kb: 0,
+            memory_limit_custom: false,
         }
     }
 

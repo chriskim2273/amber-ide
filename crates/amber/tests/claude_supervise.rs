@@ -321,6 +321,10 @@ fn private_amber_command(root: &Path, socket: &Path, args: Vec<OsString>) -> Com
 
 #[cfg(target_os = "linux")]
 fn create_private_session(root: &Path, socket: &Path, name: &str) {
+    create_private_session_of_kind(root, socket, name, "claude");
+}
+
+fn create_private_session_of_kind(root: &Path, socket: &Path, name: &str, kind: &str) {
     let output = private_amber_command(
         root,
         socket,
@@ -330,7 +334,7 @@ fn create_private_session(root: &Path, socket: &Path, name: &str) {
             OsString::from("--cwd"),
             root.as_os_str().to_os_string(),
             OsString::from("--kind"),
-            OsString::from("claude"),
+            OsString::from(kind),
             OsString::from("--socket"),
             socket.as_os_str().to_os_string(),
         ],
@@ -1107,6 +1111,79 @@ fn isolated_delegated_cgroup_places_workloads_and_weights_sessions() {
         std::thread::sleep(Duration::from_millis(20));
     }
     eprintln!("private cgroup proof: cleanup removed {}", service_root.display());
+}
+
+#[cfg(target_os = "linux")]
+fn type_line(socket: &Path, name: &str, line: &str) {
+    let mut stream = UnixStream::connect(socket).unwrap();
+    let frame = Frame::Data { session: name.into(), bytes: format!("{line}\r").into_bytes() };
+    stream.write_all(&proto::encode(&frame)).unwrap();
+    stream.flush().unwrap();
+    // The daemon handles this connection's frames in order, so a reply to a
+    // later one proves the line was taken before the socket closes.
+    stream.write_all(&proto::encode(&Frame::Control(ControlMsg::ListSessions))).unwrap();
+    let mut buf = [0u8; 4096];
+    assert!(stream.read(&mut buf).unwrap() > 0);
+}
+
+/// Files a job reads and writes count towards its pane, but the kernel can
+/// drop them. Reading more than the limit must never get the job killed.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires user systemd with delegated cgroup controllers; run explicitly for private Linux proof"]
+fn a_job_that_streams_a_file_twice_its_limit_is_not_killed() {
+    let _exec_guard = exec_guard();
+    // The file goes on disk: the system temp dir is often tmpfs, where a file
+    // IS memory and really can't be dropped.
+    let disk = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    mark_private_test_root(&root);
+    let socket = root.join("amberd.sock");
+    let store = StateStore::new(&root);
+    let mut config = store.load_config().unwrap();
+    config.memory.pane_max_mb = Some(512);
+    store.save_config(&config).unwrap();
+
+    let daemon = start_required_delegated_daemon(&root, &socket);
+    let service_root = daemon.delegated_root.as_ref().unwrap().clone();
+    create_private_session_of_kind(&root, &socket, "stream", "shell");
+    let info = wait_for_session(&socket, "stream", |info| info.alive);
+    assert_eq!(info.memory_limit_kb, 512 * 1024);
+    let workload = service_root.join(format!("session-{}/workload", info.slot));
+    assert_eq!(fs::read_to_string(workload.join("memory.max")).unwrap().trim(), "536870912");
+    assert_eq!(fs::read_to_string(workload.join("memory.swap.max")).unwrap().trim(), "67108864");
+
+    type_line(
+        &socket,
+        "stream",
+        // Fast writes are the hard part: unsaved data fills the limit before
+        // the kernel starts saving it. That killed about half of single runs
+        // before the slow-down zone existed, hence the rounds.
+        &format!(
+            "cd '{}'; dd if=/dev/zero of=big bs=1M count=1024 && cat big >/dev/null && \
+             for round in 1 2 3 4 5; do dd if=/dev/zero of=big bs=1M count=640 || break; done; \
+             echo done-$? > result",
+            disk.path().display()
+        ),
+    );
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let events = fs::read_to_string(workload.join("memory.events.local")).unwrap();
+        assert!(events.lines().any(|line| line == "oom_kill 0"), "a job was killed: {events}");
+        if let Ok(result) = fs::read_to_string(disk.path().join("result")) {
+            if result.ends_with('\n') {
+                assert_eq!(result.trim(), "done-0");
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "the job never finished: {events}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let peak: u64 =
+        fs::read_to_string(workload.join("memory.peak")).unwrap().trim().parse().unwrap();
+    assert!(peak > 400 * 1024 * 1024, "the job never came near the limit: {peak}");
+    send_control(&socket, ControlMsg::Kill { name: "stream".into() });
 }
 
 #[test]

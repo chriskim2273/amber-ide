@@ -24,9 +24,32 @@ pub fn swap_max_kb(limit_kb: u64) -> u64 {
     limit_kb / 8
 }
 
+/// Where the kernel starts slowing the pane down, a sliver below its limit.
+///
+/// Without it, a job that writes a file quickly fills the limit with unsaved
+/// data before the kernel starts saving it, and something is killed although
+/// nothing leaked. Measured on a 32 GB machine with fast writes: 8 of 14 runs
+/// killed at 0.5 to 1 GiB without the zone, 0 of 16 with it.
+///
+/// It must stay a sliver. The kernel's delay grows with the square of how far
+/// a pane is into the zone, so a 32 MiB zone below a 512 MiB limit made a real
+/// runaway take 40 s to stop instead of 0.3 s.
+pub fn slow_down_kb(limit_kb: u64) -> u64 {
+    limit_kb.saturating_sub((limit_kb / 64).clamp(16 * MIB, 32 * MIB))
+}
+
 /// The most a user may give one pane: 75% of RAM, in whole MiB.
 pub fn largest_pane_limit_kb(physical_kb: u64) -> u64 {
     (physical_kb / 4).saturating_mul(3) / MIB * MIB
+}
+
+/// `1.2 GiB` or `340 MiB`, the one way memory sizes are written for people.
+pub fn format_memory(kb: u64) -> String {
+    if kb < GIB {
+        format!("{} MiB", kb / MIB)
+    } else {
+        format!("{:.1} GiB", kb as f64 / GIB as f64)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,16 +61,17 @@ pub enum LimitError {
 
 impl fmt::Display for LimitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let gib = |kb: u64| kb as f64 / GIB as f64;
         match *self {
-            Self::TooSmall { min_kb } => write!(f, "the smallest limit is {:.1} GiB", gib(min_kb)),
+            Self::TooSmall { min_kb } => {
+                write!(f, "the smallest limit is {}", format_memory(min_kb))
+            }
             Self::TooLarge { max_kb } => {
-                write!(f, "the largest limit on this machine is {:.1} GiB", gib(max_kb))
+                write!(f, "the largest limit on this machine is {}", format_memory(max_kb))
             }
             Self::BelowCurrentUse { current_kb } => write!(
                 f,
-                "this pane is using {:.1} GiB now, so a lower limit would kill something",
-                gib(current_kb)
+                "this pane is using {} now, so a lower limit would kill something",
+                format_memory(current_kb)
             ),
         }
     }
@@ -121,6 +145,16 @@ mod tests {
     }
 
     #[test]
+    fn the_slow_down_zone_is_a_sliver_below_the_limit() {
+        let gap = |limit_kb| limit_kb - slow_down_kb(limit_kb);
+        assert_eq!(gap(512 * MIB), 16 * MIB);
+        assert_eq!(gap(GIB), 16 * MIB);
+        assert_eq!(gap(2 * GIB), 32 * MIB);
+        assert_eq!(gap(64 * GIB), 32 * MIB);
+        assert_eq!(slow_down_kb(0), 0);
+    }
+
+    #[test]
     fn explicit_limits_are_bounded_and_never_below_current_use() {
         let ram = 32 * GIB;
         assert_eq!(validate_pane_limit_kb(16 * GIB, ram, 3 * GIB).unwrap(), 16 * GIB);
@@ -151,7 +185,7 @@ mod tests {
         );
         assert_eq!(
             LimitError::TooSmall { min_kb: 512 * 1024 }.to_string(),
-            "the smallest limit is 0.5 GiB"
+            "the smallest limit is 512 MiB"
         );
     }
 

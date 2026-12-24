@@ -350,6 +350,10 @@ impl CgroupManager {
             ] {
                 fs::write(paths.workload.join(file), value)?;
             }
+            #[cfg(test)]
+            if root.join(format!(".no-limit-{slot}")).exists() {
+                fs::remove_file(paths.workload.join("memory.max"))?;
+            }
             fs::write(paths.parent.join("cgroup.subtree_control"), "+memory")?;
             if self.cpu_enabled {
                 fs::write(paths.parent.join("cpu.weight"), "")?;
@@ -465,18 +469,40 @@ impl CgroupManager {
         if !max.exists() {
             return Ok(LimitOutcome::Unavailable);
         }
+        // Best effort: without it the limit still holds, it is only stricter
+        // on jobs that write files quickly.
+        let _ = write_control_nonblocking(
+            &workload.join("memory.high"),
+            &bytes(limit_kb.map(crate::pane_limit::slow_down_kb)),
+        );
         let swap = write_control_nonblocking(
             &workload.join("memory.swap.max"),
             &bytes(limit_kb.map(crate::pane_limit::swap_max_kb)),
         );
         write_control_nonblocking(&max, &bytes(limit_kb))?;
-        match swap {
-            Ok(()) => Ok(LimitOutcome::Applied),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                Ok(LimitOutcome::AppliedWithoutSwapCap)
-            }
-            Err(error) => Err(error),
-        }
+        Ok(match swap {
+            Ok(()) => LimitOutcome::Applied,
+            Err(_) => LimitOutcome::AppliedWithoutSwapCap,
+        })
+    }
+
+    /// Memory in a pane's workload that the kernel can't simply drop: what it
+    /// uses now, minus cached files. A limit below this kills something.
+    pub fn workload_held_kb(&self, slot: u32) -> io::Result<Option<u64>> {
+        let Some(workload) = self.workload_path(slot) else {
+            return Ok(None);
+        };
+        let current = match read_u64_control(&workload.join("memory.current")) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let stat = fs::read_to_string(workload.join("memory.stat"))
+            .map(|body| parse_memory_stat_by_key(&body))
+            .unwrap_or_default();
+        let cached: u64 =
+            ["active_file", "inactive_file"].iter().filter_map(|key| stat.get(*key)).sum();
+        Ok(Some(current.saturating_sub(cached) / 1024))
     }
 
     /// Pause or resume everything in a pane's workload. `Ok(false)` when there
@@ -1193,7 +1219,9 @@ mod tests {
         assert_eq!(m.set_workload_limit(3, Some(8 * 1024 * 1024)).unwrap(), LimitOutcome::Applied);
         assert_eq!(body(&w.join("memory.max")), "8589934592");
         assert_eq!(body(&w.join("memory.swap.max")), "1073741824");
+        assert_eq!(body(&w.join("memory.high")), (8192u64 * 1048576 - 32 * 1048576).to_string());
         assert_eq!(m.set_workload_limit(3, None).unwrap(), LimitOutcome::Applied);
+        assert_eq!(body(&w.join("memory.high")), "max");
         assert_eq!(body(&w.join("memory.max")), "max");
         assert_eq!(body(&w.join("memory.swap.max")), "max");
     }
@@ -1208,6 +1236,23 @@ mod tests {
             LimitOutcome::AppliedWithoutSwapCap
         );
         assert_eq!(body(&w.join("memory.max")), "2147483648");
+    }
+
+    #[test]
+    fn cached_files_do_not_count_as_held_memory() {
+        let (temp, m) = fake(3);
+        let w = temp.path().join("session-3/workload");
+        assert_eq!(m.workload_held_kb(3).unwrap(), None);
+        fs::write(w.join("memory.current"), "5368709120\n").unwrap();
+        assert_eq!(m.workload_held_kb(3).unwrap(), Some(5 * 1024 * 1024));
+        // `file` also counts tmpfs, which can't be dropped, so it isn't used.
+        fs::write(
+            w.join("memory.stat"),
+            "anon 1073741824\nfile 4294967296\nshmem 1073741824\n\
+             inactive_file 2147483648\nactive_file 1073741824\n",
+        )
+        .unwrap();
+        assert_eq!(m.workload_held_kb(3).unwrap(), Some(2 * 1024 * 1024));
     }
 
     #[test]

@@ -100,6 +100,16 @@ enum Command {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
+    /// Show or change a pane's hard memory limit. A pane that reaches it loses
+    /// its biggest job instead of slowing down the whole machine.
+    Limit {
+        /// Pane: a name, or the slot number `amber ls` prints.
+        name: String,
+        /// `12G`, `1536M`, or `default`. Leave out to show the current limit.
+        size: Option<String>,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
     /// Clear a session's automatic-suspend protection.
     Unprotect {
         /// Session to unprotect: a name, or the slot number `amber ls` prints.
@@ -439,6 +449,9 @@ fn main() -> anyhow::Result<()> {
         Command::Freeze { name, socket } => run_suspend(&resolve_socket(socket)?, &name, true),
         Command::Unfreeze { name, socket } => run_suspend(&resolve_socket(socket)?, &name, false),
         Command::Protect { name, socket } => run_protect(&resolve_socket(socket)?, &name, true),
+        Command::Limit { name, size, socket } => {
+            run_limit(&resolve_socket(socket)?, &name, size.as_deref())
+        }
         Command::Unprotect { name, socket } => run_protect(&resolve_socket(socket)?, &name, false),
         Command::Rename { from, to, socket } => {
             run_rename(&resolve_socket(socket)?, &from, &to)
@@ -1242,6 +1255,37 @@ fn parse_size_mb(text: &str) -> anyhow::Result<Option<u64>> {
     Ok(Some(mb))
 }
 
+/// Parse what `amber limit` accepts. `None` means the default limit.
+fn parse_pane_limit(text: &str) -> anyhow::Result<Option<u64>> {
+    if text.trim().eq_ignore_ascii_case("default") {
+        return Ok(None);
+    }
+    let size = parse_size_mb(text)
+        .map_err(|_| anyhow::anyhow!("bad size {text:?}: use a size like 12G or 1536M, or \"default\""))?;
+    match size {
+        None | Some(0) => {
+            anyhow::bail!("use \"default\" to go back to the automatic limit")
+        }
+        size => Ok(size),
+    }
+}
+
+fn render_pane_limit(s: &proto::SessionInfo, used_kb: Option<u64>) -> String {
+    let label = s.title.as_deref().unwrap_or(&s.name);
+    if s.memory_limit_kb == 0 {
+        return format!("#{} {label}: limit unavailable", s.slot);
+    }
+    let origin = if s.memory_limit_custom { "custom" } else { "default" };
+    let used = used_kb
+        .map(|kb| format!(", using {}", amber::pane_limit::format_memory(kb)))
+        .unwrap_or_default();
+    format!(
+        "#{} {label}: {} ({origin}){used}",
+        s.slot,
+        amber::pane_limit::format_memory(s.memory_limit_kb)
+    )
+}
+
 /// Render MiB the way systemctl accepts MemoryHigh values (binary units).
 #[cfg(any(target_os = "linux", test))]
 fn format_mb_for_systemctl(mb: u64) -> String {
@@ -1443,12 +1487,7 @@ fn fetch_memory_report(
     probe_timeout: std::time::Duration,
     reply_timeout: std::time::Duration,
 ) -> anyhow::Result<proto::MemoryDetailsReport> {
-    stream.write_all(&proto::encode(&Frame::Control(ControlMsg::GetCapabilities)))?;
-    let features = match read_memory_reply(stream, probe_timeout, &["Capabilities", "Error"])? {
-        ControlMsg::Capabilities { features } => features,
-        ControlMsg::Error { msg } => anyhow::bail!("daemon refused capability probe: {msg}"),
-        other => anyhow::bail!("unexpected reply to capability probe: {other:?}"),
-    };
+    let features = fetch_features(stream, probe_timeout)?;
     if !features.iter().any(|f| f == proto::FEATURE_MEMORY_DETAILS) {
         anyhow::bail!(
             "this daemon does not advertise `{}` (legacy daemon?) — restart amber to use `ctl memory`",
@@ -1465,6 +1504,18 @@ fn fetch_memory_report(
     }
 }
 
+fn fetch_features(
+    stream: &mut LocalStream,
+    timeout: std::time::Duration,
+) -> anyhow::Result<Vec<String>> {
+    stream.write_all(&proto::encode(&Frame::Control(ControlMsg::GetCapabilities)))?;
+    match read_memory_reply(stream, timeout, &["Capabilities", "Error"])? {
+        ControlMsg::Capabilities { features } => Ok(features),
+        ControlMsg::Error { msg } => anyhow::bail!("daemon refused capability probe: {msg}"),
+        other => anyhow::bail!("unexpected reply to capability probe: {other:?}"),
+    }
+}
+
 /// Read frames until one whose variant `kind` is in `want` (or Error);
 /// other frames are skipped. Timeout/EOF is an error the caller maps to
 /// the legacy-daemon case — probe replies are solicited, so silence is
@@ -1478,6 +1529,7 @@ fn read_memory_reply(
         match msg {
             ControlMsg::Capabilities { .. } => "Capabilities",
             ControlMsg::MemoryDetails { .. } => "MemoryDetails",
+            ControlMsg::Sessions { .. } => "Sessions",
             ControlMsg::Error { .. } => "Error",
             _ => "",
         }
@@ -2895,6 +2947,45 @@ fn run_protect(socket: &Path, arg: &str, protect: bool) -> anyhow::Result<()> {
     }
 }
 
+/// `amber limit <pane> [size|default]`. The daemon is asked for its features
+/// first: an older one drops the unknown message without a word, and the
+/// change would look accepted.
+fn run_limit(socket: &Path, arg: &str, size: Option<&str>) -> anyhow::Result<()> {
+    let change = size.map(parse_pane_limit).transpose()?;
+    let name = resolve_existing(socket, arg)?;
+    let mut stream = connect_daemon(socket)?;
+    let features = fetch_features(&mut stream, std::time::Duration::from_secs(3))?;
+    if !features.iter().any(|f| f == proto::FEATURE_MEMORY_GUARD) {
+        anyhow::bail!("this daemon has no pane limits yet. Restart amber to use them");
+    }
+    if let Some(mb) = change {
+        let msg = ControlMsg::SetPaneMemoryLimit { name: name.clone(), mb };
+        stream.write_all(&proto::encode(&Frame::Control(msg)))?;
+    }
+    // Frames are served in order, so a refusal arrives before the listing.
+    stream.write_all(&proto::encode(&Frame::Control(ControlMsg::ListSessionsDetailed)))?;
+    let sessions = match read_memory_reply(&mut stream, DAEMON_REPLY_TIMEOUT, &["Sessions", "Error"])? {
+        ControlMsg::Sessions { sessions } => sessions,
+        ControlMsg::Error { msg } => anyhow::bail!("limit not changed: {msg}"),
+        other => anyhow::bail!("unexpected reply: {other:?}"),
+    };
+    let session = sessions
+        .iter()
+        .find(|s| s.name == name)
+        .ok_or_else(|| anyhow::anyhow!("no such session: {name}"))?;
+    stream.write_all(&proto::encode(&Frame::Control(ControlMsg::GetMemoryDetails)))?;
+    let used_kb = match read_memory_reply(&mut stream, DAEMON_REPLY_TIMEOUT, &["MemoryDetails", "Error"]) {
+        Ok(ControlMsg::MemoryDetails { report }) => report
+            .sessions
+            .iter()
+            .find(|row| row.name == name)
+            .and_then(|row| row.charged_kib.or(row.rss_kib)),
+        _ => None,
+    };
+    println!("{}", render_pane_limit(session, used_kb));
+    Ok(())
+}
+
 /// `amber rename <from> <to>`: send Rename and surface the daemon's reply. The
 /// daemon acks with `Created { name: to }`; a refusal (unknown `from`, a `to`
 /// that already exists, an invalid name) comes back as `Error` and exits
@@ -3438,6 +3529,38 @@ mod tests {
     }
 
     #[test]
+    fn pane_limit_sizes_accept_default_but_never_off() {
+        assert_eq!(parse_pane_limit("default").unwrap(), None);
+        assert_eq!(parse_pane_limit(" Default ").unwrap(), None);
+        assert_eq!(parse_pane_limit("12G").unwrap(), Some(12 * 1024));
+        assert_eq!(parse_pane_limit("1536M").unwrap(), Some(1536));
+        for refused in ["auto", "0", "0G"] {
+            let error = parse_pane_limit(refused).unwrap_err().to_string();
+            assert!(error.contains("use \"default\""), "{refused}: {error}");
+        }
+        let error = parse_pane_limit("lots").unwrap_err().to_string();
+        assert!(error.contains("12G") && !error.contains("auto"), "{error}");
+    }
+
+    #[test]
+    fn pane_limit_view_names_the_pane_its_limit_and_its_use() {
+        let mut session = info("claude", true, None);
+        session.slot = 44;
+        session.title = Some("agent-hub".into());
+        session.memory_limit_kb = 8 * 1024 * 1024;
+        assert_eq!(
+            render_pane_limit(&session, Some(1_258_291)),
+            "#44 agent-hub: 8.0 GiB (default), using 1.2 GiB"
+        );
+        assert!(render_pane_limit(&session, Some(12 * 1024)).ends_with("using 12 MiB"));
+        session.memory_limit_custom = true;
+        session.title = None;
+        assert_eq!(render_pane_limit(&session, None), format!("#44 {}: 8.0 GiB (custom)", session.name));
+        session.memory_limit_kb = 0;
+        assert_eq!(render_pane_limit(&session, None), format!("#44 {}: limit unavailable", session.name));
+    }
+
+    #[test]
     fn budget_view_renders_the_clamp_note_only_when_actually_clamped() {
         let clamped = render_budget(Some(20_480), Some(8_388_608), Some(8_388_608), 4_194_304, Some(33_554_432));
         assert!(clamped.contains("clamped by the service cap"), "{clamped}");
@@ -3542,6 +3665,8 @@ mod tests {
             rows: 24,
             slot: 1,
             protected: false,
+            memory_limit_kb: 0,
+            memory_limit_custom: false,
         }
     }
 

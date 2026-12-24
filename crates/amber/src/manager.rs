@@ -16,15 +16,16 @@ use amber_core::proto::{
 };
 use amber_core::ring::HistoryStamp;
 use amber_core::state::{
-    ClaudeMeta, ClosedSession, Config, SessionComponentHealth, SessionKind, SessionMeta,
-    StateStore,
+    ClaudeMeta, ClosedSession, Config, MemoryConfig, SessionComponentHealth, SessionKind,
+    SessionMeta, StateStore,
 };
 use portable_pty::CommandBuilder;
 
-use crate::cgroup::{CgroupManager, CgroupRole};
+use crate::cgroup::{CgroupManager, CgroupRole, LimitOutcome};
 use crate::memory_guardian::{
     BoundCandidate, Candidate, HostPressureCandidate, ShadowCandidate, RECENT_USE_MS,
 };
+use crate::pane_limit;
 use crate::pty::{PtySession, SuspendOrigin};
 use crate::watchers::Watchers;
 
@@ -338,6 +339,7 @@ pub struct SessionManager {
     /// count lives here and is carried into every later successful write.
     health_write_failures: Mutex<u64>,
     cgroups: CgroupManager,
+    pane_limits: Mutex<PaneLimits>,
     #[cfg(test)]
     test_shell: Option<OsString>,
     /// When set, an agent create spawns `test_shell` instead of `amber run`.
@@ -416,6 +418,16 @@ pub struct BudgetStatus {
     pub physical_kb: Option<u64>,
     /// Whether automatic parking acts on pressure at all.
     pub enabled: bool,
+}
+
+/// Hard memory limits: the settings they follow and what is in force.
+struct PaneLimits {
+    config: MemoryConfig,
+    /// By slot. Missing or 0 means the pane runs without a limit.
+    in_force_kb: HashMap<u32, u64>,
+    /// One journal entry per daemon run is enough: when a write is refused
+    /// for one pane it is refused for all of them.
+    failure_reported: bool,
 }
 
 /// Decide a shell session's `resume_as_claude` on a PERIODIC snapshot, with
@@ -597,6 +609,11 @@ impl SessionManager {
         cgroups: CgroupManager,
     ) -> anyhow::Result<Self> {
         let root = root.into();
+        let pane_limits = Mutex::new(PaneLimits {
+            config: cfg.memory.clone(),
+            in_force_kb: HashMap::new(),
+            failure_reported: false,
+        });
         Ok(SessionManager {
             store: StateStore::new(&root),
             cfg,
@@ -623,6 +640,7 @@ impl SessionManager {
             snapshot_failures: Mutex::new(0),
             health_write_failures: Mutex::new(0),
             cgroups,
+            pane_limits,
             #[cfg(test)]
             test_shell: None,
             #[cfg(test)]
@@ -1026,6 +1044,7 @@ impl SessionManager {
             }
             return Err(error.into());
         }
+        self.apply_pane_limit(slot, None);
         let sess = match self.spawn(kind, name, cwd, slot, false) {
             Ok(sess) => sess,
             Err(error) => {
@@ -1205,6 +1224,7 @@ impl SessionManager {
             self.store.rename_session(to, from)?;
         }
         self.cgroups.prepare_session(old_meta.slot)?;
+        self.apply_pane_limit(old_meta.slot, old_meta.memory_limit_mb);
         let restored = self.restore_one_with_suspension(old_meta, suspension)?;
         if let Some((rows, cols)) = size {
             let _ = restored.resize(rows, cols);
@@ -1983,6 +2003,7 @@ impl SessionManager {
                 lost.push(meta.name.clone());
                 continue;
             }
+            self.apply_pane_limit(meta.slot, meta.memory_limit_mb);
             ready.push(meta);
         }
 
@@ -3232,7 +3253,7 @@ impl SessionManager {
             configured_mb: cfg.memory.budget_mb,
             effective_budget_kb: effective,
             cgroup_limit_kb,
-            session_high_kb: crate::pane_limit::configured_pane_max_kb(&cfg.memory, physical_kb)
+            session_high_kb: pane_limit::configured_pane_max_kb(&cfg.memory, physical_kb)
                 .unwrap_or(0),
             physical_kb,
             enabled: cfg.memory.enabled,
@@ -3323,6 +3344,119 @@ impl SessionManager {
             .into_iter()
             .find(|info| info.name == name)
             .ok_or_else(|| anyhow::anyhow!("session {name} vanished after protection update"))
+    }
+
+    /// The limit a pane should have, given the user's own choice for it if any.
+    /// `None` when limits are off or this machine's memory size is unknown.
+    fn wanted_limit_kb(&self, custom_mb: Option<u64>) -> Option<u64> {
+        let physical_kb = crate::procinfo::total_memory_kb();
+        let default =
+            pane_limit::configured_pane_max_kb(&self.pane_limits.lock().unwrap().config, physical_kb)?;
+        let Some(mb) = custom_mb else {
+            return Some(default);
+        };
+        // The stored value may come from a machine with more memory.
+        let largest = pane_limit::largest_pane_limit_kb(physical_kb?);
+        Some(mb.saturating_mul(1024).max(pane_limit::MIN_EXPLICIT_KB).min(largest))
+    }
+
+    /// The limit the kernel is enforcing for a slot, 0 for none.
+    fn pane_limit_in_force_kb(&self, slot: u32) -> u64 {
+        self.pane_limits.lock().unwrap().in_force_kb.get(&slot).copied().unwrap_or(0)
+    }
+
+    /// Write a pane's limit into its freshly prepared group. A refused write
+    /// never stops the pane: it runs without a limit and is shown that way.
+    fn apply_pane_limit(&self, slot: u32, custom_mb: Option<u64>) {
+        let limit_kb = self.wanted_limit_kb(custom_mb);
+        let outcome = self.cgroups.set_workload_limit(slot, limit_kb);
+        let failure = match &outcome {
+            Ok(LimitOutcome::Applied | LimitOutcome::AppliedWithoutSwapCap) => None,
+            Ok(LimitOutcome::Unavailable) => Some("this system has no memory.max".to_string()),
+            Err(error) => Some(error.to_string()),
+        };
+        let report = {
+            let mut limits = self.pane_limits.lock().unwrap();
+            let in_force = if failure.is_none() { limit_kb.unwrap_or(0) } else { 0 };
+            limits.in_force_kb.insert(slot, in_force);
+            failure.filter(|_| {
+                limit_kb.is_some()
+                    && self.cgroups.workload_path(slot).is_some()
+                    && !std::mem::replace(&mut limits.failure_reported, true)
+            })
+        };
+        if let Some(reason) = report {
+            self.record_recovery_event(
+                "warn",
+                "memory.limit_unavailable",
+                None,
+                format!("panes run without a memory limit: {reason}"),
+                None,
+            );
+        }
+    }
+
+    /// Change one pane's hard memory limit (`None` = back to the default). It
+    /// takes effect at once and is stored with the session, so it survives
+    /// renames and restarts. Refused when it would kill something right away.
+    pub fn set_pane_memory_limit(
+        &self,
+        name: &str,
+        mb: Option<u64>,
+    ) -> anyhow::Result<SessionInfo> {
+        let _maint = self.maintenance.lock().unwrap();
+        self.finish_pending_rename()?;
+        let session = self
+            .session(name)
+            .ok_or_else(|| anyhow::anyhow!("no such session: {name}"))?;
+        let meta = self
+            .effective_meta_for(name, &session)?
+            .ok_or_else(|| anyhow::anyhow!("session {name} vanished from the store"))?;
+        if self.cgroups.workload_path(meta.slot).is_none() {
+            anyhow::bail!("memory limits are not available on this system");
+        }
+        let held_kb = self.cgroups.workload_held_kb(meta.slot)?.unwrap_or(0);
+        if let Some(mb) = mb {
+            let physical_kb = crate::procinfo::total_memory_kb()
+                .ok_or_else(|| anyhow::anyhow!("could not read this machine's memory size"))?;
+            pane_limit::validate_pane_limit_kb(mb.saturating_mul(1024), physical_kb, held_kb)?;
+        }
+        let Some(wanted_kb) = self.wanted_limit_kb(mb) else {
+            anyhow::bail!("memory limits are turned off ([memory] pane_limit in config.toml)");
+        };
+        if wanted_kb < held_kb {
+            return Err(pane_limit::LimitError::BelowCurrentUse { current_kb: held_kb }.into());
+        }
+        let (slot, previous_mb) = (meta.slot, meta.memory_limit_mb);
+        self.apply_pane_limit(slot, mb);
+        if self.pane_limit_in_force_kb(slot) != wanted_kb {
+            self.apply_pane_limit(slot, previous_mb);
+            anyhow::bail!("this system refused the memory limit");
+        }
+        // Not session activity: `updated` stays, as for protection.
+        let updated = SessionMeta { memory_limit_mb: mb, ..meta };
+        if let Err(error) = self.store.write_session(&updated) {
+            self.apply_pane_limit(slot, previous_mb);
+            return Err(error);
+        }
+        self.session_infos()?
+            .into_iter()
+            .find(|info| info.name == name)
+            .ok_or_else(|| anyhow::anyhow!("session {name} vanished after its limit changed"))
+    }
+
+    /// Follow changed `[memory]` settings on every live pane.
+    pub fn reapply_pane_limits(&self, config: &MemoryConfig) {
+        self.pane_limits.lock().unwrap().config = config.clone();
+        let live: Vec<_> = {
+            let sessions = self.sessions.lock().unwrap();
+            sessions.iter().map(|(name, session)| (name.clone(), Arc::clone(session))).collect()
+        };
+        for (name, session) in live {
+            if let Ok(Some(meta)) = self.effective_meta_for(&name, &session) {
+                self.apply_pane_limit(meta.slot, meta.memory_limit_mb);
+            }
+        }
     }
 
     /// Record an agent session's supervision phase (from `ReportRunState`).
@@ -3855,6 +3989,7 @@ impl SessionManager {
             .iter()
             .map(|(name, session)| (name.clone(), Arc::clone(session)))
             .collect();
+        let limits = self.pane_limits.lock().unwrap().in_force_kb.clone();
         let mut infos: Vec<SessionInfo> = self
             .store
             .list_sessions()?
@@ -3888,6 +4023,8 @@ impl SessionManager {
                     rows: sess.size().map(|(r, _)| r).unwrap_or(0),
                     slot: meta.slot,
                     protected: meta.protected,
+                    memory_limit_kb: limits.get(&meta.slot).copied().unwrap_or(0),
+                    memory_limit_custom: meta.memory_limit_mb.is_some(),
                 })
             })
             .collect();
@@ -4127,7 +4264,10 @@ impl SessionManager {
                 .cgroups
                 .prepare_session(meta.slot)
                 .map_err(anyhow::Error::from)
-                .and_then(|_| self.restore_one_with_suspension(&meta, suspension))
+                .and_then(|_| {
+                    self.apply_pane_limit(meta.slot, meta.memory_limit_mb);
+                    self.restore_one_with_suspension(&meta, suspension)
+                })
             {
                 Ok(fresh) => fresh,
                 Err(error) => {
@@ -4195,6 +4335,8 @@ impl SessionManager {
             // keys off the session, not its name.
             slot: meta.slot,
             protected: meta.protected,
+            memory_limit_kb: self.pane_limit_in_force_kb(meta.slot),
+            memory_limit_custom: meta.memory_limit_mb.is_some(),
         })
     }
 
@@ -4456,7 +4598,7 @@ mod tests {
         assert_eq!(
             status.session_high_kb,
             crate::pane_limit::configured_pane_max_kb(
-                &amber_core::state::MemoryConfig::default(),
+                &MemoryConfig::default(),
                 crate::procinfo::total_memory_kb()
             )
             .unwrap_or(0)
@@ -8937,6 +9079,154 @@ mod tests {
         assert!(mgr.store.read_session(to).unwrap().is_none());
         assert!(cgroups.path().join(format!("session-{slot}")).is_dir());
         mgr.remove(from).unwrap();
+    }
+
+    fn workload_max(cgroup_root: &Path, slot: u32) -> String {
+        let path = cgroup_root.join(format!("session-{slot}/workload/memory.max"));
+        std::fs::read_to_string(path).unwrap().trim().to_string()
+    }
+
+    fn default_limit_kb() -> u64 {
+        crate::pane_limit::default_pane_max_kb(crate::procinfo::total_memory_kb().unwrap())
+    }
+
+    fn info_of(mgr: &SessionManager, name: &str) -> SessionInfo {
+        mgr.session_infos().unwrap().into_iter().find(|info| info.name == name).unwrap()
+    }
+
+    fn limit_events(mgr: &SessionManager, event: &str) -> usize {
+        mgr.recovery_events(100).unwrap().iter().filter(|record| record.event == event).count()
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn every_way_of_starting_a_pane_applies_its_limit() {
+        let dir = tempdir().unwrap();
+        let cgroups = tempdir().unwrap();
+        let expected = (default_limit_kb() * 1024).to_string();
+        let slot;
+        {
+            let mgr = with_fake_cgroups(dir.path(), cgroups.path());
+            let sess = mgr.create("amber-1-1-0-lim", dir.path(), SessionKind::Claude).unwrap();
+            slot = mgr.store.read_session("amber-1-1-0-lim").unwrap().unwrap().slot;
+            assert_eq!(workload_max(cgroups.path(), slot), expected, "create");
+            let info = info_of(&mgr, "amber-1-1-0-lim");
+            assert_eq!(info.memory_limit_kb, default_limit_kb());
+            assert!(!info.memory_limit_custom);
+            sess.kill().unwrap();
+        }
+        // A fresh group starts without a limit, as after a reboot.
+        std::fs::remove_dir_all(cgroups.path().join(format!("session-{slot}"))).unwrap();
+        let mgr = with_fake_cgroups(dir.path(), cgroups.path());
+        mgr.restore().unwrap();
+        assert_eq!(workload_max(cgroups.path(), slot), expected, "restore");
+
+        mgr.rename("amber-1-1-0-lim", "amber-1-2-0-lim").unwrap();
+        assert_eq!(workload_max(cgroups.path(), slot), expected, "agent rename");
+
+        std::fs::write(dir.path().join(".fail-restore"), b"").unwrap();
+        assert!(mgr.rename("amber-1-2-0-lim", "amber-1-3-0-lim").is_err());
+        assert_eq!(workload_max(cgroups.path(), slot), expected, "rename rollback");
+        assert_eq!(info_of(&mgr, "amber-1-2-0-lim").memory_limit_kb, default_limit_kb());
+        mgr.remove("amber-1-2-0-lim").unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_custom_limit_survives_rename_and_restart_and_default_clears_it() {
+        let dir = tempdir().unwrap();
+        let cgroups = tempdir().unwrap();
+        const THREE_GIB: &str = "3221225472";
+        let slot;
+        {
+            let mgr = with_fake_cgroups(dir.path(), cgroups.path());
+            mgr.create("amber-1-1-0-own", dir.path(), SessionKind::Shell).unwrap();
+            slot = mgr.store.read_session("amber-1-1-0-own").unwrap().unwrap().slot;
+            let updated = mgr.store.read_session("amber-1-1-0-own").unwrap().unwrap().updated;
+            let info = mgr.set_pane_memory_limit("amber-1-1-0-own", Some(3072)).unwrap();
+            assert_eq!(info.memory_limit_kb, 3 * 1024 * 1024);
+            assert!(info.memory_limit_custom);
+            assert_eq!(info.updated, updated, "a limit change is not session activity");
+            assert_eq!(workload_max(cgroups.path(), slot), THREE_GIB);
+            let renamed = mgr.rename("amber-1-1-0-own", "amber-1-2-0-own").unwrap();
+            assert_eq!(renamed.memory_limit_kb, 3 * 1024 * 1024);
+            assert!(renamed.memory_limit_custom);
+            mgr.session("amber-1-2-0-own").unwrap().kill().unwrap();
+        }
+        std::fs::remove_dir_all(cgroups.path().join(format!("session-{slot}"))).unwrap();
+        let mgr = with_fake_cgroups(dir.path(), cgroups.path());
+        mgr.restore().unwrap();
+        assert_eq!(workload_max(cgroups.path(), slot), THREE_GIB);
+        assert!(info_of(&mgr, "amber-1-2-0-own").memory_limit_custom);
+
+        let info = mgr.set_pane_memory_limit("amber-1-2-0-own", None).unwrap();
+        assert!(!info.memory_limit_custom);
+        assert_eq!(info.memory_limit_kb, default_limit_kb());
+        assert_eq!(workload_max(cgroups.path(), slot), (default_limit_kb() * 1024).to_string());
+        mgr.remove("amber-1-2-0-own").unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn lowering_below_current_use_is_refused_and_changes_nothing() {
+        let dir = tempdir().unwrap();
+        let cgroups = tempdir().unwrap();
+        let mgr = with_fake_cgroups(dir.path(), cgroups.path());
+        let name = "amber-1-1-0-low";
+        mgr.create(name, dir.path(), SessionKind::Shell).unwrap();
+        let slot = mgr.store.read_session(name).unwrap().unwrap().slot;
+        let before = workload_max(cgroups.path(), slot);
+        let workload = cgroups.path().join(format!("session-{slot}/workload"));
+        std::fs::write(workload.join("memory.current"), "3221225472\n").unwrap();
+
+        let error = mgr.set_pane_memory_limit(name, Some(2048)).unwrap_err().to_string();
+        assert!(error.contains("3.0 GiB"), "{error}");
+        assert_eq!(workload_max(cgroups.path(), slot), before);
+        assert_eq!(mgr.store.read_session(name).unwrap().unwrap().memory_limit_mb, None);
+        assert!(mgr.set_pane_memory_limit("amber-1-1-9-none", Some(2048)).is_err());
+        mgr.remove(name).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn an_unwritable_limit_never_blocks_the_pane() {
+        let dir = tempdir().unwrap();
+        let cgroups = tempdir().unwrap();
+        let mgr = with_fake_cgroups(dir.path(), cgroups.path());
+        for slot in 1..=3u32 {
+            std::fs::write(cgroups.path().join(format!(".no-limit-{slot}")), b"").unwrap();
+            let name = format!("amber-1-1-{slot}-nol");
+            mgr.create(&name, dir.path(), SessionKind::Shell).unwrap();
+            assert_eq!(info_of(&mgr, &name).memory_limit_kb, 0);
+        }
+        assert_eq!(limit_events(&mgr, "memory.limit_unavailable"), 1);
+        for slot in 1..=3u32 {
+            mgr.remove(&format!("amber-1-1-{slot}-nol")).unwrap();
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn turning_pane_limits_off_writes_max_everywhere() {
+        let dir = tempdir().unwrap();
+        let cgroups = tempdir().unwrap();
+        let mgr = with_fake_cgroups(dir.path(), cgroups.path());
+        mgr.create("amber-1-1-0-one", dir.path(), SessionKind::Shell).unwrap();
+        mgr.create("amber-1-1-1-two", dir.path(), SessionKind::Shell).unwrap();
+        mgr.set_pane_memory_limit("amber-1-1-1-two", Some(3072)).unwrap();
+        let on = MemoryConfig::default();
+        let off = MemoryConfig { pane_limit: false, ..on.clone() };
+
+        mgr.reapply_pane_limits(&off);
+        for (name, slot) in [("amber-1-1-0-one", 1), ("amber-1-1-1-two", 2)] {
+            assert_eq!(workload_max(cgroups.path(), slot), "max");
+            assert_eq!(info_of(&mgr, name).memory_limit_kb, 0);
+        }
+        mgr.reapply_pane_limits(&on);
+        assert_eq!(workload_max(cgroups.path(), 1), (default_limit_kb() * 1024).to_string());
+        assert_eq!(workload_max(cgroups.path(), 2), "3221225472");
+        mgr.remove("amber-1-1-0-one").unwrap();
+        mgr.remove("amber-1-1-1-two").unwrap();
     }
 
     #[test]
