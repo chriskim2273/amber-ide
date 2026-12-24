@@ -610,6 +610,8 @@ systemctl --user set-property amber.service MemoryHigh=infinity MemoryMax=26G
 systemctl --user set-property app.slice MemoryHigh=infinity
 ```
 
+  **Correction (2026-12-24):** this did not survive a `daemon-reload`. Drop-ins are read in file name order, so `amber.service.d/90-memory-calibration.conf` and `app.slice.d/memory-cap.conf` win over the `50-*.conf` files that `set-property` writes. Set the same values in those two files. Also remove the `user.oomd_avoid` marks the old balancer left on `session-*/workload`.
+
 - [ ] **Step 3: Protect GNOME itself**, not just its parent. Create `~/.config/systemd/user/org.gnome.Shell@wayland.service.d/50-oomd.conf` with `[Service]` and `ManagedOOMPreference=avoid`, then run `systemctl --user daemon-reload`. It applies at the next login.
 - [ ] **Step 4: Make the desktop's memory protection effective** (root). Create `50-desktop-protection.conf` in `/etc/systemd/system/user.slice.d/`, `/etc/systemd/system/user-1000.slice.d/` and `/etc/systemd/system/user@1000.service.d/`. Use `[Slice]` for the first two and `[Service]` for the third, each with `MemoryLow=2G`. Then run `systemctl daemon-reload`.
 - [ ] **Step 5: Turn on kernel anti-thrashing** (root). Create `/etc/tmpfiles.d/mglru-min-ttl.conf` containing `w /sys/kernel/mm/lru_gen/min_ttl_ms - - - - 1000`, then run `systemd-tmpfiles --create mglru-min-ttl.conf`.
