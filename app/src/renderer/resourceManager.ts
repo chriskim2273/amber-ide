@@ -192,7 +192,7 @@ function compareGroups(a: ResourceGroup, b: ResourceGroup): number {
 }
 
 /**
- * One pass over `rows` indexing everything the resource manager derives per
+ * One pass over `rows` indexing everything the task manager derives per
  * row — tab peers, user-frozen state, tab-frozen state and summary totals —
  * so a render costs O(rows) instead of a find/filter per row. First row
  * wins for duplicate names, matching the old `rows.find(...)` lookups.

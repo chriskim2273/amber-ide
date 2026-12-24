@@ -44,6 +44,16 @@ describe('handleDaemonCommand', () => {
     expect(sent({ cmd: 'getMemoryDetails' })).toEqual([{ type: 'control', msg: { kind: 'GetMemoryDetails' } }])
   })
 
+  it('asks for the tasks and acts on one process', () => {
+    expect(sent({ cmd: 'getTasks', requestId: 7, open: ['s'], history: true })).toEqual([
+      { type: 'control', msg: { kind: 'GetTasks', request_id: 7, open: ['s'], history: true } },
+    ])
+    const request = { pane: 's', pid: 41, start_time: 9, whole_tree: true, action: 'end' as const }
+    expect(sent({ cmd: 'taskAction', requestId: 8, request })).toEqual([
+      { type: 'control', msg: { kind: 'TaskAction', request_id: 8, ...request } },
+    ])
+  })
+
   it('sends limits and pause decisions, and asks at once what became of them', () => {
     const list = { type: 'control', msg: { kind: 'ListSessionsDetailed' } }
     expect(sent({ cmd: 'setPaneMemoryLimit', name: 's', mb: 6144 })).toEqual([

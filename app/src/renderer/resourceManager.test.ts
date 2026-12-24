@@ -1,9 +1,30 @@
-import { createElement } from 'react'
+import { act, createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import type { MemoryDetailsReport } from '../shared/proto'
-import { ResourceManager } from './ResourceManager'
+import { TaskManager, type TaskManagerProps } from './TaskManager'
 import { MEMORY_HEAVY_THRESHOLD_KIB, applyMemoryDetails, hasBoundIncarnation, indexResourceRows, isRepeatActivationKey, isUserFrozenRow, matchMemoryDetails, memoryDetailBreakdown, memoryDetailPrimaryKb, memoryFigure, memorySampleAgeLabel, planReviewFreeze, resourceGroupLabel, resourceRows, resourceStateLabel, reviewMemoryHeavy, reviewSelectionKey, sortResourceRows, tabPeerNames, type ResourceRow } from './resourceManager'
+import { withFakeDom } from './mountedTestDom'
+
+/** What a daemon without the task manager leaves to show. */
+const legacy: Pick<TaskManagerProps, 'report' | 'missing' | 'onOpen' | 'onAct' | 'onShow'> = {
+  report: null, missing: true, onOpen: () => {}, onAct: async () => ({ reached: 0, error: null }), onShow: () => {},
+}
+
+/** The actions in the menu of one pane. */
+async function menuOf(props: TaskManagerProps, title: string): Promise<string[]> {
+  return withFakeDom(async ({ container }) => {
+    const { createRoot } = await import('react-dom/client')
+    const root = createRoot(container as unknown as Element)
+    try {
+      await act(async () => { root.render(createElement(TaskManager, props)) })
+      await act(async () => { container.querySelector(`[aria-label="Actions for ${title}"]`)!.click() })
+      return container.querySelectorAll('[role="menuitem"]').map((item) => item.textContent)
+    } finally {
+      await act(async () => { root.unmount() })
+    }
+  })
+}
 
 describe('resourceRows', () => {
   it('sorts by measured memory and labels user freezes apart from pressure parks', () => {
@@ -43,7 +64,8 @@ describe('resourceRows', () => {
     expect(rows.map((row) => row.limitUnavailable)).toEqual([false, true, false])
     const old = resourceRows(sessions, {}, new Set(), {})
     expect(old.some((row) => row.limitUnavailable)).toBe(false)
-    const html = renderToStaticMarkup(createElement(ResourceManager, {
+    const html = renderToStaticMarkup(createElement(TaskManager, {
+      ...legacy,
       rows, onClose: () => {}, onFreeze: () => {}, onUnfreeze: () => {}, onKill: () => {},
       onFreezeTab: () => {}, onUnfreezeTab: () => {},
     }))
@@ -196,8 +218,8 @@ describe('indexResourceRows', () => {
   })
 })
 
-describe('ResourceManager', () => {
-  it('offers freeze, unfreeze, kill, and tab freeze without inventing sessions', () => {
+describe('TaskManager with an older daemon', () => {
+  it('offers freeze, unfreeze, kill, and tab freeze without inventing sessions', async () => {
     const onFreeze = vi.fn()
     const onUnfreeze = vi.fn()
     const onKill = vi.fn()
@@ -212,7 +234,8 @@ describe('ResourceManager', () => {
       new Set(['amber-1-1-1-b']),
       {},
     )
-    const html = renderToStaticMarkup(createElement(ResourceManager, {
+    const props = {
+      ...legacy,
       rows,
       onClose: () => {},
       onFreeze,
@@ -220,18 +243,20 @@ describe('ResourceManager', () => {
       onKill,
       onFreezeTab,
       onUnfreezeTab,
-    }))
-    expect(html).toContain('Resource manager')
+    }
+    const html = renderToStaticMarkup(createElement(TaskManager, props))
+    expect(html).toContain('Task manager')
     expect(html).toContain('Alpha')
     expect(html).toContain('256 MB')
-    expect(html).toContain('Freeze')
-    expect(html).toContain('Unfreeze')
-    expect(html).toContain('Kill')
+    const alpha = await menuOf(props, '#1 Alpha')
+    expect(alpha).toContain('Freeze')
+    expect(await menuOf(props, '#2 /other')).toContain('Unfreeze')
+    expect(alpha).toContain('Close')
     expect(html).toContain('Freeze tab')
-    expect(html).toContain('aria-label="Resource manager"')
+    expect(html).toContain('aria-label="Task manager"')
   })
 
-  it('labels protected sessions and offers protect/unprotect without changing their state', () => {
+  it('labels protected sessions and offers protect/unprotect without changing their state', async () => {
     const rows = resourceRows(
       [
         { name: 'amber-1-1-0-a', cwd: '/proj', kind: 'pi', alive: true, slot: 1, run_state: 'claude', protected: true },
@@ -245,7 +270,8 @@ describe('ResourceManager', () => {
     expect(rows.find((row) => row.name === 'amber-1-1-1-b')?.protected).toBe(false)
     // Protection is not a freeze: the state label still says the pane runs.
     expect(rows.find((row) => row.name === 'amber-1-1-0-a')?.stateLabel).toBe('Running')
-    const html = renderToStaticMarkup(createElement(ResourceManager, {
+    const props = {
+      ...legacy,
       rows,
       onClose: () => {},
       onFreeze: () => {},
@@ -255,13 +281,15 @@ describe('ResourceManager', () => {
       onKill: () => {},
       onFreezeTab: () => {},
       onUnfreezeTab: () => {},
-    }))
-    expect(html).toContain('Protect')
-    expect(html).toContain('Unprotect')
+    }
+    const html = renderToStaticMarkup(createElement(TaskManager, props))
+    expect(await menuOf(props, '#2 /other')).toContain('Protect')
+    expect(await menuOf(props, '#1 /proj')).toContain('Unprotect')
     expect(html).toContain('protected')
   })
 
-  const render = (rows: ReturnType<typeof resourceRows>): string => renderToStaticMarkup(createElement(ResourceManager, {
+  const propsOf = (rows: ReturnType<typeof resourceRows>): TaskManagerProps => ({
+    ...legacy,
     rows,
     onClose: () => {},
     onFreeze: () => {},
@@ -269,7 +297,8 @@ describe('ResourceManager', () => {
     onKill: () => {},
     onFreezeTab: () => {},
     onUnfreezeTab: () => {},
-  }))
+  })
+  const render = (rows: ReturnType<typeof resourceRows>): string => renderToStaticMarkup(createElement(TaskManager, propsOf(rows)))
 
   it('never calls a partial measured subtotal "resident"', () => {
     const rows = resourceRows(
@@ -330,7 +359,8 @@ describe('ResourceManager', () => {
         rss_kib: 2 * 1024,
       }],
     }
-    const html = renderToStaticMarkup(createElement(ResourceManager, {
+    const html = renderToStaticMarkup(createElement(TaskManager, {
+      ...legacy,
       rows,
       memoryDetails: onePaneReport,
       nowMs: 1_700_000_000_000,
@@ -365,7 +395,7 @@ describe('ResourceManager', () => {
     expect(html).toContain('color-scheme:inherit')
   })
 
-  it('keeps the live individual Freeze button for an unbound (streamed-only) heavy row without offering multi-freeze', () => {
+  it('keeps the live individual Freeze button for an unbound (streamed-only) heavy row without offering multi-freeze', async () => {
     const rows = resourceRows(
       [{ name: 'amber-1-1-0-a', cwd: '/proj', kind: 'pi', alive: true, slot: 1, run_state: 'claude', title: 'Alpha' }],
       { 'amber-1-1-0-a': { rssKb: 512 * 1024 } },
@@ -373,7 +403,7 @@ describe('ResourceManager', () => {
       {},
     )
     const html = render(rows)
-    expect(html).toContain('>Freeze</button>')
+    expect(await menuOf(propsOf(rows), '#1 Alpha')).toContain('Freeze')
     expect(html).not.toContain('Freeze reviewed selections')
     expect(html).not.toContain('Review memory-heavy sessions')
   })
@@ -500,7 +530,8 @@ describe('memory details', () => {
       new Set(),
       {},
     )
-    const html = renderToStaticMarkup(createElement(ResourceManager, {
+    const html = renderToStaticMarkup(createElement(TaskManager, {
+      ...legacy,
       rows,
       memoryDetails: report,
       onClose: () => {},
@@ -536,7 +567,8 @@ describe('memory details', () => {
       new Set(),
       {},
     )
-    const html = renderToStaticMarkup(createElement(ResourceManager, {
+    const html = renderToStaticMarkup(createElement(TaskManager, {
+      ...legacy,
       rows,
       onClose: () => {},
       onFreeze: () => {},
@@ -571,7 +603,8 @@ describe('memory details', () => {
         charged_kib: 999 * 1024,
       }],
     }
-    const html = renderToStaticMarkup(createElement(ResourceManager, {
+    const html = renderToStaticMarkup(createElement(TaskManager, {
+      ...legacy,
       rows,
       memoryDetails: unavailable,
       nowMs: 1_700_000_000_000,
@@ -861,7 +894,7 @@ describe('reviewMemoryHeavy', () => {
   })
 })
 
-describe('ResourceManager grouping, age and review', () => {
+describe('TaskManager grouping, age and review with an older daemon', () => {
   const sampledAt = 1_700_000_000_000
   const makeRows = (): ResourceRow[] => resourceRows(
     [
@@ -885,7 +918,8 @@ describe('ResourceManager grouping, age and review', () => {
       },
     ],
   }
-  const renderManager = (readOnly?: boolean): string => renderToStaticMarkup(createElement(ResourceManager, {
+  const renderManager = (readOnly?: boolean): string => renderToStaticMarkup(createElement(TaskManager, {
+    ...legacy,
     rows: makeRows(),
     ...(readOnly === undefined ? {} : { readOnly }),
     memoryDetails: report,

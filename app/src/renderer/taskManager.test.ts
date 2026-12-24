@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import type { PaneTasks, TaskProcess, TasksReport } from '../shared/tasks'
 import { resourceRows, type ResourceSession } from './resourceManager'
 import {
-  ageLabel, cpuLabel, findTasks, holdOrder, keepHistory, needsQuestion, processTree, question, sortTasks, taskRows, treeSize,
+  ageLabel, cpuLabel, findPane, findTasks, holdOrder, keepHistory, memoryOf, needsQuestion, processTree, question, sortProcesses, sortTasks, taskRows, treeSize,
   type ProcessNode, type TaskFilter, type TaskSort,
 } from './taskManager'
 
@@ -197,5 +197,57 @@ describe('labels', () => {
 
   it('shows how long something runs', () => {
     expect([0, 59, 60, 3599, 3600, 86_399, 172_800, undefined].map(ageLabel)).toEqual(['0 s', '59 s', '1 min', '59 min', '1 h', '23 h', '2 d', '—'])
+  })
+})
+
+describe('sorting by place', () => {
+  it('goes by workspace, tab and slot', () => {
+    const all = rows([session('amber-2-1-0-a', 1), session('amber-1-2-0-b', 2), session('amber-1-1-1-c', 4), session('amber-1-1-0-d', 3)], null)
+    expect(sortTasks(all, 'stable').map((row) => row.pane.slot)).toEqual([3, 4, 2, 1])
+  })
+})
+
+describe('sortProcesses', () => {
+  const all = [
+    process(1, 900, 'zsh', { cpu: 0, memory_kb: 10 }),
+    process(2, 1, 'npm', { cpu: 0, memory_kb: 20 }),
+    process(3, 2, 'node', { cpu: 900, memory_kb: 30 }),
+    process(4, 1, 'vim', { cpu: 50, memory_kb: 45 }),
+  ]
+  const order = (sort: TaskSort) => sortProcesses(all, sort).map((entry) => entry.name)
+
+  it('ranks a process with everything it started', () => {
+    expect(order('cpu')).toEqual(['zsh', 'npm', 'node', 'vim'])
+    expect(order('memory')).toEqual(['zsh', 'npm', 'vim', 'node'])
+    expect(order('processes')).toEqual(['zsh', 'npm', 'node', 'vim'])
+  })
+
+  it('sorts by name, and otherwise by age', () => {
+    expect(order('name')).toEqual(['node', 'npm', 'vim', 'zsh'])
+    expect(sortProcesses([...all].reverse(), 'stable').map((entry) => entry.pid)).toEqual([1, 2, 3, 4])
+  })
+})
+
+describe('memoryOf', () => {
+  const GB = 1024 * 1024
+  it('says the unit once when both share it', () => {
+    expect(memoryOf(2.1 * GB, 8 * GB)).toBe('2.1 of 8 GB')
+    expect(memoryOf(12 * 1024, 8 * GB)).toBe('12 MB of 8 GB')
+    expect(memoryOf(410 * 1024, 8 * GB)).toBe('410 MB of 8 GB')
+    expect(memoryOf(2 * GB, null)).toBe('2 GB')
+    expect(memoryOf(null, 8 * GB)).toBe('—')
+  })
+})
+
+describe('findPane', () => {
+  const sessions = (...names: Array<[string, number]>) => resourceRows(names.map(([name, slot]) => session(name, slot)), {}, new Set(), {})
+
+  it('follows a pane that moved to another tab', () => {
+    expect(findPane({ name: 'amber-1-1-0-a', slot: 3 }, sessions(['amber-2-1-0-a', 3]))?.name).toBe('amber-2-1-0-a')
+  })
+
+  it('does not take a new pane in the same slot for the old one', () => {
+    expect(findPane({ name: 'amber-1-1-0-a', slot: 3 }, sessions(['amber-1-1-0-b', 3], ['amber-1-1-1-a', 4]))).toBeUndefined()
+    expect(findPane({ name: 'work', slot: 3 }, sessions(['amber-1-1-0-b', 3]))).toBeUndefined()
   })
 })

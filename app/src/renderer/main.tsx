@@ -14,11 +14,13 @@ import { ResourcePressureBanner, StatusBanners } from './PressureBanners'
 import { guardNotification, hasPaneLimits, limitAnswer, noticeText, pruneNotices, type GuardNotices, type LimitRequest } from './memoryGuard'
 import { MemoryLimitDialog } from './MemoryLimitDialog'
 import { sameMemoryBanner, sameResourceBanner, usePressureBanner } from './pressureBannerLatch'
-import { ResourceManager } from './ResourceManager'
+import { TaskManager } from './TaskManager'
+import { useTasks } from './useTasks'
 import { ClosedHistory } from './ClosedHistory'
 import { matchMemoryDetails, memoryDetailBreakdown, memoryDetailPrimaryKb, memorySourceLabel, resourceRows } from './resourceManager'
 import { planFreezeRepair, pruneFrozenMap, tabSessionNames } from './freezeSync'
 import { FEATURE_MEMORY_DETAILS, hasDaemonCapability, type ClosedSessionInfo, type ControlMsg, type MemoryDetailsReport, type MemoryGuardEvent, type PauseAction } from '../shared/proto'
+import { FEATURE_TASK_MANAGER, type TaskRequest } from '../shared/tasks'
 import { sessionRows } from './sessionRows'
 import { commandCenterModel, type CommandCenterItem } from './commandCenter'
 import { DesktopAttention, attentionNames } from './DesktopAttention'
@@ -112,6 +114,10 @@ declare global {
       // Optional so an older bridge simply never asks (legacy fallback).
       getCapabilities?: () => void
       getMemoryDetails?: () => void
+      // The task manager's `Tasks` and `TaskActionDone` replies arrive via
+      // onDaemonEvent with the same id.
+      getTasks?: (requestId: number, open: string[], history: boolean) => void
+      taskAction?: (requestId: number, request: TaskRequest) => void
       // Agent plan quota; the `Usage` reply arrives via onDaemonEvent. Optional
       // because the web build answers it over an authenticated HTTP route.
       getUsage?: (refresh?: boolean) => void
@@ -505,7 +511,7 @@ function App(): JSX.Element {
     setKilling(false)
   }
   // Freeze-tab confirmation: a snapshot of the tab's targets captured when
-  // the user clicks Freeze tab (tab bar or Resource Manager). Nothing
+  // the user clicks Freeze tab (tab bar or task manager). Nothing
   // freezes until the modal's confirm button is pressed.
   const [freezeTabAsk, setFreezeTabAsk] = useState<{
     tabLabel: string
@@ -534,7 +540,7 @@ function App(): JSX.Element {
   const [budget, setBudget] = useState<BudgetView | null>(null)
   const [budgetInput, setBudgetInput] = useState('')
   const [budgetError, setBudgetError] = useState<string | null>(null)
-  // Detailed memory for the open Resource Manager or limit dialog only: requested after a
+  // Detailed memory for the open task manager or limit dialog only: requested after a
   // capability opt-in, dropped on close/disconnect, and matched by name+slot
   // before display. Null always means "fall back to the streamed readings".
   const [memoryDetails, setMemoryDetails] = useState<MemoryDetailsReport | null>(null)
@@ -555,6 +561,14 @@ function App(): JSX.Element {
   const limitSentRef = useRef(limitSent)
   limitSentRef.current = limitSent
   const memoryDetailsWanted = resourcesOpen || limitPane !== null
+  // The panes whose processes the task manager shows.
+  const [taskPanes, setTaskPanes] = useState<string[]>([])
+  const tasks = useTasks({
+    wanted: memoryDetailsWanted, connected,
+    supported: hasDaemonCapability(daemonFeatures, FEATURE_TASK_MANAGER),
+    open: resourcesOpen ? taskPanes : [],
+  })
+  const { onEvent: onTasksEvent } = tasks
   const memoryDetailsWantedRef = useRef(memoryDetailsWanted)
   memoryDetailsWantedRef.current = memoryDetailsWanted
   // A load in flight: created sessions not yet all confirmed by the daemon. The
@@ -1002,7 +1016,7 @@ function App(): JSX.Element {
         return
       }
       // Capability opt-in, then detailed memory — only ever for the open
-      // Resource Manager, and only the reply to the current request cycle:
+      // task manager, and only the reply to the current request cycle:
       // a late reply from a closed dialog or a previous connection (epoch
       // bumped) is dropped, never shown against reused targets.
       if (bf?.type === 'control' && bf.msg?.kind === 'MemoryGuard') {
@@ -1028,6 +1042,7 @@ function App(): JSX.Element {
         }
         return
       }
+      if (bf?.type === 'control' && bf.msg && onTasksEvent(bf.msg as ControlMsg)) return
       if (bf?.type === 'control' && bf.msg?.kind === 'MemoryDetails') {
         if (!memoryDetailsWantedRef.current || memoryPendingEpoch.current === 0 || memoryPendingEpoch.current !== memoryEpoch.current) return
         memoryPendingEpoch.current = 0
@@ -1943,7 +1958,7 @@ function App(): JSX.Element {
     if (budgetOpen && nativeTools) window.amber.getMemoryBudget()
   }, [budgetOpen, nativeTools])
 
-  // Opening the Resource Manager or a limit dialog (and reconnecting) starts
+  // Opening the task manager or a limit dialog (and reconnecting) starts
   // one capability request cycle; the Capabilities reply decides whether
   // detailed memory is asked for. Closing or disconnecting bumps the epoch,
   // so a late reply is dropped. A legacy daemon never replies — the timeout
@@ -2662,7 +2677,7 @@ function App(): JSX.Element {
       { id: 'action:project', label: 'Load project profile', detail: `${cwd}/.amber.toml`, keywords: 'local config', run: () => openProductivity('project') },
     ] : []),
     { id: 'action:sessions', label: 'Activity overview', detail: 'Sessions, memory, state, and cleanup', keywords: 'monitor sessions memory', run: () => setSessionsOpen(true) },
-    { id: 'action:resources', label: 'Resource manager', detail: 'Freeze, unfreeze, or kill sessions', keywords: 'task manager memory cpu freeze kill', run: () => setResourcesOpen(true) },
+    { id: 'action:resources', label: 'Task manager', detail: 'CPU, memory and processes of every pane', keywords: 'resource manager resources memory cpu processes ports freeze kill end', run: () => setResourcesOpen(true) },
     { id: 'action:closed', label: 'Closed panes', detail: 'Reopen a session or editor you closed', keywords: 'history undo restore closed', run: () => openClosedHistory() },
     ...(nativeTools ? [
     { id: 'action:save', label: 'Save workspace…', detail: 'Structure and retained scrollback', keywords: 'export amberws', run: () => setSaveScopeOpen(true) },
@@ -3201,7 +3216,7 @@ function App(): JSX.Element {
                 <Icon name="sessions" /><span><strong>Sessions</strong><small>Inspect activity across every daemon session</small></span>
               </button>
               <button className="popover-item" role="menuitem" onClick={() => { setToolbarMenu(null); setResourcesOpen(true) }}>
-                <Icon name="memory" /><span><strong>Resources</strong><small>Freeze, unfreeze, or kill sessions</small></span>
+                <Icon name="memory" /><span><strong>Task manager</strong><small>CPU, memory and processes of every pane</small></span>
               </button>
               <button className="popover-item" role="menuitem" onClick={openClosedHistory}>
                 <Icon name="sessions" /><span><strong>Closed panes</strong><small>Reopen a session or editor you closed</small></span>
@@ -3565,6 +3580,31 @@ function App(): JSX.Element {
           </div>
         )
       })()}
+      {/* Before the questions it can lead to, which open on top of it. */}
+      {resourcesOpen && (
+        <TaskManager
+          readOnly={!connected} home={home}
+          rows={resourceRows(sessions, state.mem, frozenSet, titles, paneLimits)}
+          report={tasks.report} missing={tasks.missing}
+          memoryDetails={memoryDetails} memoryDetailsLoading={memoryDetailsLoading}
+          onOpen={setTaskPanes} onAct={tasks.act}
+          onClose={() => setResourcesOpen(false)}
+          onShow={(name) => {
+            const item = mobile && pocketAll.groups.flatMap((group) => group.items).find(({ pane }) => pane.name === name)
+            if (item) { closePocketSheet(() => openPocketItem(item)); return }
+            setResourcesOpen(false)
+            navigateTo(name)
+          }}
+          onLimit={paneLimits ? setLimitPane : undefined}
+          onFreeze={(name) => freezePane(name, '')}
+          onUnfreeze={unfreezePane}
+          onProtect={(name) => setProtected(name, true)}
+          onUnprotect={(name) => setProtected(name, false)}
+          onKill={setKillAsk}
+          onFreezeTab={(names) => openFreezeTab(names)}
+          onUnfreezeTab={(names) => freezeNamed(names, false)}
+        />
+      )}
       {killAsk && (() => {
         // Closing a terminal pane KILLS its daemon session — the pty and
         // everything running in it (a claude conversation, a dev server). The
@@ -3628,20 +3668,6 @@ function App(): JSX.Element {
           </div>
         )
       })()}
-      {resourcesOpen && (
-        <ResourceManager
-          readOnly={!connected} rows={resourceRows(sessions, state.mem, frozenSet, titles, paneLimits)}
-          memoryDetails={memoryDetails} memoryDetailsLoading={memoryDetailsLoading}
-          onClose={() => setResourcesOpen(false)}
-          onFreeze={(name) => freezePane(name, '')}
-          onUnfreeze={unfreezePane}
-          onProtect={(name) => setProtected(name, true)}
-          onUnprotect={(name) => setProtected(name, false)}
-          onKill={(names) => { setResourcesOpen(false); setKillAsk(names) }}
-          onFreezeTab={(names) => openFreezeTab(names)}
-          onUnfreezeTab={(names) => freezeNamed(names, false)}
-        />
-      )}
       {freezeTabAsk && (
         <div className="help-overlay" onClick={() => setFreezeTabAsk(null)}>
           <div className="help-card dialog-card" role="dialog" aria-modal="true" aria-label="Freeze tab"
@@ -3863,7 +3889,8 @@ function App(): JSX.Element {
         if (!session) return null
         return <MemoryLimitDialog key={limitPane}
           title={[session.slot ? `#${session.slot}` : '', session.title || titles[session.name] || session.cwd].filter(Boolean).join(' ')}
-          usedKb={memoryDetailPrimaryKb(matchMemoryDetails([session], memoryDetails).get(session.name)) ?? state.mem[session.name]?.rssKb}
+          usedKb={tasks.report?.panes.find((pane) => pane.name === session.name)?.memory_kb
+            ?? memoryDetailPrimaryKb(matchMemoryDetails([session], memoryDetails).get(session.name)) ?? state.mem[session.name]?.rssKb}
           limitKb={session.memory_limit_kb ?? 0} custom={session.memory_limit_custom ?? false}
           saving={limitSent !== null} error={limitError} readOnly={!connected}
           onSubmit={(mb) => {
@@ -3885,7 +3912,7 @@ function App(): JSX.Element {
         }
         const clamped = budget !== null && budget.effectiveKb > 0 &&
           budget.cgroupLimitKb > 0 && budget.effectiveKb === budget.cgroupLimitKb
-        // Aggregate counters from the Resource Manager's last detailed
+        // Aggregate counters from the task manager's last detailed
         // snapshot, when one is in hand — displayed, never requested here.
         const detailTotals = memoryDetails ? memoryDetailBreakdown(memoryDetails) : []
         return (

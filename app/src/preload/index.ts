@@ -3,6 +3,7 @@ import type { LoadLayoutResult, SaveLayoutResult } from '../shared/layoutFile'
 import type { LoadProductivityResult, SaveProductivityResult } from '../shared/productivity'
 import type { CheckpointSummary } from '../shared/checkpoint'
 import type { PauseAction } from '../shared/proto'
+import type { TaskRequest } from '../shared/tasks'
 
 // This preload runs SANDBOXED — no node builtins, no `process.env`. Both would
 // throw/return-empty and kill the bridge. Values come from `additionalArguments`
@@ -64,6 +65,12 @@ contextBridge.exposeInMainWorld('amber', {
   // onDaemonEvent; nothing is sent until the caller asks.
   getCapabilities: () => ipcRenderer.send('daemon-command', { cmd: 'getCapabilities' }),
   getMemoryDetails: () => ipcRenderer.send('daemon-command', { cmd: 'getMemoryDetails' }),
+  // Task manager. The `Tasks` and `TaskActionDone` replies arrive via
+  // onDaemonEvent and carry the same id.
+  getTasks: (requestId: number, open: string[], history: boolean) =>
+    ipcRenderer.send('daemon-command', { cmd: 'getTasks', requestId, open, history }),
+  taskAction: (requestId: number, request: TaskRequest) =>
+    ipcRenderer.send('daemon-command', { cmd: 'taskAction', requestId, request }),
   // Agent plan quota (design 2026-09-01). The `Usage` reply arrives via
   // onDaemonEvent, like BudgetApplied — this is a request, not a promise.
   getUsage: (refresh = false) => ipcRenderer.send('daemon-command', { cmd: 'getUsage', refresh }),

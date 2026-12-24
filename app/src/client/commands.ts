@@ -6,6 +6,7 @@
 // there would boot the whole utility process.
 
 import type { Frame, PauseAction } from '../shared/proto'
+import type { TaskRequest } from '../shared/tasks'
 
 /**
  * Every control gesture the renderer can ask for, as it arrives over the
@@ -39,6 +40,8 @@ export type DaemonCommand =
   // `Capabilities` / `MemoryDetails` arrive via onDaemonEvent).
   | { cmd: 'getCapabilities' }
   | { cmd: 'getMemoryDetails' }
+  | { cmd: 'getTasks'; requestId: number; open: string[]; history: boolean }
+  | { cmd: 'taskAction'; requestId: number; request: TaskRequest }
   | { cmd: 'snapshot' }
   // Agent plan quota; the daemon answers from its poller cache with `Usage`.
   | { cmd: 'getUsage'; refresh?: boolean }
@@ -106,6 +109,10 @@ export function handleDaemonCommand(
     conn.send({ type: 'control', msg: { kind: 'GetCapabilities' } })
   } else if (cmd.cmd === 'getMemoryDetails') {
     conn.send({ type: 'control', msg: { kind: 'GetMemoryDetails' } })
+  } else if (cmd.cmd === 'getTasks') {
+    conn.send({ type: 'control', msg: { kind: 'GetTasks', request_id: cmd.requestId, open: cmd.open, history: cmd.history } })
+  } else if (cmd.cmd === 'taskAction') {
+    conn.send({ type: 'control', msg: { kind: 'TaskAction', request_id: cmd.requestId, ...cmd.request } })
   } else if (cmd.cmd === 'snapshot') {
     conn.send({ type: 'control', msg: { kind: 'Snapshot' } })
   } else if (cmd.cmd === 'getUsage') {
