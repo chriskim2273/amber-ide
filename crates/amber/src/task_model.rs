@@ -122,6 +122,8 @@ mod tests {
             rss_kb: 1,
             cpu_ticks: 0,
             paused: false,
+            group: pid,
+            in_background: false,
         }
     }
 

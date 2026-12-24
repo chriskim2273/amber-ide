@@ -513,13 +513,17 @@ impl Daemon {
                     let pi_bridges = Arc::clone(&self.pi_bridges);
                     let search_gate = Arc::clone(&self.search_gate);
                     let tasks = Arc::clone(&self.tasks);
-                    thread::spawn(move || {
+                    let started = thread::Builder::new().spawn(move || {
                         if let Err(e) = handle_connection(
                             manager, watchers, usage, pi_bridges, search_gate, tasks, stream,
                         ) {
                             eprintln!("amber daemon: connection error: {e}");
                         }
                     });
+                    // Too many threads on the machine must not end every session.
+                    if let Err(e) = started {
+                        eprintln!("amber daemon: could not serve a connection: {e}");
+                    }
                 }
                 Err(e) => eprintln!("amber daemon: accept error: {e}"),
             }
@@ -1401,7 +1405,8 @@ fn handle_control(
             // A client asks again when it gets no answer.
             let Some(permit) = tasks.admit(Arc::as_ptr(writer) as usize) else { return };
             let (tasks, writer) = (Arc::clone(tasks), Arc::clone(writer));
-            thread::spawn(move || {
+            // Without room for another thread there is no answer either.
+            let _ = thread::Builder::new().spawn(move || {
                 let report = tasks.answer(&open, history);
                 let reply = ControlMsg::Tasks { request_id, report };
                 let _ = write_frame(&writer, &Frame::Control(reply));
@@ -1409,14 +1414,21 @@ fn handle_control(
             });
         }
         ControlMsg::TaskAction { request_id, pane, pid, start_time, whole_tree, action } => {
-            let Some(permit) = tasks.admit(Arc::as_ptr(writer) as usize) else { return };
-            let (manager, writer) = (Arc::clone(manager), Arc::clone(writer));
-            let tasks = Arc::clone(tasks);
-            thread::spawn(move || {
+            let refuse = |why: &str| {
+                let error = Some(format!("{why} Nothing was done."));
+                let reply = ControlMsg::TaskActionDone { request_id, reached: 0, error };
+                let _ = write_frame(writer, &Frame::Control(reply));
+            };
+            let Some(permit) = tasks.admit(Arc::as_ptr(writer) as usize) else {
+                return refuse("Amber is busy right now.");
+            };
+            let (manager, tasks, writer) =
+                (Arc::clone(manager), Arc::clone(tasks), Arc::clone(writer));
+            let started = thread::Builder::new().spawn(move || {
                 let request =
                     crate::task_actions::Request { pane, pid, start_time, whole_tree, action };
                 let (reached, error) = match crate::task_actions::act(&manager, &request) {
-                    Ok(reached) => (reached, None),
+                    Ok((reached, advice)) => (reached, advice.map(String::from)),
                     Err(error) => (0, Some(error)),
                 };
                 tasks.look_again();
@@ -1424,6 +1436,9 @@ fn handle_control(
                 let _ = write_frame(&writer, &Frame::Control(reply));
                 drop(permit);
             });
+            if started.is_err() {
+                refuse("Too many threads are running for Amber to start another one.");
+            }
         }
         ControlMsg::Focus { name } => {
             if let Err(e) = manager.focus_session(&name) {

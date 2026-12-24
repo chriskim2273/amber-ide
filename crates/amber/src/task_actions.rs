@@ -21,12 +21,18 @@ use crate::tasks;
 /// How often to look for processes that were started in the meantime.
 const ROUNDS: usize = 5;
 const BETWEEN_ROUNDS: Duration = Duration::from_millis(50);
+/// How long a program gets to stop again after it was continued.
+const STOPS_AGAIN_WITHIN: Duration = Duration::from_millis(150);
 
 const CLOSED: &str = "That pane is closed.";
 const PAUSED: &str = "This pane is paused because memory is low. Continue it first.";
 const ENDED: &str = "That process has already ended.";
 const NOT_IN_PANE: &str = "That process doesn't belong to this pane.";
 const NOT_ALLOWED: &str = "Amber isn't allowed to do that to this process.";
+const STOPPED_AGAIN: &str =
+    "It stopped again because it needs the terminal. Type fg in the pane.";
+const IN_BACKGROUND: &str =
+    "It goes on in the background. Type fg in the pane to bring it back to the front.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
@@ -37,8 +43,12 @@ pub struct Request {
     pub action: TaskSignal,
 }
 
-/// The number of processes reached, or why there were none.
-pub fn act(manager: &SessionManager, request: &Request) -> Result<u32, String> {
+/// The number of processes reached and what is left to do for the user, or why
+/// there were none.
+pub fn act(
+    manager: &SessionManager,
+    request: &Request,
+) -> Result<(u32, Option<&'static str>), String> {
     let session = manager.session(&request.pane).filter(|session| session.is_alive());
     let session = session.ok_or(CLOSED)?;
     let slot = manager.session_slot(&request.pane, &session).ok_or(CLOSED)?;
@@ -56,9 +66,7 @@ pub fn act(manager: &SessionManager, request: &Request) -> Result<u32, String> {
 
     let reached = if !request.whole_tree {
         pane.announce(request.action, main, process);
-        for signal in signals(request.action, main, process) {
-            handle.send(*signal).map_err(explain)?;
-        }
+        deliver(signals(request.action, main, process), |s| handle.send(s)).map_err(explain)?;
         1
     } else {
         if request.action == TaskSignal::ForceEnd {
@@ -85,7 +93,9 @@ pub fn act(manager: &SessionManager, request: &Request) -> Result<u32, String> {
     };
     let detail = format!("{action}: {}{others}", process.name);
     manager.record_recovery_event("info", "task.signal", Some(&request.pane), detail, None);
-    Ok(reached)
+    let continued = request.action == TaskSignal::Continue;
+    let advice = continued.then(|| pane.after_continuing(chosen, request.whole_tree)).flatten();
+    Ok((reached, advice))
 }
 
 fn id(process: &ProcSample) -> (u32, u64) {
@@ -115,19 +125,40 @@ impl Pane<'_> {
             let members = self.members();
             let known = members.iter().map(id).filter(|id| *id == root || seen.contains(id));
             let found: Vec<_> = known.flat_map(|id| task_model::tree(id, &members)).collect();
-            let new: Vec<_> = found.into_iter().filter(|id| seen.insert(*id)).collect();
+            let mut new: Vec<_> = found.into_iter().filter(|id| seen.insert(*id)).collect();
             if new.is_empty() {
                 break;
+            }
+            if action == TaskSignal::ForceEnd {
+                // The kernel continues paused processes that lose their parent.
+                new.reverse();
             }
             for new in new {
                 let Some(handle) = Handle::open(new) else { continue };
                 let Some(process) = members.iter().find(|m| id(m) == new) else { continue };
                 self.announce(action, main, process);
-                let sent = signals(action, main, process).iter().all(|s| handle.send(*s).is_ok());
-                reached += u32::from(sent);
+                let sent = deliver(signals(action, main, process), |s| handle.send(s));
+                reached += u32::from(sent.is_ok());
             }
         }
         reached
+    }
+
+    /// A shell takes the terminal back when its command is paused, and only the
+    /// shell can return it. Until then the command doesn't get any keys, and is
+    /// stopped again if it tries to read them.
+    fn after_continuing(&self, root: (u32, u64), whole_tree: bool) -> Option<&'static str> {
+        thread::sleep(STOPS_AGAIN_WITHIN);
+        let members = self.members();
+        let shell = task_model::main_process(self.session_pid, &members).filter(|m| !m.is_agent)?;
+        let is_command = |group| members.iter().any(|m| m.group == group && m.ppid == shell.pid);
+        let below = if whole_tree { task_model::tree(root, &members) } else { vec![root] };
+        let mut behind = members
+            .iter()
+            .filter(|m| below.contains(&id(m)) && m.in_background && is_command(m.group))
+            .peekable();
+        behind.peek()?;
+        Some(if behind.any(|m| m.paused) { STOPPED_AGAIN } else { IN_BACKGROUND })
     }
 
     /// Tell `amber run` that its agent is about to be ended on purpose.
@@ -165,6 +196,17 @@ fn signals(
 #[cfg(not(unix))]
 fn signals(_: TaskSignal, _: Option<MainProcess>, _: &ProcSample) -> &'static [i32] {
     &[]
+}
+
+/// The first signal is the one that counts. A process may be gone before the
+/// ones that only let it react.
+fn deliver(signals: &[i32], send: impl Fn(i32) -> io::Result<()>) -> io::Result<()> {
+    let (first, rest) = signals.split_first().ok_or(io::ErrorKind::Unsupported)?;
+    send(*first)?;
+    for signal in rest {
+        let _ = send(*signal);
+    }
+    Ok(())
 }
 
 fn explain(error: io::Error) -> String {
@@ -247,5 +289,13 @@ mod tests {
         assert_eq!(explained(libc::ESRCH), ENDED);
         assert_eq!(explained(libc::EPERM), NOT_ALLOWED);
         assert!(explained(libc::ENOSYS).starts_with("That didn't work: "));
+    }
+
+    #[test]
+    fn a_process_that_ends_at_the_first_signal_was_reached() {
+        let gone = || Err(io::Error::from_raw_os_error(libc::ESRCH));
+        let end = [libc::SIGTERM, libc::SIGCONT];
+        assert!(deliver(&end, |signal| if signal == libc::SIGTERM { Ok(()) } else { gone() }).is_ok());
+        assert_eq!(deliver(&end, |_| gone()).map_err(explain), Err(ENDED.into()));
     }
 }

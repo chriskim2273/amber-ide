@@ -225,3 +225,13 @@ they differ, this section applies.
 - **Without control groups** the history covers only the time the window has
   been open. Recording it all the time would mean reading every process on the
   machine every five seconds.
+- **Continuing a paused command.** The shell takes the terminal back when its
+  command is paused, and only the shell can return it. After Continue the answer
+  says so when the command stopped again or goes on in the background: "Type fg
+  in the pane". `TaskActionDone.error` can therefore come with processes that
+  were reached.
+- **Folder, script and ports** are looked up outside every lock and for at most
+  one second. A drive that doesn't answer leaves them out, and holds up neither
+  other lists nor actions.
+- **Force end** reaches children before parents. Otherwise the kernel continues
+  the paused children of a group that lost its parent.

@@ -1997,6 +1997,10 @@ impl Hub {
         inner.task_requests.retain(|_, request| request.since.elapsed() < TASK_ANSWER_WITHIN);
         let open = inner.task_requests.values().filter(|request| request.client == client).count();
         if open >= TASK_REQUESTS_PER_BROWSER {
+            if is_action {
+                let error = Some("Amber is busy right now. Nothing was done.");
+                Self::answer_task_action(inner, client, id, 0, error);
+            }
             return;
         }
         inner.last_task_request += 1;
@@ -6158,6 +6162,10 @@ mod tests {
             daemon.hub.handle_browser(busy, ASK_TASKS);
         }
         assert_eq!(daemon.requests_so_far(), 3);
+        // Nobody is left to wonder whether an action happened.
+        daemon.hub.handle_browser(busy, END_TASK);
+        assert_eq!(json_out(&busy_rx)["error"], "Amber is busy right now. Nothing was done.");
+        assert_eq!(daemon.requests_so_far(), 0);
         daemon.hub.handle_browser(other, ASK_TASKS);
         assert_eq!(daemon.requests_so_far(), 1, "others aren't held up");
         daemon.list(first, "x");

@@ -1,7 +1,7 @@
 {
   "shape": 1,
   "baseline": false,
-  "amber_sha256": "514efb6fb7cc60954e5a54b8589ec3dd265fe045210c9daa80189604be097e30",
+  "amber_sha256": "aabb2c0da90937c690b41834f2c99f98514370b8e947648fe72212c85a1fdb78",
   "box_gb": 6,
   "pane_mb": 1536,
   "passed": true,
@@ -13,16 +13,16 @@
     "report_correct": true
   },
   "figures": {
-    "desktop_gap_ms": 54,
+    "desktop_gap_ms": 56,
     "pause_latency_ms": null,
     "outside_lost": [],
     "agent_launches": 1,
-    "workers_killed": 16,
+    "workers_killed": 15,
     "seconds": 15.3,
-    "peak_mib": 1729,
+    "peak_mib": 1687,
     "cut_short": false,
-    "stalled_percent": 1.71,
-    "session_stalled_percent": 1.11,
+    "stalled_percent": 1.44,
+    "session_stalled_percent": 1.28,
     "oomd_killed": [],
     "events": [
       {
@@ -30,7 +30,7 @@
         "name": "amber-1-1-0-guilty",
         "job": {
           "label": "replay-worker",
-          "rss_kb": 76500,
+          "rss_kb": 76496,
           "certain": false
         },
         "limit_kb": 1572864
@@ -40,7 +40,7 @@
         "name": "amber-1-1-0-guilty",
         "job": {
           "label": "replay-worker",
-          "rss_kb": 109188,
+          "rss_kb": 101028,
           "certain": false
         },
         "limit_kb": 1572864
@@ -50,7 +50,7 @@
         "name": "amber-1-1-0-guilty",
         "job": {
           "label": "replay-worker",
-          "rss_kb": 133792,
+          "rss_kb": 166224,
           "certain": false
         },
         "limit_kb": 1572864

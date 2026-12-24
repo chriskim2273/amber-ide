@@ -60,13 +60,13 @@ export function createBackLevels(win: BackWindow): BackLevels {
   }
 
   win.addEventListener('popstate', (event) => {
-    const level = levelOf(event.state)
-    if (level >= entries) return
-    entries = level
+    // Also after the forward gesture or a reload, when nothing is open for an
+    // entry any more: `settle` leaves it again.
+    entries = levelOf(event.state)
     // By now there may be a new level on top, which isn't meant.
-    if (level !== goingTo) closeAbove(level)
+    if (entries !== goingTo) closeAbove(entries)
     goingTo = null
-    if (after && (level === 0 || !goTo(0))) finish()
+    if (after && (entries === 0 || !goTo(0))) finish()
     settle()
   })
 

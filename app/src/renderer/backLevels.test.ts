@@ -92,6 +92,56 @@ describe('back levels', () => {
     })
   })
 
+  it('still works after the forward gesture', async () => {
+    await lab(async (levels, history, log) => {
+      levels.open(() => log.push('window'))
+      const close = levels.open(() => log.push('first'))
+      await settled()
+      close()
+      await settled()
+      // The sheet is gone, so there is nothing to go forward to.
+      history.go(1)
+      await settled()
+      await settled()
+      expect(history.state).toMatchObject({ amberPocketSheet: 1 })
+      expect(log).toEqual([])
+
+      for (const name of ['second', 'third']) {
+        const done = levels.open(() => log.push(name))
+        await settled()
+        done()
+        await settled()
+        await settled()
+      }
+      levels.closeAll(() => log.push('then'))
+      await settled()
+      expect(log).toEqual(['window', 'then'])
+      expect(history.at).toBe(1)
+    })
+  })
+
+  it('still works after a reload inside the second level', async () => {
+    await lab(async (_levels, history, log) => {
+      history.pushState({ amberZoom: true })
+      history.pushState({ amberZoom: true, amberPocketSheet: 1 })
+      history.pushState({ amberZoom: true, amberPocketSheet: 2 })
+      const levels = createBackLevels(window)
+      history.back()
+      await settled()
+      await settled()
+      // Both sheets are gone, so one gesture leaves both entries.
+      expect(history.state).toEqual({ amberZoom: true })
+      for (const name of ['first', 'second']) {
+        levels.open(() => log.push(name))
+        await settled()
+        levels.closeAll(() => log.push('then'))
+        await settled()
+        await settled()
+      }
+      expect(log).toEqual(['first', 'then', 'second', 'then'])
+    })
+  })
+
   it('closes everything and then goes on, also from a level that is just closing', async () => {
     await lab(async (levels, history, log) => {
       levels.open(() => log.push('window'))

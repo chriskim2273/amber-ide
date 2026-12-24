@@ -241,6 +241,39 @@ fn check_that_actions_reach_only_what_was_chosen(client: &mut Client, dir: &Path
     client.pane_when(pane, |pane| pane.process_count == 1);
 }
 
+/// The shell took the terminal back when the program was paused.
+fn check_that_a_program_waiting_for_the_terminal_is_reported(client: &mut Client, dir: &Path) {
+    let pane = "amber-1-1-0-fg";
+    client.create(pane, dir);
+    client.type_line(pane, "cat");
+    let listed = client.pane_when(pane, |pane| named(pane, "cat").is_some());
+    let cat = named(&listed, "cat").map(|cat| (cat.pid, cat.start_time)).unwrap();
+    assert_eq!(client.act(pane, cat, TaskSignal::Pause, false), Ok(1));
+    std::thread::sleep(Duration::from_millis(300));
+    for tree in [false, true] {
+        let stopped = client.act(pane, cat, TaskSignal::Continue, tree).unwrap_err();
+        assert_eq!(stopped, "It stopped again because it needs the terminal. Type fg in the pane.");
+    }
+    client.type_line(pane, "fg");
+    client.pane_when(pane, |pane| pane.paused_count == 0);
+    assert_eq!(client.act(pane, cat, TaskSignal::ForceEnd, false), Ok(1));
+
+    // One that doesn't read goes on, but Ctrl-C no longer reaches it.
+    client.type_line(pane, "sleep 300");
+    let listed = client.pane_when(pane, |pane| named(pane, "sleep").is_some());
+    let sleep = named(&listed, "sleep").map(|sleep| (sleep.pid, sleep.start_time)).unwrap();
+    assert_eq!(client.act(pane, sleep, TaskSignal::Pause, false), Ok(1));
+    std::thread::sleep(Duration::from_millis(300));
+    let background = client.act(pane, sleep, TaskSignal::Continue, false).unwrap_err();
+    assert_eq!(
+        background,
+        "It goes on in the background. Type fg in the pane to bring it back to the front."
+    );
+    client.type_line(pane, "fg");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(client.act(pane, sleep, TaskSignal::Continue, false), Ok(1), "it is in front");
+}
+
 fn check_that_nothing_outside_the_pane_is_reached(client: &mut Client, dir: &Path) {
     let (pane, neighbour) = ("amber-1-1-0-act", "amber-1-1-1-next");
     for name in [pane, neighbour] {
@@ -277,10 +310,13 @@ fn check_that_a_program_cannot_outrun_being_ended(client: &mut Client, dir: &Pat
     std::fs::write(dir.join("many.py"), program).unwrap();
     client.create(pane, dir);
     client.type_line(pane, "python3 many.py");
-    let listed = client.pane_when(pane, |pane| pane.process_count > 10);
+    // A shell that is starting runs other programs.
+    let listed = client.pane_when(pane, |pane| {
+        pane.process_count > 10 && named(pane, "python3").is_some()
+    });
     let top = named(&listed, "python3").unwrap();
     let reached = client.act(pane, (top.pid, top.start_time), TaskSignal::ForceEnd, true).unwrap();
-    assert!(reached > 10, "{reached}");
+    assert!(reached >= listed.process_count - 1, "all but the shell: {reached}");
     let left = client.pane_when(pane, |pane| pane.process_count == 1);
     assert_eq!(left.processes.unwrap()[0].pid, left.main.unwrap().pid, "only the shell is left");
 }
@@ -298,6 +334,13 @@ fn check_that_ending_the_shell_closes_the_pane(client: &mut Client, dir: &Path) 
 fn actions_reach_only_what_was_chosen() {
     let daemon = daemon_inside();
     check_that_actions_reach_only_what_was_chosen(&mut Client::connect(&daemon.socket), daemon.dir.path());
+}
+
+#[test]
+fn a_program_waiting_for_the_terminal_is_reported() {
+    let daemon = daemon_inside();
+    let mut client = Client::connect(&daemon.socket);
+    check_that_a_program_waiting_for_the_terminal_is_reported(&mut client, daemon.dir.path());
 }
 
 #[test]
@@ -325,7 +368,8 @@ fn every_action_is_in_the_event_journal_and_refusals_are_not() {
     let pane = "amber-1-1-0-act";
     client.create(pane, daemon.dir.path());
     client.type_line(pane, "bash -c 'sleep 301 & sleep 302 & wait'");
-    let listed = client.pane_when(pane, |pane| pane.process_count == 4);
+    let sleeps = |pane: &PaneTasks| pane.processes.iter().flatten().filter(|p| p.name == "sleep").count();
+    let listed = client.pane_when(pane, |pane| sleeps(pane) == 2);
     let shell = listed.main.unwrap().pid;
     let job = listed.processes.iter().flatten().find(|p| p.parent == shell).unwrap();
     let id = (job.pid, job.start_time);
@@ -364,7 +408,7 @@ fn amber_top_prints_one_table_or_report() {
     let mut client = Client::connect(&daemon.socket);
     client.create("amber-1-1-0-a", daemon.dir.path());
     client.type_line("amber-1-1-0-a", "sleep 300");
-    client.pane_when("amber-1-1-0-a", |pane| pane.process_count == 2);
+    client.pane_when("amber-1-1-0-a", |pane| named(pane, "sleep").is_some());
 
     let table = amber_top(&daemon.socket, "--once");
     let table = String::from_utf8(table.stdout).unwrap();
@@ -374,28 +418,60 @@ fn amber_top_prints_one_table_or_report() {
     assert!(named(&report.panes[0], "sleep").is_some());
 }
 
+/// Answers each client in turn with what `answers` returns for a message.
+fn played_daemon(
+    socket: &Path,
+    clients: usize,
+    answers: impl Fn(&ControlMsg) -> Option<ControlMsg> + Send + 'static,
+) {
+    let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    std::thread::spawn(move || {
+        for _ in 0..clients {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (mut decoder, mut buf) = (Decoder::new(), [0u8; 4096]);
+            while let Ok(count @ 1..) = stream.read(&mut buf) {
+                decoder.feed(&buf[..count]);
+                while let Some(frame) = decoder.next_frame().unwrap() {
+                    let Frame::Control(msg) = frame else { continue };
+                    if let Some(answer) = answers(&msg) {
+                        stream.write_all(&proto::encode(&Frame::Control(answer))).unwrap();
+                    }
+                }
+            }
+        }
+    });
+}
+
 #[test]
 fn amber_top_says_that_the_daemon_is_too_old() {
     let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("s");
-    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    std::thread::spawn(move || {
-        for features in [Some(vec!["capabilities".to_string()]), None] {
-            let (mut stream, _) = listener.accept().unwrap();
-            if let Some(features) = features {
-                let reply = Frame::Control(ControlMsg::Capabilities { features });
-                stream.write_all(&proto::encode(&reply)).unwrap();
-            }
-            // Until the client gives up.
-            let _ = std::io::copy(&mut stream, &mut std::io::sink());
-        }
+    let sessions = |msg: &ControlMsg| {
+        matches!(msg, ControlMsg::ListSessionsDetailed).then(|| ControlMsg::Sessions { sessions: vec![] })
+    };
+    let (new, old) = (dir.path().join("new"), dir.path().join("old"));
+    played_daemon(&new, 1, |msg| {
+        let features = vec!["capabilities".to_string()];
+        matches!(msg, ControlMsg::GetCapabilities).then_some(ControlMsg::Capabilities { features })
     });
-    for _ in 0..2 {
+    // One from before capabilities ignores the question.
+    played_daemon(&old, 1, sessions);
+    for socket in [new, old] {
         let output = amber_top(&socket, "--once");
         assert_eq!(output.status.code(), Some(1));
         let error = String::from_utf8_lossy(&output.stderr).into_owned();
         assert!(error.contains("this daemon has no task manager yet. Restart amber to use it"), "{error}");
     }
+}
+
+#[test]
+fn amber_top_does_not_advise_a_restart_when_the_daemon_is_only_slow() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("s");
+    played_daemon(&socket, 1, |_| None);
+    let output = amber_top(&socket, "--once");
+    assert_eq!(output.status.code(), Some(1));
+    let error = String::from_utf8_lossy(&output.stderr).to_lowercase();
+    assert!(error.contains("doesn't answer right now") && !error.contains("restart"), "{error}");
 }
 
 /// `amber top` in a terminal of its own, and everything it has printed.
@@ -529,6 +605,9 @@ fn processes_are_only_listed_for_live_panes_that_are_open() {
     let mut client = Client::connect(&daemon.socket);
     for name in ["amber-1-1-0-a", "amber-1-1-1-b"] {
         client.create(name, daemon.dir.path());
+        // A shell that is starting runs other programs.
+        client.type_line(name, "exec sleep 300");
+        client.pane_when(name, |pane| pane.process_count == 1 && named(pane, "sleep").is_some());
     }
     let report = client.tasks(&["amber-1-1-1-b", "amber-9-9-9-closed"]);
     let mut names: Vec<_> = report.panes.iter().map(|p| p.name.as_str()).collect();
@@ -580,6 +659,87 @@ fn a_client_that_never_reads_does_not_hold_up_another() {
         assert_eq!(client.tasks(&[]).panes.len(), 1);
     }
     assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+}
+
+/// How many threads this user may have before that process gets no new ones.
+/// Its limit alone is changed, and programs run by root aren't limited.
+fn limit_threads(pid: u32, limit: Option<u64>) {
+    let mut now = libc::rlimit64 { rlim_cur: 0, rlim_max: 0 };
+    let pid = pid as libc::pid_t;
+    // Safety: both pointers are to values that live long enough.
+    unsafe {
+        assert_eq!(libc::prlimit64(pid, libc::RLIMIT_NPROC, std::ptr::null(), &mut now), 0);
+        now.rlim_cur = limit.unwrap_or(now.rlim_max);
+        assert_eq!(libc::prlimit64(pid, libc::RLIMIT_NPROC, &now, std::ptr::null_mut()), 0);
+    }
+}
+
+#[test]
+fn the_daemon_stays_when_no_more_threads_can_be_started() {
+    // Safety: geteuid(2) can't fail and touches nothing.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    struct Ended(std::process::Child);
+    impl Drop for Ended {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("s");
+    let mut daemon = Ended(
+        Command::new(env!("CARGO_BIN_EXE_amber"))
+            .args(["daemon", "--root"])
+            .arg(dir.path().join("state"))
+            .arg("--socket")
+            .arg(&socket)
+            .env("HOME", dir.path())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let pane = "amber-1-1-0-a";
+    let mut client = Client::connect(&socket);
+    client.create(pane, dir.path());
+    client.type_line(pane, "sleep 300");
+    let listed = client.pane_when(pane, |pane| named(pane, "sleep").is_some());
+    let sleep = named(&listed, "sleep").map(|sleep| (sleep.pid, sleep.start_time)).unwrap();
+
+    limit_threads(daemon.0.id(), Some(0));
+    client.ask(1_000, &[pane], true);
+    let refused = client.act(pane, sleep, TaskSignal::End, false).unwrap_err();
+    assert!(refused.contains("Nothing was done"), "{refused}");
+    assert!(is_running(sleep));
+    let mut turned_away = UnixStream::connect(&socket).unwrap();
+    turned_away.set_read_timeout(Some(WAIT)).unwrap();
+    assert!(!matches!(turned_away.read(&mut [0u8; 16]), Ok(1..)));
+    assert!(daemon.0.try_wait().unwrap().is_none(), "the daemon ended");
+
+    limit_threads(daemon.0.id(), None);
+    assert_eq!(client.act(pane, sleep, TaskSignal::End, false), Ok(1));
+    assert_eq!(Client::connect(&socket).tasks(&[]).panes.len(), 1);
+}
+
+#[test]
+fn an_action_is_answered_even_if_there_is_too_much_to_do() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("s");
+    let manager = Arc::new(SessionManager::new(dir.path().join("state")).unwrap());
+    let tasks = amber::tasks::Tasks::new(Arc::clone(&manager), "/proc/meminfo".into());
+    let daemon = Daemon::new(manager, Arc::new(Watchers::new())).with_tasks(Arc::clone(&tasks));
+    let listener = prepare_socket(&socket).unwrap();
+    std::thread::spawn(move || daemon.serve(listener));
+    let mut client = Client::connect(&socket);
+    client.create("amber-1-1-0-a", dir.path());
+
+    let busy: Vec<_> = (0..1_000).map_while(|n| tasks.admit(n)).collect();
+    let refused = client.act("amber-1-1-0-a", (1, 1), TaskSignal::End, false).unwrap_err();
+    assert!(refused.contains("Nothing was done"), "{refused}");
+    drop(busy);
+    let refused = client.act("amber-1-1-0-a", (1, 1), TaskSignal::End, false).unwrap_err();
+    assert_eq!(refused, ENDED);
 }
 
 /// A daemon of its own, in a control group systemd delegates to it.

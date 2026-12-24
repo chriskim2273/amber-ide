@@ -25,6 +25,10 @@ pub struct ProcSample {
     pub cpu_ticks: u64,
     /// Stopped by a signal until someone continues it.
     pub paused: bool,
+    /// Processes of one command have the same one.
+    pub group: u32,
+    /// Another group has the terminal, so keys don't get here.
+    pub in_background: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -57,6 +61,9 @@ pub(crate) struct Stat {
     pub cpu_ticks: u64,
     pub start_time: u64,
     pub paused: bool,
+    pub group: u32,
+    /// The group that has the terminal, if there is a terminal.
+    pub in_front: Option<u32>,
 }
 
 /// `/proc/<pid>/stat`. The name is in brackets, may itself contain brackets and
@@ -72,6 +79,8 @@ pub(crate) fn parse_stat(line: &[u8]) -> Option<Stat> {
         name,
         paused: *fields.first()? == "T",
         ppid: fields.get(1)?.parse().ok()?,
+        group: fields.get(2)?.parse().ok()?,
+        in_front: fields.get(5)?.parse().ok().filter(|group| *group > 0),
         cpu_ticks: number(11)? + number(12)?,
         start_time: number(19)?,
     })
@@ -108,6 +117,8 @@ fn sample_one(pid: u32) -> Option<ProcSample> {
         rss_kb: pages * page_kb(),
         cpu_ticks: stat.cpu_ticks,
         paused: stat.paused,
+        group: stat.group,
+        in_background: stat.in_front.is_some_and(|front| front != stat.group),
     })
 }
 
@@ -132,6 +143,8 @@ fn sample_one(pid: u32) -> Option<ProcSample> {
         rss_kb: task.pti_resident_size / 1024,
         cpu_ticks: mach_to_micros(task.pti_total_user.saturating_add(task.pti_total_system)),
         paused: info.pbi_status == libc::SSTOP,
+        group: info.pbi_pgid,
+        in_background: info.e_tpgid != 0 && info.e_tpgid != info.pbi_pgid,
     })
 }
 
@@ -363,6 +376,7 @@ mod tests {
         let stat = parse_stat(&stat_line("a) S 1 (b", 'R')).unwrap();
         assert_eq!(stat.name, "a) S 1 (b");
         assert_eq!((stat.ppid, stat.cpu_ticks, stat.start_time), (7, 200, 98765));
+        assert_eq!((stat.group, stat.in_front), (42, None), "it has no terminal");
         assert!(parse_stat(b"").is_none());
         assert!(parse_stat(b"42 (cut").is_none());
     }

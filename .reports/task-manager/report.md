@@ -30,14 +30,42 @@ No daemon logged a message it couldn't read.
 
 | | Result |
 |---|---|
-| Rust workspace | 1434 passed, plus `pi_reboot`: failed once in the parallel run, then passed 3 of 3 alone (known to fail sometimes on main) |
+| Rust workspace | 1440 passed (lib 968, other crates 299, integration 173). One `resume_attach` test failed once while all suites ran at once, see below |
 | Rust, delegated control groups | 15 passed |
 | clippy, warnings as errors | clean |
-| App | 1721 passed, 1 skipped |
+| App | 1723 passed, 1 skipped |
 | typecheck, `build`, `build:web` | clean |
-| crash replay, both shapes | passed (`replay-shape-*.json`) |
+| crash replay | shape 1 passed; shape 2 passed 8 of 11 times, with the released binary 8 of 9, see below |
 | macOS (arm64), `cargo check` | compiles |
 | Windows (gnu), `cargo check` | compiles once the error that main also has in `layout_cas.rs:272` is patched |
+
+`a_replacement_attach_never_receives_a_superseded_forwarders_queued_chunk` in
+`resume_attach` is sensitive to load. With 24 busy loops on 20 cores it failed 6
+of 150 times here and 16 of 150 times with main's build. This branch doesn't
+change the code it tests.
+
+Shape 2 of the crash replay fails its check "report_correct" now and then, with
+the released binary too: memory stays just below the limit after the right pane
+was paused, so a second notice about memory outside Amber follows. Nothing
+outside was killed in any of the 20 runs. In the 19 whose figures were kept, the
+right pane was paused within 250 ms and the desktop stood still for at most
+72 ms.
+
+## After the independent review
+
+The reviewer found nothing critical and four important problems. All were
+reproduced, got a test that failed first, and are fixed:
+
+| Problem | Now |
+|---|---|
+| When no thread could be started, the accept loop ended the daemon and every session | the request is refused, the daemon goes on |
+| On phones, buttons in sheets did nothing after the forward gesture or a reload | they work |
+| A script on a drive that doesn't answer blocked all lists and could swallow "End" | that list comes after one second without the details, everything else at once |
+| After Continue, a shell's command stopped again or went on in the background without a word | the answer says "Type fg in the pane" |
+
+Also fixed: `amber top` advised a restart when the daemon was only slow; a
+successful End could read "already ended"; Force end reached the parent first,
+so the kernel briefly continued the paused children.
 
 ## Looked at live
 

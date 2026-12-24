@@ -1,7 +1,7 @@
 {
   "shape": 2,
   "baseline": false,
-  "amber_sha256": "514efb6fb7cc60954e5a54b8589ec3dd265fe045210c9daa80189604be097e30",
+  "amber_sha256": "aabb2c0da90937c690b41834f2c99f98514370b8e947648fe72212c85a1fdb78",
   "box_gb": 6,
   "pane_mb": 1536,
   "passed": true,
@@ -14,16 +14,16 @@
     "pause_latency_ms": true
   },
   "figures": {
-    "desktop_gap_ms": 56,
-    "pause_latency_ms": 103,
+    "desktop_gap_ms": 60,
+    "pause_latency_ms": 206,
     "outside_lost": [],
     "agent_launches": 1,
     "workers_killed": 0,
     "seconds": 18.6,
-    "peak_mib": 5666,
+    "peak_mib": 5987,
     "cut_short": false,
     "stalled_percent": 0.0,
-    "session_stalled_percent": 0.4,
+    "session_stalled_percent": 0.0,
     "oomd_killed": [],
     "events": [
       {
@@ -31,7 +31,7 @@
         "name": "amber-1-1-0-guilty",
         "job": {
           "label": "replay-worker",
-          "rss_kb": 2360708,
+          "rss_kb": 2688072,
           "certain": true
         },
         "limit_kb": 0
@@ -41,7 +41,7 @@
         "name": "amber-1-1-0-guilty",
         "job": {
           "label": "replay-worker",
-          "rss_kb": 2360708,
+          "rss_kb": 2688072,
           "certain": true
         },
         "limit_kb": 0

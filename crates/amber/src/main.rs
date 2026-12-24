@@ -3127,9 +3127,19 @@ fn run_limit(socket: &Path, arg: &str, size: Option<&str>) -> anyhow::Result<()>
 /// `amber top`. Without a terminal it prints one table, like `--once`.
 fn run_top(socket: &Path, once: bool, json: bool) -> anyhow::Result<()> {
     let mut stream = connect_daemon(socket)?;
-    let features = fetch_features(&mut stream, std::time::Duration::from_secs(3));
-    // A daemon from before capabilities doesn't answer at all.
-    if !features.is_ok_and(|all| all.iter().any(|f| f == proto::FEATURE_TASK_MANAGER)) {
+    let features = match fetch_features(&mut stream, std::time::Duration::from_secs(3)) {
+        Ok(features) => features,
+        // A daemon from before capabilities ignores that question, but not this
+        // one. A slow one answers neither, or the first one late.
+        Err(_) => {
+            stream.write_all(&proto::encode(&Frame::Control(ControlMsg::ListSessionsDetailed)))?;
+            match read_memory_reply(&mut stream, DAEMON_REPLY_TIMEOUT, &["Capabilities", "Sessions"]) {
+                Ok(ControlMsg::Sessions { .. }) => Vec::new(),
+                _ => anyhow::bail!("Amber doesn't answer right now. Try again in a moment"),
+            }
+        }
+    };
+    if !features.iter().any(|f| f == proto::FEATURE_TASK_MANAGER) {
         anyhow::bail!("this daemon has no task manager yet. Restart amber to use it");
     }
     let mut ask = |open: Vec<String>, history| {

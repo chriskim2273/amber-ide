@@ -1064,8 +1064,8 @@ pub enum ControlMsg {
         whole_tree: bool,
         action: TaskSignal,
     },
-    /// Daemon -> client: how many processes the action reached. With `error`,
-    /// nothing was done and the text says why.
+    /// Daemon -> client: how many processes the action reached. `error` is for
+    /// the user: why nothing was done or, if something was, what is left to do.
     TaskActionDone {
         request_id: u64,
         #[serde(default)]

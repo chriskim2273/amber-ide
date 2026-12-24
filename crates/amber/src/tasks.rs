@@ -5,11 +5,13 @@
 //! two seconds and shared by all clients.
 //!
 //! None of this may run on a connection's read thread, and reading `/proc`
-//! never happens while the manager's session table is locked.
+//! never happens while the manager's session table is locked. A script can be
+//! on a drive that doesn't answer, so looking there holds no lock at all.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -38,6 +40,10 @@ const BUSIEST_APPS: usize = 4;
 const MAX_REQUESTS: usize = 64;
 /// One connection can serve several browsers, but not take all places.
 const MAX_PER_CONNECTION: usize = 16;
+/// How long a list waits for the scripts, folders and ports of its processes.
+const LOOKUP_TIME: Duration = Duration::from_secs(1);
+/// More are only needed when some of them are stuck.
+const MAX_LOOKUPS: usize = 4;
 
 const SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos"));
 
@@ -52,6 +58,9 @@ pub struct Tasks {
     /// Last CPU reading of each pane, for its history.
     readings: Mutex<HashMap<u32, Reading>>,
     list: Mutex<Option<List>>,
+    /// How many times something was done to a process.
+    actions: AtomicU64,
+    lookups: Arc<Lookups>,
     /// Requests being worked on, by connection.
     requests: Mutex<HashMap<usize, usize>>,
 }
@@ -67,9 +76,8 @@ struct List {
     before: Look,
     now: Look,
     asked_at: Instant,
-    outdated: bool,
-    /// Slow to find out, so kept for everyone who asks for this list.
-    details: HashMap<(u32, u64), (Details, Vec<u16>)>,
+    /// Value of [`Tasks::actions`] before looking.
+    actions: u64,
 }
 
 struct Look {
@@ -135,6 +143,8 @@ impl Tasks {
             histories: Mutex::default(),
             readings: Mutex::default(),
             list: Mutex::default(),
+            actions: AtomicU64::default(),
+            lookups: Lookups::new(proc_facts::details),
             requests: Mutex::default(),
         })
     }
@@ -174,8 +184,8 @@ impl Tasks {
             let source = TASKS_SOURCE_UNAVAILABLE.into();
             return TasksReport { sampled_at_ms: unix_ms(), source, ..TasksReport::default() };
         }
-        let mut list = lock(&self.list);
-        let list = self.refresh(&mut list);
+        let mut locked = lock(&self.list);
+        let list = self.refresh(&mut locked);
         list.asked_at = Instant::now();
         let open: HashSet<&str> = open.iter().map(String::as_str).collect();
         let mut report = self.report(list, &open);
@@ -186,6 +196,9 @@ impl Tasks {
                 pane.history = Some(own.map(History::points).unwrap_or_default());
             }
         }
+        let sampled_at = list.now.at;
+        drop(locked);
+        self.lookups.add_details(&mut report, sampled_at);
         report
     }
 
@@ -193,8 +206,9 @@ impl Tasks {
     fn refresh<'a>(&self, slot: &'a mut Option<List>) -> &'a mut List {
         let recent = slot.take().filter(|list| list.now.at.elapsed() < WATCH_FOR);
         let list = match recent {
-            Some(list) if !list.outdated && list.now.at.elapsed() < LIST_MAX_AGE => list,
+            Some(list) if self.is_current(&list) => list,
             recent => {
+                let actions = self.actions.load(Ordering::SeqCst);
                 let asked_at = recent.as_ref().map(|list| list.asked_at);
                 let before = match recent {
                     // Too short ago to measure CPU use from there.
@@ -208,17 +222,19 @@ impl Tasks {
                 };
                 let now = self.look();
                 let asked_at = asked_at.unwrap_or(now.at);
-                List { before, now, asked_at, outdated: false, details: HashMap::new() }
+                List { before, now, asked_at, actions }
             }
         };
         slot.insert(list)
     }
 
+    fn is_current(&self, list: &List) -> bool {
+        list.actions == self.actions.load(Ordering::SeqCst) && list.now.at.elapsed() < LIST_MAX_AGE
+    }
+
     /// Something was done to a process: the next list has to show it.
     pub fn look_again(&self) {
-        if let Some(list) = lock(&self.list).as_mut() {
-            list.outdated = true;
-        }
+        self.actions.fetch_add(1, Ordering::SeqCst);
     }
 
     fn forget_unwatched(&self, now: Instant) {
@@ -339,8 +355,8 @@ impl Tasks {
         }
     }
 
-    fn report(&self, list: &mut List, open: &HashSet<&str>) -> TasksReport {
-        let List { before, now, details, .. } = list;
+    fn report(&self, list: &List, open: &HashSet<&str>) -> TasksReport {
+        let List { before, now, .. } = list;
         let elapsed = now.at.duration_since(before.at);
         let source = if self.grouped { TASKS_SOURCE_CGROUP2 } else { TASKS_SOURCE_PROCESS_TREE };
         let cpu_before: HashMap<_, _> =
@@ -358,7 +374,7 @@ impl Tasks {
             .iter()
             .map(|pane| {
                 let earlier = before.pane(pane);
-                describe(pane, earlier, elapsed, open.contains(pane.name.as_str()), details)
+                describe(pane, earlier, elapsed, open.contains(pane.name.as_str()))
             })
             .collect();
         TasksReport {
@@ -465,7 +481,6 @@ fn describe(
     before: Option<&PaneLook>,
     elapsed: Duration,
     open: bool,
-    details: &mut HashMap<(u32, u64), (Details, Vec<u16>)>,
 ) -> PaneTasks {
     let main = pane.session_pid.and_then(|pid| task_model::main_process(pid, &pane.members));
     let left_behind = pane
@@ -498,34 +513,105 @@ fn describe(
         left_behind: left_behind.contains(&process.pid),
         ..TaskProcess::default()
     });
-    let (mut listed, not_listed) =
+    let (listed, not_listed) =
         task_model::largest(processes.collect(), main.map(|main| main.pid), MAX_LISTED);
-    add_details(&mut listed, details);
     tasks.processes = Some(listed);
     tasks.not_listed = not_listed;
     tasks
 }
 
-fn add_details(
-    processes: &mut [TaskProcess],
-    known: &mut HashMap<(u32, u64), (Details, Vec<u16>)>,
-) {
-    let id = |process: &TaskProcess| (process.pid, process.start_time);
-    let new: Vec<_> = processes.iter().map(id).filter(|id| !known.contains_key(id)).collect();
-    let mut ports = proc_facts::listening_ports(&new.iter().map(|(pid, _)| *pid).collect::<Vec<_>>());
-    for id in new {
-        known.insert(id, (proc_facts::details(id.0), ports.remove(&id.0).unwrap_or_default()));
+type ProcessId = (u32, u64);
+
+/// Finds out what takes longer: script, folder and ports of a process. Shared by
+/// everyone who asks for the same list.
+struct Lookups {
+    find: Box<dyn Fn(u32) -> Details + Send + Sync>,
+    state: Mutex<LookupState>,
+    finished: Condvar,
+}
+
+#[derive(Default)]
+struct LookupState {
+    known: HashMap<ProcessId, Known>,
+    /// With the time it started. One that is stuck stays here.
+    running: HashMap<ProcessId, Instant>,
+    threads: usize,
+}
+
+struct Known {
+    details: Details,
+    ports: Vec<u16>,
+    at: Instant,
+}
+
+impl Lookups {
+    fn new(find: impl Fn(u32) -> Details + Send + Sync + 'static) -> Arc<Self> {
+        let find = Box::new(find);
+        Arc::new(Self { find, state: Mutex::default(), finished: Condvar::new() })
     }
-    for process in processes {
-        let Some((details, ports)) = known.get(&id(process)) else { continue };
-        let name = std::mem::take(&mut process.name);
-        (process.name, process.script) = name_and_script(name, details.script.clone());
-        process.folder = details.folder.as_ref().map(|folder| {
-            let folder = proc_facts::printable(&folder.to_string_lossy());
-            folder.trim_end_matches(" (deleted)").chars().take(MAX_FOLDER_CHARS).collect()
-        });
-        process.ports = ports.clone();
-        process.age_s = proc_facts::age_seconds(process.start_time);
+
+    /// Complete the processes in this report. What isn't found in time is left
+    /// out, or as old as it is.
+    fn add_details(self: &Arc<Self>, report: &mut TasksReport, sampled_at: Instant) {
+        let mut processes: Vec<&mut TaskProcess> =
+            report.panes.iter_mut().filter_map(|pane| pane.processes.as_mut()).flatten().collect();
+        let ids: Vec<ProcessId> = processes.iter().map(|p| (p.pid, p.start_time)).collect();
+        let state = self.look_up(&ids, sampled_at);
+        for (process, id) in processes.iter_mut().zip(ids) {
+            process.age_s = proc_facts::age_seconds(process.start_time);
+            let Some(Known { details, ports, .. }) = state.known.get(&id) else { continue };
+            let name = std::mem::take(&mut process.name);
+            (process.name, process.script) = name_and_script(name, details.script.clone());
+            process.folder = details.folder.as_ref().map(|folder| {
+                let folder = proc_facts::printable(&folder.to_string_lossy());
+                folder.trim_end_matches(" (deleted)").chars().take(MAX_FOLDER_CHARS).collect()
+            });
+            process.ports = ports.clone();
+        }
+    }
+
+    /// Look at the processes nobody has looked at since then, and wait for it,
+    /// but not for long.
+    fn look_up(self: &Arc<Self>, ids: &[ProcessId], since: Instant) -> MutexGuard<'_, LookupState> {
+        let mut state = lock(&self.state);
+        let LookupState { known, running, threads } = &mut *state;
+        known.retain(|id, known| known.at >= since || running.contains_key(id) || ids.contains(id));
+        let is_new = |id: &&ProcessId| {
+            !running.contains_key(id) && known.get(id).is_none_or(|known| known.at < since)
+        };
+        let new: Vec<ProcessId> = ids.iter().filter(is_new).copied().collect();
+        if !new.is_empty() && *threads < MAX_LOOKUPS {
+            let (lookups, wanted) = (Arc::clone(self), new.clone());
+            if thread::Builder::new().spawn(move || lookups.run(&wanted)).is_ok() {
+                *threads += 1;
+                running.extend(new.into_iter().map(|id| (id, Instant::now())));
+            }
+        }
+        loop {
+            let left = |started: &Instant| LOOKUP_TIME.saturating_sub(started.elapsed());
+            let longest = ids.iter().filter_map(|id| state.running.get(id)).map(left).max();
+            match longest {
+                Some(left) if !left.is_zero() => {
+                    let waited = self.finished.wait_timeout(state, left);
+                    state = waited.unwrap_or_else(PoisonError::into_inner).0;
+                }
+                _ => return state,
+            }
+        }
+    }
+
+    fn run(&self, ids: &[ProcessId]) {
+        let pids: Vec<u32> = ids.iter().map(|(pid, _)| *pid).collect();
+        let mut ports = proc_facts::listening_ports(&pids);
+        for id in ids {
+            let details = (self.find)(id.0);
+            let ports = ports.remove(&id.0).unwrap_or_default();
+            let mut state = lock(&self.state);
+            state.known.insert(*id, Known { details, ports, at: Instant::now() });
+            state.running.remove(id);
+        }
+        lock(&self.state).threads -= 1;
+        self.finished.notify_all();
     }
 }
 
@@ -660,6 +746,99 @@ mod tests {
             let history = pane.history.expect("asked for");
             assert_eq!(history.cpu.len(), history.memory_mb.len());
             history.cpu.len()
+        }
+    }
+
+    #[test]
+    fn a_drive_that_does_not_answer_holds_up_nothing_else() {
+        let mut bench = bench(&["amber-1-1-0-a", "amber-1-1-1-b"]);
+        let pid = |name: &str| bench.manager.session(name).unwrap().pid().unwrap();
+        let (stuck, fine) = (pid("amber-1-1-0-a"), pid("amber-1-1-1-b"));
+        let drive = Arc::new(Mutex::new(()));
+        let answering = Arc::clone(&drive);
+        Arc::get_mut(&mut bench.tasks).unwrap().lookups = Lookups::new(move |pid| {
+            if pid == stuck {
+                drop(lock(&answering));
+            }
+            Details { script: Some("found".into()), folder: None }
+        });
+        let answer = |open: &str| {
+            let started = Instant::now();
+            let report = bench.tasks.answer(&[open.into()], true);
+            let pane = report.panes.into_iter().find(|pane| pane.name == open).unwrap();
+            let process = pane.processes.unwrap().swap_remove(0);
+            (process.pid, process.script.is_some(), started.elapsed())
+        };
+
+        let gone = lock(&drive);
+        thread::scope(|scope| {
+            let waiting = scope.spawn(|| answer("amber-1-1-0-a"));
+            eventually(|| !lock(&bench.tasks.lookups.state).running.is_empty());
+            let started = Instant::now();
+            bench.tasks.look_again();
+            bench.tasks.forget_unwatched(Instant::now());
+            assert!(started.elapsed() < LOOKUP_TIME / 4, "{:?}", started.elapsed());
+            let (pid, found, took) = answer("amber-1-1-1-b");
+            assert_eq!((pid, found), (fine, true));
+            assert!(took < LOOKUP_TIME, "{took:?}");
+            assert!(!waiting.join().unwrap().1, "its name is all there is");
+        });
+        // Nobody waits twice, and no more threads pile up.
+        for _ in 0..3 {
+            let (pid, found, took) = answer("amber-1-1-0-a");
+            assert_eq!((pid, found), (stuck, false));
+            assert!(took < LOOKUP_TIME, "{took:?}");
+            bench.tasks.look_again();
+        }
+        assert_eq!(lock(&bench.tasks.lookups.state).threads, 1);
+
+        drop(gone);
+        eventually(|| lock(&bench.tasks.lookups.state).threads == 0);
+        assert!(answer("amber-1-1-0-a").1);
+    }
+
+    #[test]
+    fn everyone_with_the_same_list_gets_the_details_that_are_looked_up_once() {
+        let looked = Arc::new(AtomicU64::default());
+        let counted = Arc::clone(&looked);
+        let lookups = Lookups::new(move |_| {
+            thread::sleep(Duration::from_millis(50));
+            counted.fetch_add(1, Ordering::SeqCst);
+            Details { script: Some("found".into()), folder: None }
+        });
+        let own = std::process::id();
+        let list = |start_time| {
+            let process = TaskProcess { pid: own, start_time, ..TaskProcess::default() };
+            let pane = PaneTasks { processes: Some(vec![process]), ..PaneTasks::default() };
+            TasksReport { panes: vec![pane], ..TasksReport::default() }
+        };
+        let is_complete = |report: &TasksReport| {
+            report.panes[0].processes.as_ref().unwrap()[0].script.as_deref() == Some("found")
+        };
+        let sampled_at = Instant::now();
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let mut report = list(7);
+                    lookups.add_details(&mut report, sampled_at);
+                    assert!(is_complete(&report));
+                });
+            }
+        });
+        assert_eq!(looked.load(Ordering::SeqCst), 1);
+
+        // A newer list looks again, and forgets who isn't there any more.
+        lookups.add_details(&mut list(7), Instant::now());
+        assert_eq!(looked.load(Ordering::SeqCst), 2);
+        lookups.add_details(&mut list(8), Instant::now());
+        assert_eq!(lock(&lookups.state).known.keys().collect::<Vec<_>>(), [&(own, 8)]);
+    }
+
+    fn eventually(mut check: impl FnMut() -> bool) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !check() {
+            assert!(Instant::now() < end);
+            thread::sleep(Duration::from_millis(5));
         }
     }
 
