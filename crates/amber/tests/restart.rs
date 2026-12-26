@@ -57,6 +57,7 @@ fn sessions_and_scrollback_survive_manager_restart() {
 /// Poll until the ring's write counter holds still (shell startup/prompt
 /// output has landed), so snapshot-skip assertions measure the snapshot
 /// rather than a late prompt byte.
+#[cfg(unix)]
 fn wait_ring_quiet(sess: &PtySession) {
     let mut last = sess.scrollback_written();
     let deadline = Instant::now() + Duration::from_secs(10);

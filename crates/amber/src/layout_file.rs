@@ -110,17 +110,15 @@ fn same_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
 }
 
 fn same_metadata(left: &fs::Metadata, right: &fs::Metadata) -> bool {
-    if !same_file(left, right) || left.len() != right.len() || left.modified().ok() != right.modified().ok() {
-        return false;
-    }
+    let same = same_file(left, right)
+        && left.len() == right.len()
+        && left.modified().ok() == right.modified().ok();
     #[cfg(unix)]
-    {
+    let same = {
         use std::os::unix::fs::MetadataExt;
-        if left.ctime() != right.ctime() || left.ctime_nsec() != right.ctime_nsec() {
-            return false;
-        }
-    }
-    true
+        same && left.ctime() == right.ctime() && left.ctime_nsec() == right.ctime_nsec()
+    };
+    same
 }
 
 fn open_regular(path: &Path) -> Result<Option<File>, ReadError> {

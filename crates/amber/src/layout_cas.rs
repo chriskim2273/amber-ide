@@ -268,9 +268,9 @@ fn process_start_identity(pid: u32) -> Result<Option<String>, ()> {
 #[cfg(target_os = "windows")]
 fn process_start_identity(pid: u32) -> Result<Option<String>, ()> {
     let script = format!(
-        "$p = Get-Process -Id {pid} -ErrorAction SilentlyContinue; "
-            + "if ($null -eq $p) {{ Write-Output AMBER_PROCESS_NOT_FOUND }} "
-            + "else {{ try {{ Write-Output $p.StartTime.ToFileTimeUtc() }} catch {{ exit 2 }} }}"
+        "$p = Get-Process -Id {pid} -ErrorAction SilentlyContinue; \
+         if ($null -eq $p) {{ Write-Output AMBER_PROCESS_NOT_FOUND }} \
+         else {{ try {{ Write-Output $p.StartTime.ToFileTimeUtc() }} catch {{ exit 2 }} }}"
     );
     let output = Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])

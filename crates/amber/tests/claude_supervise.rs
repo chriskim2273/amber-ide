@@ -324,6 +324,7 @@ fn create_private_session(root: &Path, socket: &Path, name: &str) {
     create_private_session_of_kind(root, socket, name, "claude");
 }
 
+#[cfg(target_os = "linux")]
 fn create_private_session_of_kind(root: &Path, socket: &Path, name: &str, kind: &str) {
     let output = private_amber_command(
         root,

@@ -1,4 +1,6 @@
-use std::fs::{self, OpenOptions};
+use std::fs;
+#[cfg(unix)]
+use std::fs::OpenOptions;
 use std::io;
 #[cfg(unix)]
 use std::io::{Read, Write};
@@ -495,6 +497,17 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
+    /// Where an app of this name has to be: on macOS inside an app bundle.
+    #[cfg(unix)]
+    fn app_path(root: &Path, name: &str) -> PathBuf {
+        if !cfg!(target_os = "macos") {
+            return root.join(name);
+        }
+        let folder = root.join("Amber.app/Contents/MacOS");
+        fs::create_dir_all(&folder).unwrap();
+        folder.join(name)
+    }
+
     #[cfg(unix)]
     fn executable(path: &Path) {
         fs::write(path, "#!/bin/sh\n").unwrap();
@@ -586,7 +599,7 @@ mod tests {
     fn validates_private_owned_registration_and_separate_argv() {
         let dir = tempfile::tempdir().unwrap();
         secure_root(dir.path());
-        let exe = dir.path().join("Amber IDE");
+        let exe = app_path(dir.path(), "Amber IDE");
         executable(&exe);
         write_record(dir.path(), &exe);
         let loaded = load_launcher(dir.path()).unwrap();
@@ -703,7 +716,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         secure_root(dir.path());
         let socket = dir.path().join("ready.sock");
-        let exe = dir.path().join("fake app");
+        let exe = app_path(dir.path(), "fake app");
         executable(&exe);
         write_record(dir.path(), &exe);
         let token = dir.path().join("browser-host-token");

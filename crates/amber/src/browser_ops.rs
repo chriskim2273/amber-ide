@@ -3,6 +3,7 @@
 //! `amber web` talks to `browser-host.sock` with the UI role. The
 //! `browser-host-token` never leaves this module.
 
+#[cfg(unix)]
 use std::io::{Read, Write};
 use std::path::Path;
 use std::time::Duration;
@@ -11,7 +12,9 @@ use serde_json::{json, Value};
 
 use crate::browser_host_ctl;
 
+#[cfg(unix)]
 const MAX_JSON: usize = 1024 * 1024;
+#[cfg(unix)]
 const MAX_BINARY: usize = 10 * 1024 * 1024;
 
 #[derive(Debug)]
@@ -33,6 +36,7 @@ pub struct UiReply {
     pub events: Vec<Value>,
 }
 
+#[cfg(unix)]
 fn encode(value: &Value) -> Result<Vec<u8>, OpsError> {
     let body = serde_json::to_vec(value).map_err(|_| OpsError::new(500, "INTERNAL_ERROR"))?;
     if body.len() > MAX_JSON {
@@ -44,6 +48,7 @@ fn encode(value: &Value) -> Result<Vec<u8>, OpsError> {
     Ok(out)
 }
 
+#[cfg(unix)]
 fn read_frame(stream: &mut impl Read, max: usize) -> Result<Vec<u8>, OpsError> {
     let mut prefix = [0_u8; 4];
     stream
@@ -60,6 +65,7 @@ fn read_frame(stream: &mut impl Read, max: usize) -> Result<Vec<u8>, OpsError> {
     Ok(body)
 }
 
+#[cfg(unix)]
 fn read_json(stream: &mut impl Read) -> Result<Value, OpsError> {
     let body = read_frame(stream, MAX_JSON)?;
     serde_json::from_slice(&body).map_err(|_| OpsError::new(502, "BROWSER_HOST_UNAVAILABLE"))
@@ -200,10 +206,9 @@ pub fn json_err(error: &OpsError) -> (u16, String) {
     (status, body)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::io::Write;
     use std::os::unix::net::UnixListener;
     use std::thread;
 
@@ -222,7 +227,6 @@ mod tests {
         serde_json::from_slice(&body).unwrap()
     }
 
-    #[cfg(unix)]
     #[test]
     fn ui_roundtrip_does_not_echo_the_token_and_returns_the_host_result() {
         let dir = tempfile::tempdir().unwrap();
@@ -260,7 +264,6 @@ mod tests {
         server.join().unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn ui_role_rejected_as_invalid_request_is_reported_as_outdated_host() {
         let dir = tempfile::tempdir().unwrap();
@@ -285,7 +288,6 @@ mod tests {
         server.join().unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn context_then_command_share_one_connection() {
         let dir = tempfile::tempdir().unwrap();
@@ -319,7 +321,6 @@ mod tests {
         server.join().unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn send_talks_to_a_live_host_without_registering_a_launcher() {
         use std::os::unix::fs::PermissionsExt;

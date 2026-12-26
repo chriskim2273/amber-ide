@@ -671,7 +671,7 @@ impl SessionManager {
         self
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn with_reopen_probe(mut self, shell: impl Into<OsString>) -> Self {
         self.test_shell = Some(shell.into());
         self.reopen_probe = true;
@@ -1718,7 +1718,7 @@ impl SessionManager {
     /// Test-facing wrapper around `persist_live_cwd_component`. Like the
     /// old `try_persist_live_cwd` it discards the outcome — production
     /// paths use the component directly and report it.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn persist_live_cwd(
         &self,
         name: &str,
@@ -2900,7 +2900,7 @@ impl SessionManager {
         )
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn suspend_for_pressure_with_clock(
         &self,
         name: &str,
@@ -5072,6 +5072,7 @@ pub(crate) mod tests {
     }
 
     /// Run `body` while nobody can use the session table.
+    #[cfg(unix)]
     pub(crate) fn while_sessions_are_locked(mgr: &SessionManager, body: impl FnOnce()) {
         let _sessions = mgr.sessions.lock().unwrap();
         body();
@@ -9340,19 +9341,23 @@ pub(crate) mod tests {
         mgr.remove(from).unwrap();
     }
 
+    #[cfg(unix)]
     fn workload_max(cgroup_root: &Path, slot: u32) -> String {
         let path = cgroup_root.join(format!("session-{slot}/workload/memory.max"));
         std::fs::read_to_string(path).unwrap().trim().to_string()
     }
 
+    #[cfg(unix)]
     fn default_limit_kb() -> u64 {
         crate::pane_limit::default_pane_max_kb(crate::procinfo::total_memory_kb().unwrap())
     }
 
+    #[cfg(unix)]
     fn info_of(mgr: &SessionManager, name: &str) -> SessionInfo {
         mgr.session_infos().unwrap().into_iter().find(|info| info.name == name).unwrap()
     }
 
+    #[cfg(unix)]
     fn limit_events(mgr: &SessionManager, event: &str) -> usize {
         let events = mgr.recovery_events(100).unwrap();
         let levels: Vec<_> =

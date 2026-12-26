@@ -252,17 +252,16 @@ impl Handle {
 }
 
 /// Without a handle, checking right before every signal is the best there is.
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 struct Handle((u32, u64));
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 impl Handle {
     fn open((pid, start_time): (u32, u64)) -> Option<Self> {
         (pid > 0 && procinfo::process_start_time(pid) == Some(start_time))
             .then_some(Self((pid, start_time)))
     }
 
-    #[cfg(unix)]
     fn send(&self, signal: libc::c_int) -> io::Result<()> {
         let (pid, start_time) = self.0;
         if procinfo::process_start_time(pid) != Some(start_time) {
@@ -272,8 +271,18 @@ impl Handle {
         let result = unsafe { libc::kill(pid as libc::pid_t, signal) };
         if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
     }
+}
 
-    #[cfg(not(unix))]
+/// Windows has no signals to send.
+#[cfg(not(unix))]
+struct Handle;
+
+#[cfg(not(unix))]
+impl Handle {
+    fn open((pid, start_time): (u32, u64)) -> Option<Self> {
+        (pid > 0 && procinfo::process_start_time(pid) == Some(start_time)).then_some(Self)
+    }
+
     fn send(&self, _signal: i32) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
     }

@@ -484,6 +484,7 @@ pub fn render(f: &LayoutFile, sessions: &[SessionInfo]) -> serde_json::Value {
 mod tests {
     use super::*;
     use std::fs;
+    #[cfg(unix)]
     use std::io::Write;
 
     /// A sidecar with the exact shape `app/src/shared/layoutFile.ts` writes:
