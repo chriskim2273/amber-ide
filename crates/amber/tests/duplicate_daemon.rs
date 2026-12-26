@@ -9,6 +9,7 @@
 //! how a Pi pane loses its recording and comes back as a bare shell.
 //!
 //! Binding first makes the loser exit immediately, touching no session state.
+#![cfg(unix)]
 
 use amber::manager::SessionManager;
 use amber_core::state::{SessionKind, StateStore};
@@ -36,7 +37,6 @@ fn restore_events(store: &StateStore) -> usize {
         .count()
 }
 
-#[cfg(unix)]
 #[test]
 fn a_losing_duplicate_daemon_never_restores_sessions() {
     let dir = tempfile::tempdir().unwrap();

@@ -1519,7 +1519,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn reclaim_try_wait_error_keeps_the_supervisor_recoverable() {
-        let mut child = Command::new("/bin/true").spawn().unwrap();
+        let mut child = Command::new("true").spawn().unwrap();
         reap_outside_child(&child);
         let mut kill_called = false;
 
@@ -1568,7 +1568,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn reclaim_echild_without_cgroup_never_signals_the_stale_pid() {
-        let mut child = Command::new("/bin/true").spawn().unwrap();
+        let mut child = Command::new("true").spawn().unwrap();
         reap_outside_child(&child);
         let mut kill_called = false;
 
@@ -1586,7 +1586,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn cgroup_error_is_not_masked_by_an_exited_direct_child() {
-        let mut child = Command::new("/bin/true").spawn().unwrap();
+        let mut child = Command::new("true").spawn().unwrap();
         reap_outside_child(&child);
         let mut kill_called = false;
 
@@ -2281,6 +2281,7 @@ mod tests {
         assert!(!ending.explains(RunClass::Success, at + END_IS_RECENT * 2));
         assert!(!ending.explains(RunClass::UserInterrupt, at));
         // A paused agent reacts whenever its pane goes on.
+        #[cfg(unix)]
         assert!(ending.explains(RunClass::Signaled, at + END_IS_RECENT * 100));
     }
 

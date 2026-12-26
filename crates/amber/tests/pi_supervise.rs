@@ -4,6 +4,7 @@
 //! (desktop, `amber web`, the web build). This is Pi's only lever: it reads
 //! SSH_CONNECTION/SSH_CLIENT/MOSH_CONNECTION in exactly one place,
 //! `copyToClipboard`, and only when `remote || !copied`.
+#![cfg(unix)]
 
 use amber::supervisor::{supervise_agent, Agent, SuperviseOutcome, SuspendControl};
 use amber_core::state::{ClaudeMeta, StateStore};
@@ -11,7 +12,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-#[cfg(unix)]
 fn write_fake_pi(dir: &Path, _session_id: &str) -> PathBuf {
     let bin = dir.join("bin");
     fs::create_dir_all(&bin).unwrap();
@@ -28,15 +28,6 @@ exit 0
     path
 }
 
-#[cfg(windows)]
-fn write_fake_pi(dir: &Path, session_id: &str) -> PathBuf {
-    // Windows path is exercised by the shim-handling tests elsewhere; this
-    // supervision env assertion is Linux/macOS-only in nature (SSH_* vars).
-    let _ = (dir, session_id);
-    unimplemented!("pi_supervise SSH_CONNECTION assertion is unix-only")
-}
-
-#[cfg(unix)]
 #[test]
 fn pi_agent_child_is_told_its_session_is_remote() {
     let dir = tempfile::tempdir().unwrap();
@@ -71,7 +62,6 @@ fn pi_agent_child_is_told_its_session_is_remote() {
     assert!(env.contains("amber_session=work"), "got:\n{env}");
 }
 
-#[cfg(unix)]
 #[test]
 fn pi_legacy_id_only_recording_is_not_guessed_or_replaced_with_fresh() {
     // A fresh Pi session (no recorded id) spawns with no `--session` arg, but

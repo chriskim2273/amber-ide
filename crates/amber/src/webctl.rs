@@ -242,7 +242,8 @@ mod tests {
     #[test]
     fn lifecycle_argv_names_the_web_unit_only() {
         for argv in [start_argv(), stop_argv(), restart_argv(), is_active_argv()] {
-            let joined = format!("{} {}", argv.cmd, argv.args.join(" "));
+            let joined = format!("{} {}", argv.cmd, argv.args.join(" "))
+                .replace("__UNIT__", &unit_path(Path::new("/home/u")).to_string_lossy());
             assert!(
                 joined.contains("amber-web") || joined.contains("com.amber-ide.web"),
                 "lifecycle argv must never target the daemon unit: {joined}"

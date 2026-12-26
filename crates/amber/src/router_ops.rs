@@ -5,15 +5,20 @@
 //! from the 0600 state file and talk to 127.0.0.1 only.
 
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(not(windows))]
+use std::path::PathBuf;
 use std::time::Duration;
 
 use serde_json::{json, Value};
 
+#[cfg(not(windows))]
 use crate::platform;
 use crate::router_pi;
+#[cfg(not(windows))]
 use crate::routerctl;
 use crate::web;
+#[cfg(not(windows))]
 use crate::webctl;
 
 /// Lifecycle verbs the desktop dialog and the hosted `/app` UI may send.
@@ -54,15 +59,16 @@ impl OpsError {
 /// host that can actually reach the unit and the 0600 files. Never mints a
 /// token, never includes one, never includes a plaintext provider key.
 pub fn status_json(root: &Path, port: u16) -> String {
-    let home = platform::user_home().unwrap_or_else(|| PathBuf::from("."));
-    let unit = routerctl::unit_path(&home);
     #[cfg(windows)]
     let unit_state = "unsupported";
     #[cfg(not(windows))]
-    let unit_state = match run_argv(&routerctl::is_active_argv(), &unit) {
-        Ok(o) if o.status.success() => "active",
-        Ok(_) => "inactive",
-        Err(_) => "unknown",
+    let unit_state = {
+        let home = platform::user_home().unwrap_or_else(|| PathBuf::from("."));
+        match run_argv(&routerctl::is_active_argv(), &routerctl::unit_path(&home)) {
+            Ok(o) if o.status.success() => "active",
+            Ok(_) => "inactive",
+            Err(_) => "unknown",
+        }
     };
     let token = web::read_secret(root, router_pi::TOKEN_FILE);
     let live = token.as_deref().and_then(|t| fetch_router_status(port, t));
@@ -141,10 +147,10 @@ pub fn run_action(root: &Path, port: u16, action: &str) -> Result<(), OpsError> 
     #[cfg(windows)]
     {
         let _ = (root, port);
-        return Err(OpsError::new(
+        Err(OpsError::new(
             501,
             "managed amber-router lifecycle is not supported on Windows; run `amber-router serve` manually",
-        ));
+        ))
     }
     #[cfg(not(windows))]
     {
@@ -241,6 +247,7 @@ fn enable(unit: &Path, port: u16) -> Result<(), OpsError> {
     Ok(())
 }
 
+#[cfg(not(windows))]
 fn run_unit(a: &webctl::Argv, unit: &Path) -> Result<(), OpsError> {
     let out = run_argv(a, unit).map_err(|e| OpsError::new(500, e.to_string()))?;
     if out.status.success() {
@@ -258,6 +265,7 @@ fn run_unit(a: &webctl::Argv, unit: &Path) -> Result<(), OpsError> {
     }
 }
 
+#[cfg(not(windows))]
 fn run_argv(a: &webctl::Argv, unit: &Path) -> std::io::Result<std::process::Output> {
     let uid = current_uid();
     let args: Vec<String> = a
@@ -268,6 +276,7 @@ fn run_argv(a: &webctl::Argv, unit: &Path) -> std::io::Result<std::process::Outp
     std::process::Command::new(&a.cmd).args(&args).output()
 }
 
+#[cfg(not(windows))]
 fn current_uid() -> String {
     std::process::Command::new("id")
         .arg("-u")

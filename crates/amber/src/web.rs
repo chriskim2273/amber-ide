@@ -95,7 +95,7 @@ use amber_core::tasks::TaskSignal;
 use amber_core::proto::{self, ControlMsg, Decoded, Decoder, Frame, SessionInfo};
 use serde_json::Value;
 use crate::transport::{self, LocalReader};
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use crate::transport::LocalWriter;
 
 use crate::layout_cas;
@@ -6104,12 +6104,15 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn json_out(rx: &Receiver<Out>) -> serde_json::Value {
         let Out::Text(text) = recv_out(rx) else { panic!("expected text") };
         serde_json::from_str(&text).unwrap()
     }
 
+    #[cfg(unix)]
     const ASK_TASKS: &str = r#"{"t":"tasks","id":1,"open":["a"],"history":false}"#;
+    #[cfg(unix)]
     const END_TASK: &str = r#"{"t":"task-action","id":1,"name":"a","pid":41,"startTime":7,"wholeTree":false,"action":"end"}"#;
 
     #[cfg(unix)]
@@ -6392,18 +6395,23 @@ mod tests {
             }
         }
 
-        first.shutdown(Shutdown::Read).unwrap();
+        // Linux refuses the write at once. macOS doesn't, so there the frame has
+        // to be too big for the socket and time out.
+        if cfg!(target_os = "linux") {
+            first.shutdown(Shutdown::Read).unwrap();
+        }
         {
             let mut inner = hub.inner.lock().unwrap();
             assert!(inner.daemon.is_some());
-            Hub::write_daemon(&mut inner, &Frame::Control(ControlMsg::WatchSessions));
+            let bytes = vec![0; upstream::MAX_QUEUED_BYTES / 2];
+            Hub::write_daemon(&mut inner, &Frame::Data { session: "s1".into(), bytes });
         }
         // The writer is asynchronous now (W3): the enqueued frame fails
         // on its writer thread, whose callback then drops the daemon
         // handle and shuts the socket down to wake the reader. The
         // contract is unchanged — the handle goes away and the link
         // reconnects — only the timing moved off the caller's lock.
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + DAEMON_WRITE_TIMEOUT + Duration::from_secs(2);
         while hub.inner.lock().unwrap().daemon.is_some() {
             assert!(
                 Instant::now() < deadline,
@@ -6845,6 +6853,8 @@ mod tests {
         conn_write_half.shutdown().unwrap();
         viewer_write.shutdown().unwrap();
         let mut reconnected_viewer: Option<LocalWriter> = None;
+        // Kept open: a dropped control link reconnects and takes the viewer's turn.
+        let mut control_link = None;
         for _ in 0..2 {
             let conn = listener.accept().unwrap();
             conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -6852,9 +6862,12 @@ mod tests {
             let first = FrameReader::new(&mut read_half).next();
             if matches!(first, Frame::Control(ControlMsg::Attach { name, .. }) if name == "s1") {
                 reconnected_viewer = Some(write_half);
+            } else {
+                control_link = Some((read_half, write_half));
             }
         }
         let mut viewer_write = reconnected_viewer.expect("viewer never reconnected on its own");
+        assert!(control_link.is_some(), "the control link never reconnected");
         conn_write(&mut viewer_write, &Frame::Control(ControlMsg::AttachBacklog {
             name: "s1".into(), epoch: 1, end_offset: 23, full: true,
         }));
@@ -6963,20 +6976,21 @@ mod tests {
         viewer_write.shutdown().unwrap();
         let mut reconnected_viewer: Option<LocalWriter> = None;
         let mut reconnect_resume = None;
+        let mut control_link = None;
         for _ in 0..2 {
             let conn = listener.accept().unwrap();
             conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let (mut read_half, write_half) = conn.into_split().unwrap();
-            if let Frame::Control(ControlMsg::Attach { name, resume, .. }) =
-                FrameReader::new(&mut read_half).next()
-            {
-                if name == "s1" {
+            match FrameReader::new(&mut read_half).next() {
+                Frame::Control(ControlMsg::Attach { name, resume, .. }) if name == "s1" => {
                     reconnected_viewer = Some(write_half);
                     reconnect_resume = resume;
                 }
+                _ => control_link = Some((read_half, write_half)),
             }
         }
         let mut viewer_write = reconnected_viewer.expect("viewer never reconnected on its own");
+        assert!(control_link.is_some(), "the control link never reconnected");
         // THE regression assertion: the reconnect attach must NOT resend
         // the initial epoch-9/offset-5 cursor.
         assert_eq!(

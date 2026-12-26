@@ -407,12 +407,12 @@ impl Tasks {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     fn is_watched(&self) -> bool {
         lock(&self.list).is_some()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     fn drop_list(&self) {
         *lock(&self.list) = None;
     }
@@ -645,7 +645,7 @@ struct MachineCpu {
 
 /// The first lines of `/proc/stat`: time spent by all cores together, then by
 /// each core.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn parse_machine_cpu(stat: &str) -> Option<MachineCpu> {
     let mut lines = stat.lines();
     // user nice system idle iowait irq softirq steal. Guests are part of user.

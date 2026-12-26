@@ -135,7 +135,7 @@ mod imp {
         }
 
         pub fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
-            self.0.set_read_timeout(timeout)
+            unless_peer_is_gone(self.0.set_read_timeout(timeout))
         }
 
         pub fn read_with_timeout(
@@ -143,12 +143,26 @@ mod imp {
             buf: &mut [u8],
             timeout: std::time::Duration,
         ) -> io::Result<usize> {
-            self.0.set_read_timeout(Some(timeout))?;
+            unless_peer_is_gone(self.0.set_read_timeout(Some(timeout)))?;
             self.0.read(buf)
         }
 
         pub fn set_write_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
-            self.0.set_write_timeout(timeout)
+            unless_peer_is_gone(self.0.set_write_timeout(timeout))
+        }
+    }
+
+    /// macOS refuses to set a timeout on a socket whose peer has hung up. Such a
+    /// socket never blocks, so it needs none, and what the peer sent before it
+    /// left still has to be read.
+    fn unless_peer_is_gone(set: io::Result<()>) -> io::Result<()> {
+        match set {
+            Err(error)
+                if cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::EINVAL) =>
+            {
+                Ok(())
+            }
+            other => other,
         }
     }
 
@@ -180,7 +194,7 @@ mod imp {
             buf: &mut [u8],
             timeout: std::time::Duration,
         ) -> io::Result<usize> {
-            self.0.set_read_timeout(Some(timeout))?;
+            unless_peer_is_gone(self.0.set_read_timeout(Some(timeout)))?;
             self.0.read(buf)
         }
     }
@@ -222,6 +236,7 @@ mod imp {
                     io::Error::new(io::ErrorKind::BrokenPipe, "local writer is shut down")
                 })?
                 .set_write_timeout(timeout)
+                .or_else(|error| unless_peer_is_gone(Err(error)))
         }
 
         #[cfg(test)]
@@ -246,6 +261,25 @@ mod imp {
     /// In-process Unix stream pair used only by transport parity tests.
     pub fn test_pair() -> io::Result<(LocalStream, LocalStream)> {
         UnixStream::pair().map(|(client, server)| (LocalStream(client), LocalStream(server)))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn what_a_peer_sent_before_it_hung_up_is_still_read() {
+            let timeout = std::time::Duration::from_secs(5);
+            let (mut client, server) = test_pair().unwrap();
+            client.write_all(b"last words").unwrap();
+            drop(client);
+
+            let (mut reader, writer) = server.into_split().unwrap();
+            writer.set_write_timeout(Some(timeout)).unwrap();
+            let mut heard = [0; 32];
+            let read = reader.read_with_timeout(&mut heard, timeout).unwrap();
+            assert_eq!(&heard[..read], b"last words");
+        }
     }
 }
 

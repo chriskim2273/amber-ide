@@ -63,7 +63,7 @@ fn next_epoch() -> u64 {
     // daemon lifetimes never share an epoch sequence (a client reconnecting to
     // a RESTARTED daemon must fall back to a full replay, not a delta against
     // a stream that no longer exists).
-    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
         (v == 1).then(|| {
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

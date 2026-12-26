@@ -68,9 +68,10 @@ for exe_name in amber-ide amber-ide-app; do
   mkdir -p "$TMP/fakeapp"
   # A REAL binary, not a #!-script: a script's /proc cmdline starts with the
   # interpreter, so argv[0] would be `bash` and the test would pass against a
-  # broken script for the wrong reason.
-  cp "$(command -v sleep)" "$TMP/fakeapp/$exe_name"
-  "$TMP/fakeapp/$exe_name" 30 & victim=$!
+  # broken script for the wrong reason. Not `sleep`: where the coreutils are one
+  # program, it refuses to run under another name.
+  cp "$(command -v bash)" "$TMP/fakeapp/$exe_name"
+  "$TMP/fakeapp/$exe_name" -c 'read -r -t 30 <> <(:)' & victim=$!
   # Wait for /proc to show the real argv (exec has to have happened).
   for _ in $(seq 1 50); do
     [[ -r "/proc/$victim/cmdline" ]] && grep -qa "$exe_name" "/proc/$victim/cmdline" && break
