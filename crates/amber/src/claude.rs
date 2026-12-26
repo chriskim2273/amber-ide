@@ -256,21 +256,8 @@ pub fn resolve_bin_with(
     extra_env: &[(String, String)],
 ) -> Option<PathBuf> {
     let flag = if login { "-lic" } else { "-c" };
-    let out = Command::new(shell)
-        .arg(flag)
-        .arg(format!("command -v {bin}"))
-        .envs(extra_env.iter().cloned())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if path.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(path))
-    }
+    crate::platform::ask_shell(shell.as_ref(), flag, &format!("command -v {bin}"), extra_env)
+        .map(PathBuf::from)
 }
 
 /// Resolve an executable from PATH with Windows `PATHEXT` semantics. The
@@ -1022,6 +1009,40 @@ mod tests {
         let resolved =
             resolve_claude_with("sh", false, &[("PATH".to_string(), path_env)]).unwrap();
         assert_eq!(resolved, fake);
+    }
+
+    /// A home folder with a fake `claude` on PATH and `startup` as `.profile`.
+    #[cfg(unix)]
+    fn resolve_from_login_shell(startup: &str) -> (Option<PathBuf>, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempdir().unwrap();
+        let fake = home.path().join("claude");
+        std::fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let profile = format!("PATH={}:/bin:/usr/bin\n{startup}\n", home.path().display());
+        std::fs::write(home.path().join(".profile"), profile).unwrap();
+        let env = [("HOME".to_string(), home.path().display().to_string())];
+        (resolve_claude_with("sh", true, &env), fake)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_ignores_what_the_startup_files_print() {
+        for startup in [
+            "echo 'Welcome back!'; echo",
+            "printf 'no line end> '",
+            "trap 'echo goodbye' EXIT",
+        ] {
+            let (resolved, fake) = resolve_from_login_shell(startup);
+            assert_eq!(resolved, Some(fake), "startup file: {startup}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_is_none_when_the_startup_files_end_the_shell() {
+        let (resolved, _) = resolve_from_login_shell("echo 'Welcome back!'; exit 0");
+        assert_eq!(resolved, None);
     }
 
     #[test]

@@ -16,7 +16,11 @@ fn fixtures(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
     let shell = dir.join("login-shell");
     let claude = dir.join("claude");
     let args = dir.join("args.bin");
-    executable(&shell, "#!/bin/sh\nprintf '%s\\n' \"$FAKE_CLAUDE\"\n");
+    // Like a real login shell: prints a greeting, then runs what `-lic` asks.
+    executable(
+        &shell,
+        "#!/bin/sh\necho 'Welcome back!'\nPATH=\"${FAKE_CLAUDE%/*}:$PATH\"\neval \"$2\"\n",
+    );
     executable(
         &claude,
         r##"#!/bin/sh

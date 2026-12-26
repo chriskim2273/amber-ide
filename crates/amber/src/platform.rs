@@ -492,6 +492,33 @@ pub fn default_shell() -> OsString {
     }
 }
 
+/// What `script` prints when the user's shell runs it, or `None` if it fails or
+/// never runs.
+///
+/// Startup files may print a greeting first and logout files a farewell last,
+/// so only the line right after our own marker counts.
+pub fn ask_shell(
+    shell: &std::ffi::OsStr,
+    flag: &str,
+    script: &str,
+    extra_env: &[(String, String)],
+) -> Option<String> {
+    const MARKER: &str = "__amber_answer__\n";
+    let out = std::process::Command::new(shell)
+        .arg(flag)
+        .arg(format!("echo {}; {script}", MARKER.trim_end()))
+        .envs(extra_env.iter().cloned())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let printed = String::from_utf8_lossy(&out.stdout);
+    let (_, answer) = printed.rsplit_once(MARKER)?;
+    let line = answer.lines().next()?.trim();
+    (!line.is_empty()).then(|| line.to_string())
+}
+
 /// Give the windowless Windows daemon safe standard handles. A GUI-subsystem
 /// process launched from HKCU Run can receive null handles; Rust diagnostics
 /// written before the listener loop may otherwise block startup indefinitely.

@@ -130,21 +130,12 @@ fn login_path() -> Option<&'static String> {
 /// pane's programs and claude's own hooks (which run `node`) fail.
 #[cfg(unix)]
 fn capture_login_path() -> Option<String> {
-    let shell = crate::platform::default_shell();
-    let out = std::process::Command::new(&shell)
-        .arg("-lic")
-        .arg("printf %s \"$PATH\"")
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if path.is_empty() {
-        None
-    } else {
-        Some(path)
-    }
+    login_path_from(&crate::platform::default_shell(), &[])
+}
+
+#[cfg(unix)]
+fn login_path_from(shell: &std::ffi::OsStr, extra_env: &[(String, String)]) -> Option<String> {
+    crate::platform::ask_shell(shell, "-lic", "printf '%s\\n' \"$PATH\"", extra_env)
 }
 
 #[cfg(not(unix))]
@@ -5273,6 +5264,18 @@ pub(crate) mod tests {
         }
         for name in &live {
             mgr.remove(name).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn login_path_ignores_what_the_startup_files_print() {
+        for startup in ["echo 'Welcome back!'", "trap 'echo goodbye' EXIT"] {
+            let home = tempdir().unwrap();
+            std::fs::write(home.path().join(".profile"), format!("PATH=/opt/tools:/usr/bin:/bin\n{startup}\n")).unwrap();
+            let env = [("HOME".to_string(), home.path().display().to_string())];
+            let path = login_path_from("sh".as_ref(), &env);
+            assert_eq!(path.as_deref(), Some("/opt/tools:/usr/bin:/bin"), "startup file: {startup}");
         }
     }
 
