@@ -189,7 +189,8 @@ mod tests {
     #[test]
     fn lifecycle_argv_never_targets_the_daemon_or_the_web_unit() {
         for a in [start_argv(), stop_argv(), restart_argv(), is_active_argv()] {
-            let joined = format!("{} {}", a.cmd, a.args.join(" "));
+            let joined = format!("{} {}", a.cmd, a.args.join(" "))
+                .replace("__UNIT__", &unit_path(Path::new("/home/u")).to_string_lossy());
             assert!(
                 joined.contains("amber-router") || joined.contains("com.amber-ide.router"),
                 "{joined}"

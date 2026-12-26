@@ -418,12 +418,9 @@ impl PtySession {
                 // first): the gap to the next frame's first byte decides
                 // quiet (interactive echo) vs bulk window below.
                 let mut last_flush_ms = monotonic_ms();
-                'stream: loop {
-                    // Idle: block until the first bytes of a new frame.
-                    let mut batch = match chunk_rx.recv() {
-                        Ok(chunk) => chunk,
-                        Err(_) => break 'stream, // EOF, nothing pending
-                    };
+                // Idle: block until the first bytes of a new frame. An error is
+                // EOF with nothing pending.
+                'stream: while let Ok(mut batch) = chunk_rx.recv() {
                     // First bytes open a coalescing window; the frame closes
                     // when the window elapses, the size cap is hit, or the
                     // stream ends (EOF must flush the tail). After an idle
@@ -1776,9 +1773,9 @@ mod tests {
         // other must be coalesced into shared frames before fan-out — never
         // one frame per pty read. The child emits 50 distinct small writes
         // ~2 ms apart (each lands as its own pty read); unbatched delivery
-        // yields ~50 frames, ~16 ms batching yields roughly 100ms/16ms ≈ 7.
-        // Assert by frame COUNT with a generous margin (<= 20), never by
-        // tight wall-clock, so CI load can't flake it. Content equality also
+        // yields ~50 frames. A frame closes at the earliest one window after
+        // the one before it, so the time taken limits their number however
+        // slow the machine is. Content equality also
         // proves ordering and losslessness across batch boundaries.
         let mut cmd = CommandBuilder::new("sh");
         cmd.arg("-c");
@@ -1787,6 +1784,7 @@ mod tests {
         let (_id, backlog, rx) = sess.subscribe();
         assert!(backlog.is_empty(), "child ran before subscribe could race it");
 
+        let start = Instant::now();
         let mut frames = 0usize;
         let mut acc: Vec<u8> = Vec::new();
         // Drain until the channel closes (child exit closes it).
@@ -1803,10 +1801,12 @@ mod tests {
             acc, expected,
             "bytes were lost, duplicated, or reordered across batches"
         );
+        let elapsed = start.elapsed();
+        let windows = (elapsed.as_millis() / BATCH_WINDOW.as_millis()) as usize;
         assert!(
-            frames <= 20,
-            "50 rapid writes arrived in {frames} frames — output is not being \
-             coalesced into ~16 ms batches (spec §9)"
+            frames <= windows + 2,
+            "50 rapid writes arrived in {frames} frames within {elapsed:?} — output \
+             is not being coalesced into ~16 ms batches (spec §9)"
         );
         assert!(frames >= 2, "sanity: expected multiple frames, got {frames}");
     }
@@ -1900,9 +1900,8 @@ mod tests {
         );
 
         // Integration: single-byte echoes after a 30 ms idle gap must not
-        // wait out the 16 ms bulk window. Median of 20 samples, so one
-        // loaded-CI scheduling spike cannot flake the assertion; with the
-        // old fixed window every sample would sit at >=16 ms.
+        // wait out the 16 ms bulk window. With the old fixed window every
+        // one of the 20 samples would sit at >=16 ms.
         let cmd = CommandBuilder::new("cat");
         let sess = PtySession::spawn(cmd, 24, 80, 4096).unwrap();
         let (_id, _backlog, rx) = sess.subscribe();
@@ -1919,10 +1918,11 @@ mod tests {
             samples.push(t.elapsed());
         }
         samples.sort();
-        let median = samples[samples.len() / 2];
+        // The window delays every echo, a busy machine only some of them.
+        let quick = samples[samples.len() / 4];
         assert!(
-            median < Duration::from_millis(8),
-            "quiet echo median {median:?} held by the batch window \
+            quick < Duration::from_millis(8),
+            "even the quickest quarter of the echoes took {quick:?}: held by the batch window \
              (samples: {samples:?})"
         );
     }

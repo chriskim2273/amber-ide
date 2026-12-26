@@ -29,13 +29,14 @@ describe('installBinary', () => {
     // died at startup on exactly this.
     // Must be a REAL ELF: a #!/bin/sh script is read and closed by the kernel
     // (it execs /bin/sh), so it is never held as an executable image and never
-    // produces ETXTBSY. Copying a real binary is what reproduces the bug.
+    // produces ETXTBSY. Copying a real binary is what reproduces the bug. Not
+    // `sleep`: where the coreutils are one program, it refuses to run as `amber`.
     const d = tmp()
     const dest = join(d, 'amber')
-    copyFileSync('/bin/sleep', dest)
+    copyFileSync('/bin/bash', dest)
     chmodSync(dest, 0o755)
 
-    const running = spawn(dest, ['30'], { stdio: 'ignore' })
+    const running = spawn(dest, ['-c', 'read line'], { stdio: ['pipe', 'ignore', 'ignore'] })
     kids.push(running)
     await new Promise((r) => setTimeout(r, 300)) // let it exec
 

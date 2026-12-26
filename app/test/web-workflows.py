@@ -44,16 +44,12 @@ class WebWorkflows(unittest.TestCase):
     def setUp(self):
         self.rows = [session(i) for i in range(1, 41)]
         self.sockets, self.panes, self.inputs, self.sent, self.errors = [], {}, [], [], []
-        self.offline = False
         self.input_targets = []
         self.fresh = None
         self.layout_reads = 0
 
     def connect(self, sock):
         self.sockets.append(sock)
-        if self.offline:
-            sock.close(code=1000, reason="offline")
-            return
         self.send_list(sock)
 
         def receive(raw):
@@ -69,6 +65,15 @@ class WebWorkflows(unittest.TestCase):
                 sock.send(b"Ready")
 
         sock.on_message(receive)
+
+    def set_offline(self, offline):
+        # The page refuses its own connections. Closing them in connect() waits for
+        # an answer inside a callback, and Playwright can hang there for good.
+        self.p.evaluate("""offline => {
+            const Online = window.OnlineWebSocket ??= window.WebSocket
+            window.WebSocket = !offline ? Online
+                : class extends Online { constructor() { super(`ws://${location.host}/refused`) } }
+        }""", offline)
 
     def send_list(self, sock=None):
         message = dict(t="sessions", sessions=self.rows)
@@ -104,7 +109,7 @@ class WebWorkflows(unittest.TestCase):
         expect(p.locator(".tools-popover")).to_be_visible()
         for text in ("View and set", "Save workspace", "Load workspace"):
             expect(p.locator(".tools-popover").get_by_text(text, exact=False)).to_have_count(0)
-        expect(p.locator(".tools-popover").get_by_text("Resources", exact=True)).to_be_visible()
+        expect(p.locator(".tools-popover").get_by_text("Task manager", exact=True)).to_be_visible()
         p.keyboard.press("Escape")
         p.locator(".pane-create").click()
         expect(p.get_by_role("menuitem").filter(has_text="Editor")).to_have_count(0)
@@ -150,12 +155,12 @@ class WebWorkflows(unittest.TestCase):
 
     def test_offline_writes(self):
         p = self.launch()
-        self.offline = True
+        self.set_offline(True)
         self.sockets[0].close(code=1000, reason="lost control")
         expect(p.locator(".pocket-machine")).to_contain_text("Reconnecting")
         p.evaluate("""name=>{amber.killSession(name);amber.createSession('amber-1-1-3-test','/home/dev','shell')}""",
                    self.rows[0]["name"])
-        self.offline = False
+        self.set_offline(False)
         expect(p.locator(".pocket-machine")).to_contain_text("Connected")
         self.assertFalse(any(m["t"] in ("kill", "create") for m in self.sent))
 
@@ -193,7 +198,7 @@ class WebWorkflows(unittest.TestCase):
         expect(p.locator('[data-key="enter"]')).to_be_disabled()
         expect(p.locator(".pocket-focus-head")).not_to_contain_text("Input paused")
         self.assertTrue(node.evaluate("e=>e.isConnected"))
-        self.offline = True
+        self.set_offline(True)
         self.sockets[0].close(code=1000, reason="control dropped")
         expect(p.locator(".pocket-focus-head")).to_contain_text("Reconnecting")
         p.locator(".pocket-focus-back").tap()
@@ -416,6 +421,8 @@ class WebWorkflows(unittest.TestCase):
         field.dispatch_event("compositionstart")
         expect(ctrl).to_have_attribute("aria-pressed", "false")
         field.dispatch_event("compositionend")
+        # xterm reads the composed text in a timer; typing before that is sent twice.
+        field.evaluate("() => new Promise(done => setTimeout(done))")
         p.keyboard.insert_text("x")
         for _ in range(20):
             if len(self.inputs) >= 2:
@@ -515,16 +522,17 @@ class WebWorkflows(unittest.TestCase):
         assert_sent("resume", tab2)
         expect(dialog).to_have_count(0)
         expect(p.get_by_role("button", name="Freeze tab 2", exact=True)).to_be_visible()
-        # The Resource manager Freeze tab action uses the same modal.
+        # The Task manager's Freeze tab action uses the same modal.
         p.locator('[aria-label="workspace tools"]').click()
         expect(p.locator(".tools-popover")).to_be_visible()
-        p.locator(".tools-popover").get_by_text("Resources", exact=True).click()
-        manager = p.get_by_role("dialog", name="Resource manager")
+        p.locator(".tools-popover").get_by_text("Task manager", exact=True).click()
+        manager = p.get_by_role("dialog", name="Task manager")
         expect(manager).to_be_visible()
         before = len(sent("suspend"))
-        row = manager.locator(".resource-row").filter(has=p.get_by_text("#4", exact=True))
-        expect(row).to_have_count(1)
-        row.get_by_role("button", name="Freeze tab", exact=True).click()
+        manager.get_by_label("Group by tab").check()
+        group = manager.locator(".task-list section").filter(has=p.get_by_text("#4 Review 4", exact=True))
+        expect(group).to_have_count(1)
+        group.get_by_role("button", name="Freeze tab", exact=True).click()
         expect(dialog).to_be_visible()
         expect(dialog).to_contain_text("tab 2")
         expect(dialog).to_contain_text("3 panes")
@@ -533,7 +541,7 @@ class WebWorkflows(unittest.TestCase):
         confirm_modal()
         assert_sent("suspend", tab2, start=before)
         expect(manager).to_be_visible()
-        expect(row.get_by_role("button", name="Unfreeze tab", exact=True)).to_be_focused()
+        expect(group.get_by_role("button", name="Unfreeze tab", exact=True)).to_be_focused()
         manager.get_by_role("button", name="close", exact=True).click()
         expect(manager).to_have_count(0)
         # A changed target dismisses the stale modal instead of freezing.
@@ -547,7 +555,7 @@ class WebWorkflows(unittest.TestCase):
         self.send_list()
         # A disconnect likewise dismisses it.
         open_modal("Freeze tab 3", "tab 3")
-        self.offline = True
+        self.set_offline(True)
         self.sockets[0].close(code=1000, reason="lost control")
         expect(p.get_by_text("daemon disconnected", exact=False)).to_be_visible()
         expect(dialog).to_have_count(0)
@@ -560,7 +568,7 @@ class WebWorkflows(unittest.TestCase):
         p.get_by_role("button", name="Create session").tap()
         expect(p.get_by_label("Destination tab")).to_have_value("1:1")
         p.go_back()
-        p.locator(".pocket-history").tap()
+        p.locator(".pocket-history", has_text="Closed").tap()
         expect(p.get_by_role("dialog", name="Closed panes")).to_be_visible()
         self.sockets[0].send(json.dumps(dict(t="closedSessions", sessions=[
             dict(id="prior", closedAt=1711111111, name="prior-shell", cwd="/home/dev", kind="shell")
