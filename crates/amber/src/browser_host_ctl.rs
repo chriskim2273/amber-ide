@@ -434,13 +434,19 @@ fn enable_for_platform(root: &Path, platform: &str) -> anyhow::Result<()> {
 
 fn spawn_registered(record: &LauncherRecord) -> anyhow::Result<()> {
     let (program, args) = launch_argv(record);
-    Command::new(program)
+    let mut app = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .context("could not launch the registered Amber desktop app")?;
+    // `amber web` runs for weeks, and an app nobody waits for stays behind as a
+    // dead process. The app is running either way, so a thread that cannot be
+    // started is no reason to fail.
+    let _ = std::thread::Builder::new()
+        .name("browser-host-wait".into())
+        .spawn(move || app.wait());
     Ok(())
 }
 
@@ -494,6 +500,33 @@ mod tests {
         fs::write(path, "#!/bin/sh\n").unwrap();
         #[cfg(unix)]
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// A second Amber start exits at once, because the first one is running.
+    #[cfg(unix)]
+    #[test]
+    fn a_started_app_that_exits_is_not_left_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let record = LauncherRecord {
+            version: 1,
+            executable: "/bin/sh".into(),
+            args: vec!["-c".into(), format!("echo $$ > '{}'", pid_file.display())],
+            install_generation: "1.2.3".into(),
+            platform: platform_name().into(),
+            owner_uid: current_uid(),
+        };
+        spawn_registered(&record).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // A dead child that nobody waited for still answers signal 0.
+        let gone = || {
+            let pid = fs::read_to_string(&pid_file).ok()?.trim().parse::<i32>().ok()?;
+            Some(nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_err())
+        };
+        while gone() != Some(true) {
+            assert!(Instant::now() < deadline, "the exited app is still a child of this process");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[cfg(unix)]
