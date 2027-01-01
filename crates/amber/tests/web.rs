@@ -124,9 +124,13 @@ impl Fixture {
 
     fn get_ex(&self, path: &str, cookie: Option<&str>, extra: &str) -> (String, Vec<String>, String) {
         let c = cookie.map(|c| format!("Cookie: {c}\r\n")).unwrap_or_default();
+        let host = if extra.starts_with("Host:") {
+            String::new()
+        } else {
+            format!("Host: {}\r\n", self.addr)
+        };
         self.request(&format!(
-            "GET {path} HTTP/1.1\r\nHost: {}\r\n{c}{extra}Connection: close\r\n\r\n",
-            self.addr
+            "GET {path} HTTP/1.1\r\n{host}{extra}{c}Connection: close\r\n\r\n"
         ))
     }
 
@@ -322,7 +326,8 @@ fn gateway_sign_in_is_owner_bound_and_needs_no_browser_link() {
     assert!(f.get("/api/sessions", None).0.contains("401"));
 }
 
-const SERVE_HOP: &str = "X-Forwarded-Proto: https\r\n\
+const SERVE_HOP: &str = "Host: teapot-dev.tail3d57b4.ts.net\r\n\
+X-Forwarded-Proto: https\r\n\
 X-Forwarded-Host: teapot-dev.tail3d57b4.ts.net\r\n\
 Tailscale-User-Login: alice@github\r\n";
 
@@ -337,9 +342,8 @@ fn tailscale_serve_identity_skips_the_fragment_token() {
     assert!(status.contains("200"), "bootstrap over Serve: {status}");
 
     let (status, _, _) = f.request(&format!(
-        "GET /ws HTTP/1.1\r\nHost: {}\r\n{SERVE_HOP}Upgrade: websocket\r\nConnection: Upgrade\r\n\
-         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
-        f.addr
+        "GET /ws HTTP/1.1\r\n{SERVE_HOP}Upgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
     ));
     assert!(status.contains("101"), "Serve hop WS upgrade refused: {status}");
 }
@@ -351,7 +355,8 @@ fn funnel_and_spoofed_serve_headers_still_need_the_token() {
     let (status, _, _) = f.get_ex(
         "/api/sessions",
         None,
-        "X-Forwarded-Proto: https\r\nX-Forwarded-Host: teapot-dev.tail3d57b4.ts.net\r\n",
+        "Host: teapot-dev.tail3d57b4.ts.net\r\n\
+         X-Forwarded-Proto: https\r\nX-Forwarded-Host: teapot-dev.tail3d57b4.ts.net\r\n",
     );
     assert!(status.contains("401"), "Funnel must not skip the token: {status}");
 
@@ -359,7 +364,8 @@ fn funnel_and_spoofed_serve_headers_still_need_the_token() {
     let (status, _, _) = f.get_ex(
         "/api/sessions",
         None,
-        "X-Forwarded-Proto: http\r\nX-Forwarded-Host: teapot-dev.tail3d57b4.ts.net\r\n\
+        "Host: teapot-dev.tail3d57b4.ts.net\r\n\
+         X-Forwarded-Proto: http\r\nX-Forwarded-Host: teapot-dev.tail3d57b4.ts.net\r\n\
          Tailscale-User-Login: alice@github\r\n",
     );
     assert!(status.contains("401"), "http forwarded proto accepted: {status}");
@@ -368,10 +374,29 @@ fn funnel_and_spoofed_serve_headers_still_need_the_token() {
     let (status, _, _) = f.get_ex(
         "/api/sessions",
         None,
-        "X-Forwarded-Proto: https\r\nX-Forwarded-Host: evil.example\r\n\
+        "Host: teapot-dev.tail3d57b4.ts.net\r\n\
+         X-Forwarded-Proto: https\r\nX-Forwarded-Host: evil.example\r\n\
          Tailscale-User-Login: alice@github\r\n",
     );
     assert!(status.contains("401"), "non-ts.net host accepted: {status}");
+}
+
+/// A web page whose name points at 127.0.0.1 reaches this server as its own
+/// origin: it may send any header except `Host`.
+#[test]
+fn a_rebound_web_page_cannot_pass_as_a_serve_hop() {
+    let f = fixture();
+    let forged = SERVE_HOP.replacen("Host: teapot-dev.tail3d57b4.ts.net", "Host: evil.example:7717", 1);
+    for path in ["/api/sessions", "/api/bootstrap", "/api/router/slots", "/api/usage"] {
+        let (status, _, _) = f.get_ex(path, None, &forged);
+        assert!(status.contains("401"), "{path} open to a forged Serve hop: {status}");
+    }
+    let (status, _, _) = f.request(&format!(
+        "GET /ws HTTP/1.1\r\n{forged}Origin: http://evil.example:7717\r\nUpgrade: websocket\r\n\
+         Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    ));
+    assert!(!status.contains("101"), "WebSocket open to a forged Serve hop: {status}");
 }
 
 #[test]

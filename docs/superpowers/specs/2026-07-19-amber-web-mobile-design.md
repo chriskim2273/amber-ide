@@ -68,7 +68,9 @@ The token is equivalent to a shell on the machine. It is protected by:
 4. **Every other route requires the cookie *or* a Tailscale Serve identity
    hop**, including the WebSocket upgrade. Serve injects
    `Tailscale-User-Login` (user-owned devices only) plus `X-Forwarded-Proto:
-   https` and an `X-Forwarded-Host` of `*.ts.net`. Funnel (public) and tagged
+   https` and an `X-Forwarded-Host` of `*.ts.net`, and passes on the browser's
+   own `Host`, which must be that same name: a web page whose name was pointed
+   at 127.0.0.1 can send every header except `Host`. Funnel (public) and tagged
    nodes do not get the login header and still need the fragment token. The
    LAN TCP proxy (`infra/daemon/amber-web-lan-proxy.py`) strips those
    headers so a Wi-Fi client cannot spoof a Serve hop.
