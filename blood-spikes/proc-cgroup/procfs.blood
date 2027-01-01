@@ -1,0 +1,267 @@
+namespace proccg
+
+pub struct Stat {
+    pub comm: Vec<u8>,
+    pub state: u8,
+    pub ppid: u64,
+    pub pgrp: u64,
+    pub utime: u64,
+    pub stime: u64,
+    pub start: u64,
+}
+
+fn find_first(text: [u8], needle: u8) -> Option<u64> {
+    for i in 0..text.len() {
+        if text[i] == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn find_last(text: [u8], needle: u8) -> Option<u64> {
+    loop (i: u64 = text.len()) {
+        if i == 0 {
+            return .None
+        }
+        if text[i - 1] == needle {
+            return .Some(i - 1)
+        }
+        continue(i - 1)
+    }
+}
+
+/// The words of `text`, split at spaces, tabs and newlines.
+fn words(text: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let word: Vec<u8> = []
+    for i in 0..text.len() {
+        let b = text[i]
+        if b == 32 || b == 9 || b == 10 {
+            if word.len() > 0 {
+                out.push(word.clone())
+                word.clear()
+            }
+        } else {
+            word.push(b)
+        }
+    }
+    if word.len() > 0 {
+        out.push(word.clone())
+    }
+    out
+}
+
+/// A decimal number; `.None` for anything else, including a negative one.
+pub fn number(text: [u8]) -> Option<u64> {
+    if text.len() == 0 || text.len() > 20 {
+        return .None
+    }
+    loop (i: u64 = 0, n: u64 = 0) {
+        if i == text.len() {
+            return .Some(n)
+        }
+        let b = text[i]
+        if b < 48 || b > 57 {
+            return .None
+        }
+        continue(i + 1, n * 10 + (b - 48).to_u64())
+    }
+}
+
+/// `/proc/<pid>/stat`. The command sits between the first `(` and the last `)`
+/// and may hold spaces, parentheses, newlines or bytes that aren't UTF-8.
+pub fn parse_stat(line: [u8]) -> Option<Stat> {
+    let .Some(open) = find_first(line, 40) else { return .None }
+    let .Some(close) = find_last(line, 41) else { return .None }
+    if close < open {
+        return .None
+    }
+    let rest = words(line[close + 1..line.len()])
+    if rest.len() < 20 {
+        return .None
+    }
+    let .Some(ppid) = number(rest[1].view_of()) else { return .None }
+    let .Some(pgrp) = number(rest[2].view_of()) else { return .None }
+    let .Some(utime) = number(rest[11].view_of()) else { return .None }
+    let .Some(stime) = number(rest[12].view_of()) else { return .None }
+    let .Some(start) = number(rest[19].view_of()) else { return .None }
+    .Some(Stat {
+        comm: line[open + 1..close].to_vec(),
+        state: rest[0][0],
+        ppid: ppid,
+        pgrp: pgrp,
+        utime: utime,
+        stime: stime,
+        start: start,
+    })
+}
+
+/// The first number on the line that starts with `key`, as `status`,
+/// `smaps_rollup`, `io`, `memory.events` and `memory.stat` write them.
+pub fn keyed(text: [u8], key: str) -> Option<u64> {
+    let k = std.bytes.of_str(key)
+    loop (start: u64 = 0) {
+        if start >= text.len() {
+            return .None
+        }
+        let end: u64 = line_end(text, start)
+        if starts_at(text, start, k.view_of()) {
+            let rest = words(text[start + k.len()..end])
+            if rest.len() == 0 {
+                return .None
+            }
+            return number(rest[0].view_of())
+        }
+        continue(end + 1)
+    }
+}
+
+fn line_end(text: [u8], start: u64) -> u64 {
+    loop (i: u64 = start) {
+        if i >= text.len() || text[i] == 10 {
+            return i
+        }
+        continue(i + 1)
+    }
+}
+
+fn starts_at(text: [u8], at: u64, prefix: [u8]) -> bool {
+    if at + prefix.len() > text.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if text[at + i] != prefix[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// The unified (v2) group from `/proc/<pid>/cgroup`: the `0::` line.
+pub fn unified_group(text: [u8]) -> Option<str> fails { std.Malformed } {
+    let s = std.text.from_utf8_slice(text)?
+    for line in s.lines() {
+        if line.starts_with("0::") {
+            return .Some(line[3..line.len()].clone())
+        }
+    }
+    .None
+}
+
+pub fn read_proc(pid: u64, leaf: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("/proc/$pid/$leaf")?
+}
+
+/// `.None` once the process is gone or when this user may not read the file.
+pub fn try_proc(pid: u64, leaf: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let body = read_proc(pid, leaf) catch { std.sys.IoError { .. } => {
+        return .None
+    } }
+    .Some(body)
+}
+
+pub fn stat_of(pid: u64) -> Option<Stat> needs { std.sys.Fs } {
+    let .Some(body) = try_proc(pid, "stat") else { return .None }
+    parse_stat(body.view_of())
+}
+
+fn shown(n: Option<u64>) -> str {
+    match n {
+        .Some(v) => "$v",
+        .None => "-",
+    }
+}
+
+fn field_of(body: Option<Vec<u8>>, key: str) -> str {
+    match body {
+        .Some(text) => shown(keyed(text.view_of(), key)),
+        .None => "-",
+    }
+}
+
+/// Everything the daemon reads about one process, as one `key=value` line.
+/// Byte strings are written in hex.
+pub fn describe(pid: u64) -> Option<str> needs { std.sys.Fs } {
+    let .Some(stat) = stat_of(pid) else { return .None }
+    let status = try_proc(pid, "status")
+    let rollup = try_proc(pid, "smaps_rollup")
+    let io = try_proc(pid, "io")
+    let cmdline = match try_proc(pid, "cmdline") {
+        .Some(bytes) => std.enc.hex_str(bytes.view_of()),
+        .None => "-",
+    }
+    let group = match try_proc(pid, "cgroup") {
+        .Some(bytes) => (unified_group(bytes.view_of()) catch { std.Malformed { .. } => .None }) ?? "-",
+        .None => "-",
+    }
+    let comm = std.enc.hex_str(stat.comm.view_of())
+    let state = std.enc.hex_str([stat.state].to_vec().view_of())
+    .Some("pid=$pid comm=$comm state=$state ppid=${stat.ppid} pgrp=${stat.pgrp} utime=${stat.utime} stime=${stat.stime} start=${stat.start} vmrss=${field_of(status, "VmRSS:")} threads=${field_of(status, "Threads:")} uid=${field_of(status, "Uid:")} cmdline=$cmdline rss=${field_of(rollup, "Rss:")} pss=${field_of(rollup, "Pss:")} rchar=${field_of(io, "rchar:")} read=${field_of(io, "read_bytes:")} write=${field_of(io, "write_bytes:")} group=$group")
+}
+
+@derive(Copy)
+pub struct Walk {
+    pub seen: u64,
+    pub read: u64,
+    pub skipped: u64,
+    pub unreadable: u64,
+    /// Skipped although `stat` can still be read: not a process that ended.
+    pub alive: u64,
+}
+
+fn skip(mut out: Walk, pid: u64) needs { std.sys.Fs } {
+    out.skipped += 1
+    if try_proc(pid, "stat").is_some() {
+        out.alive += 1
+    }
+}
+
+/// One pass over `/proc`. A process that ends between the listing and a read is
+/// counted as skipped; nothing here fails because of it. `full` also reads
+/// `status`, `cmdline` and `smaps_rollup`.
+pub fn walk(full: bool) -> Walk needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list("/proc")?
+    let out = Walk { seen: 0, read: 0, skipped: 0, unreadable: 0, alive: 0 }
+    for i in 0..entries.len() {
+        let name = std.bytes.of_str(entries[i].name)
+        let .Some(pid) = number(name.view_of()) else { continue }
+        out.seen += 1
+        let .Some(_) = stat_of(pid) else {
+            skip(mut out, pid)
+            continue
+        }
+        if full {
+            let .Some(_) = try_proc(pid, "status") else {
+                skip(mut out, pid)
+                continue
+            }
+            let .Some(_) = try_proc(pid, "cmdline") else {
+                skip(mut out, pid)
+                continue
+            }
+            if !(try_proc(pid, "smaps_rollup").is_some()) {
+                out.unreadable += 1
+            }
+        }
+        out.read += 1
+    }
+    out
+}
+
+test "a command with parentheses, spaces and a newline" {
+    let line = std.bytes.of_str("42 (a) b (\n c)) S 1 42 42 0 -1 0 0 0 0 0 7 8 0 0 20 0 1 0 900 0 0")
+    let .Some(stat) = parse_stat(line.view_of()) else { assert false
+        return }
+    assert std.enc.hex_str(stat.comm.view_of()) == std.enc.hex_str(std.bytes.of_str("a) b (\n c)").view_of())
+    assert stat.ppid == 1
+    assert stat.utime == 7
+    assert stat.stime == 8
+    assert stat.start == 900
+}
+
+test "a keyed field" {
+    let text = std.bytes.of_str("Name:\tx\nVmRSS:\t  120 kB\n")
+    assert keyed(text.view_of(), "VmRSS:") == .Some(120)
+    assert keyed(text.view_of(), "Swap:") == .None
+}

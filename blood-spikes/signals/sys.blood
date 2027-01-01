@@ -1,0 +1,137 @@
+namespace signals
+
+/// Linux signal numbers (x86-64 and arm64).
+pub const SIGHUP: u64 = 1u64
+pub const SIGINT: u64 = 2u64
+pub const SIGQUIT: u64 = 3u64
+pub const SIGUSR1: u64 = 10u64
+pub const SIGUSR2: u64 = 12u64
+pub const SIGPIPE: u64 = 13u64
+pub const SIGTERM: u64 = 15u64
+pub const SIGCHLD: u64 = 17u64
+pub const SIGURG: u64 = 23u64
+const SIG_DFL: u64 = 0u64
+const SIG_IGN: u64 = 1u64
+const SFD_NONBLOCK_CLOEXEC: i32 = 526336i32
+const WNOHANG: i32 = 1i32
+
+pub fn bit(n: u64) -> u64 {
+    1u64 << (n - 1u64)
+}
+
+fn sig_set(word: u64) -> std.sys.SigSet {
+    let set: std.sys.SigSet = std.sys.SigSet { words: [0; 16] }
+    set.words[0] = word
+    set
+}
+
+pub fn now_ns() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns()
+}
+
+pub fn log(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(line)
+}
+
+pub fn ignore_signal(n: u64) needs { std.sys.ProcSys } {
+    let _ = std.sys.ProcSys.signal(n.to_i32(), SIG_IGN)
+}
+
+pub fn default_signal(n: u64) needs { std.sys.ProcSys } {
+    let _ = std.sys.ProcSys.signal(n.to_i32(), SIG_DFL)
+}
+
+/// Blocks `bits` in the calling thread (threads made later inherit the mask)
+/// and answers a non-blocking signalfd that reads them.
+pub fn watch_signals(bits: u64) -> i32 needs { std.sys.ProcSys, std.os.EpollSys } fails { std.os.Errno } {
+    let set: std.sys.SigSet = sig_set(bits)
+    let old: std.sys.SigSet = sig_set(0u64)
+    assert std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut set, mut old) == 0i32
+    std.os.EpollSys.signalfd(-1i32, set, SFD_NONBLOCK_CLOEXEC)?
+}
+
+pub fn unblock_signals(bits: u64) needs { std.sys.ProcSys } {
+    let set: std.sys.SigSet = sig_set(bits)
+    let old: std.sys.SigSet = sig_set(0u64)
+    assert std.sys.ProcSys.sigmask(std.os.SIG_UNBLOCK, mut set, mut old) == 0i32
+}
+
+/// Every signal already pending on `fd`, as a bit set. Never blocks.
+pub fn drain_signals(fd: i32) -> u64 needs { std.os.EpollSys } {
+    let seen: u64 = 0u64
+    loop {
+        let info: std.os.SignalfdSiginfo = std.os.SignalfdSiginfo { words: [0; 32] }
+        let got: i64 = try {
+            std.os.EpollSys.signalfd_read(fd, mut info, 128u64)?
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { 0i64 } else { -1i64 },
+        }
+        if got < 0i64 {
+            break
+        }
+        if got >= 4i64 {
+            // signalfd_siginfo.ssi_signo is the first u32.
+            let signo: u64 = (info.words[0].to_u64()) & 255u64
+            seen = seen | bit(signo)
+        }
+    }
+    seen
+}
+
+/// Sleeps until `fd` is readable or `ms` passed.
+pub fn wait_readable(fd: i32, ms: i32) needs { std.os.Libc } {
+    let fds: std.os.PollBatch = std.os.poll_batch(fd, std.os.POLLIN)
+    let _ = try {
+        std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1u64), ms)?
+    } catch {
+        std.os.Errno { code } => 0i32,
+    }
+}
+
+/// `/bin/sh -c script` with an empty signal mask and every disposition at its
+/// default, whatever this process blocks or ignores.
+pub fn spawn_shell(script: str) -> i32 needs { std.sys.ProcSys } fails { std.os.Errno } {
+    let attrs: std.sys.SpawnAttrs = std.sys.SpawnAttrs { words: [0; 48] }
+    assert std.sys.ProcSys.attrs_init(mut attrs) == 0i32
+    let flags: i16 = std.sys.SPAWN_SETSIGDEF + std.sys.SPAWN_SETSIGMASK
+    assert std.sys.ProcSys.attrs_flags(mut attrs, flags) == 0i32
+    let mask: std.sys.SigSet = sig_set(0u64)
+    assert std.sys.ProcSys.attrs_sigmask(mut attrs, mut mask) == 0i32
+    // Signals 1..31 without SIGKILL (9) and SIGSTOP (19).
+    let all: std.sys.SigSet = sig_set(0x7fff_ffffu64 - bit(9u64) - bit(19u64))
+    assert std.sys.ProcSys.attrs_sigdefault(mut attrs, mut all) == 0i32
+    let argv: Vec<str> = ["/bin/sh", "-c", script.clone()]
+    let pid: std.sys.SpawnPid = std.sys.SpawnPid { value: 0i32 }
+    let rc: i32 = std.sys.ProcSys.spawn_attrs(
+        mut pid,
+        "/bin/sh",
+        .None,
+        .Some(attrs),
+        argv,
+        std.sys.inherited_env(),
+    )?
+    let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
+    if rc != 0i32 {
+        fail std.os.Errno { code: rc }
+    }
+    pid.value
+}
+
+/// `.Some` once `pid` has ended; this reaps it.
+pub fn try_reap(pid: i32) -> Option<std.sys.Exit> needs { std.sys.ProcSys } {
+    let status: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0i32 }
+    let got: i32 = try {
+        std.sys.ProcSys.wait(pid, mut status, WNOHANG)?
+    } catch {
+        std.os.Errno { code } => 0i32,
+    }
+    if got == pid { .Some(std.sys.wait_exit(status.value)) } else { .None }
+}
+
+pub fn exit_text(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code { code } => "code=$code",
+        .Signal { number } => "signal=$number",
+        .Unknown => "unknown",
+    }
+}

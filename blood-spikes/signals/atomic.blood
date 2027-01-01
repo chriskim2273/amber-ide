@@ -1,0 +1,42 @@
+namespace signals
+
+/// The Rust `StateStore::atomic_write`: an exclusive `<name>.<pid>.<seq>.tmp`
+/// beside the target, fsync, rename, fsync of the directory. `seq` is the
+/// caller's process-wide counter.
+pub fn atomic_write(dir: str, name: str, bytes: [u8], mut seq: u64) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let pid: u32 = std.sys.Process.pid()
+    let target: str = "$dir/$name"
+    let attempts: u64 = 0u64
+    while true {
+        attempts += 1u64
+        seq += 1u64
+        let tmp: str = "$dir/$name.$pid.$seq.tmp"
+        let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(tmp, .CreateNew)
+        match move opened {
+            .Ok(fd) => {
+                // Best effort, as in Rust: the first error is the one to report.
+                errdefer {
+                    let _ = try std.sys.Fs.remove(tmp)
+                }
+                try {
+                    std.sys.Fs.write_all(fd, bytes)?
+                    std.sys.Fs.sync(fd, .Stable)?
+                } catch {
+                    std.sys.IoError { kind, path } => {
+                        std.sys.Fs.close(move fd)?
+                        fail std.sys.IoError { kind, path }
+                    }
+                }
+                std.sys.Fs.close(move fd)?
+                std.sys.Fs.rename(tmp, target)?
+                std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+                return ()
+            }
+            .Err(e) => {
+                if attempts >= 1000u64 {
+                    fail e
+                }
+            }
+        }
+    }
+}

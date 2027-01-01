@@ -1,0 +1,505 @@
+namespace ptyspike
+
+// Spike (a): can the amber daemon own ptys in Blood? Each subcommand runs one
+// scenario; check.sh drives it over stdin/stdout and inspects /proc from outside.
+
+// pkg pty's child does not close the fds the parent inherited without
+// close-on-exec (portable-pty does), so mark them all before the first spawn.
+// std only: close_range(2) is missing from the musl here, so it would block a
+// static build.
+const F_SETFD: i32 = 2i32
+const FD_CLOEXEC: i32 = 1i32
+
+fn cloexec_inherited() needs { std.os.Libc, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let entries = std.sys.Fs.list("/proc/self/fd")?
+    for i: u64 in 0..entries.len() {
+        let fd = std.num.parse_u64(entries[i].name)?
+        if fd > 2u64 {
+            // The listing's own fd is already closed by now: EBADF is expected.
+            try {
+                let _ = std.os.Libc.fcntl(fd.to_i32(), F_SETFD, FD_CLOEXEC)?
+            } catch {
+                std.os.Errno { code } => {
+                    if code != std.os.EBADF { std.sys.Stdio.eprintln("fcntl failed on fd $fd") }
+                },
+            }
+        }
+    }
+}
+
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = s.clone()
+    line.push("\n")
+    std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?
+}
+
+// Block until the driver sends a line.
+fn gate() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in(mut b)?
+}
+
+fn sh(script: str, rows: u16, cols: u16) -> pty.Pty needs { pty.PtySys } fails { std.sys.IoError } {
+    pty.Pty.spawn("/bin/sh", ["-c", script.clone()], pty.SpawnOptions.new(pty.WinSize.new(rows, cols)))?
+}
+
+fn abort_quiet(move p: pty.Pty) needs { pty.PtySys, std.os.Libc } {
+    let _ = pty.Pty.kill_and_close(move p)
+}
+
+fn raw_fd(p: pty.Pty) -> i32 {
+    match p.wait_handle() {
+        .PosixFd(fd) => fd,
+        .WindowsPipe(_) => -1i32,
+    }
+}
+
+fn pid_of(p: pty.Pty) -> u64 {
+    p.process_id().raw().to_u64()
+}
+
+// One blocking read of the master; 0 at end of output (Linux reports EIO).
+//
+// Not Bytes.read_from_fd: a std.os read keeps its PoolTasks token while it
+// blocks, so readers of idle ptys starve the others. read_fd_within waits in
+// the runtime's blocking bracket, which lends the token.
+fn read_fd(raw: i32, mut into: std.bytes.Bytes) -> u64 needs { std.os.Libc } {
+    loop {
+        let got: std.Result<u64, bool> = try {
+            .Ok(std.sys.read_fd_within(raw, "pty", mut into, 3600000000000u64, true)?)
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind == std.sys.IoKind.TimedOut),
+        }
+        match got {
+            .Ok(n) => { break n },
+            .Err(timed_out) => {
+                if !timed_out { break 0u64 }
+            },
+        }
+    }
+}
+
+fn write_fd(raw: i32, bytes: [u8]) -> bool needs { std.os.Libc } {
+    try {
+        std.os.write_raw_all(raw, bytes)?
+        true
+    } catch {
+        std.os.Errno { code: _ } => false,
+    }
+}
+
+fn read_until(raw: i32, mut buf: std.bytes.Bytes, needle: str) -> bool needs { std.os.Libc } {
+    loop {
+        if std.text.from_utf8_lossy(buf.view_of()).contains(needle) { break true }
+        if read_fd(raw, mut buf) == 0u64 { break false }
+    }
+}
+
+fn read_all(raw: i32, mut buf: std.bytes.Bytes) needs { std.os.Libc } {
+    loop {
+        if read_fd(raw, mut buf) == 0u64 { break }
+    }
+}
+
+fn nap_ms(ms: u64) needs { std.sys.SleepSys } {
+    let _ = std.sys.SleepSys.usleep((ms * 1000u64).to_i32())
+}
+
+// The package only has a non-blocking try_wait, so a waiter polls.
+fn wait_exit(mut p: pty.Pty) -> str needs { pty.PtySys, std.sys.SleepSys } {
+    loop (i: u64 = 0u64) {
+        match p.try_wait() {
+            .Some(st) => {
+                break match st {
+                    .Exited(c) => "exited $c",
+                    .Signaled(s) => "signaled $s",
+                    .Unknown => "unknown",
+                }
+            },
+            .None => {
+                if i > 5000u64 { break "timeout" }
+                nap_ms(1u64)
+                continue(i + 1u64)
+            },
+        }
+    }
+}
+
+// 1: size, cwd, env, controlling terminal.
+fn run_spawn(cwd: str) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.SleepSys } fails { std.sys.IoError } {
+    let opts = pty.SpawnOptions {
+        cwd: cwd.clone(),
+        env: .Overlay { set: [("SPIKE_ADDED", "added value = ok")], unset: ["SPIKE_REMOVED"] },
+        size: pty.WinSize.new(37u16, 113u16),
+    }
+    let script = "stty size; tty; pwd; echo \"added=$$SPIKE_ADDED\"; echo \"removed=$${SPIKE_REMOVED-unset}\"; echo \"kept=$$SPIKE_KEPT\"; echo END; read x"
+    let p = pty.Pty.spawn("/bin/sh", ["-c", script], opts)?
+    errdefer abort_quiet(move p)
+    let fd = raw_fd(p)
+    let out = std.bytes.Bytes.new()
+    let _ = read_until(fd, mut out, "END\r\n")
+    say(std.text.from_utf8_lossy(out.view_of()))?
+    say("PID ${pid_of(p)}")?
+    gate()?
+    let _ = write_fd(fd, std.bytes.of_str("done\n").view_of())
+    read_all(fd, mut out)
+    say("STATUS ${wait_exit(mut p)}")?
+    let _ = pty.Pty.close(move p)
+}
+
+// 2: every byte value both ways, through a raw tty. The writer runs beside the
+// reader because both directions fill kernel buffers.
+fn run_echo(rounds: u64) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.SleepSys, std.tasks.Tasks } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    for r: u64 in 0..rounds {
+        for i: u64 in 0..256u64 {
+            data.push_byte(((i + r) % 256u64).to_u8())
+        }
+        data.push_byte(0xC3u8)
+        data.push_byte(0x28u8)
+        data.push_byte(0xFFu8)
+        data.push_byte(0xFEu8)
+    }
+    let n = data.len()
+    let p = sh("stty raw -echo; printf R; exec head -c $n", 24u16, 80u16)?
+    errdefer abort_quiet(move p)
+    let fd = raw_fd(p)
+    let out = std.bytes.Bytes.new()
+    let _ = read_until(fd, mut out, "R")
+    let ready = out.len()
+    scope {
+        let w = fork { write_fd(fd, data.view_of()) }
+        read_all(fd, mut out)
+        let _ = std.tasks.Task.join_ok(move w)
+    }
+    let same: bool = out.len() == ready + n && loop (i: u64 = 0u64) {
+        if i == n { break true }
+        if out.view_of()[ready + i] != data.view_of()[i] { break false }
+        continue(i + 1u64)
+    }
+    say("ECHO sent=$n got=${out.len() - ready} same=$same status=${wait_exit(mut p)}")?
+    let _ = pty.Pty.close(move p)
+}
+
+// 3: resize a running child.
+fn run_resize() needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.SleepSys } fails { std.sys.IoError } {
+    let p = sh("trap 'echo WINCH; stty size' WINCH; stty size; echo READY; while :; do sleep 0.05; done", 24u16, 80u16)?
+    errdefer abort_quiet(move p)
+    let fd = raw_fd(p)
+    let out = std.bytes.Bytes.new()
+    let _ = read_until(fd, mut out, "READY\r\n")
+    p.resize(pty.WinSize.new(40u16, 132u16))?
+    let got = read_until(fd, mut out, "40 132\r\n")
+    say(std.text.from_utf8_lossy(out.view_of()))?
+    say("RESIZE ok=$got")?
+    let _ = pty.Pty.kill_and_close(move p)
+}
+
+// 4: exit codes and signals, end of output first.
+fn run_exit() needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.SleepSys } fails { std.sys.IoError } {
+    let cases: Vec<str> = [
+        "exit 0", "exit 1", "exit 7", "exit 137", "exit 255",
+        "kill -HUP $$$$", "kill -INT $$$$", "kill -KILL $$$$", "kill -TERM $$$$",
+        "kill -SEGV $$$$", "kill -USR1 $$$$",
+    ]
+    for i: u64 in 0..cases.len() {
+        let p = sh("echo out-$i; ${cases[i]}", 24u16, 80u16)?
+        errdefer abort_quiet(move p)
+        let fd = raw_fd(p)
+        let out = std.bytes.Bytes.new()
+        read_all(fd, mut out)
+        let saw: bool = std.text.from_utf8_lossy(out.view_of()).contains("out-$i")
+        let pid = pid_of(p)
+        say("EXIT $i pid=$pid output=$saw status=${wait_exit(mut p)}")?
+        let _ = pty.Pty.close(move p)
+    }
+    say("DONE")?
+    gate()?
+}
+
+// 5: a blocking reader on its own thread; four writers and a resizer beside it.
+const PER_WRITER: u64 = 5000000u64
+
+struct Seen {
+    counts: Vec<u64>
+    tail: std.bytes.Bytes
+    tid: u64
+}
+
+fn reader(fd: i32) -> Seen needs { std.os.Libc } {
+    let counts: Vec<u64> = Vec.filled(4u64, 0u64)
+    let tail = std.bytes.Bytes.new()
+    let buf = std.bytes.Bytes.new()
+    loop {
+        buf.clear()
+        if read_fd(fd, mut buf) == 0u64 { break }
+        for i: u64 in 0..buf.len() {
+            let b = buf.view_of()[i].to_u64()
+            if b >= 128u64 && b < 132u64 {
+                counts[b - 128u64] += 1u64
+            } else {
+                tail.push_byte(buf.view_of()[i])
+            }
+        }
+    }
+    Seen { counts, tail, tid: std.perf.thread_id() }
+}
+
+fn writer(fd: i32, k: u64) -> u64 needs { std.os.Libc } {
+    let chunk: Vec<u8> = Vec.filled(1000u64, (128u64 + k).to_u8())
+    loop (sent: u64 = 0u64) {
+        if sent >= PER_WRITER { break sent }
+        if !write_fd(fd, chunk.view_of()) { break sent }
+        continue(sent + 1000u64)
+    }
+}
+
+fn run_concurrent() needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.SleepSys, std.tasks.Tasks } fails { std.sys.IoError } {
+    let total = 4u64 * PER_WRITER + 1u64
+    let p = sh("stty raw -echo; printf R; head -c $total; stty size", 24u16, 80u16)?
+    errdefer abort_quiet(move p)
+    let fd = raw_fd(p)
+    let first = std.bytes.Bytes.new()
+    let _ = read_until(fd, mut first, "R")
+    let resizes: u64 = 0u64
+    let failed: u64 = 0u64
+    let report: str = ""
+    let tail_text: str = ""
+    let finished: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    scope {
+        let r = fork { reader(fd) }
+        let w0 = fork {
+            let n = writer(fd, 0u64)
+            let _ = finished.fetch_add(1u64, std.sync.Ordering.SeqCst)
+            n
+        }
+        let w1 = fork {
+            let n = writer(fd, 1u64)
+            let _ = finished.fetch_add(1u64, std.sync.Ordering.SeqCst)
+            n
+        }
+        let w2 = fork {
+            let n = writer(fd, 2u64)
+            let _ = finished.fetch_add(1u64, std.sync.Ordering.SeqCst)
+            n
+        }
+        let w3 = fork {
+            let n = writer(fd, 3u64)
+            let _ = finished.fetch_add(1u64, std.sync.Ordering.SeqCst)
+            n
+        }
+        // Resize for as long as any writer is still writing.
+        loop (i: u64 = 0u64) {
+            if finished.load(std.sync.Ordering.SeqCst) == 4u64 { break }
+            let rows: u16 = (20u64 + i % 10u64).to_u16()
+            try {
+                p.resize(pty.WinSize.new(rows, 90u16))?
+                resizes += 1u64
+            } catch {
+                std.sys.IoError { .. } => { failed += 1u64 },
+            }
+            nap_ms(1u64)
+            continue(i + 1u64)
+        }
+        let _ = std.tasks.Task.join_ok(move w0)
+        let _ = std.tasks.Task.join_ok(move w1)
+        let _ = std.tasks.Task.join_ok(move w2)
+        let _ = std.tasks.Task.join_ok(move w3)
+        try {
+            p.resize(pty.WinSize.new(33u16, 111u16))?
+        } catch {
+            std.sys.IoError { .. } => { failed += 1u64 },
+        }
+        let _ = write_fd(fd, std.bytes.of_str("z").view_of())
+        let seen = std.tasks.Task.join_ok(move r)
+        report = "c0=${seen.counts[0u64]} c1=${seen.counts[1u64]} c2=${seen.counts[2u64]} c3=${seen.counts[3u64]} reader_tid=${seen.tid}"
+        tail_text = std.text.from_utf8_lossy(seen.tail.view_of())
+    }
+    say("CONCURRENT $report resizes=$resizes resize_errors=$failed sentinel=${tail_text.contains("z")} size33x111=${tail_text.contains("33 111")} main_tid=${std.perf.thread_id()} status=${wait_exit(mut p)}")?
+    let _ = pty.Pty.close(move p)
+}
+
+// 6: bulk output, streamed to a file so the driver can hash it.
+fn bulk_body(src: str, dst: str) -> str needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.SleepSys } fails { std.sys.IoError } {
+    let opts = pty.SpawnOptions {
+        cwd: "",
+        env: .Overlay { set: [("SRC", src.clone())], unset: [] },
+        size: pty.WinSize.new(24u16, 80u16),
+    }
+    let p = pty.Pty.spawn("/bin/sh", ["-c", "stty raw -echo; printf R; exec cat \"$$SRC\""], opts)?
+    errdefer abort_quiet(move p)
+    let fd = raw_fd(p)
+    let buf = std.bytes.Bytes.new()
+    let _ = read_until(fd, mut buf, "R")
+    let file = std.sys.Fs.open(dst, std.sys.OpenHow.Truncate)?
+    let total: u64 = 0u64
+    let start = std.perf.now_ns()
+    let ok: bool = true
+    if buf.len() > 1u64 {
+        total += buf.len() - 1u64
+        try {
+            std.os.write_all(file, buf.view_of()[1u64..buf.len()])?
+        } catch {
+            std.os.Errno { code: _ } => { ok = false },
+        }
+    }
+    loop {
+        buf.clear()
+        let n = read_fd(fd, mut buf)
+        if n == 0u64 { break }
+        total += n
+        try {
+            std.os.write_all(file, buf.view_of())?
+        } catch {
+            std.os.Errno { code: _ } => { ok = false },
+        }
+    }
+    let ms = (std.perf.now_ns() - start) / 1000000u64
+    std.sys.Fs.close(move file)?
+    let msg = "BULK bytes=$total ms=$ms write_ok=$ok status=${wait_exit(mut p)}"
+    let _ = pty.Pty.close(move p)
+    msg
+}
+
+fn run_bulk(src: str, dst: str) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.SleepSys } fails { std.sys.IoError } {
+    say(bulk_body(src, dst)?)?
+    say("DONE")?
+    gate()?
+}
+
+// 7: kill everything a HUP-ignoring child started, including other pgrps.
+fn group_body(script: str, mode: str) -> str needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.SleepSys } fails { std.sys.IoError } {
+    let p = sh(script, 24u16, 80u16)?
+    errdefer abort_quiet(move p)
+    let fd = raw_fd(p)
+    let out = std.bytes.Bytes.new()
+    let _ = read_until(fd, mut out, "READY\r\n")
+    say("PID ${pid_of(p)}")?
+    gate()?
+    if mode == "signal" {
+        p.signal(pty.Signal.Kill)?
+        read_all(fd, mut out)
+        let msg = "STATUS ${wait_exit(mut p)}"
+        let _ = pty.Pty.close(move p)
+        msg
+    } else {
+        let st = pty.Pty.kill_and_close(move p)
+        "STATUS ${if st == .Signaled(9u32) { "signaled 9" } else { "other" }}"
+    }
+}
+
+fn run_group(script: str, mode: str) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.SleepSys } fails { std.sys.IoError } {
+    say(group_body(script, mode)?)?
+    gate()?
+}
+
+// 8: many ptys at once, each with a blocked reader thread.
+// `live` counts readers that have received output while their child still runs.
+fn drain(fd: i32, live: std.sync.Atomic<u64>) -> u64 needs { std.os.Libc } {
+    let b = std.bytes.Bytes.new()
+    if read_until(fd, mut b, "up\r\n") {
+        let _ = live.fetch_add(1u64, std.sync.Ordering.SeqCst)
+    }
+    read_all(fd, mut b)
+    b.len()
+}
+
+fn many_body(count: u64, scratch: str) -> str needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.SleepSys, std.tasks.Tasks } fails { std.sys.IoError } {
+    // An fd the program itself opened must not reach children either.
+    let own = std.sys.Fs.open(scratch, std.sys.OpenHow.Truncate)?
+    defer { std.os.close_quiet(move own) }
+    say("BEFORE")?
+    gate()?
+    let all: Vec<pty.Pty> = Vec.new_linear<pty.Pty>()
+    errdefer all.drain_with(|move p| { abort_quiet(move p) })
+    for i: u64 in 0..count {
+        all.push_linear(sh("echo up; read x; echo bye-$$x", 24u16, 80u16)?)
+    }
+    let done: u64 = 0u64
+    let bytes: u64 = 0u64
+    let live: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let live_before_input: u64 = 0u64
+    scope {
+        let readers: Vec<std.tasks.Task<u64, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+        let pids: str = "PIDS"
+        for i: u64 in 0..count {
+            let fd = raw_fd(all[i])
+            pids.push(" ${pid_of(all[i])}")
+            readers.push_linear(fork { drain(fd, live) })
+        }
+        // Every reader must be running now, not only after other children exit.
+        loop (i: u64 = 0u64) {
+            if live.load(std.sync.Ordering.SeqCst) == count || i >= 3000u64 { break }
+            nap_ms(1u64)
+            continue(i + 1u64)
+        }
+        live_before_input = live.load(std.sync.Ordering.SeqCst)
+        // Fallible I/O must not skip the joins below.
+        try {
+            say(pids)?
+            gate()?
+        } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("driver pipe failed") },
+        }
+        for i: u64 in 0..count {
+            let _ = write_fd(raw_fd(all[i]), std.bytes.of_str("$i\n").view_of())
+        }
+        loop {
+            try {
+                let t = readers.pop_linear()?
+                let n = std.tasks.Task.join_ok(move t)
+                bytes += n
+                if n > 0u64 { done += 1u64 }
+            } catch {
+                std.NotFound {} => { break },
+            }
+        }
+        readers.drain_with(|move t| { let _ = std.tasks.Task.join_ok(move t) })
+    }
+    let clean: u64 = 0u64
+    loop {
+        try {
+            let p = all.pop_linear()?
+            let st = wait_exit(mut p)
+            if st == "exited 0" { clean += 1u64 }
+            let _ = pty.Pty.close(move p)
+        } catch {
+            std.NotFound {} => { break },
+        }
+    }
+    all.drain_with(|move p| { let _ = pty.Pty.close(move p) })
+    "MANY live=$live_before_input readers=$done bytes=$bytes clean=$clean"
+}
+
+fn run_many(count: u64, scratch: str) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.SleepSys, std.tasks.Tasks } fails { std.sys.IoError } {
+    say(many_body(count, scratch)?)?
+    gate()?
+}
+
+fn run(a: Vec<str>) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.SleepSys, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let cmd = a[0u64].clone()
+    if !(a.len() > 1u64 && a[a.len() - 1u64] == "--no-cloexec") {
+        cloexec_inherited()?
+    }
+    if cmd == "spawn" { run_spawn(a[1u64])? }
+    if cmd == "echo" { run_echo(std.num.parse_u64(a[1u64])?)? }
+    if cmd == "resize" { run_resize()? }
+    if cmd == "exit" { run_exit()? }
+    if cmd == "concurrent" { run_concurrent()? }
+    if cmd == "bulk" { run_bulk(a[1u64], a[2u64])? }
+    if cmd == "group" { run_group(a[1u64], a[2u64])? }
+    if cmd == "many" { run_many(std.num.parse_u64(a[1u64])?, a[2u64])? }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.SleepSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        try {
+            run(std.os.args())?
+            0u8
+        } catch {
+            std.sys.IoError { .. } => 1u8,
+            std.Malformed { .. } => 2u8,
+            std.Overflow {} => 3u8,
+        }
+    }
+}

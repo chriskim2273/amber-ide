@@ -1,0 +1,8 @@
+Package {
+    name: "ptyspike"
+    version: "0.1.0"
+    entry: "ptyspike.main"
+    toolchain: "0.0.29"
+    ffi: Ffi {}
+    deps: [Dep { name: "pty", source: .Blood, allow_ffi: true }]
+}

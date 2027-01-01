@@ -1,0 +1,8 @@
+Package {
+    name: "signals"
+    version: "0.1.0"
+    toolchain: "0.0.29"
+    // Built with `--emit staticlib` and linked with shim.c: only a library
+    // build contains a trap instead of ending the process (see NOTES.md).
+    ffi: Ffi { symbols: ["signals_run", "signals_reap", "shim_reap"] }
+}

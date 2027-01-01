@@ -81,4 +81,62 @@ change on purpose:
 - Many error texts come from serde_json, toml, clap or the OS. Compare success
   or failure there, not the wording.
 
-Next: Phase 1 feasibility spikes
+## Phase 1 — feasibility spikes, the kill gate (2027-01-01)
+
+Four throwaway programs in `blood-spikes/`, each with a `check.sh` and
+`NOTES.md`. A separate reviewer re-ran and attacked them
+(`blood-spikes/review/`). All 32 checks passed in every review run.
+
+| Spike | Result | Own C or FFI |
+|---|---|---|
+| pty | works; the I/O design must change | official `pty` package (about 1,000 lines of C), `write` |
+| unix socket | works; the spike's server has a bug, don't copy it | none |
+| signals, snapshot, reaping | works only as a library with a C `main` | 32-line `shim.c` |
+| `/proc`, pidfd, cgroup | works | `syscall`, for pidfd only |
+
+The plan assumed that Blood had no counterpart for `portable-pty`, `nix` and
+`signal-hook`. It has: the `pty` package, `std.sys.Unix`, `std.sys.Poll`,
+`std.sys.Signals` and `std.os`. Static musl builds work for all four.
+
+**The main risk: a trap ends the process.** Index out of range, overflow,
+division by zero and failed asserts are traps. In a Blood executable a trap on
+any thread ends the whole program (exit 101), and there is no catch. Amber needs
+one bad connection not to end every session. The proven way out is to build the
+daemon as a static library with a small C `main`, and to join each finished
+thread inside an exported function. Compared with Rust:
+
+| | Rust today | Blood with the C `main` |
+|---|---|---|
+| Panic or trap in a connection thread | contained | contained |
+| Stack overflow | ends the daemon | the same |
+| Panic or trap while holding a lock | poisoned; later `lock().unwrap()` panics | the same |
+| Cleanup of the failed thread | unwinds: closes files, frees memory | none: files need a registry outside the thread, memory leaks (65 KiB measured with a 64 KiB buffer) |
+| Message | printed | none; only a trap code |
+
+**Design rules for the port**
+
+1. Pty: non-blocking masters on one `std.sys.Poll` thread with a bounded input
+   queue per pane. Blocking reads or writes in pool tasks starve the other
+   panes: with 50 stuck writers only 25 tasks ever ran. 600 ptys on one thread
+   worked.
+2. Pty: EOF isn't the end of the child, and only `wait` gives the exit status.
+   Vendor `pty.c`: it leaks descriptors into children, and it can't kill the
+   session once the leader is gone.
+3. Event loop: after every change, check whether queued work can run before
+   sleeping without a timeout. The socket spike forgot this, and a request
+   waited until another client spoke.
+4. Wire: decode control messages into real types. `std.json.Value` needed 1 GB
+   for a 32 MiB message. Add a deadline for frames that never finish.
+5. Daemon: reap every thread through the export and log its trap code. Abort on
+   a poisoned lock, so that systemd restarts the daemon. Limit recursion depth.
+6. Signals: block them before the first thread starts.
+7. `/proc` and cgroup: treat `ENODEV` like `ENOENT`. Only `ENOENT` and `ESRCH`
+   mean that a process is gone.
+
+**Build cost** (4 jobs, generated code): 80,000 lines take 6 s in a dev build,
+under 1 s after one change, and 137 s with 1.3 GB in a release build.
+
+**Not proven:** JSON output identical to serde_json (Phase 2 settles it), pty
+resize, exit and kill in the one-thread design, arm64, macOS, Windows.
+
+Next: decide on the C `main`, then Phase 2 (`amber-core`).

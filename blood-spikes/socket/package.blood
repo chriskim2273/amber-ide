@@ -1,0 +1,8 @@
+Package {
+    name: "sockspike"
+    version: "0.1.0"
+    entry: "sockspike.main"
+    toolchain: "0.0.29"
+    // `std.os.fchmod` (tighten an existing socket directory) needs libc.
+    ffi: Ffi {}
+}

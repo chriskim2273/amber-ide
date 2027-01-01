@@ -1,0 +1,9 @@
+Package {
+    name: "proccg"
+    version: "0.1.0"
+    entry: "proccg.main"
+    toolchain: "0.0.29"
+    // The only foreign symbol: syscall(2), for pidfd_open and pidfd_send_signal.
+    // std.os (open, write, mkdir, rmdir) is Blood's own libc layer.
+    ffi: Ffi { symbols: ["syscall"] }
+}

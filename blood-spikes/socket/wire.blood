@@ -1,0 +1,76 @@
+/// Amber framing: u32 big-endian body length, a tag byte (0 control JSON, 1 data,
+/// 2 backlog); data and backlog carry a u16 big-endian name length, name, bytes.
+namespace sockspike
+
+pub const MAX_FRAME_LEN: u64 = 67108864
+pub const TAG_CONTROL: u8 = 0
+pub const TAG_DATA: u8 = 1
+pub const TAG_BACKLOG: u8 = 2
+
+/// What the front of a receive buffer holds.
+@derive(Copy)
+pub enum Peek {
+    Need
+    TooBig { len: u64 }
+    Ready { body: u64 }
+}
+
+/// Looks at the frame starting at `at`. Allocates nothing, whatever the length says.
+pub fn peek(buf: [u8], at: u64) -> Peek {
+    if buf.len() - at < 4 {
+        return .Need
+    }
+    let len = (buf[at].to_u64() << 24) | (buf[at + 1].to_u64() << 16) | (buf[at + 2].to_u64() << 8) | buf[at + 3].to_u64()
+    if len > MAX_FRAME_LEN {
+        return .TooBig { len: len }
+    }
+    if buf.len() - at - 4 < len {
+        .Need
+    } else {
+        .Ready { body: len }
+    }
+}
+
+pub fn control_frame(json: str) -> std.bytes.Bytes {
+    let n = json.len() + 1
+    let out = std.bytes.Bytes.with_capacity(n + 4)
+    out.push_u32_be(n.to_u32())
+    out.push_byte(TAG_CONTROL)
+    out.push_str(json)
+    out
+}
+
+pub fn data_frame(tag: u8, name: str, payload: [u8]) -> std.bytes.Bytes {
+    let n = 1 + 2 + name.len() + payload.len()
+    let out = std.bytes.Bytes.with_capacity(n + 4)
+    out.push_u32_be(n.to_u32())
+    out.push_byte(tag)
+    out.push_u16_be(name.len().to_u16())
+    out.push_str(name)
+    out.push_bytes(payload)
+    out
+}
+
+/// A data or backlog body is well formed when the name fits inside it.
+pub fn data_body_ok(body: [u8]) -> bool {
+    if body.len() < 3 {
+        return false
+    }
+    let n = (body[1].to_u64() << 8) | body[2].to_u64()
+    body.len() >= 3 + n
+}
+
+test "peek waits for a whole frame and refuses a huge one" {
+    let f = data_frame(TAG_DATA, "s", std.bytes.of_str("hi").view_of())
+    let v = f.view_of()
+    assert peek(v[0..3], 0) is .Need
+    assert peek(v[0..v.len() - 1], 0) is .Need
+    assert peek(v, 0) is .Ready(6)
+    assert data_body_ok(v[4..v.len()])
+    let huge = std.bytes.Bytes.new()
+    huge.push_u32_be(67108865)
+    assert peek(huge.view_of(), 0) is .TooBig(_)
+    let edge = std.bytes.Bytes.new()
+    edge.push_u32_be(67108864)
+    assert peek(edge.view_of(), 0) is .Need
+}

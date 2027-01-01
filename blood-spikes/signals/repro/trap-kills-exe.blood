@@ -1,0 +1,20 @@
+// Toolchain 0.0.29: in an executable, a trap on any thread ends the whole
+// process (exit 101), joined or not. Only `--emit staticlib`/`cdylib` builds
+// contain it at an @export. Run: blood run repro/trap-kills-exe.blood
+// Expected if contained: "main alive". Actual: "blood trap: bounds_check",
+// exit 101, no "main alive".
+namespace repro
+
+pub fn main() needs { std.sys.Stdio, std.sys.Threads, std.sys.Clock } {
+    match std.sys.Thread.spawn(5u64, { move i =>
+        let v: Vec<u64> = []
+        v[i]
+    }) {
+        .Ok(t) => {
+            std.time.sleep(std.time.millis(500i64))
+            std.sys.Stdio.eprintln("main alive")
+            let _: u64 = std.sys.Thread.join(move t)
+        }
+        .Err(_) => std.sys.Stdio.eprintln("spawn failed"),
+    }
+}

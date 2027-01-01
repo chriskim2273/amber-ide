@@ -1,0 +1,98 @@
+/// Spike (b): the Amber unix-socket server.
+///
+///   sockspike <dir>/<name>.sock        SPIKE_STALL_MS (default 8000)
+namespace sockspike
+
+const OWNER_ONLY_DIR: u32 = 448
+const OWNER_ONLY_SOCKET: u32 = 384
+
+/// Makes `dir` exist with exactly mode 0700.
+fn private_dir(dir: str) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    if !std.sys.Fs.exists(dir)? {
+        std.sys.Fs.create_dir_mode(dir, OWNER_ONLY_DIR)?
+    }
+    let st = std.sys.Fs.lstat(dir)?
+    if !(st.kind is .Dir) {
+        fail std.sys.io(std.sys.IoKind.NotDir, dir)
+    }
+    if (st.mode.to_u32() & 511) != OWNER_ONLY_DIR {
+        let fd = std.sys.Fs.open(dir, .Read)?
+        defer std.sys.Fs.close(move fd) catch {
+            std.sys.IoError { kind, path: _ } => std.sys.Stdio.eprintln("closing the directory: ${kind}"),
+        }
+        std.os.fchmod(fd.borrow().raw_fd(), OWNER_ONLY_DIR)?
+    }
+}
+
+/// True when something answers on `path`.
+fn answers(path: str) -> bool needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    try {
+        let fd = std.sys.Unix.connect(path)?
+        std.sys.Net.close_quiet(move fd)
+        true
+    } catch {
+        std.sys.IoError { kind, path: p } => {
+            if kind is .Other(code) && code == std.os.ECONNREFUSED {
+                false
+            } else {
+                fail std.sys.IoError { kind: kind, path: p }
+            }
+        },
+    }
+}
+
+/// Removes a dead socket; refuses a live one and anything that is not a socket.
+fn clear_stale(path: str) needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? {
+        return
+    }
+    let st = std.sys.Fs.lstat(path)?
+    if (st.mode.to_u32() & 61440) != 49152 {
+        std.sys.Stdio.eprintln("refusing: $path is not a socket")
+        fail std.sys.io(std.sys.IoKind.Exists, path)
+    }
+    if answers(path)? {
+        std.sys.Stdio.eprintln("refusing: another server is listening on $path")
+        fail std.sys.io(std.sys.IoKind.Exists, path)
+    }
+    std.sys.Fs.remove(path)?
+}
+
+fn serve(path: str, stall_ns: u64) needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.Threads, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.NotFound } {
+    private_dir(std.path.parent(path)?)?
+    // Serialises two starts racing over one stale socket.
+    let lock = std.sys.Fs.try_lock_path("${path}.lock")?
+    let .Some(held) = move lock else {
+        std.sys.Stdio.eprintln("refusing: another server holds $path")
+        fail std.sys.io(std.sys.IoKind.Exists, path)
+    }
+    defer std.sys.Fs.Lock.release(move held)
+    clear_stale(path)?
+    let poll = std.sys.Poll.open()?
+    let listener = std.sys.Unix.listen_with_mode(path, 128, OWNER_ONLY_SOCKET)?
+    defer std.sys.Fs.remove(path) catch {
+        std.sys.IoError { kind, path: _ } => std.sys.Stdio.eprintln("removing $path: ${kind}"),
+    }
+    run(move listener, move poll, stall_ns)?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.Threads, std.os.Libc } {
+    let path = std.sys.Env.arg(0) ?? ""
+    if path == "" {
+        std.sys.Stdio.eprintln("usage: sockspike <dir>/<name>.sock")
+        return 2
+    }
+    let text = std.sys.Env.var("SPIKE_STALL_MS") ?? "8000"
+    let ms = try { std.num.parse_u64(text)? } catch { std.Malformed { .. } => 8000, std.Overflow {} => 8000 }
+    try {
+        serve(path, ms * 1000000)?
+        0
+    } catch {
+        std.sys.IoError { kind, path: p } => {
+            std.sys.Stdio.eprintln("sockspike: ${kind} $p")
+            1
+        },
+        std.os.Errno { .. } => 1,
+        std.NotFound {} => 1,
+    }
+}

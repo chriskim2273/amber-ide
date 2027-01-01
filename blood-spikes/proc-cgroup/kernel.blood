@@ -1,0 +1,75 @@
+namespace proccg
+
+/// The kernel refusals the daemon treats differently from each other.
+@derive(std.Eq, Copy)
+pub enum Refusal {
+    NoEntry,
+    Denied,
+    Busy,
+    NoProcess,
+    Other { code: i32 },
+}
+
+pub fn refusal(code: i32) -> Refusal {
+    match code {
+        1 => .Denied,
+        2 => .NoEntry,
+        3 => .NoProcess,
+        13 => .Denied,
+        16 => .Busy,
+        _ => .Other { code: code },
+    }
+}
+
+pub fn label(r: Refusal) -> str {
+    match r {
+        .NoEntry => "NoEntry",
+        .Denied => "Denied",
+        .Busy => "Busy",
+        .NoProcess => "NoProcess",
+        .Other { code } => "Other($code)",
+    }
+}
+
+/// One `write(2)` to an existing control file, which is what cgroupfs and procfs
+/// want. `std.sys.Fs.write` renames a temporary over the path and can't be used.
+pub fn write_control(path: str, value: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.open(path, 1, 0)?
+    let bytes = std.bytes.of_str(value)
+    std.os.write_all(fd, bytes.view_of()) catch { std.os.Errno { code } => {
+        std.os.close(move fd) catch { std.os.Errno { .. } => {} }
+        fail std.os.Errno { code: code }
+    } }
+    std.os.close(move fd)?
+}
+
+/// `write_control` answering "ok" or the refusal's name.
+pub fn try_write(path: str, value: str) -> str needs { std.os.Libc } {
+    write_control(path, value) catch { std.os.Errno { code } => {
+        return label(refusal(code))
+    } }
+    "ok"
+}
+
+pub fn try_rmdir(path: str) -> str needs { std.os.Libc } {
+    std.os.rmdir(path) catch { std.os.Errno { code } => {
+        return label(refusal(code))
+    } }
+    "ok"
+}
+
+/// Removes a cgroup, waiting out `EBUSY` while its last processes exit. Answers
+/// how many retries it took.
+pub fn remove_retry(path: str, budget_ms: u64) -> u64 needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
+    let timer = std.time.Timer.start()
+    loop (retries: u64 = 0) {
+        std.os.rmdir(path) catch { std.os.Errno { code } => {
+            if code != 16 || timer.elapsed_ms() >= budget_ms {
+                fail std.os.Errno { code: code }
+            }
+            std.time.sleep(std.time.millis(10))
+            continue(retries + 1)
+        } }
+        return retries
+    }
+}

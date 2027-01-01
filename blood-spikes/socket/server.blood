@@ -1,0 +1,617 @@
+/// One poll loop owns every descriptor. Nothing in it can block on a client:
+/// sockets are non-blocking and each client has a bounded output queue whose head
+/// frame carries a wall-clock deadline. A producer thread (standing in for a pty
+/// reader) feeds subscribers through a bounded channel and wakes the loop.
+namespace sockspike
+
+const LISTENER: u64 = 1
+const SIGNALS: u64 = 2
+const WAKER: u64 = 3
+const FIRST_CLIENT: u64 = 16
+
+/// A client whose queue holds this much is not read from until it drains.
+const REPLY_CAP: u64 = 4194304
+/// A subscriber holding this much takes no more stream chunks.
+const STREAM_CAP: u64 = 1048576
+const READ_CHUNK: u64 = 65536
+
+pub struct OutFrame {
+    pub bytes: std.bytes.Bytes
+}
+
+pub struct Conn {
+    pub id: u64
+    pub inbuf: std.bytes.Bytes
+    pub out: std.VecDeque<OutFrame>
+    /// Bytes of the head frame already written.
+    pub off: u64
+    pub queued: u64
+    /// When the head frame must be fully written; set when it becomes head and
+    /// never extended by partial writes.
+    pub deadline: Option<u64>
+    pub subscribed: bool
+    pub want_read: bool
+    pub want_write: bool
+}
+
+struct Client {
+    id: u64
+    fd: std.os.Fd
+    conn: Conn
+}
+
+pub struct Server {
+    clients: Vec<Client>
+    next_id: u64
+    stall_ns: u64
+    clock: std.time.Timer
+}
+
+struct ProducerArg {
+    sink: std.sync.Sink<std.bytes.Bytes>
+    waker: std.sys.Waker
+    chunks: u64
+    size: u64
+}
+
+/// Chunk `i` is its sequence number (u64 big-endian) and then `'a' + i % 26`.
+fn produce(move arg: ProducerArg) -> u64 {
+    let ProducerArg { sink, waker, chunks, size } = move arg
+    let sent = loop (i: u64 = 0) {
+        if i == chunks {
+            break i
+        }
+        let chunk = std.bytes.Bytes.with_capacity(size)
+        chunk.push_u64_be(i)
+        let fill = (97 + i % 26).to_u8()
+        for _ in 8..size {
+            chunk.push_byte(fill)
+        }
+        let frame = data_frame(TAG_DATA, "stream", chunk.view_of())
+        match std.sync.Sink.send(sink, move frame) {
+            .Ok(_) => {
+                std.sys.Waker.wake(waker)
+                continue(i + 1)
+            },
+            .Err(_) => break i,
+        }
+    }
+    std.sync.Sink.release(move sink)
+    std.sys.Waker.wake(waker)
+    std.sys.Waker.release(move waker)
+    sent
+}
+
+fn now(s: Server) -> u64 needs { std.sys.Clock } {
+    s.clock.elapsed_ns()
+}
+
+fn new_conn(id: u64) -> Conn {
+    Conn {
+        id: id,
+        inbuf: std.bytes.Bytes.new(),
+        out: std.VecDeque.new<OutFrame>(),
+        off: 0,
+        queued: 0,
+        deadline: .None,
+        subscribed: false,
+        want_read: true,
+        want_write: false,
+    }
+}
+
+fn enqueue(mut c: Conn, move bytes: std.bytes.Bytes, at: u64, stall_ns: u64) {
+    c.queued += bytes.len()
+    if c.out.is_empty() {
+        c.deadline = .Some(at + stall_ns)
+    }
+    c.out.push_back(OutFrame { bytes: move bytes })
+}
+
+/// Writes queued frames until the socket is full. False means drop the client.
+fn flush(fd: std.os.Fd, mut c: Conn, clock: std.time.Timer, stall_ns: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    while !c.out.is_empty() {
+        let at = clock.elapsed_ns()
+        if at >= (c.deadline ?? 0) {
+            return false
+        }
+        let off = c.off
+        let len = match c.out.front() {
+            .Some(f) => f.bytes.len(),
+            .None => 0,
+        }
+        let step: Step = match c.out.front() {
+            .Some(f) => write_some(fd, f.bytes, off),
+            .None => .Blocked,
+        }
+        match step {
+            .Moved(n) => {
+                if off + n >= len {
+                    let _ = c.out.pop_front()
+                    c.off = 0
+                    c.queued -= len
+                    c.deadline = if c.out.is_empty() { .None } else { .Some(clock.elapsed_ns() + stall_ns) }
+                } else {
+                    c.off = off + n
+                }
+            },
+            .Blocked => return true,
+            _ => return false,
+        }
+    }
+    true
+}
+
+@derive(Copy)
+enum Step {
+    Moved { n: u64 }
+    Blocked
+    Ended
+    Failed
+}
+
+fn step_of(err: std.sys.IoError) -> Step {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+fn write_some(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> Step needs { std.sys.Net } {
+    try {
+        .Moved(std.sys.Net.send_from(fd, tx, from)?)
+    } catch { err => step_of(err) }
+}
+
+fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> Step needs { std.sys.Net } {
+    try {
+        let n = std.sys.Net.recv_upto(fd, mut into, READ_CHUNK)?
+        if n == 0 { .Ended } else { .Moved(n) }
+    } catch { err => step_of(err) }
+}
+
+/// What a control message asks the loop to do beyond replying.
+@derive(Copy)
+pub enum Action {
+    Nothing
+    Drop
+    Stream { chunks: u64, size: u64 }
+}
+
+fn num_field(v: std.json.Value, name: str) -> u64 {
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == name {
+                    let text = std.json.encode(values[i])
+                    return try { std.num.parse_u64(text)? } catch { std.Malformed { .. } => 0, std.Overflow {} => 0 }
+                }
+            }
+            0
+        },
+        _ => 0,
+    }
+}
+
+/// `"Name"` or `{"Name": body}`. Unknown names are skipped; bad JSON drops the peer.
+fn control(mut c: Conn, json: str, at: u64, stall_ns: u64) -> Action {
+    let value: std.json.Value = try {
+        std.json.decode<std.json.Value>(json)?
+    } catch {
+        std.json.Bad { .. } => return .Drop,
+    }
+    match value {
+        .Str(name) => {
+            if name == "Hello" {
+                enqueue(mut c, control_frame("\"Hello\""), at, stall_ns)
+            } else if name == "ListSessions" {
+                enqueue(mut c, control_frame("{\"SessionList\":{\"names\":[]}}"), at, stall_ns)
+            }
+            .Nothing
+        },
+        .Object { keys, values } => {
+            if keys.len() != 1 {
+                return .Drop
+            }
+            if keys[0] == "Hello" {
+                // Echo the body so a client can correlate its own request.
+                let body = std.json.encode(values[0])
+                let reply = "{\"Hello\":${body}}"
+                enqueue(mut c, control_frame(reply), at, stall_ns)
+                .Nothing
+            } else if keys[0] == "Attach" {
+                c.subscribed = true
+                enqueue(mut c, control_frame("\"Attached\""), at, stall_ns)
+                .Nothing
+            } else if keys[0] == "SpikeStream" {
+                let chunks = num_field(values[0], "chunks")
+                let size = num_field(values[0], "size")
+                if size < 8 || size > STREAM_CAP {
+                    .Drop
+                } else {
+                    .Stream { chunks: chunks, size: size }
+                }
+            } else {
+                .Nothing
+            }
+        },
+        _ => .Drop,
+    }
+}
+
+/// Handles every complete frame in `c.inbuf`. A `Stream` request is reported in `ask`.
+fn consume_frames(mut c: Conn, at: u64, stall_ns: u64, mut ask: Option<(u64, u64)>) -> bool {
+    let used = loop (pos: u64 = 0) {
+        match peek(c.inbuf.view_of(), pos) {
+            .Need => break pos,
+            .TooBig(_) => return false,
+            .Ready(len) => {
+                if len == 0 {
+                    return false
+                }
+                let start = pos + 4
+                let tag = c.inbuf.view_of()[start]
+                if tag == TAG_CONTROL {
+                    let text = try {
+                        std.text.from_utf8_slice(c.inbuf.view_of()[start + 1..start + len])?
+                    } catch {
+                        std.Malformed { at: _ } => return false,
+                    }
+                    match control(mut c, text, at, stall_ns) {
+                        .Drop => return false,
+                        .Stream { chunks, size } => ask = .Some((chunks, size)),
+                        .Nothing => {},
+                    }
+                } else if tag == TAG_DATA || tag == TAG_BACKLOG {
+                    if !data_body_ok(c.inbuf.view_of()[start..start + len]) {
+                        return false
+                    }
+                    // Echo: the received frame is already the reply.
+                    let echo = std.bytes.Bytes.with_capacity(len + 4)
+                    echo.push_bytes(c.inbuf.view_of()[pos..start + len])
+                    enqueue(mut c, move echo, at, stall_ns)
+                } else {
+                    return false
+                }
+                continue(start + len)
+            },
+        }
+    }
+    c.inbuf.consume(used)
+    // Give a big frame's buffer back once it has been handled.
+    if c.inbuf.is_empty() && used > 262144 {
+        c.inbuf = std.bytes.Bytes.new()
+    }
+    true
+}
+
+fn find(clients: Vec<Client>, id: u64) -> Option<u64> {
+    let items = clients.view_linear()
+    for i in 0..items.len() {
+        if items[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn take_client(mut s: Server, id: u64) -> Option<Client> {
+    let .Some(idx) = find(s.clients, id) else { return .None }
+    try { .Some(s.clients.swap_remove(idx)?) } catch { std.NotFound {} => .None }
+}
+
+fn hang_up(mut poll: std.sys.Poller, move cl: Client, why: str) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio } {
+    let Client { id, fd, conn } = move cl
+    if why != "" {
+        std.sys.Stdio.eprintln("drop client $id: $why")
+    }
+    // Closing the descriptor removes it from the queue anyway.
+    try { std.sys.Poll.deregister_fd(mut poll, fd.borrow())? } catch { std.sys.IoError { kind, path: _ } => std.sys.Stdio.eprintln("deregister: ${kind}") }
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Re-arms interest to match the queue, then keeps the client.
+fn keep(mut s: Server, mut poll: std.sys.Poller, move cl: Client) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio } {
+    let Client { id, fd, conn } = move cl
+    let want_read = conn.queued < REPLY_CAP
+    let want_write = !conn.out.is_empty()
+    let ok = if want_read == conn.want_read && want_write == conn.want_write {
+        true
+    } else {
+        conn.want_read = want_read
+        conn.want_write = want_write
+        let interest = if want_read && want_write {
+            std.sys.Interest.of(.Readable).with(.Writable)
+        } else if want_write {
+            std.sys.Interest.of(.Writable)
+        } else {
+            std.sys.Interest.of(.Readable)
+        }
+        try {
+            std.sys.Poll.modify_fd(mut poll, fd.borrow(), std.sys.Token { raw: id }, interest)?
+            true
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => false,
+        }
+    }
+    let client = Client { id: id, fd: move fd, conn: move conn }
+    if ok {
+        s.clients.push_linear(move client)
+    } else {
+        hang_up(mut poll, move client, "poll modify failed")
+    }
+}
+
+fn accept_all(mut s: Server, mut poll: std.sys.Poller, listener: std.os.Fd) -> bool needs { std.sys.Poll, std.sys.Net } {
+    loop {
+        // `Err(true)`: nothing more to accept. `Err(false)`: a real failure.
+        let next: Result<std.os.Fd, bool> = try {
+            .Ok(std.sys.Net.accept_nonblocking(listener)?)
+        } catch {
+            std.sys.IoError { kind, path: _ } => .Err(kind is .WouldBlock),
+        }
+        match move next {
+            .Err(drained) => return drained,
+            .Ok(fd) => {
+                let id = s.next_id
+                s.next_id += 1
+                let registered = try {
+                    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: id }, std.sys.Interest.of(.Readable))?
+                    true
+                } catch {
+                    std.sys.IoError { kind: _, path: _ } => false,
+                }
+                if registered {
+                    s.clients.push_linear(Client { id: id, fd: move fd, conn: new_conn(id) })
+                } else {
+                    std.sys.Net.close_quiet(move fd)
+                }
+                continue
+            },
+        }
+    }
+}
+
+fn ids(s: Server) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let items = s.clients.view_linear()
+    for i in 0..items.len() {
+        out.push(items[i].id)
+    }
+    out
+}
+
+/// Reads and writes one ready client.
+fn on_client(mut s: Server, mut poll: std.sys.Poller, ev: std.sys.PollEvent, mut ask: Option<(u64, u64)>) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Clock } {
+    let .Some(cl) = take_client(mut s, ev.token.raw) else { return }
+    let Client { id, fd, conn } = move cl
+    let at = now(s)
+    let why = if (ev.readable || ev.hangup || ev.error) && conn.queued < REPLY_CAP {
+        match read_some(fd, mut conn.inbuf) {
+            .Moved(_) => if consume_frames(mut conn, at, s.stall_ns, mut ask) { "" } else { "protocol error" },
+            .Blocked => "",
+            .Ended => "eof",
+            .Failed => "read failed",
+        }
+    } else if ev.hangup || ev.error {
+        "peer gone"
+    } else {
+        ""
+    }
+    let why = if why == "" && !flush(fd, mut conn, s.clock, s.stall_ns) { "write failed or too slow" } else { why }
+    let client = Client { id: id, fd: move fd, conn: move conn }
+    if why == "" {
+        keep(mut s, mut poll, move client)
+    } else {
+        hang_up(mut poll, move client, if why == "eof" { "" } else { why })
+    }
+}
+
+/// Drops every client whose head frame is past its deadline.
+fn reap(mut s: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Clock } {
+    let at = now(s)
+    for id in ids(s) {
+        let .Some(cl) = take_client(mut s, id) else { continue }
+        let Client { id: cid, fd, conn } = move cl
+        let late = match conn.deadline {
+            .Some(d) => at >= d,
+            .None => false,
+        }
+        let client = Client { id: cid, fd: move fd, conn: move conn }
+        if late {
+            hang_up(mut poll, move client, "write deadline")
+        } else {
+            s.clients.push_linear(move client)
+        }
+    }
+}
+
+/// True when every subscriber has room (also when there is none: chunks are then
+/// discarded, as a pty's output is with nobody attached).
+fn subscribers_ready(s: Server) -> bool {
+    let items = s.clients.view_linear()
+    for i in 0..items.len() {
+        if items[i].conn.subscribed && items[i].conn.queued >= STREAM_CAP {
+            return false
+        }
+    }
+    true
+}
+
+/// Moves chunks from the producer to the subscribers while all of them have room.
+/// A full subscriber holds the channel, which holds the producer.
+fn pump(mut s: Server, mut poll: std.sys.Poller, ch: std.sync.Channel<std.bytes.Bytes>) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Clock } {
+    // Bounded per turn so a fast stream cannot starve requests.
+    for _ in 0..16 {
+        if !subscribers_ready(s) {
+            return
+        }
+        let chunk: std.bytes.Bytes = match std.sync.Channel.try_recv(ch) {
+            .Ok(b) => move b,
+            .Err(_) => return,
+        }
+        for id in ids(s) {
+            let .Some(cl) = take_client(mut s, id) else { continue }
+            let Client { id: cid, fd, conn } = move cl
+            let alive = if conn.subscribed {
+                let copy = std.bytes.Bytes.with_capacity(chunk.len())
+                copy.push_bytes(chunk.view_of())
+                enqueue(mut conn, move copy, now(s), s.stall_ns)
+                flush(fd, mut conn, s.clock, s.stall_ns)
+            } else {
+                true
+            }
+            let client = Client { id: cid, fd: move fd, conn: move conn }
+            if alive {
+                keep(mut s, mut poll, move client)
+            } else {
+                hang_up(mut poll, move client, "write failed or too slow")
+            }
+        }
+    }
+}
+
+/// Nanoseconds until the next thing the clock alone can trigger.
+fn wait_for(s: Server, stream_pending: bool) -> Option<u64> needs { std.sys.Clock } {
+    if stream_pending && subscribers_ready(s) {
+        return .Some(0)
+    }
+    let at = now(s)
+    let items = s.clients.view_linear()
+    let best = loop (i: u64 = 0, best: u64 = std.u64.MAX) {
+        if i == items.len() {
+            break best
+        }
+        let d = items[i].conn.deadline ?? std.u64.MAX
+        continue(i + 1, std.num.min(d, best))
+    }
+    if best == std.u64.MAX {
+        .None
+    } else if best <= at {
+        .Some(0)
+    } else {
+        .Some(best - at)
+    }
+}
+
+/// Serves until SIGTERM, SIGINT or SIGHUP.
+pub fn run(move listener: std.os.Fd, move poll: std.sys.Poller, stall_ns: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.sys.Threads } fails { std.sys.IoError } {
+    let s = Server { clients: Vec.new_linear<Client>(), next_id: FIRST_CLIENT, stall_ns: stall_ns, clock: std.time.Timer.start() }
+    defer close_server(move s)
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    // Block the signals before any thread exists so every thread inherits the mask.
+    let signals = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int, std.sys.Signal.Hup])?
+    defer std.sys.SignalWatcher.close(move signals) catch {
+        std.sys.IoError { kind, path: _ } => std.sys.Stdio.eprintln("closing the signal watcher: ${kind}"),
+    }
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+        std.sys.Poll.register_fd(mut poll, fd, std.sys.Token { raw: SIGNALS }, std.sys.Interest.of(.Readable))?
+    }
+    std.sys.Stdio.eprintln("listening")
+    let waker = std.sys.Poller.waker(mut poll, std.sys.Token { raw: WAKER })?
+    defer std.sys.Waker.release(move waker)
+    let ch = std.sync.Channel.new<std.bytes.Bytes>(32)
+    defer std.sync.Channel.close_drain(move ch) { move b => let _ = b }
+    // Dropping the last Sink closes a channel for good, so the loop holds one
+    // and producers get shares of it.
+    let keeper = std.sync.Channel.sink(ch)
+    defer std.sync.Sink.release(move keeper)
+    let threads = Vec.new_linear<std.sys.Thread<u64>>()
+    // Runs first: closing the channel unblocks a producer stuck on it.
+    defer join_all(ch, move threads)
+    let ready = Vec.with_capacity<std.sys.PollEvent>(std.sys.POLL_BATCH)
+    let stopping = false
+    let accept_paused: Option<u64> = .None
+    // A stream is pending from its request until its producer is joined and drained.
+    let streaming = false
+    // A stream asked for while one is still running starts after it.
+    let wanted: Option<(u64, u64)> = .None
+    while !stopping {
+        let finished = threads.len_linear() > 0 && std.sys.Thread.is_finished(threads.view_linear()[0])
+        let pending = streaming && (std.sync.Channel.len(ch) > 0 || finished)
+        let timeout = wait_for(s, pending)
+        // A finished producer whose last wake was already consumed, or a paused
+        // listener, must not leave the loop asleep.
+        let timeout = if streaming || accept_paused.is_some() {
+            Option<u64>.Some(std.num.min(timeout ?? 50000000, 50000000))
+        } else {
+            timeout
+        }
+        let _ = std.sys.Poll.wait(mut poll, mut ready, timeout)?
+        let ask: Option<(u64, u64)> = .None
+        for i in 0..ready.len() {
+            let ev = ready[i]
+            if ev.token.raw == SIGNALS {
+                stopping = true
+            } else if ev.token.raw == LISTENER {
+                if !accept_all(mut s, mut poll, listener) {
+                    // Out of descriptors and the like: stop listening for a
+                    // moment instead of spinning on a level-triggered event.
+                    std.sys.Stdio.eprintln("accept failed; pausing the listener")
+                    std.sys.Poll.deregister_fd(mut poll, listener.borrow())?
+                    accept_paused = .Some(now(s) + 100000000)
+                }
+            } else if ev.token.raw >= FIRST_CLIENT {
+                on_client(mut s, mut poll, ev, mut ask)
+            }
+        }
+        if accept_paused is .Some(until) && now(s) >= until {
+            std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+            accept_paused = .None
+        }
+        if ask is .Some(next) {
+            wanted = .Some(next)
+        }
+        if wanted is .Some(req) && !streaming {
+            wanted = .None
+            let arg = ProducerArg {
+                sink: std.sync.Sink.share(keeper),
+                waker: std.sys.Waker.share(waker),
+                chunks: req.0,
+                size: req.1,
+            }
+            match std.sys.Thread.spawn(move arg, produce) {
+                .Ok(t) => {
+                    threads.push_linear(move t)
+                    streaming = true
+                },
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("no producer thread")
+                    let std.sys.Thread.SpawnError { arg: lost, error: _ } = move e
+                    let ProducerArg { sink, waker: w, chunks: _, size: _ } = move lost
+                    std.sync.Sink.release(move sink)
+                    std.sys.Waker.release(move w)
+                },
+            }
+        }
+        reap(mut s, mut poll)
+        pump(mut s, mut poll, ch)
+        if streaming && std.sys.Thread.is_finished(threads.view_linear()[0]) && std.sync.Channel.len(ch) == 0 {
+            try {
+                let _ = std.sys.Thread.join(threads.pop_linear()?)
+            } catch {
+                std.NotFound {} => std.sys.Stdio.eprintln("no producer to join"),
+            }
+            streaming = false
+        }
+    }
+    std.sys.Poll.close(mut poll)?
+}
+
+fn join_all(ch: std.sync.Channel<std.bytes.Bytes>, move threads: Vec<std.sys.Thread<u64>>) {
+    std.sync.Channel.close(ch)
+    Vec.drain_with<std.sys.Thread<u64>>(move threads, |move t: std.sys.Thread<u64>| {
+        let _ = std.sys.Thread.join(move t)
+    })
+}
+
+fn close_server(move s: Server) needs { std.sys.Net } {
+    let Server { clients, .. } = move s
+    Vec.drain_with<Client>(move clients, |move cl: Client| {
+        let Client { fd, .. } = move cl
+        std.sys.Net.close_quiet(move fd)
+    })
+}

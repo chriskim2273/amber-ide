@@ -1,0 +1,59 @@
+namespace signals
+
+/// A join inside this export is the trap boundary (see shim.c).
+@export("signals_reap")
+pub fn signals_reap(handle: u64) -> i32 {
+    match std.hot.try_box_take<std.sys.Thread<u64>>(handle) {
+        .Some(thread) => {
+            let _: u64 = std.sys.Thread.join(move thread)
+            1i32
+        }
+        .None => 1i32,
+    }
+}
+
+/// `args` is argv[1..], one per line. Answers 100 + exit status, because a
+/// trapped export answers 0.
+@export("signals_run")
+pub fn signals_run(args: [u8]) -> i32 {
+    provide { std.sys.Host } {
+        let words: Vec<str> = []
+        try {
+            let text: str = std.text.from_utf8_slice(args)?
+            for line in text.lines() {
+                words.push(line.clone())
+            }
+        } catch {
+            std.Malformed { at } => log("arguments are not utf-8 at byte $at"),
+        }
+        provide { std.sys.ProcSys, std.os.EpollSys, std.os.Libc, std.sys.Threads.Live, Shim } {
+            if words.len() == 5u64 && words[0] == "daemon" {
+                let interval: u64 = std.num.parse_u64(words[2]) ?? 20u64
+                let size: u64 = std.num.parse_u64(words[3]) ?? 4096u64
+                let slow: u64 = std.num.parse_u64(words[4]) ?? 0u64
+                let status: u8 = try {
+                    daemon(words[1], interval, size, slow)?
+                } catch {
+                    e => {
+                        log("daemon failed")
+                        1u8
+                    }
+                }
+                100i32 + status.to_i32()
+            } else if words.len() == 3u64 && words[0] == "supervise" {
+                let status: u8 = try {
+                    supervise(words[1], words[2])?
+                } catch {
+                    std.os.Errno { code } => {
+                        log("supervisor failed errno=$code")
+                        1u8
+                    }
+                }
+                100i32 + status.to_i32()
+            } else {
+                log("usage: daemon DIR INTERVAL_MS BYTES SLOW_MS | supervise SCRIPT FALLBACK")
+                102i32
+            }
+        }
+    }
+}

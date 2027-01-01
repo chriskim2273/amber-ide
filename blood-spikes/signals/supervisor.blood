@@ -1,0 +1,165 @@
+namespace signals
+
+const POLL_MS: i32 = 20i32
+const MAX_ATTEMPTS: u64 = 3u64
+
+@derive(Copy)
+pub enum RunClass {
+    Success,
+    UserInterrupt,
+    Signaled,
+    Nonzero,
+}
+
+/// `classify_run` in supervisor.rs.
+pub fn classify(exit: std.sys.Exit) -> RunClass {
+    match exit {
+        .Code { code } => if code == 0u8 {
+            .Success
+        } else if code == 130u8 {
+            .UserInterrupt
+        } else {
+            .Nonzero
+        },
+        .Signal { number } => if number.to_u64() == SIGINT { .UserInterrupt } else { .Signaled },
+        .Unknown => .Nonzero,
+    }
+}
+
+pub fn is_user_quit(class: RunClass) -> bool {
+    match class {
+        .Success => true,
+        .UserInterrupt => true,
+        .Signaled => false,
+        .Nonzero => false,
+    }
+}
+
+/// The three supervisor flags of supervisor.rs, fed from one signalfd.
+@derive(Copy)
+struct Flags {
+    suspend: bool
+    resume: bool
+    ending: bool
+}
+
+fn observe(sigfd: i32, mut f: Flags) needs { std.os.EpollSys } {
+    let seen: u64 = drain_signals(sigfd)
+    if (seen & bit(SIGUSR1)) != 0u64 {
+        f.suspend = true
+    }
+    if (seen & bit(SIGUSR2)) != 0u64 {
+        f.resume = true
+    }
+    if (seen & bit(SIGURG)) != 0u64 {
+        f.ending = true
+    }
+}
+
+fn reap_blocking(pid: i32) -> std.sys.Exit needs { std.sys.ProcSys, std.sys.Clock } {
+    while true {
+        if try_reap(pid) is .Some(exit) {
+            return exit
+        }
+        std.time.sleep(std.time.millis(1i64))
+    }
+    .Unknown
+}
+
+/// The pane becomes a plain shell: USR1/USR2 ignored (which also discards
+/// pending ones), Ctrl-C delivered again, nothing blocked.
+fn fallback(script: str) needs { std.sys.ProcSys, std.sys.Stdio } fails { std.os.Errno } {
+    ignore_signal(SIGUSR1)
+    ignore_signal(SIGUSR2)
+    default_signal(SIGINT)
+    default_signal(SIGQUIT)
+    default_signal(SIGPIPE)
+    unblock_signals(bit(SIGUSR1) | bit(SIGUSR2) | bit(SIGURG))
+    log("shell-fallback")
+    let argv: Vec<str> = ["/bin/sh", "-c", script.clone()]
+    let _ = std.sys.ProcSys.execve("/bin/sh", argv, std.sys.inherited_env())?
+}
+
+fn supervise(script: str, shell: str) -> u8 needs { std.sys.Host, std.sys.ProcSys, std.os.EpollSys, std.os.Libc } fails { std.os.Errno } {
+    let sigfd: i32 = watch_signals(bit(SIGUSR1) | bit(SIGUSR2) | bit(SIGURG))?
+    ignore_signal(SIGINT)
+    ignore_signal(SIGQUIT)
+    ignore_signal(SIGPIPE)
+    let me: u32 = std.sys.Process.pid()
+    log("ready pid=$me")
+    let f: Flags = Flags { suspend: false, resume: false, ending: false }
+    let attempts: u64 = 0u64
+    while true {
+        // One that came too late for the child before this one.
+        observe(sigfd, mut f)
+        f.ending = false
+        let pid: i32 = spawn_shell(script)?
+        log("child pid=$pid")
+        let exit: std.sys.Exit = .Unknown
+        let parked: bool = false
+        while true {
+            // Reap first, then read signals: a SIGURG sent before the child
+            // was killed is then always seen before the death is classified.
+            let ended: Option<std.sys.Exit> = try_reap(pid)
+            observe(sigfd, mut f)
+            if ended is .Some(e) {
+                exit = e
+                break
+            }
+            if f.suspend {
+                let _ = try {
+                    std.sys.Process.kill(pid.to_u64(), 9i32)?
+                } catch {
+                    std.os.Errno { code } => log("kill errno=$code"),
+                }
+                let _ = reap_blocking(pid)
+                parked = true
+                break
+            }
+            // A resume with no suspend beside it has nothing to resume.
+            f.resume = false
+            wait_readable(sigfd, POLL_MS)
+        }
+        if parked {
+            f.suspend = false
+            log("parked")
+            while !f.resume {
+                wait_readable(sigfd, POLL_MS)
+                observe(sigfd, mut f)
+                f.suspend = false
+            }
+            f.resume = false
+            attempts = 0u64
+            log("resumed")
+            continue
+        }
+        let class: RunClass = classify(exit)
+        let how: str = exit_text(exit)
+        if f.ending {
+            log("child-ended $how class=ended")
+            attempts = 0u64
+            continue
+        }
+        if is_user_quit(class) {
+            log("child-ended $how class=user-quit")
+            break
+        }
+        log("child-ended $how class=crash")
+        attempts += 1u64
+        if attempts >= MAX_ATTEMPTS {
+            log("exhausted")
+            break
+        }
+        std.time.sleep(std.time.millis(50i64))
+    }
+    fallback(shell)?
+    1u8
+}
+
+test "classification follows supervisor.rs" {
+    assert is_user_quit(classify(.Code { code: 0u8 }))
+    assert is_user_quit(classify(.Code { code: 130u8 }))
+    assert is_user_quit(classify(.Signal { number: 2u8 }))
+    assert !is_user_quit(classify(.Signal { number: 15u8 }))
+    assert !is_user_quit(classify(.Code { code: 1u8 }))
+}

@@ -1,0 +1,381 @@
+namespace signals
+
+const FILES: u64 = 4u64
+const SFD_POLL_MS: i32 = 20i32
+
+@derive(Copy)
+pub struct State {
+    generation: u64
+}
+
+/// Owned by whoever is writing a snapshot; `closed` once the final one ran.
+@derive(Copy)
+pub struct Disk {
+    closed: bool
+    seq: u64
+}
+
+pub struct Kid {
+    pid: i32
+    id: str
+}
+
+pub struct Conn {
+    handle: u64
+    fd: i32
+    id: str
+}
+
+pub struct Table {
+    kids: Vec<Kid>
+    conns: Vec<Conn>
+}
+
+struct Ctx {
+    dir: str
+    size: u64
+    slow_ms: u64
+    interval_ms: u64
+    state: std.sync.Shared<std.sync.Mutex<State>>
+    disk: std.sync.Shared<std.sync.Mutex<Disk>>
+    table: std.sync.Shared<std.sync.Mutex<Table>>
+}
+
+fn Ctx.dup(c: Ctx) -> Ctx {
+    Ctx {
+        dir: c.dir.clone(),
+        size: c.size,
+        slow_ms: c.slow_ms,
+        interval_ms: c.interval_ms,
+        state: c.state.share(),
+        disk: c.disk.share(),
+        table: c.table.share(),
+    }
+}
+
+fn Ctx.release(move c: Ctx) {
+    let Ctx { dir, size, slow_ms, interval_ms, state, disk, table } = move c
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release_mutex(move disk)
+    std.sync.Shared.release_mutex(move table)
+}
+
+/// `gen=G len=N\n`, N letters chosen by G and the file index, `\nEND G\n`.
+pub fn render(generation: u64, index: u64, size: u64) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(size + 64u64)
+    out.push_str("gen=$generation len=$size\n")
+    let letter: u8 = (97u64 + (generation + index) % 26u64).to_u8()
+    for i in 0..size {
+        out.push_byte(letter)
+    }
+    out.push_str("\nEND $generation\n")
+    out
+}
+
+/// One snapshot of the state as it is now. The disk lock serialises writers,
+/// so a final snapshot waits for a running one and nothing follows it.
+fn snapshot(c: Ctx, is_final: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    std.sync.Shared.with_mutex(c.disk) { mut disk =>
+        if !disk.closed {
+            let generation: u64 = std.sync.Shared.with_mutex(c.state) { mut s => s.generation }
+            let kind: str = if is_final { "final" } else { "periodic" }
+            log("snapshot-begin $kind gen=$generation")
+            let failed: u64 = 0u64
+            for i in 0..FILES {
+                let body: std.bytes.Bytes = render(generation, i, c.size)
+                try {
+                    atomic_write(c.dir, "session-$i.snap", body.view_of(), mut disk.seq)?
+                } catch {
+                    std.sys.IoError { .. } => failed += 1u64,
+                }
+                if c.slow_ms > 0u64 {
+                    std.time.sleep(std.time.millis(c.slow_ms.to_i64()))
+                }
+            }
+            log("snapshot-end $kind gen=$generation failed=$failed")
+            if is_final {
+                disk.closed = true
+            }
+        }
+    }
+}
+
+fn mutate(move c: Ctx) -> u64 needs { std.sys.Clock } {
+    while true {
+        std.sync.Shared.with_mutex(c.state) { mut s => s.generation = s.generation + 1u64 }
+        std.time.sleep(std.time.millis(1i64))
+    }
+    Ctx.release(move c)
+    0u64
+}
+
+fn tick(move c: Ctx) -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    while true {
+        std.time.sleep(std.time.millis(c.interval_ms.to_i64()))
+        snapshot(c, false)
+    }
+    Ctx.release(move c)
+    0u64
+}
+
+fn read_past_end(i: u64) -> u64 {
+    let empty: Vec<u64> = []
+    empty[i]
+}
+
+/// What one client connection does. `boom` traps with the client's descriptor
+/// open; `locked` traps while it holds the state lock.
+fn serve(c: Ctx, what: str, id: str) needs { std.sys.Stdio } {
+    if what == "boom" {
+        // 64 KiB the connection owns when it traps, to measure what is lost.
+        let big: Vec<u64> = []
+        for i in 0..8192u64 {
+            big.push(i + 1u64)
+        }
+        // Trapping in a callee, as a real handler would: `big` is the caller's.
+        let n: u64 = read_past_end(big[big.len() - 1u64]) + big[0]
+        log("unreachable $n")
+    }
+    if what == "locked" {
+        std.sync.Shared.with_mutex(c.state) { mut s => s.generation = s.generation + read_past_end(0u64) }
+    }
+    log("conn-done $id")
+}
+
+struct Job {
+    ctx: Ctx
+    what: str
+    id: str
+}
+
+fn run_job(move job: Job) -> u64 needs { std.sys.Stdio } {
+    let Job { ctx, what, id } = move job
+    serve(ctx, what, id)
+    Ctx.release(move ctx)
+    1u64
+}
+
+fn start_conn(c: Ctx, id: str, what: str, path: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Threads, std.os.Libc } {
+    let fd: i32 = try {
+        std.os.into_raw(std.sys.Fs.open(path, .WriteOnly)?)
+    } catch {
+        std.sys.IoError { .. } => -1i32,
+    }
+    let job: Job = Job { ctx: Ctx.dup(c), what: what.clone(), id: id.clone() }
+    match std.sys.Thread.spawn(move job, { move j => run_job(move j) }) {
+        .Ok(thread) => {
+            match std.hot.try_box_new_shared(move thread) {
+                .Ok(handle) => {
+                    std.sync.Shared.with_mutex(c.table) { mut t =>
+                        t.conns.push(Conn { handle, fd, id: id.clone() })
+                    }
+                }
+                .Err(back) => {
+                    let _: u64 = std.sys.Thread.join(move back)
+                }
+            }
+        }
+        .Err(e) => drop_job(move e),
+    }
+}
+
+fn drop_job(move e: std.sys.Thread.SpawnError<Job>) needs { std.sys.Stdio } {
+    match move e {
+        std.sys.Thread.SpawnError { arg, error } => {
+            match move arg {
+                Job { ctx, what, id } => Ctx.release(move ctx),
+            }
+            log("thread spawn failed")
+        }
+    }
+}
+
+shareable extern service Shim {
+    fn reap(handle: u64) -> u32 = "shim_reap"
+}
+
+/// Joins every finished connection thread and closes its descriptor. A trapped
+/// one skipped its own cleanup, so this is where its client gets EOF.
+fn reap_conns(c: Ctx) needs { std.sys.Stdio, std.os.Libc, Shim } {
+    std.sync.Shared.with_mutex(c.table) { mut t =>
+        let i: u64 = 0u64
+        while i < t.conns.len() {
+            let handle: u64 = t.conns[i].handle
+            let done: bool = std.hot.try_with_box<std.sys.Thread<u64>, bool>(handle, { th => std.sys.Thread.is_finished(th) }) ?? false
+            if done {
+                let code: u32 = Shim.reap(handle)
+                if std.Vec.try_remove(mut t.conns, i) is .Some(conn) {
+                    if conn.fd >= 0i32 {
+                        close_raw(conn.fd)
+                    }
+                    log("conn-reaped ${conn.id} trap=$code")
+                }
+            } else {
+                i += 1u64
+            }
+        }
+    }
+}
+
+fn close_raw(fd: i32) needs { std.os.Libc, std.sys.Stdio } {
+    try {
+        std.os.close(std.os.from_raw(fd))?
+    } catch {
+        std.os.Errno { code } => log("close errno=$code"),
+    }
+}
+
+fn reap_kids(c: Ctx) needs { std.sys.ProcSys, std.sys.Stdio, std.sys.Clock } {
+    std.sync.Shared.with_mutex(c.table) { mut t =>
+        let i: u64 = 0u64
+        while i < t.kids.len() {
+            let pid: i32 = t.kids[i].pid
+            match try_reap(pid) {
+                .Some(exit) => {
+                    if std.Vec.try_remove(mut t.kids, i) is .Some(kid) {
+                        let how: str = exit_text(exit)
+                        let at: i64 = now_ns()
+                        log("reaped ${kid.id} pid=$pid $how t=$at")
+                    }
+                }
+                .None => i += 1u64,
+            }
+        }
+    }
+}
+
+/// Writes into a pipe nobody reads: EPIPE if SIGPIPE is ignored, death if not.
+fn broken_pipe() needs { std.sys.ProcSys, std.sys.Stdio, std.os.Libc } {
+    let ends: std.sys.PipePair = std.sys.PipePair { read: 0i32, write: 0i32 }
+    try {
+        let _ = std.sys.ProcSys.pipe(mut ends)?
+        close_raw(ends.read)
+        let w: std.os.Fd = std.os.from_raw(ends.write)
+        let code: i32 = try {
+            std.os.write_all(w, std.bytes.of_str("x").view_of())?
+            0i32
+        } catch {
+            std.os.Errno { code } => code,
+        }
+        std.os.close(move w)?
+        log("pipe errno=$code")
+    } catch {
+        std.os.Errno { code } => log("pipe setup errno=$code"),
+    }
+}
+
+fn command(c: Ctx, line: str) needs { std.sys.ProcSys, std.sys.Stdio, std.sys.Fs, std.sys.Threads, std.os.Libc } {
+    let words: Vec<str> = []
+    for w in line.split(" ") {
+        words.push(w.clone())
+    }
+    if words.len() >= 3u64 && words[0] == "spawn" {
+        // The rest of the line is the shell script.
+        let script: str = line[words[0].len() + words[1].len() + 2u64..line.len()].clone()
+        std.sync.Shared.with_mutex(c.table) { mut t =>
+            try {
+                let pid: i32 = spawn_shell(script)?
+                t.kids.push(Kid { pid, id: words[1].clone() })
+                log("spawned ${words[1]} pid=$pid")
+            } catch {
+                std.os.Errno { code } => log("spawn-failed ${words[1]} errno=$code"),
+            }
+        }
+    } else if words.len() == 4u64 && words[0] == "conn" {
+        start_conn(c, words[1], words[2], words[3])
+    } else if words.len() == 2u64 && words[0] == "ping" {
+        let generation: u64 = std.sync.Shared.with_mutex(c.state) { mut s => s.generation }
+        log("pong ${words[1]} gen=$generation")
+    } else if line == "pipe" {
+        broken_pipe()
+    }
+}
+
+/// The worker that sits in a blocking read: one command per line.
+fn commands(move c: Ctx) -> u64 needs { std.sys.ProcSys, std.sys.Stdio, std.sys.Fs, std.sys.Threads, std.os.Libc } {
+    let path: str = "${c.dir}/cmd"
+    try {
+        let fd: std.os.Fd = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let pending: std.bytes.Bytes = std.bytes.Bytes.new()
+        while true {
+            let chunk: [u8; 512] = [0u8; 512]
+            let n: u64 = std.os.Fd.read(fd, mut chunk)?
+            for i in 0..n {
+                if chunk[i] == 10u8 {
+                    try {
+                        command(c, std.text.from_utf8_slice(pending.view_of())?)
+                    } catch {
+                        std.Malformed { at } => log("command is not utf-8 at byte $at"),
+                    }
+                    pending.clear()
+                } else {
+                    pending.push_byte(chunk[i])
+                }
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => log("command pipe failed"),
+        std.os.Errno { code } => log("command read errno=$code"),
+    }
+    Ctx.release(move c)
+    0u64
+}
+
+/// A worker for the whole life of the daemon; its handle is never joined.
+fn keep(move thread: std.sys.Thread<u64>) {
+    match std.hot.try_box_new_shared(move thread) {
+        .Ok(_) => (),
+        .Err(back) => {
+            let _: u64 = std.sys.Thread.join(move back)
+        }
+    }
+}
+
+fn start_worker(c: Ctx, entry: (move Ctx) -> u64) needs { std.sys.Threads, std.sys.Stdio } {
+    match std.sys.Thread.spawn(Ctx.dup(c), entry) {
+        .Ok(thread) => keep(move thread),
+        .Err(e) => {
+            match move e {
+                std.sys.Thread.SpawnError { arg, error } => Ctx.release(move arg),
+            }
+            log("worker spawn failed")
+        }
+    }
+}
+
+fn daemon(dir: str, interval_ms: u64, size: u64, slow_ms: u64) -> u8 needs { std.sys.Host, std.sys.ProcSys, std.os.EpollSys, std.os.Libc, std.sys.Threads, Shim } fails { std.os.Errno } {
+    // Before any thread: they inherit the mask, so only signalfd sees these.
+    let sigfd: i32 = watch_signals(bit(SIGTERM) | bit(SIGINT) | bit(SIGCHLD))?
+    ignore_signal(SIGPIPE)
+    let c: Ctx = Ctx {
+        dir: dir.clone(),
+        size,
+        slow_ms,
+        interval_ms,
+        state: std.sync.Shared.new_mutex(State { generation: 0u64 }),
+        disk: std.sync.Shared.new_mutex(Disk { closed: false, seq: 0u64 }),
+        table: std.sync.Shared.new_mutex(Table { kids: [], conns: [] }),
+    }
+    start_worker(c, { move x => mutate(move x) })
+    start_worker(c, { move x => tick(move x) })
+    start_worker(c, { move x => commands(move x) })
+    let pid: u32 = std.sys.Process.pid()
+    log("ready pid=$pid")
+    while true {
+        wait_readable(sigfd, SFD_POLL_MS)
+        let seen: u64 = drain_signals(sigfd)
+        if (seen & bit(SIGCHLD)) != 0u64 {
+            reap_kids(c)
+        }
+        if (seen & (bit(SIGTERM) | bit(SIGINT))) != 0u64 {
+            break
+        }
+        reap_conns(c)
+    }
+    log("stopping")
+    snapshot(c, true)
+    Ctx.release(move c)
+    log("exit")
+    0u8
+}

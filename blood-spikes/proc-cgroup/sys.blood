@@ -1,0 +1,21 @@
+namespace proccg
+
+/// `syscall(2)` with a fixed arity. Every use goes through [[pidfd_open]] or
+/// [[pidfd_send]], which pass integers only, so no pointer crosses the boundary.
+pub extern service Raw {
+    fn syscall4(n: i64, a: i64, b: i64, c: i64, d: i64) -> i64 fails { std.os.Errno } = "syscall"
+}
+
+// Numbers are the same on x86-64 and arm64.
+pub const SYS_PIDFD_SEND_SIGNAL: i64 = 424
+pub const SYS_PIDFD_OPEN: i64 = 434
+
+/// A file descriptor that names one process for as long as it is held.
+pub fn pidfd_open(pid: i64) -> std.os.Fd needs { Raw, std.os.Libc } fails { std.os.Errno } {
+    let n = Raw.syscall4(SYS_PIDFD_OPEN, pid, 0, 0, 0)?
+    std.os.from_raw(n.to_i32())
+}
+
+pub fn pidfd_send(fd: std.os.BorrowedFd, signal: i32) needs { Raw } fails { std.os.Errno } {
+    let _ = Raw.syscall4(SYS_PIDFD_SEND_SIGNAL, fd.raw_fd().to_i64(), signal.to_i64(), 0, 0)?
+}

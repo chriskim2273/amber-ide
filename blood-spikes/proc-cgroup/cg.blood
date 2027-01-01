@@ -1,0 +1,298 @@
+namespace proccg
+
+const MIB: u64 = 1048576
+
+fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = line.clone()
+    out.push("\n")
+    let bytes = std.bytes.of_str(out)
+    std.sys.Stdio.write_out(bytes.view_of())?
+}
+
+/// Stops until the driver outside has looked at what was just built.
+fn gate(name: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    say("GATE $name")?
+    let line = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Stdio.read_in(mut line)? == 0 {
+            return
+        }
+        if line.view_of()[line.len() - 1] == 10 {
+            return
+        }
+    }
+}
+
+fn read_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bytes = std.sys.Fs.read(path)?
+    std.text.from_utf8_slice(bytes.view_of())?.trim().clone()
+}
+
+fn value_of(path: str, key: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    keyed(std.sys.Fs.read(path)?.view_of(), key) ?? 0
+}
+
+fn spawn(argv: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    })?
+}
+
+fn how(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code { code } => "code:$code",
+        .Signal { number } => "signal:$number",
+        .Unknown => "unknown",
+    }
+}
+
+/// Reaps `child` once it ends, answering how it did.
+fn exit_of(mut child: std.sys.IoChild, budget_ms: u64) -> str needs { std.sys.Clock } fails { std.sys.IoError } {
+    let timer = std.time.Timer.start()
+    loop {
+        if child.try_wait()? is .Some(exit) {
+            return how(exit)
+        }
+        if timer.elapsed_ms() > budget_ms {
+            return "still-running"
+        }
+        std.time.sleep(std.time.millis(5))
+    }
+}
+
+/// The ticker joins the workload itself, so what it allocates is charged there.
+fn wait_ticking(path: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let timer = std.time.Timer.start()
+    loop {
+        if std.sys.Fs.exists(path)? && std.sys.Fs.read(path)?.len() > 0 {
+            return
+        }
+        if timer.elapsed_ms() > 5000 {
+            return
+        }
+        std.time.sleep(std.time.millis(5))
+    }
+}
+
+/// Waits until `group` lists `count` processes.
+fn wait_procs(group: str, count: u64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let timer = std.time.Timer.start()
+    loop {
+        if read_text("$group/cgroup.procs")?.lines().len() >= count || timer.elapsed_ms() > 5000 {
+            return
+        }
+        std.time.sleep(std.time.millis(5))
+    }
+}
+
+fn wait_exists(path: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let timer = std.time.Timer.start()
+    loop {
+        if std.sys.Fs.exists(path)? || timer.elapsed_ms() > 5000 {
+            return
+        }
+        std.time.sleep(std.time.millis(5))
+    }
+}
+
+fn move_into(group: str, pid: u32) needs { std.os.Libc } fails { std.os.Errno } {
+    write_control("$group/cgroup.procs", "$pid")?
+}
+
+fn wait_for(path: str, key: str, want: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let timer = std.time.Timer.start()
+    loop {
+        if value_of(path, key)? == want {
+            return true
+        }
+        if timer.elapsed_ms() > 5000 {
+            return false
+        }
+        std.time.sleep(std.time.millis(1))
+    }
+}
+
+/// The delegated group this program was started in. Anything but a transient
+/// `blood-spike-` unit of its own is refused: nothing else may be written.
+fn own_root() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let body = std.sys.Fs.read("/proc/self/cgroup")?
+    let group = unified_group(body.view_of())? ?? ""
+    let name = group.split("/")
+    let leaf = name[name.len() - 1].clone()
+    if !(leaf.starts_with("blood-spike-") && leaf.ends_with(".service")) || group.contains("..") {
+        fail std.Malformed { at: 0 }
+    }
+    let root = "/sys/fs/cgroup"
+    root.push(group)
+    root
+}
+
+pub fn scenario(exe: str, tick_file: str) needs { Raw, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    let root = own_root()?
+    let daemon = "$root/_daemon"
+    let session = "$root/session-1"
+    let supervisor = "$session/supervisor"
+    let workload = "$session/workload"
+    say("ROOT $root")?
+    say("controllers=${read_text("$root/cgroup.controllers")?}")?
+
+    // 4: leaves, then processes out of every parent, then controllers top down.
+    std.os.mkdir(daemon, 493)?
+    std.os.mkdir(session, 493)?
+    say("early_child_enable=${try_write("$session/cgroup.subtree_control", "+memory")}")?
+    say("early_root_enable=${try_write("$root/cgroup.subtree_control", "+memory")}")?
+    write_control("$daemon/cgroup.procs", "0")?
+    write_control("$root/cgroup.subtree_control", "+cpu +memory")?
+    std.os.mkdir(supervisor, 493)?
+    std.os.mkdir(workload, 493)?
+    write_control("$session/cgroup.subtree_control", "+memory")?
+
+    let kids = Vec.new_linear<std.sys.IoChild>()
+    defer kids.drain_with { move c => c.abort() }
+    kids.push_linear(spawn(["/bin/sleep", "60"])?)
+    kids.push_linear(spawn([exe.clone(), "tick", tick_file.clone(), "$workload/cgroup.procs"])?)
+    // A child forked before its parent is moved stays behind, so it joins first.
+    kids.push_linear(spawn(["/bin/sh", "-c", "echo $$$$ > \"$$1\" && { sleep 60 & wait; }", "sh", "$workload/cgroup.procs"])?)
+    let sup = kids[0].pid()
+    let ticker = kids[1].pid()
+    let bystander = kids[2].pid()
+    move_into(supervisor, sup)?
+    wait_ticking(tick_file)?
+    move_into(workload, bystander)?
+    say("supervisor_pid=${sup} ticker_pid=${ticker} bystander_pid=${bystander}")?
+    gate("placed")?
+
+    write_control("$workload/memory.high", "${192 * MIB}")?
+    write_control("$workload/memory.max", "${256 * MIB}")?
+    write_control("$workload/memory.swap.max", "${32 * MIB}")?
+    say("memory.current=${read_text("$workload/memory.current")?}")?
+    say("memory.events.oom_kill=${value_of("$workload/memory.events", "oom_kill ")?}")?
+    say("memory.stat.anon=${value_of("$workload/memory.stat", "anon ")?}")?
+    gate("limits")?
+
+    // 5: the freeze is done only when cgroup.events says so.
+    let froze = std.time.Timer.start()
+    write_control("$workload/cgroup.freeze", "1")?
+    let frozen = wait_for("$workload/cgroup.events", "frozen ", 1)?
+    say("frozen=$frozen us=${froze.elapsed_ns() / 1000}")?
+    gate("frozen")?
+    write_control("$workload/cgroup.freeze", "0")?
+    say("thawed=${wait_for("$workload/cgroup.events", "frozen ", 0)?}")?
+    gate("thawed")?
+
+    // 6 and 7: a child over the limit is ended by the kernel, alone. The ticker
+    // is ended first: the file it writes is charged to this group, and writing
+    // it while the group is full makes the kernel take more victims (NOTES.md).
+    let probe = pidfd_open(ticker.to_i64())?
+    defer std.os.close(move probe) catch { std.os.Errno { .. } => {} }
+    pidfd_send(probe.borrow(), 9)?
+    say("ticker_stopped=${exit_of(mut kids[1], 5000)?}")?
+    let ready = "$tick_file.neighbour"
+    kids.push_linear(spawn([exe.clone(), "neighbour", ready.clone(), "$workload/cgroup.procs"])?)
+    let holder = kids[3].pid()
+    wait_exists(ready)?
+    say("holder_pid=$holder")?
+    write_control("$workload/memory.high", "max")?
+    write_control("$workload/memory.max", "${64 * MIB}")?
+    write_control("$workload/memory.swap.max", "0")?
+    write_control("$workload/memory.oom.group", "0")?
+    kids.push_linear(spawn([exe.clone(), "hog", "$workload/cgroup.procs", "256"])?)
+    let hog_pid = kids[4].pid()
+    write_control("/proc/$hog_pid/oom_score_adj", "500")?
+    say("hog_pid=$hog_pid oom_score_adj=${read_text("/proc/$hog_pid/oom_score_adj")?}")?
+    let ended = exit_of(mut kids[4], 20000)?
+    say("hog_exit=$ended")?
+    say("oom_kill=${value_of("$workload/memory.events", "oom_kill ")?} local_oom_kill=${value_of("$workload/memory.events.local", "oom_kill ")?}")?
+    let holder_running = !kids[3].try_wait()?.is_some()
+    let bystander_running = !kids[2].try_wait()?.is_some()
+    say("holder_running=$holder_running bystander_running=$bystander_running")?
+    // The program goes on: the group it just filled still takes new work.
+    kids.push_linear(spawn(["/bin/sh", "-c", "echo $$$$ > \"$$1\"", "sh", "$workload/cgroup.procs"])?)
+    say("after_oom=${exit_of(mut kids[5], 5000)?}")?
+    gate("oom")?
+
+    // 8: each refusal as its own value.
+    say("ENOENT=${try_write("$workload/no.such.file", "1")}")?
+    say("EACCES=${try_write("$workload/cgroup.events", "1")}")?
+    say("EACCES_oom=${try_write("/proc/${sup}/oom_score_adj", "-1000")}")?
+    say("EBUSY=${try_rmdir(workload)}")?
+    say("ESRCH=${try_write("$workload/cgroup.procs", "$hog_pid")}")?
+    say("ESRCH_pidfd=${try_pidfd(hog_pid)}")?
+
+    // 7: a leaf whose process is still leaving, removed by retrying.
+    let late = "$session/late"
+    std.os.mkdir(late, 493)?
+    kids.push_linear(spawn(["/bin/sleep", "0.3"])?)
+    move_into(late, kids[6].pid())?
+    say("late_first=${try_rmdir(late)}")?
+    let retries = remove_retry(late, 5000)?
+    say("late_retries=$retries")?
+
+    say("workload_procs=${read_text("$workload/cgroup.procs")?.replace("\n", ",")}")?
+    gate("before_kill")?
+    write_control("$workload/cgroup.kill", "1")?
+    write_control("$supervisor/cgroup.kill", "1")?
+    let busy_w = remove_retry(workload, 5000)?
+    let busy_s = remove_retry(supervisor, 5000)?
+    let busy_p = remove_retry(session, 5000)?
+    say("removed retries=$busy_w,$busy_s,$busy_p")?
+    let ticker_end = exit_of(mut kids[1], 5000)?
+    let bystander_end = exit_of(mut kids[2], 5000)?
+    let holder_end = exit_of(mut kids[3], 5000)?
+    let sup_end = exit_of(mut kids[0], 5000)?
+    say("ticker=$ticker_end bystander=$bystander_end holder=$holder_end supervisor=$sup_end")?
+    write_control("$root/cgroup.subtree_control", "-cpu -memory")?
+    write_control("$root/cgroup.procs", "0")?
+    std.os.rmdir(daemon)?
+    gate("removed")?
+}
+
+fn try_pidfd(pid: u32) -> str needs { Raw, std.os.Libc } {
+    let fd = pidfd_open(pid.to_i64()) catch { std.os.Errno { code } => {
+        return label(refusal(code))
+    } }
+    std.os.close(move fd) catch { std.os.Errno { .. } => {} }
+    "ok"
+}
+
+/// Joins the group, takes 16 MiB, then appends a byte every five milliseconds,
+/// so progress shows as file size.
+pub fn tick(path: str, procs: str) needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
+    write_control(procs, "0")?
+    let held = Vec.filled<u8>(16 * MIB, 1)
+    let fd = std.os.open(path, 1089, 384)?
+    defer std.os.close(move fd) catch { std.os.Errno { .. } => {} }
+    let one = std.bytes.of_str(".")
+    for _ in 0..12000 {
+        std.os.write_all(fd, one.view_of())?
+        std.time.sleep(std.time.millis(5))
+    }
+    let _ = held.len()
+}
+
+/// A neighbour that holds 16 MiB and then asks the kernel for nothing more.
+pub fn neighbour(path: str, procs: str) needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
+    write_control(procs, "0")?
+    let held = Vec.filled<u8>(16 * MIB, 1)
+    let fd = std.os.open(path, 65, 384)?
+    std.os.close(move fd)?
+    std.time.sleep(std.time.seconds(60))
+    let _ = held.len()
+}
+
+/// Joins the group, waits for its parent to set `oom_score_adj`, then takes
+/// `mib` mebibytes a few at a time.
+pub fn hog(procs: str, mib: u64) needs { std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno } {
+    write_control(procs, "0")?
+    std.time.sleep(std.time.millis(200))
+    let held: Vec<Vec<u8>> = []
+    for _ in 0..mib / 4 {
+        held.push(Vec.filled<u8>(4 * MIB, 1))
+    }
+    say("hog survived with ${held.len()} blocks")?
+}
