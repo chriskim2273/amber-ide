@@ -12,6 +12,7 @@ token. Strip them here; Serve talks to 7717 directly and is unaffected.
 """
 from __future__ import annotations
 
+import re
 import select
 import socket
 import threading
@@ -19,6 +20,7 @@ import threading
 LISTEN = ("0.0.0.0", 7718)
 TARGET = ("127.0.0.1", 7717)
 MAX_HEAD = 32 * 1024
+HEADER_NAME = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 
 
 def filter_request_head(buf: bytes) -> bytes:
@@ -34,7 +36,12 @@ def filter_request_head(buf: bytes) -> bytes:
     for line in lines[1:]:
         if not line:
             continue
-        name = line.split(b":", 1)[0].decode("latin1", "replace").strip().lower()
+        # A name this proxy and the backend could read differently would get past
+        # the check below, so it ends the connection.
+        name, colon, _ = line.partition(b":")
+        if not colon or not HEADER_NAME.fullmatch(name):
+            raise ValueError("malformed header line")
+        name = name.decode("ascii").lower()
         if name.startswith("tailscale-") or name.startswith("x-forwarded-") or name == "connection":
             continue
         kept.append(line)

@@ -183,6 +183,12 @@ struct Head {
     body_start: usize,
 }
 
+/// A header name as RFC 9110 allows it: a token, with nothing around it.
+fn is_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
 /// Parse the head of `buf`. `Ok(None)` means "need more bytes"; bails when no
 /// head terminator appears within `MAX_HEAD_LEN` (garbage or a hostile head).
 fn parse_head(buf: &[u8]) -> anyhow::Result<Option<Head>> {
@@ -208,10 +214,12 @@ fn parse_head(buf: &[u8]) -> anyhow::Result<Option<Head>> {
     }
     let mut headers = Vec::new();
     for line in lines {
-        let Some((k, v)) = line.split_once(':') else {
+        // Never repair a name: a proxy in front of us may have read it
+        // differently and let a header through that it should have dropped.
+        let Some((k, v)) = line.split_once(':').filter(|(k, _)| is_header_name(k)) else {
             anyhow::bail!("malformed header line: {line:?}");
         };
-        headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+        headers.push((k.to_ascii_lowercase(), v.trim().to_string()));
     }
     Ok(Some(Head {
         method: method.to_string(),
@@ -4117,6 +4125,30 @@ mod tests {
         let big = vec![b'x'; MAX_REQUEST_LEN + 1];
         assert!(parse_request(&big).is_err());
         assert!(parse_request(b"GARBAGE\r\n\r\n").is_err());
+    }
+
+    /// A proxy that strips a header by name must see the same name as we do:
+    /// trimming one it reads as something else would let the header through.
+    #[test]
+    fn parse_request_rejects_a_header_name_that_is_not_plain() {
+        for name in [
+            "\u{85}Tailscale-User-Login",
+            "\u{3000}Tailscale-User-Login",
+            "Tailscale-User-Login\u{a0}",
+            " Tailscale-User-Login",
+            "Tailscale-User-Login ",
+            "\tHost",
+            "Ho st",
+            "H\u{f6}st",
+            "Host\n",
+            "(Host)",
+            "",
+        ] {
+            let request = format!("GET / HTTP/1.1\r\nA: b\r\n{name}: x\r\n\r\n");
+            assert!(parse_request(request.as_bytes()).is_err(), "{name:?}");
+        }
+        let odd = parse_request(b"GET / HTTP/1.1\r\n!#$%&'*+-.^_`|~09aZ: x\r\n\r\n").unwrap().unwrap();
+        assert_eq!(odd.header("!#$%&'*+-.^_`|~09az"), Some("x"));
     }
 
     #[test]

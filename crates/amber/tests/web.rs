@@ -399,6 +399,20 @@ fn a_rebound_web_page_cannot_pass_as_a_serve_hop() {
     assert!(!status.contains("101"), "WebSocket open to a forged Serve hop: {status}");
 }
 
+/// The LAN proxy drops these headers by name. U+0085 is not a space to it, but
+/// was one to us.
+#[test]
+fn a_serve_hop_with_disguised_names_is_refused() {
+    let f = fixture();
+    for space in ["\u{85}", "\u{3000}"] {
+        let disguised = SERVE_HOP
+            .replace("X-Forwarded", &format!("{space}X-Forwarded"))
+            .replace("Tailscale", &format!("{space}Tailscale"));
+        let (status, _, _) = f.get_ex("/api/sessions", None, &disguised);
+        assert!(!status.contains("200"), "disguised names accepted: {status}");
+    }
+}
+
 #[test]
 fn static_assets_are_public_so_the_page_can_exchange_its_token() {
     // The QR carries the token in the URL FRAGMENT, which the browser never
