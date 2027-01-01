@@ -3614,7 +3614,8 @@ impl SessionManager {
                 let limit_kb = Some(self.pane_limit_in_force_kb(slot)).filter(|kb| *kb > 0);
                 let can_freeze = self.can_freeze(&meta);
                 let workload = self.cgroups.workload_path(slot);
-                Some(PaneRef { slot, name, session, limit_kb, can_freeze, workload })
+                let protected = meta.protected;
+                Some(PaneRef { slot, name, session, limit_kb, can_freeze, protected, workload })
             })
             .collect()
     }

@@ -1577,6 +1577,41 @@ fn a_runaway_pane_is_paused_and_goes_on_without_its_biggest_job() {
     assert!(log.contains("Stopped") && !log.contains("timed out"), "{log}");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires user systemd with delegated cgroup controllers; run explicitly for private Linux proof"]
+fn protecting_a_paused_pane_resumes_it_for_good() {
+    let _exec_guard = exec_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    mark_private_test_root(&root);
+    let socket = root.join("amberd.sock");
+    set_free_mib(&root, 16_000);
+    fs::write(root.join("grow.py"), GROW).unwrap();
+
+    let daemon = start_required_delegated_daemon(&root, &socket);
+    let service_root = daemon.delegated_root.as_ref().unwrap();
+    create_private_session_of_kind(&root, &socket, "grow", "shell");
+    let info = wait_for_session(&socket, "grow", |info| info.alive);
+    let workload = service_root.join(format!("session-{}/workload", info.slot));
+    type_line(&socket, "grow", "python3 -I grow.py; echo ended-$? > ended");
+    run_low_until_paused(&root, &socket, &workload, "grow");
+    assert!(is_frozen(&workload));
+
+    let protect = |protected| {
+        send_control(&socket, ControlMsg::SetProtected { name: "grow".into(), protected });
+    };
+    protect(true);
+    wait_for_session(&socket, "grow", |info| info.protected && info.paused.is_none());
+    assert!(!is_frozen(&workload));
+    // Memory keeps running out while the pane grows, and it is left alone.
+    for step in 0..12 {
+        set_free_mib(&root, 2_000 - 100 * step);
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(!is_frozen(&workload), "paused again in step {step}");
+    }
+}
+
 /// Other signals would take effect whenever the pane goes on, when nobody
 /// expects them any more.
 #[cfg(target_os = "linux")]

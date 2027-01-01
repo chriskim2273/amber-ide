@@ -75,6 +75,7 @@ pub struct Pane {
     pub session: Arc<PtySession>,
     pub files: Arc<PaneFiles>,
     pub can_freeze: bool,
+    pub protected: bool,
 }
 
 #[derive(Default)]
@@ -202,7 +203,8 @@ impl PauseGuard {
                 policy.user_continued(pane.slot, now_ms);
             }
             let paused = pane.session.is_paused();
-            self.samples.push(PaneSample { slot: pane.slot, private_kb, paused });
+            let protected = pane.protected;
+            self.samples.push(PaneSample { slot: pane.slot, private_kb, paused, protected });
         }
 
         let action = policy.tick(now_ms, host, &self.samples);
@@ -371,6 +373,7 @@ mod tests {
             session: Arc::clone(&session),
             files: Arc::new(PaneFiles::open(dir.path()).unwrap()),
             can_freeze: false,
+            protected: false,
         };
         // Pausing is switched off, so a working guard resumes the pane at once.
         let table = SharedTable::default();

@@ -192,6 +192,8 @@ one pane every 2 s, for as long as memory keeps falling.
 - The panes count together because ten test runners in ten panes use up the memory just as one does.
 - Below 2 GB free the 256 MB shrink to an eighth of what is left, so a slow leak is caught as well.
 - A pane that the user let continue doesn't count, or a bystander would be paused in its place.
+- The same goes for a protected pane, for as long as it is protected. Protecting a paused pane resumes
+  it.
 
 Pausing writes `cgroup.freeze` on the workload. Nothing is lost. Input is blocked, as it is for
 frozen panes.
@@ -450,8 +452,9 @@ agent frozen mid-turn, and free memory not trending down across days in the reco
 
 The user approved these with the design on 2026-12-24.
 
-1. **Protected panes** are never frozen automatically, but can be paused, and the hard limit applies.
-   Otherwise one protected pane could still freeze the machine.
+1. **Protected panes** are never frozen automatically, and the hard limit applies. Changed on
+   2026-12-31 at the user's request: they are no longer paused either. The hard limit is all that stops
+   a protected pane, so several of them together can still fill the machine.
 2. **No "unlimited" setting.** The maximum is 75% of RAM.
 3. **Agents may stay asleep after a reboot** until opened, if memory is short. This softens "restored
    exactly as they were": the pane, history and conversation are there, but the program starts later.

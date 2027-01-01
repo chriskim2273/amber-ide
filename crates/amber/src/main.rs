@@ -95,8 +95,8 @@ enum Command {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
-    /// Protect a session from automatic suspension (memory/host pressure).
-    /// A manual freeze still applies; only the automatic path is blocked.
+    /// Protect a session from automatic suspension and from being paused when
+    /// memory runs low. A manual freeze and the pane's memory limit still apply.
     Protect {
         /// Session to protect: a name, or the slot number `amber ls` prints.
         name: String,

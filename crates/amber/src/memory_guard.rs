@@ -50,6 +50,8 @@ pub struct PaneRef {
     pub limit_kb: Option<u64>,
     /// An agent whose conversation can be resumed later.
     pub can_freeze: bool,
+    /// The user said to leave this pane alone.
+    pub protected: bool,
     pub workload: Option<PathBuf>,
 }
 
@@ -206,6 +208,7 @@ impl PaneWatch {
                 session: Arc::clone(&pane.session),
                 files: Arc::clone(files),
                 can_freeze: pane.can_freeze,
+                protected: pane.protected,
             });
         }
         // The old table is dropped, and its files closed, outside the lock.
@@ -259,7 +262,11 @@ impl PaneWatch {
         match event {
             PauseEvent::Paused { .. } => self.tell_paused(pane),
             PauseEvent::Resumed { .. } => {
-                self.tell_resumed(&pane.name, "continued: there is enough memory again");
+                let why = match pane.protected {
+                    true => "continued: the pane is protected",
+                    false => "continued: there is enough memory again",
+                };
+                self.tell_resumed(&pane.name, why);
             }
             PauseEvent::Failed { error, .. } => {
                 let seen = self.seen.entry(slot).or_default();
@@ -1079,6 +1086,33 @@ mod tests {
         bench.watch.tick(bench.now);
         assert_eq!(kind_of(bench.event()), Some(MemoryGuardKind::Resumed));
         assert_eq!(bench.recorded("memory.resumed").len(), 1);
+        bench.manager.remove("amber-1-1-0-pane").unwrap();
+    }
+
+    #[test]
+    fn a_protected_pane_goes_on_and_is_not_paused_again() {
+        let mut bench = Bench::new();
+        let session = bench.pause();
+        bench.manager.set_protected("amber-1-1-0-pane", true).unwrap();
+        bench.watch.tick(bench.now);
+        assert_eq!(kind_of(bench.event()), Some(MemoryGuardKind::Paused));
+        bench.now += 250;
+        bench.guard.tick(bench.now);
+        assert!(!bench.frozen() && session.pause_info().is_none());
+        bench.watch.tick(bench.now);
+        assert_eq!(kind_of(bench.event()), Some(MemoryGuardKind::Resumed));
+        assert_eq!(bench.recorded("memory.resumed"), ["continued: the pane is protected"]);
+
+        // For good, not just for the minute that Continue gives.
+        bench.now += 120_000;
+        bench.fill_up();
+        assert!(!bench.frozen() && session.pause_info().is_none());
+
+        bench.manager.set_protected("amber-1-1-0-pane", false).unwrap();
+        bench.watch.tick(bench.now);
+        bench.now += 120_000;
+        bench.fill_up();
+        assert!(bench.frozen());
         bench.manager.remove("amber-1-1-0-pane").unwrap();
     }
 

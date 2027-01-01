@@ -62,6 +62,7 @@ fn a_warm_guard_tick_allocates_nothing() {
             session: Arc::new(PtySession::spawn(command, 24, 80, 4096).unwrap()),
             files: Arc::new(PaneFiles::open(&workload).unwrap()),
             can_freeze: false,
+            protected: false,
         });
     }
     let sessions: Vec<_> = panes.iter().map(|pane| Arc::clone(&pane.session)).collect();

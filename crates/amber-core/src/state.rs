@@ -174,10 +174,11 @@ pub struct SessionMeta {
     #[serde(default)]
     pub slot: u32,
     /// Manual user protection from automatic suspension. When true the
-    /// memory/host-pressure guardians never park this session; only an
-    /// explicit `Suspend` (freeze) or `SetProtected { protected: false }`
-    /// changes its state. Persisted like a title so it survives daemon
-    /// restarts and renames. Older records omit it and deserialize as false.
+    /// memory/host-pressure guardians never park this session, and it isn't
+    /// paused when memory runs low; only an explicit `Suspend` (freeze) or
+    /// `SetProtected { protected: false }` changes its state. Persisted like
+    /// a title so it survives daemon restarts and renames. Older records omit
+    /// it and deserialize as false.
     #[serde(default)]
     pub protected: bool,
     /// Hard memory limit the user chose for this pane. `None` = the default.

@@ -54,6 +54,8 @@ pub struct PaneSample {
     /// Cached files don't belong here.
     pub private_kb: u64,
     pub paused: bool,
+    /// The user said to leave this pane alone.
+    pub protected: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,6 +158,10 @@ impl HeadroomGuard {
             }
         }
 
+        // Paused before the user protected it.
+        if let Some(sample) = panes.iter().find(|sample| sample.paused && sample.protected) {
+            return GuardAction::Resume { slot: sample.slot };
+        }
         if host.is_below(self.clear_above_pct) {
             self.clear_since_ms = None;
         } else {
@@ -217,7 +223,7 @@ impl HeadroomGuard {
                 let Some(grew_kb) = u64::try_from(rise).ok().filter(|kb| *kb > 0) else { continue };
                 grown_kb += grew_kb;
                 // The user knows about this one. Nobody else pays for it.
-                if now_ms < pane.protected_until_ms {
+                if sample.protected || now_ms < pane.protected_until_ms {
                     continue;
                 }
                 pausable_kb += grew_kb;
@@ -300,6 +306,7 @@ mod tests {
         kb: u64,
         mib_per_s: u64,
         paused: bool,
+        protected: bool,
     }
 
     /// A 32 GiB machine: the pause line is at 2.56 GiB, the clear line at 8.
@@ -320,6 +327,7 @@ mod tests {
                 kb: mib * MIB,
                 mib_per_s,
                 paused: false,
+                protected: false,
             };
             Machine {
                 guard: HeadroomGuard::new(8, 25),
@@ -346,7 +354,12 @@ mod tests {
                 let samples: Vec<PaneSample> = self
                     .panes
                     .iter()
-                    .map(|p| PaneSample { slot: p.slot, private_kb: p.kb, paused: p.paused })
+                    .map(|p| PaneSample {
+                        slot: p.slot,
+                        private_kb: p.kb,
+                        paused: p.paused,
+                        protected: p.protected,
+                    })
                     .collect();
                 let action = self.guard.tick(self.now, host, &samples);
                 match action {
@@ -511,6 +524,35 @@ mod tests {
         machine.pane(1).paused = false;
         machine.run(9_000);
         assert!(machine.available_kb < 512 * MIB);
+        assert_eq!(machine.actions.len(), 1, "{:?}", machine.actions);
+    }
+
+    #[test]
+    fn a_protected_pane_is_never_paused_nor_a_bystander_in_its_place() {
+        let mut machine = Machine::new(3_000, &[(1, 100, 200), (2, 100, 20)]);
+        machine.pane(1).protected = true;
+        machine.run(12_000);
+        assert!(machine.available_kb < 512 * MIB);
+        assert_eq!(machine.actions, []);
+    }
+
+    #[test]
+    fn a_protected_pane_does_not_shield_another_one_that_grows() {
+        let mut machine = Machine::new(5_000, &[(1, 100, 300), (2, 100, 400)]);
+        machine.pane(1).protected = true;
+        machine.run(12_000);
+        assert_eq!(machine.paused_slots(), [2]);
+    }
+
+    #[test]
+    fn protecting_a_paused_pane_lets_it_go_on_at_once() {
+        let mut machine = paused_machine();
+        machine.pane(1).protected = true;
+        machine.run(250);
+        assert!(machine.available_kb < TOTAL * 8 / 100, "still low");
+        assert_eq!(machine.resumes(), [(machine.now, 1)]);
+        machine.pane(1).mib_per_s = 200;
+        machine.run(5_000);
         assert_eq!(machine.actions.len(), 1, "{:?}", machine.actions);
     }
 
