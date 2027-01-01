@@ -1340,6 +1340,10 @@ impl Auth {
 /// the fragment token. The peer must be loopback because Serve (and only
 /// Serve, after the LAN proxy strips these headers) talks to us on
 /// 127.0.0.1.
+///
+/// `Host` must be the tailnet name too. Serve passes on the browser's own, and
+/// it is the one header here that a web page can't set: a page whose name was
+/// pointed at 127.0.0.1 can send all the others.
 pub fn serve_identity_ok(peer: IpAddr, req: &Request) -> bool {
     if !peer.is_loopback() {
         return false;
@@ -1351,10 +1355,8 @@ pub fn serve_identity_ok(peer: IpAddr, req: &Request) -> bool {
     if req.header("x-forwarded-proto") != Some("https") {
         return false;
     }
-    ts_net_host(
-        req.header("x-forwarded-host")
-            .or_else(|| req.header("host")),
-    )
+    let host = req.header("host");
+    ts_net_host(host) && req.header("x-forwarded-host").is_none_or(|h| Some(h) == host)
 }
 
 /// MagicDNS Serve host: `device.tailnet.ts.net`, optional `:port`.
@@ -4384,7 +4386,12 @@ mod tests {
     }
 
     fn serve_req(extra: &[u8]) -> Request {
-        let mut buf = b"GET /api/sessions HTTP/1.1\r\nHost: 127.0.0.1:7717\r\n".to_vec();
+        // Serve passes on the Host the browser asked for.
+        serve_req_to("teapot-dev.tail3d57b4.ts.net", extra)
+    }
+
+    fn serve_req_to(host: &str, extra: &[u8]) -> Request {
+        let mut buf = format!("GET /api/sessions HTTP/1.1\r\nHost: {host}\r\n").into_bytes();
         buf.extend_from_slice(extra);
         buf.extend_from_slice(b"\r\n");
         parse_request(&buf).unwrap().unwrap()
@@ -4436,6 +4443,36 @@ mod tests {
               Tailscale-User-Login:   \r\n",
         );
         assert!(!serve_identity_ok(loopback, &empty));
+    }
+
+    /// A web page whose name is pointed at 127.0.0.1 may set every header here
+    /// except `Host`, which the browser fills in itself.
+    #[test]
+    fn serve_identity_ok_needs_the_tailnet_name_in_host() {
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let hop = b"X-Forwarded-Proto: https\r\n\
+              X-Forwarded-Host: teapot-dev.tail3d57b4.ts.net\r\n\
+              Tailscale-User-Login: alice@github\r\n";
+        for host in [
+            "evil.example",
+            "evil.example:7717",
+            "127.0.0.1:7717",
+            "localhost:7717",
+            "other.tail3d57b4.ts.net",
+            "teapot-dev.tail3d57b4.ts.net.evil.example",
+        ] {
+            assert!(!serve_identity_ok(loopback, &serve_req_to(host, hop)), "{host}");
+        }
+        let no_host = [b"GET / HTTP/1.1\r\n".as_slice(), hop, b"\r\n"].concat();
+        assert!(!serve_identity_ok(loopback, &parse_request(&no_host).unwrap().unwrap()));
+
+        let port = serve_req_to(
+            "teapot-dev.tail3d57b4.ts.net:8443",
+            b"X-Forwarded-Proto: https\r\n\
+              X-Forwarded-Host: teapot-dev.tail3d57b4.ts.net:8443\r\n\
+              Tailscale-User-Login: alice@github\r\n",
+        );
+        assert!(serve_identity_ok(loopback, &port));
     }
 
     /// Build a `SessionInfo` for the tests below with only the fields the

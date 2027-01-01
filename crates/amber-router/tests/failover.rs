@@ -81,6 +81,25 @@ async fn falls_over_in_chain_order_and_succeeds() {
 }
 
 #[tokio::test]
+async fn a_huge_retry_after_does_not_break_the_router() {
+    let p1 = MockProvider::start(vec![Reply::Status {
+        code: 429,
+        body: "limit".into(),
+        retry_after: Some(u64::MAX.to_string()),
+    }]);
+    let p2 = MockProvider::start(vec![Reply::Ok { body: ok_body() }, Reply::Ok { body: ok_body() }]);
+    let state = AppState::new(cfg_for(&[("a", &p1.base_url()), ("b", &p2.base_url())]));
+
+    for _ in 0..2 {
+        let out = proxy_once(&state, "smart", json!({ "model": "smart", "messages": [] }))
+            .await
+            .expect("second provider answers");
+        assert_eq!(out.status, 200);
+    }
+    assert_eq!(state.selector.snapshot().len(), 2);
+}
+
+#[tokio::test]
 async fn bad_request_fails_over_to_next_provider() {
     let p1 = MockProvider::start(vec![Reply::Status {
         code: 400,
