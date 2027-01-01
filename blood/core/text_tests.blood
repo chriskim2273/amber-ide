@@ -1,0 +1,13 @@
+namespace amber
+
+// Not a Rust test. `str::trim` cuts the Unicode White_Space property: these are
+// code points from it, and neighbours that are not in it.
+test "trim_white_space_cuts_unicode_white_space_only" {
+    let spaces = "\t\n\u{b}\u{c}\r \u{85}\u{a0}\u{1680}\u{2000}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}"
+    assert trim_white_space("${spaces}a b${spaces}") == "a b"
+    assert trim_white_space(spaces) == ""
+    assert trim_white_space("") == ""
+    for kept in ["\u{1c}", "\u{180e}", "\u{200b}", "\u{feff}"] {
+        assert trim_white_space(kept) == kept
+    }
+}

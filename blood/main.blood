@@ -1,13 +1,28 @@
+/// The command line. The process entry is host/main.c.
 namespace amber
 
-pub fn greet() -> str {
-    "hello from amber\n"
+/// Answers the exit status.
+pub fn run(args: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Stdio } {
+    if !args.is_empty() && is(args[0], "--version") {
+        // The Rust build has no version flag and answers with clap's error.
+        std.sys.Stdio.eprintln(unknown_argument("--version"))
+    } else if !args.is_empty() && is(args[0], "-V") {
+        std.sys.Stdio.eprintln(unknown_argument("-V"))
+    } else {
+        std.sys.Stdio.eprintln("amber: not ported yet")
+    }
+    2u8
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
+fn is(arg: std.bytes.Bytes, word: str) -> bool {
+    arg.view_of() == std.bytes.of_str(word).view_of()
 }
 
-test "greets" {
-    assert greet() == "hello from amber\n"
+/// clap's answer to an argument it does not know, without the final newline.
+pub fn unknown_argument(arg: str) -> str {
+    "error: unexpected argument '$arg' found\n\nUsage: amber [COMMAND]\n\nFor more information, try '--help'."
+}
+
+test "unknown_argument matches the fixture" {
+    assert unknown_argument("-V") == "error: unexpected argument '-V' found\n\nUsage: amber [COMMAND]\n\nFor more information, try '--help'."
 }

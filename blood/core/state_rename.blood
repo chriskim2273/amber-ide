@@ -1,0 +1,263 @@
+//! Rename of a session's files, and recovery of one that a crash interrupted.
+//! The order of the steps is what keeps a crash from losing or doubling a
+//! session: do not change it.
+namespace amber.state
+
+priv fn is_journal_name(name: str) -> bool {
+    !name.is_empty() && name.len() <= 200 && name != "." && name != ".." && !name.contains("/") && !name.contains("\0")
+}
+
+/// Finish or undo a rename that was interrupted, before its two metadata names
+/// can be mistaken for two sessions. The journal is durable before any
+/// destination file is published. Callers serialize this with rename. `false`
+/// means the metadata is safe to restore but cleanup must be retried; the
+/// journal stays.
+pub fn StateStore.recover_pending_rename(s: StateStore) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { amber.Error } {
+    let journal_path = s.rename_journal_path()
+    let .Some(journal) = read_json<RenameJournal>(journal_path)? else {
+        return true
+    }
+    if journal.from == journal.to || journal.source.name != journal.from || !is_journal_name(journal.from) || !is_journal_name(journal.to) {
+        fail amber.Error { message: "invalid pending rename journal" }
+    }
+
+    let from = s.read_session(journal.from)?
+    let to = s.read_session(journal.to)?
+    let from_matches = match from {
+        .Some(meta) => meta == journal.source,
+        .None => true,
+    }
+    let to_matches = match to {
+        .Some(meta) => {
+            let expected = journal.source.clone()
+            expected.name = journal.to.clone()
+            meta == expected
+        }
+        .None => true,
+    }
+    if !from_matches || !to_matches {
+        fail amber.Error { message: "pending rename metadata does not match its journal" }
+    }
+
+    if to.is_some() {
+        // Destination metadata is published only after every matching file is
+        // durable, so it wins.
+        let from_path = s.session_path(journal.from)
+        try {
+            remove_durable(from_path)?
+        } catch {
+            amber.Error { message } => {
+                // The unlink may have happened before the directory fsync
+                // failed: one record is visible and the journal makes the
+                // durability warning safe to retry.
+                if s.read_session(journal.from)?.is_some() {
+                    fail amber.Error { message }
+                }
+                std.sys.Stdio.eprintln("amber state: recovered rename but could not sync $from_path: $message")
+            }
+        }
+        if (try s.cleanup_rename_artifacts(journal.from)).is_err() {
+            return false
+        }
+    } else if from.is_some() {
+        // Never published: keep the whole source, drop the copies.
+        if (try s.cleanup_rename_artifacts(journal.to)).is_err() {
+            return false
+        }
+    } else {
+        fail amber.Error { message: "pending rename has no session metadata" }
+    }
+    try {
+        remove_durable(journal_path)?
+    } catch {
+        amber.Error { message } => {
+            std.sys.Stdio.eprintln("amber state: recovered rename but could not remove journal: $message")
+            return false
+        }
+    }
+    true
+}
+
+/// Remove every optional file of `name`, trying all of them; the first failure
+/// is the error.
+fn StateStore.cleanup_rename_artifacts(s: StateStore, name: str) needs { std.sys.Fs, std.sys.Stdio } fails { amber.Error } {
+    let first_error: Option<str> = .None
+    for path in [s.claude_path(name), s.claude_settings_path(name), s.scrollback_path(name)] {
+        try {
+            remove_durable(path)?
+        } catch {
+            amber.Error { message } => {
+                let error = "could not remove $path: $message"
+                std.sys.Stdio.eprintln("amber state: recovered rename but $error")
+                if first_error.is_none() {
+                    first_error = .Some(error.clone())
+                }
+            }
+        }
+    }
+    if first_error is .Some(message) {
+        fail amber.Error { message: message.clone() }
+    }
+}
+
+/// Move every file of `from` to `to` and rewrite the name inside the metadata.
+/// A cross-tab pane move is a rename, because the tab is in the name.
+///
+/// Targets are checked first, and copies are rolled back on an error before the
+/// commit. A durable intent journal links the two names across a crash. The
+/// optional files are copied while their sources stay, then
+/// `sessions/<to>.json` is written and `sessions/<from>.json` removed; old files
+/// are collected only after that. `sessions/*.json` is what restore lists, so a
+/// crash leaves the old session or the new one, never metadata without its
+/// resume record. Recovery consumes the journal before sessions are listed, so
+/// one conversation is never resumed twice.
+pub fn StateStore.rename_session(s: StateStore, from: str, to: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { amber.Error } {
+    s.rename_session_with_checkpoint(from, to) { _step => .None }?
+}
+
+/// `checkpoint` runs after each change to the directory (0 to 9); tests use it
+/// to interrupt the rename, with the message it answers.
+fn StateStore.rename_session_with_checkpoint(s: StateStore, from: str, to: str, checkpoint: u64 -> Option<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { amber.Error } {
+    let .Some(meta) = s.read_session(from)? else {
+        fail amber.Error { message: "no such session: $from" }
+    }
+    let old_paths: Vec<str> = [s.claude_path(from), s.claude_settings_path(from), s.scrollback_path(from)]
+    let new_paths: Vec<str> = [s.claude_path(to), s.claude_settings_path(to), s.scrollback_path(to)]
+    let journal_path = s.rename_journal_path()
+    let to_meta = s.session_path(to)
+    if path_exists(journal_path) {
+        fail amber.Error { message: "another session rename is pending recovery" }
+    }
+    if path_exists(to_meta) {
+        fail amber.Error { message: "target session artifact already exists: $to_meta" }
+    }
+    for path in new_paths {
+        if path_exists(path) {
+            fail amber.Error { message: "target session artifact already exists: $path" }
+        }
+    }
+
+    let journal = RenameJournal { from: from.clone(), to: to.clone(), source: meta.clone() }
+    try {
+        write_json(journal_path, journal)?
+    } catch {
+        amber.Error { message } => {
+            let created: Vec<str> = []
+            if path_exists(journal_path) {
+                created.push(journal_path.clone())
+            }
+            fail rolled_back(amber.Error { message }, created.view_of())
+        }
+    }
+    interrupted(checkpoint(0))?
+
+    // Before the commit: copy each optional file and leave the source complete.
+    // A crash here restores `from`; the copies are unreferenced.
+    let created: Vec<str> = [journal_path.clone()]
+    for i in 0..old_paths.len() {
+        let bytes = try read_optional(old_paths[i])
+        let found: Option<Vec<u8>> = match move bytes {
+            .Ok(found) => found,
+            .Err(error) => {
+                fail rolled_back(error.clone(), created.view_of())
+            }
+        }
+        let .Some(data) = found else {
+            continue
+        }
+        try {
+            StateStore.atomic_write(new_paths[i], data.view_of())?
+        } catch {
+            amber.Error { message } => {
+                let rollback = created.clone()
+                // The write may have renamed and then failed the directory
+                // fsync: remove that copy too, or it blocks every retry.
+                if path_exists(new_paths[i]) {
+                    rollback.push(new_paths[i].clone())
+                }
+                fail rolled_back(amber.Error { message }, rollback.view_of())
+            }
+        }
+        created.push(new_paths[i].clone())
+        interrupted(checkpoint(i + 1))?
+    }
+
+    // Publish `to` only after all of its files are durable. Until the `from`
+    // metadata goes, both names are fully restorable.
+    let moved = meta.clone()
+    moved.name = to.clone()
+    try {
+        s.write_session(moved)?
+    } catch {
+        amber.Error { message } => {
+            let rollback = created.clone()
+            if path_exists(to_meta) {
+                rollback.push(to_meta.clone())
+            }
+            fail rolled_back(amber.Error { message }, rollback.view_of())
+        }
+    }
+    interrupted(checkpoint(4))?
+
+    // The commit point. A failure here rolls `to` back while `from` is still
+    // there; once `from` is gone the rename is committed, and a late durability
+    // warning must not delete the new record.
+    let from_meta = s.session_path(from)
+    try {
+        remove_durable(from_meta)?
+    } catch {
+        amber.Error { message } => {
+            if path_exists(from_meta) {
+                let rollback = created.clone()
+                rollback.push(to_meta.clone())
+                fail rolled_back(amber.Error { message }, rollback.view_of())
+            }
+            std.sys.Stdio.eprintln("amber state: renamed session but could not confirm durable metadata removal: $message")
+        }
+    }
+    interrupted(checkpoint(5))?
+
+    // After the commit a failure must not report the rename as failed. The
+    // journal keeps ownership of leftovers until recovery removes them.
+    let cleanup_failed = false
+    for i in 0..old_paths.len() {
+        try {
+            remove_durable(old_paths[i])?
+        } catch {
+            amber.Error { message } => {
+                std.sys.Stdio.eprintln("amber state: renamed session but could not remove ${old_paths[i]}: $message")
+                cleanup_failed = true
+            }
+        }
+        interrupted(checkpoint(6 + i))?
+    }
+    if !cleanup_failed {
+        try {
+            remove_durable(journal_path)?
+        } catch {
+            amber.Error { message } => std.sys.Stdio.eprintln("amber state: renamed session but could not remove journal: $message")
+        }
+    }
+    interrupted(checkpoint(9))?
+}
+
+/// Remove what a failed rename had made, newest first, and answer the error to
+/// fail with.
+priv fn rolled_back(move error: amber.Error, destination_paths: [str]) -> amber.Error needs { std.sys.Fs } {
+    let i = destination_paths.len()
+    while i > 0 {
+        i -= 1
+        try {
+            remove_durable(destination_paths[i])?
+        } catch {
+            amber.Error { message } => return amber.Error { message: "${error}; rename rollback failed: $message" }
+        }
+    }
+    error
+}
+
+priv fn interrupted(stop: Option<str>) fails { amber.Error } {
+    if stop is .Some(message) {
+        fail amber.Error { message: message.clone() }
+    }
+}

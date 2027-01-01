@@ -1,0 +1,179 @@
+//! What the state directory holds, as types.
+//!
+//! Layout under a root dir:
+//! ```text
+//! config.toml
+//! sessions/<name>.json     session metadata
+//! claude/<name>.json       agent recording (every agent's id lives here)
+//! scrollback/<name>.bin    raw bytes
+//! closed-sessions.json     newest-first archive of closed panes (cap 30; no scrollback)
+//! ```
+namespace amber.state
+
+/// Kind of a persisted session.
+@derive(std.Json, Eq, Copy)
+@std.Json(rename_all: "lowercase")
+pub enum SessionKind {
+    Shell
+    Claude
+    Grok
+    Codex
+    OpenCode
+    Hermes
+    Pi
+    Muse
+}
+
+/// True for a supervised coding-agent session: its pty runs `amber run <name>`
+/// instead of a bare shell. Adding an agent means adding one arm here, not
+/// hunting `== Claude` across the daemon.
+pub fn SessionKind.is_agent(k: SessionKind) -> bool {
+    match k {
+        .Shell => false,
+        .Claude | .Grok | .Codex | .OpenCode | .Hermes | .Pi | .Muse => true,
+    }
+}
+
+/// The wire spelling (what `SessionInfo.kind` carries and the app matches on).
+pub fn SessionKind.as_str(k: SessionKind) -> str {
+    match k {
+        .Shell => "shell",
+        .Claude => "claude",
+        .Grok => "grok",
+        .Codex => "codex",
+        .OpenCode => "opencode",
+        .Hermes => "hermes",
+        .Pi => "pi",
+        .Muse => "muse",
+    }
+}
+
+/// Metadata for a session, persisted as `sessions/<name>.json`.
+@derive(std.Json, Eq)
+pub struct SessionMeta {
+    pub name: str
+    pub cwd: str
+    pub kind: SessionKind
+    pub updated: u64
+    /// User-chosen display text. Independent of `name`, which is the daemon
+    /// identity and grouping contract.
+    @std.Json(omit_empty)
+    pub title: Option<str>
+    /// A `Shell` session that was running a hand-started `claude` at snapshot
+    /// time; restore relaunches it as a supervised claude.
+    pub resume_as_claude: bool = false
+    /// The same for a hand-started `muse`.
+    pub resume_as_muse: bool = false
+    /// The same for a hand-started Codex CLI.
+    pub resume_as_codex: bool = false
+    /// Manual user freeze: `suspended` makes restore spawn the agent parked.
+    /// Pressure parks are live-only and never written here.
+    pub run_state: Option<str>
+    /// Stable number that `amber ls` prints and `amber attach <n>` resolves.
+    /// `0` = unassigned (older records), repaired at restore.
+    pub slot: u32 = 0
+    /// The user protects this pane from automatic suspension.
+    pub protected: bool = false
+    /// Hard memory limit the user chose for this pane. `None` = the default.
+    @std.Json(omit_empty)
+    pub memory_limit_mb: Option<u64>
+}
+
+/// Metadata for an agent's conversation, persisted as `claude/<name>.json`.
+@derive(std.Json, Eq)
+pub struct ClaudeMeta {
+    pub session_id: str
+    pub cwd: str
+    pub updated: u64
+    /// Exact persisted Pi JSONL file: a Pi id alone is ambiguous.
+    @std.Json(omit_empty)
+    pub session_file: Option<str>
+    /// Agent that emitted this recording (Pi and Muse tag theirs).
+    @std.Json(omit_empty)
+    pub agent_kind: Option<SessionKind>
+}
+
+/// Per-session clocks (unix seconds) of each part's last durable success, plus
+/// the outstanding error. Parts advance independently, so a reader can tell
+/// exactly what a reboot would lose.
+@derive(std.Json, Eq)
+pub struct SessionComponentHealth {
+    pub metadata: u64 = 0
+    pub history: u64 = 0
+    /// 0 = never / not applicable.
+    pub recording: u64 = 0
+    @std.Json(omit_empty)
+    pub error: Option<str>
+}
+
+/// Daemon-written proof of snapshot health, in `snapshot-health.json`, so that
+/// offline tools can flag a session whose on-disk record is stale. Advisory:
+/// it cannot attest to its own failed update.
+@derive(std.Json, Eq)
+pub struct SnapshotHealth {
+    /// Unix seconds of the last snapshot that ran.
+    pub updated: u64
+    /// Total per-session persist failures since daemon start.
+    pub failures: u64 = 0
+    /// Per-session unix seconds of the last successful persist.
+    pub sessions: Map<str, u64> = Map.new()
+    pub components: Map<str, SessionComponentHealth> = Map.new()
+    /// Health writes that failed since daemon start.
+    pub health_write_failures: u64 = 0
+    /// Sessions that failed in the most recent full pass, in pass order.
+    pub last_pass_failed_sessions: Vec<str> = []
+}
+
+/// An empty record, as `SnapshotHealth::default()` is in the Rust build.
+pub fn SnapshotHealth.empty() -> SnapshotHealth {
+    SnapshotHealth {
+        updated: 0,
+        failures: 0,
+        sessions: Map.new(),
+        components: Map.new(),
+        health_write_failures: 0,
+        last_pass_failed_sessions: [],
+    }
+}
+
+/// Sessions in `names` with no successful persist within `max_age_secs` of
+/// `now` (or ever). Pure.
+pub fn SnapshotHealth.stale_sessions(h: SnapshotHealth, names: [str], now: u64, max_age_secs: u64) -> Vec<str> {
+    let stale: Vec<str> = []
+    for name in names {
+        let is_stale = match h.sessions.get_cloned(name) {
+            .Some(at) => std.u64.saturating_sub(now, at) > max_age_secs,
+            .None => true,
+        }
+        if is_stale {
+            stale.push(name.clone())
+        }
+    }
+    stale
+}
+
+/// One closed pane, kept so it can be reopened. No scrollback: this file stays
+/// a small journal.
+@derive(std.Json, Eq)
+pub struct ClosedSession {
+    pub id: str
+    pub closed_at: u64
+    pub name: str
+    pub cwd: str
+    pub kind: SessionKind
+    @std.Json(omit_empty)
+    pub title: Option<str>
+    @std.Json(omit_empty)
+    pub session_id: Option<str>
+    @std.Json(omit_empty)
+    pub session_file: Option<str>
+    @std.Json(omit_empty)
+    pub agent_kind: Option<SessionKind>
+}
+
+@derive(std.Json, Eq)
+priv struct RenameJournal {
+    from: str
+    to: str
+    source: SessionMeta
+}

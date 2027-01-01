@@ -1,0 +1,197 @@
+namespace amber.state
+
+priv fn recovery(detail: str) -> amber.proto.RecoveryEvent {
+    amber.proto.RecoveryEvent {
+        at: 10,
+        sequence: 0,
+        level: "info",
+        event: "session.created",
+        session: .Some("s"),
+        detail: detail.clone(),
+        code: .None,
+    }
+}
+
+priv fn closed(id: str, name: str, closed_at: u64) -> ClosedSession {
+    ClosedSession {
+        id: id.clone(),
+        closed_at: closed_at,
+        name: name.clone(),
+        cwd: "/tmp/proj",
+        kind: .Pi,
+        title: .Some("notes"),
+        session_id: .Some("ses_abc"),
+        session_file: .Some("/tmp/proj/session.jsonl"),
+        agent_kind: .Some(SessionKind.Pi),
+    }
+}
+
+test "closed_sessions_keep_kind_cwd_title_and_resume_id_newest_first" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let store = StateStore.new(dir)
+        defer {
+            store.close()
+        }
+        store.archive_closed(closed("a".repeat(32), "old", 10))?
+        let newer = closed("b".repeat(32), "new", 20)
+        store.archive_closed(newer)?
+
+        let listed = store.list_closed()?
+        assert listed.len() == 2
+        assert listed[0].name == "new"
+        assert listed[0].kind == SessionKind.Pi
+        assert listed[0].cwd == "/tmp/proj"
+        assert listed[0].title == .Some("notes")
+        assert listed[0].session_id == .Some("ses_abc")
+        assert listed[0].agent_kind == .Some(SessionKind.Pi)
+        assert listed[0].session_file == .Some("/tmp/proj/session.jsonl")
+
+        // Same id replaces and moves to the front.
+        let replaced = newer.clone()
+        replaced.title = .Some("renamed")
+        replaced.closed_at = 30
+        store.archive_closed(replaced)?
+        let after = store.list_closed()?
+        assert after.len() == 2
+        assert after[0].title == .Some("renamed")
+        assert after[0].id == "b".repeat(32)
+    }
+}
+
+priv fn is_hex(text: str) -> bool {
+    for i in 0..text.len() {
+        let byte: u8 = text.byte(i)
+        if !((byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f') || (byte >= 'A' && byte <= 'F')) {
+            return false
+        }
+    }
+    true
+}
+
+test "closed_sessions_cap_drops_the_oldest_and_skips_a_bad_record" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let store = StateStore.new(dir)
+        defer {
+            store.close()
+        }
+        for n in 0..31 {
+            // 32 digits: two decimal ones are valid hex.
+            let pad = "0".repeat(if n < 10 { 31 } else { 30 })
+            store.archive_closed(closed("$pad$n", "pane-$n", n))?
+        }
+        let listed = store.list_closed()?
+        assert listed.len() == 30
+        assert listed[29].name == "pane-1"
+        assert listed[0].name == "pane-30"
+
+        let path = std.path.join(dir, "closed-sessions.json")
+        let text = file_text(path)
+        let kept: str = text[0..text.len() - 2].clone()
+        put_file(path, "$kept,\n  {\"id\":\"not-hex\",\"closed_at\":99,\"name\":\"bad\\nname\",\"cwd\":\"/tmp\",\"kind\":\"shell\"}\n]")?
+        let after = store.list_closed()?
+        for row in after {
+            assert is_hex(row.id)
+        }
+        assert after.len() == 30
+    }
+}
+
+test "closed_sessions_reject_controls_and_take_restores" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let store = StateStore.new(dir)
+        defer {
+            store.close()
+        }
+        let bad = closed("c".repeat(32), "ok", 1)
+        bad.name = "has\nnewline"
+        assert (try store.archive_closed(bad)).is_err()
+        assert store.list_closed()?.is_empty()
+
+        let slash = closed("d".repeat(32), "ok/name", 1)
+        slash.session_id = .Some("id/with/slash")
+        assert (try store.archive_closed(slash)).is_err()
+
+        let good = closed("e".repeat(32), "kept", 2)
+        store.archive_closed(good)?
+        let .Some(taken) = store.take_closed(good.id)? else {
+            // the row was not there
+            assert false
+            return ()
+        }
+        assert taken.name == "kept"
+        assert store.list_closed()?.is_empty()
+        store.restore_closed(taken)?
+        assert store.list_closed()?[0].name == "kept"
+        store.forget_closed(good.id)?
+        assert store.list_closed()?.is_empty()
+    }
+}
+
+test "recovery_journal_is_missing_safe_bounded_and_clearable" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let store = StateStore.new(dir)
+        defer {
+            store.close()
+        }
+        assert store.list_recovery_events(0)?.is_empty()
+        // Seeded in one write: 510 fsync-heavy appends would dominate the run.
+        let seeded: Vec<amber.proto.RecoveryEvent> = []
+        for index in 0..500 {
+            let event = recovery("event-$index")
+            event.sequence = index.to_u32() + 1
+            seeded.push(event.clone())
+        }
+        write_json(store.recovery_events_path(), seeded)?
+        for index in 500..510 {
+            let _ = store.append_recovery_event(recovery("event-$index"))?
+        }
+        let events = store.list_recovery_events(500)?
+        assert events.len() == 500
+        assert events[0].detail == "event-10"
+        for i in 1..events.len() {
+            assert events[i - 1].sequence < events[i].sequence
+        }
+        store.clear_recovery_events()?
+        assert store.list_recovery_events(10)?.is_empty()
+    }
+}
+
+test "recovery_journal_bounds_and_normalizes_fields" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let store = StateStore.new(dir)
+        defer {
+            store.close()
+        }
+        let event = recovery("x".repeat(700))
+        event.level = "made-up"
+        event.event = "e".repeat(100)
+        let saved = store.append_recovery_event(event)?
+        assert saved.level == "info"
+        assert saved.detail.len() == 512
+        assert saved.event.len() == 80
+        assert saved.sequence == 1
+    }
+}
+
+test "malformed_recovery_journal_does_not_break_other_state" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let store = StateStore.new(dir)
+        defer {
+            store.close()
+        }
+        store.write_session(sample_session("healthy"))?
+        put_file(std.path.join(dir, "recovery-events.json"), "not-json")?
+        assert (try store.list_recovery_events(10)).is_err()
+        let .Some(meta) = store.read_session("healthy")? else {
+            assert false
+            return ()
+        }
+        assert meta.name == "healthy"
+    }
+}

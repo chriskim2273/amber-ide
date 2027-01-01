@@ -1,0 +1,124 @@
+namespace amber.state
+
+priv const ROUNDS: u32 = 500
+priv const LEN: u64 = 65536
+
+priv fn write_rounds(target: str, byte: u8) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let payload = Vec.filled(LEN, byte)
+    for _round in 0..ROUNDS {
+        if (try StateStore.atomic_write(target, payload.view_of())).is_err() {
+            return false
+        }
+    }
+    true
+}
+
+test "concurrent_atomic_writes_to_same_path_never_error_or_interleave" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = temp_dir()?
+        let target = std.path.join(dir, "state/contended.bin")
+        let writers: Vec<u8> = ['a', 'b']
+        let finished = std.tasks.par_map(writers.view_of()) { byte => write_rounds(target, byte) }
+        for ok in finished {
+            // atomic_write errored under contention
+            assert ok
+        }
+        let final_bytes = std.sys.Fs.read(target)?
+        // torn/truncated final file
+        assert final_bytes.len() == LEN
+        let first = final_bytes[0]
+        assert first == 'a' || first == 'b'
+        for byte in final_bytes {
+            // final file interleaves both writers' payloads
+            assert byte == first
+        }
+    }
+}
+
+priv fn temp_files_in(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for name in names_in(dir)? {
+        if name.ends_with(".tmp") {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn write_failing_at(target: str, bytes: str, fail_step: AtomicStep, needle: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let data = std.bytes.of_str(bytes)
+    try {
+        atomic_write_inner(target, data.view_of()) { step => if step == fail_step { .Some(needle.clone()) } else { .None } }?
+    } catch {
+        amber.Error { message } => return message.clone()
+    }
+    "no error"
+}
+
+test "atomic_write_failures_clean_up_temp_and_preserve_old_file" {
+    provide { std.sys.Host } {
+        let cases: Vec<(AtomicStep, str)> = [
+            (AtomicStep.Create, "injected create failure"),
+            (AtomicStep.Write, "injected write failure"),
+            (AtomicStep.SyncFile, "injected file sync failure"),
+            (AtomicStep.Replace, "injected replace failure"),
+        ]
+        for (fail_step, needle) in cases {
+            let dir = temp_dir()?
+            let target = std.path.join(dir, "slot/session.json")
+            let old = std.bytes.of_str("old-bytes")
+            StateStore.atomic_write(target, old.view_of())?
+            let err = write_failing_at(target, "new-bytes", fail_step, needle)
+            // wrong error: $err
+            assert err.contains(needle)
+            // $needle: old file did not survive a failed attempt
+            assert file_text(target) == "old-bytes"
+            // $needle: failed attempt left a temp file behind
+            assert temp_files_in(std.path.join(dir, "slot"))? == 0
+        }
+    }
+}
+
+test "atomic_write_dir_sync_failure_keeps_new_file_and_reports" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let target = std.path.join(dir, "slot/session.json")
+        let old = std.bytes.of_str("old-bytes")
+        StateStore.atomic_write(target, old.view_of())?
+        let err = write_failing_at(target, "new-bytes", .SyncDir, "injected directory sync failure")
+        // $err
+        assert err.contains("injected directory sync failure")
+        // cleanup deleted the visibly replaced target
+        assert file_text(target) == "new-bytes"
+        assert temp_files_in(std.path.join(dir, "slot"))? == 0
+    }
+}
+
+test "atomic_write_never_touches_a_pre_existing_temp_name" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let target = std.path.join(dir, "slot/session.json")
+        let slot = std.path.join(dir, "slot")
+        std.sys.Fs.make_dir_all(slot)?
+        // Sequence numbers are process-wide, so plant a window of them.
+        let start = std.sync.next_unique_id()
+        let pid = std.sys.Process.pid()
+        let sentinels: Vec<str> = []
+        for seq in start + 1..start + 257 {
+            let path = "$slot/session.json.$pid.$seq.tmp"
+            put_file(path, "someone-elses-temp")?
+            sentinels.push(path.clone())
+        }
+        let mine = std.bytes.of_str("mine")
+        StateStore.atomic_write(target, mine.view_of())?
+        assert file_text(target) == "mine"
+        let surviving: u64 = 0
+        for path in sentinels {
+            if file_text(path) == "someone-elses-temp" {
+                surviving += 1
+            }
+        }
+        // a pre-existing temp file was truncated or removed
+        assert surviving == sentinels.len()
+    }
+}

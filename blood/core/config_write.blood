@@ -1,0 +1,355 @@
+/// Writing `config.toml`, and the TOML spelling of single values, both byte for
+/// byte as the Rust `toml` crate writes them.
+namespace amber.state
+
+/// TOML integers are signed 64-bit. The Rust build refuses to save a larger
+/// number and leaves the old file; a caller that wants the same asks this
+/// before it writes. `render_config` alone writes the largest number that can
+/// be read back, because a file the daemon can't parse keeps it from starting.
+pub fn check_renderable(c: Config) fails { amber.Error } {
+    let limit = std.i64.MAX.to_u64()
+    let m = c.memory
+    let numbers = [
+        c.snapshot_interval_secs,
+        c.scrollback_bytes,
+        m.budget_mb ?? 0,
+        m.session_high_mb,
+        m.pane_max_mb ?? 0,
+        c.pressure.sustain_seconds,
+        c.pressure.cooldown_seconds,
+    ]
+    for n in numbers {
+        if n > limit { fail amber.Error { message: "out-of-range value for u64 type" } }
+    }
+}
+
+pub fn render_config(c: Config) -> str {
+    let out = ""
+    path_line(mut out, "claude_path", c.claude_path)
+    path_line(mut out, "grok_path", c.grok_path)
+    path_line(mut out, "codex_path", c.codex_path)
+    path_line(mut out, "opencode_path", c.opencode_path)
+    path_line(mut out, "hermes_path", c.hermes_path)
+    path_line(mut out, "pi_path", c.pi_path)
+    path_line(mut out, "muse_path", c.muse_path)
+    number_line(mut out, "snapshot_interval_secs", c.snapshot_interval_secs)
+    number_line(mut out, "scrollback_bytes", c.scrollback_bytes)
+    let m = c.memory
+    out.push("\n[memory]\n")
+    bool_line(mut out, "enabled", m.enabled)
+    if m.budget_mb is .Some(mb) { number_line(mut out, "budget_mb", mb) }
+    if m.session_high_mb != UNUSED_SOFT_LIMIT_MB { number_line(mut out, "session_high_mb", m.session_high_mb) }
+    bool_line(mut out, "pane_limit", m.pane_limit)
+    if m.pane_max_mb is .Some(mb) { number_line(mut out, "pane_max_mb", mb) }
+    bool_line(mut out, "emergency_pause", m.emergency_pause)
+    number_line(mut out, "pause_below_pct", m.pause_below_pct.to_u64())
+    number_line(mut out, "clear_above_pct", m.clear_above_pct.to_u64())
+    bool_line(mut out, "history", m.history)
+    let p = c.pressure
+    out.push("\n[pressure]\n")
+    float_line(mut out, "cpu_some_percent", p.cpu_some_percent)
+    float_line(mut out, "io_full_percent", p.io_full_percent)
+    float_line(mut out, "memory_full_percent", p.memory_full_percent)
+    number_line(mut out, "sustain_seconds", p.sustain_seconds)
+    number_line(mut out, "cooldown_seconds", p.cooldown_seconds)
+    out
+}
+
+fn path_line(mut out: str, key: str, value: Option<str>) {
+    if value is .Some(path) {
+        out.push("$key = ${toml_string(path)}\n")
+    }
+}
+
+fn number_line(mut out: str, key: str, value: u64) {
+    let limit = std.i64.MAX.to_u64()
+    out.push("$key = ${if value > limit { limit } else { value }}\n")
+}
+
+fn bool_line(mut out: str, key: str, value: bool) {
+    out.push("$key = $value\n")
+}
+
+fn float_line(mut out: str, key: str, value: f64) {
+    out.push("$key = ${toml_float(value)}\n")
+}
+
+/// A float as `toml_write` spells it: positional digits, never an exponent, and
+/// no sign on NaN.
+fn toml_float(x: f64) -> str {
+    if std.f64.is_nan(x) { return "nan" }
+    if std.f64.is_infinite(x) { return if x < 0.0 { "-inf" } else { "inf" } }
+    positional("$x")
+}
+
+/// Rewrite the shortest round-trip spelling (`1.5e-7`, `1e300`, `25.5`) without
+/// its exponent, keeping a `.0` on whole numbers.
+fn positional(shown: str) -> str {
+    let bytes: [u8] = shown
+    let digits = ""
+    let negative = false
+    let point: i64 = 0
+    let seen_point = false
+    let exponent: i64 = 0
+    let exponent_sign: i64 = 1
+    let in_exponent = false
+    let count: i64 = 0
+    for b in bytes {
+        if b == '-' {
+            if in_exponent { exponent_sign = -1 } else { negative = true }
+        } else if b == '.' {
+            seen_point = true
+            point = count
+        } else if b == 'e' {
+            in_exponent = true
+        } else if b >= '0' && b <= '9' {
+            if in_exponent {
+                // A finite f64 has at most three exponent digits.
+                if exponent < 10000 { exponent = exponent * 10 + (b - '0').to_i64() }
+            } else {
+                digits.push(digit_text(b))
+                count += 1
+            }
+        }
+    }
+    if !seen_point { point = count }
+    point += exponent * exponent_sign
+    let out = if negative { "-" } else { "" }
+    let fraction = ""
+    if point <= 0 {
+        out.push("0")
+        for _ in 0..(0 - point) {
+            fraction.push("0")
+        }
+        fraction.push(digits)
+    } else {
+        let whole = point.to_u64()
+        if whole >= digits.len() {
+            out.push(digits)
+            for _ in digits.len()..whole {
+                out.push("0")
+            }
+        } else {
+            out.push(digits[0..whole])
+            fraction.push(digits[whole..digits.len()])
+        }
+    }
+    // Trailing zeros after the point carry no value.
+    let end: u64 = fraction.len()
+    while end > 0 && fraction.byte(end - 1) == '0' {
+        end -= 1
+    }
+    out.push(".")
+    if end == 0 { out.push("0") } else { out.push(fraction[0..end]) }
+    out
+}
+
+fn digit_text(b: u8) -> str {
+    match b {
+        '1' => "1", '2' => "2", '3' => "3", '4' => "4", '5' => "5",
+        '6' => "6", '7' => "7", '8' => "8", '9' => "9", _ => "0",
+    }
+}
+
+@derive(Copy)
+struct StringMetrics {
+    single_run: u64,
+    double_run: u64,
+    control: bool,
+    backslash: bool,
+    newline: bool,
+}
+
+fn string_metrics(s: str) -> StringMetrics {
+    let m = StringMetrics { single_run: 0, double_run: 0, control: false, backslash: false, newline: false }
+    let singles: u64 = 0
+    let doubles: u64 = 0
+    let bytes: [u8] = s
+    for b in bytes {
+        singles = if b == '\'' { singles + 1 } else { 0 }
+        doubles = if b == '"' { doubles + 1 } else { 0 }
+        if singles > m.single_run { m.single_run = singles }
+        if doubles > m.double_run { m.double_run = doubles }
+        if b == '\\' {
+            m.backslash = true
+        } else if b == '\n' {
+            m.newline = true
+        } else if b != '\t' && (b <= 31 || b == 127) {
+            m.control = true
+        }
+    }
+    m
+}
+
+/// A string value in the form `toml_write` picks: a plain basic string, else
+/// literal, else one of the multi-line forms.
+fn toml_string(s: str) -> str {
+    let m = string_metrics(s)
+    if !m.control && !m.backslash && m.double_run == 0 && !m.newline {
+        basic_string(s, false)
+    } else if !m.control && m.single_run == 0 && !m.newline {
+        "'$s'"
+    } else if !m.control && !m.backslash && m.double_run <= 2 {
+        basic_string(s, true)
+    } else if !m.control && m.single_run <= 2 {
+        if m.newline { "'''\n$s'''" } else { "'''$s'''" }
+    } else {
+        basic_string(s, m.newline)
+    }
+}
+
+/// A multi-line string that holds a newline starts on the line after its quotes.
+fn basic_string(s: str, multiline: bool) -> str {
+    let quote = if multiline { "\"\"\"" } else { "\"" }
+    let out = std.bytes.Bytes.new()
+    out.push_str(quote)
+    if multiline && s.contains("\n") { out.push_byte('\n') }
+    // A multi-line string may hold up to two quotes in a row unescaped.
+    let allowed: u64 = if multiline { 2 } else { 0 }
+    let doubles: u64 = 0
+    let bytes: [u8] = s
+    for b in bytes {
+        if b == '"' {
+            doubles += 1
+            if doubles > allowed {
+                out.push_str("\\\"")
+                doubles = 0
+            } else {
+                out.push_byte(b)
+            }
+            continue
+        }
+        doubles = 0
+        if b == 8 {
+            out.push_str("\\b")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == '\n' {
+            if multiline { out.push_byte(b) } else { out.push_str("\\n") }
+        } else if b == 12 {
+            out.push_str("\\f")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b <= 31 || b == 127 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit(b / 16))
+            out.push_byte(hex_digit(b % 16))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_str(quote)
+    // Only ASCII was inserted between the bytes of a `str`, so this is UTF-8.
+    out.to_str() ?? "\"\""
+}
+
+fn hex_digit(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'A' + (n - 10) }
+}
+
+/// A key: bare when it can be, otherwise quoted the way `toml_write` picks.
+fn toml_key(key: str) -> str {
+    if toml.is_valid_bare_key(key) { return key.clone() }
+    let m = string_metrics(key)
+    // A key is one line, so a newline counts as a control character here.
+    let control = m.control || m.newline
+    if !control && !m.backslash && m.double_run == 0 {
+        basic_string(key, false)
+    } else if !control && m.single_run == 0 {
+        "'$key'"
+    } else {
+        basic_string(key, false)
+    }
+}
+
+/// A value as `toml::Value`'s `Display` writes it. toml 0.8 loses the type of a
+/// date-time that is not inside an array or table and writes the wrapper serde
+/// uses for it; warning texts keep that.
+fn display_toml_value(v: toml.Value) -> str {
+    if v is .DateTime { raw, .. } {
+        return "{ \"$$__toml_private_datetime\" = ${toml_string(toml_datetime(raw))} }"
+    }
+    show_toml_value(v)
+}
+
+/// A value inside an array or table (inline, table keys sorted).
+fn show_toml_value(v: toml.Value) -> str {
+    match v {
+        .Str { v: s } => toml_string(s),
+        .Int { v: n } => "$n",
+        .Float { v: x } => toml_float(x),
+        .Bool { v: b } => "$b",
+        .DateTime { raw, .. } => toml_datetime(raw),
+        .Array { items } => {
+            let out = "["
+            for i in 0..items.len() {
+                if i > 0 { out.push(", ") }
+                out.push(show_toml_value(items[i]))
+            }
+            out.push("]")
+            out
+        },
+        .Table { entries } => {
+            if entries.is_empty() { return "{}" }
+            let keys: Vec<str> = []
+            for entry in entries {
+                keys.push(entry.key.clone())
+            }
+            keys.sort()
+            let out = "{ "
+            for i in 0..keys.len() {
+                if i > 0 { out.push(", ") }
+                if v.get(keys[i]) is .Some(value) {
+                    out.push("${toml_key(keys[i])} = ${show_toml_value(value)}")
+                }
+            }
+            out.push(" }")
+            out
+        },
+    }
+}
+
+/// The parser already validated the date-time; only its spelling is normalised:
+/// `T` between date and time, an upper-case `Z`, a zero offset as `+00:00`, and
+/// at most nine fraction digits without trailing zeros.
+fn toml_datetime(raw: str) -> str {
+    let bytes: [u8] = raw
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    // A date is `YYYY-MM-DD`; a lone time has `:` as its third byte.
+    if bytes.len >= 10 && bytes[4] == '-' {
+        out.push_bytes(bytes[0..10])
+        i = 10
+        if bytes.len > 10 {
+            out.push_byte('T')
+            i = 11
+        }
+    }
+    while i < bytes.len {
+        let b = bytes[i]
+        if b == '.' {
+            let end = i + 1
+            while end < bytes.len && bytes[end] >= '0' && bytes[end] <= '9' {
+                end += 1
+            }
+            let keep = if end - i - 1 > 9 { i + 10 } else { end }
+            while keep > i + 1 && bytes[keep - 1] == '0' {
+                keep -= 1
+            }
+            if keep > i + 1 { out.push_bytes(bytes[i..keep]) }
+            i = end
+            continue
+        }
+        if b == 'z' || b == 'Z' {
+            out.push_byte('Z')
+        } else if b == '-' && i > 10 && std.bytes.eq(bytes[i..bytes.len], std.bytes.of_str("-00:00").view_of()) {
+            out.push_byte('+')
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? raw.clone()
+}

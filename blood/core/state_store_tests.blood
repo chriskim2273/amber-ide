@@ -1,0 +1,412 @@
+namespace amber.state
+
+priv fn cached_text(cache: FileCache<str>, path: str, mut loads: u32) -> Option<str> needs { std.sys.Fs } fails { amber.Error } {
+    cache.get(path) { file =>
+        loads += 1
+        read_optional_text(file)?
+    }?
+}
+
+test "file_cache_loads_once_until_the_file_changes" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let path = std.path.join(dir, "meta.json")
+        put_file(path, "one")?
+        let cache: FileCache<str> = FileCache.new()
+        defer {
+            cache.close()
+        }
+        let loads: u32 = 0
+
+        assert cached_text(cache, path, mut loads)? == .Some("one")
+        assert cached_text(cache, path, mut loads)? == .Some("one")
+        // second get re-ran the loader
+        assert loads == 1
+
+        // A different size: a deterministic stat change.
+        put_file(path, "three-bytes-longer")?
+        assert cached_text(cache, path, mut loads)? == .Some("three-bytes-longer")
+        assert loads == 2
+
+        std.sys.Fs.remove(path)?
+        assert cached_text(cache, path, mut loads)? == .None
+        assert loads == 3
+
+        put_file(path, "reborn")?
+        assert cached_text(cache, path, mut loads)? == .Some("reborn")
+        assert loads == 4
+    }
+}
+
+priv fn load_once(cache: FileCache<str>, path: str) -> str needs { std.sys.Fs } {
+    let read: Result<Option<str>, amber.Error> = try cache.get(path) { file => read_optional_text(file)? }
+    match read {
+        .Ok(.Some(text)) => text.clone(),
+        _ => "<failed>",
+    }
+}
+
+test "file_cache_is_shareable_across_threads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = temp_dir()?
+        let path = std.path.join(dir, "x.json")
+        put_file(path, "data")?
+        let cache: FileCache<str> = FileCache.new()
+        defer {
+            cache.close()
+        }
+        let runs: Vec<u32> = [0, 1, 2, 3, 4, 5, 6, 7]
+        let read = std.tasks.par_map(runs.view_of()) { _run => load_once(cache, path) }
+        assert read.len() == 8
+        for text in read {
+            assert text == "data"
+        }
+    }
+}
+
+/// The daemon's use of one store: writers, readers and both journals at once.
+priv fn hammer(store: StateStore, worker: u32) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let done = try {
+        let name = "worker-$worker"
+        for round in 0..20 {
+            let meta = sample_session(name)
+            meta.updated = round
+            store.write_session(meta)?
+            store.write_claude(name, sample_claude("id-$worker", "/tmp", round))?
+            let _ = store.list_sessions()?
+            assert store.read_session(name)?.is_some()
+            let _ = store.append_recovery_event(recovery("w$worker"))?
+            store.archive_closed(closed("${worker}0000000000000000", name, round))?
+        }
+    }
+    done.is_ok()
+}
+
+test "store_is_shared_by_threads_without_losing_journal_rows" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = temp_dir()?
+        let store = StateStore.new(dir)
+        defer {
+            store.close()
+        }
+        let workers: Vec<u32> = [1, 2, 3, 4, 5, 6]
+        let finished = std.tasks.par_map(workers.view_of()) { worker => hammer(store, worker) }
+        for ok in finished {
+            assert ok
+        }
+        assert store.list_sessions()?.len() == 6
+        let events = store.list_recovery_events(500)?
+        // an append was lost
+        assert events.len() == 120
+        for i in 1..events.len() {
+            assert events[i - 1].sequence < events[i].sequence
+        }
+        // a closed row was lost
+        assert store.list_closed()?.len() == 6
+    }
+}
+
+test "list_sessions_reflects_rewrites_and_removals_without_stale_entries" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let store = StateStore.new(dir)
+        defer {
+            store.close()
+        }
+        let a = sample_session("amber-1-1-0-a")
+        a.slot = 1
+        store.write_session(a)?
+        let b = sample_session("amber-1-1-1-b")
+        b.slot = 2
+        store.write_session(b)?
+
+        let both: Vec<str> = ["amber-1-1-0-a", "amber-1-1-1-b"]
+        let one: Vec<str> = ["amber-1-1-0-a"]
+        assert session_names(store)? == both
+
+        a.updated += 5
+        store.write_session(a)?
+        let listed: u64 = 0
+        for meta in store.list_sessions()? {
+            if meta.name == a.name {
+                listed = meta.updated
+            }
+        }
+        // stale rewrite served
+        assert listed == a.updated
+
+        store.remove_session("amber-1-1-1-b")?
+        // removed session resurrected
+        assert session_names(store)? == one
+
+        store.write_session(b)?
+        assert session_names(store)? == both
+    }
+}
+
+test "read_claude_sees_hook_rewrites_and_deletions" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let store = StateStore.new(dir)
+        defer {
+            store.close()
+        }
+        store.write_claude("s", sample_claude("id-one", "/tmp", 1))?
+        assert recorded_id(store, "s")? == .Some("id-one")
+        assert recorded_id(store, "s")? == .Some("id-one")
+
+        store.write_claude("s", sample_claude("id-two", "/tmp", 1))?
+        assert recorded_id(store, "s")? == .Some("id-two")
+
+        store.remove_claude("s")?
+        assert store.read_claude("s")? == .None
+    }
+}
+
+test "session_round_trip" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let store = StateStore.new(dir)
+        defer {
+            store.close()
+        }
+        let meta = sample_session("alpha")
+        store.write_session(meta)?
+        assert store.read_session("alpha")? == .Some(meta.clone())
+    }
+}
+
+test "session_meta_tolerates_snapshots_without_run_state" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let store = StateStore.new(dir)
+        defer {
+            store.close()
+        }
+        put_file(std.path.join(dir, "sessions/legacy.json"), "{\"name\":\"legacy\",\"cwd\":\"/tmp\",\"kind\":\"claude\",\"updated\":1}")?
+        let .Some(meta) = store.read_session("legacy")? else {
+            // legacy session must read
+            assert false
+            return ()
+        }
+        assert meta.run_state == .None
+        assert !meta.resume_as_claude
+        assert !meta.resume_as_codex
+        assert meta.kind == SessionKind.Claude
+    }
+}
+
+test "session_meta_run_state_round_trips" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let store = StateStore.new(dir)
+        defer {
+            store.close()
+        }
+        let meta = sample_session("phased")
+        meta.kind = .Claude
+        meta.run_state = .Some("shell-fallback")
+        store.write_session(meta)?
+        assert store.read_session("phased")? == .Some(meta.clone())
+    }
+}
+
+test "read_session_missing_returns_none" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let store = StateStore.new(dir)
+        defer {
+            store.close()
+        }
+        assert store.read_session("nope")? == .None
+    }
+}
+
+test "read_session_corrupt_is_err" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let store = StateStore.new(dir)
+        defer {
+            store.close()
+        }
+        put_file(std.path.join(dir, "sessions/broken.json"), "{ not json")?
+        let result = try store.read_session("broken")
+        assert result.is_err()
+    }
+}
+
+test "list_sessions_skips_corrupt_files" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let store = StateStore.new(dir)
+        defer {
+            store.close()
+        }
+        store.write_session(sample_session("good-a"))?
+        store.write_session(sample_session("good-b"))?
+        put_file(std.path.join(dir, "sessions/bad.json"), "not valid json at all")?
+        let expected: Vec<str> = ["good-a", "good-b"]
+        assert session_names(store)? == expected
+    }
+}
+
+test "list_sessions_empty_dir_is_empty" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let store = StateStore.new(dir)
+        defer {
+            store.close()
+        }
+        assert store.list_sessions()?.is_empty()
+    }
+}
+
+test "write_session_atomic_overwrite_second_wins" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let store = StateStore.new(dir)
+        defer {
+            store.close()
+        }
+        let meta = sample_session("alpha")
+        store.write_session(meta)?
+
+        meta.updated = 1800000000
+        meta.kind = .Claude
+        store.write_session(meta)?
+
+        let .Some(read) = store.read_session("alpha")? else {
+            assert false
+            return ()
+        }
+        assert read.updated == 1800000000
+        assert read.kind == SessionKind.Claude
+
+        // No leftover temp files in the sessions dir.
+        let expected: Vec<str> = ["alpha.json"]
+        assert names_in(std.path.join(dir, "sessions"))? == expected
+    }
+}
+
+test "scrollback_round_trip" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let store = StateStore.new(dir)
+        defer {
+            store.close()
+        }
+        let bytes = std.bytes.of_str("hello scrollback\0\x01\x02")
+        store.write_scrollback("alpha", bytes.view_of())?
+        assert store.read_scrollback("alpha")? == .Some(bytes.clone())
+    }
+}
+
+test "scrollback_empty_round_trip" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let store = StateStore.new(dir)
+        defer {
+            store.close()
+        }
+        let empty: Vec<u8> = []
+        store.write_scrollback("alpha", empty.view_of())?
+        assert store.read_scrollback("alpha")? == .Some(empty.clone())
+    }
+}
+
+test "scrollback_missing_returns_none" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let store = StateStore.new(dir)
+        defer {
+            store.close()
+        }
+        assert store.read_scrollback("nope")? == .None
+    }
+}
+
+test "claude_meta_round_trip" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let store = StateStore.new(dir)
+        defer {
+            store.close()
+        }
+        let meta = sample_claude("sess-123", "/tmp/proj", 1700000001)
+        store.write_claude("alpha", meta)?
+        assert store.read_claude("alpha")? == .Some(meta.clone())
+    }
+}
+
+test "claude_meta_missing_returns_none" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let store = StateStore.new(dir)
+        defer {
+            store.close()
+        }
+        assert store.read_claude("nope")? == .None
+    }
+}
+
+test "remove_session_deletes_all_three_artifacts" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let store = StateStore.new(dir)
+        defer {
+            store.close()
+        }
+        store.write_session(sample_session("alpha"))?
+        store.write_claude("alpha", sample_claude("sess-1", "/tmp", 1))?
+        let data = std.bytes.of_str("data")
+        store.write_scrollback("alpha", data.view_of())?
+        let settings = store.claude_settings_path("alpha")
+        put_file(settings, "{}")?
+
+        store.remove_session("alpha")?
+
+        assert store.read_session("alpha")? == .None
+        assert store.read_claude("alpha")? == .None
+        assert store.read_scrollback("alpha")? == .None
+        // The settings file too, or every killed claude pane leaks one.
+        assert !path_exists(settings)
+    }
+}
+
+test "remove_session_keeps_authoritative_metadata_until_artifacts_are_deleted" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let store = StateStore.new(dir)
+        defer {
+            store.close()
+        }
+        store.write_session(sample_session("retryable"))?
+        store.write_claude("retryable", sample_claude("sess-retry", "/tmp", 1))?
+        let blocked = store.scrollback_path("retryable")
+        std.sys.Fs.make_dir_all(blocked)?
+
+        assert (try store.remove_session("retryable")).is_err()
+        let .Some(kept) = store.read_session("retryable")? else {
+            // failed cleanup must retain the authoritative retry record
+            assert false
+            return ()
+        }
+        // failed cleanup must retain the authoritative retry record
+        assert kept.slot == 1
+
+        std.sys.Fs.remove(blocked)?
+        store.remove_session("retryable")?
+        assert store.read_session("retryable")? == .None
+    }
+}
+
+test "remove_session_missing_is_not_an_error" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let store = StateStore.new(dir)
+        defer {
+            store.close()
+        }
+        assert (try store.remove_session("never-existed")).is_ok()
+    }
+}

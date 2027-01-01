@@ -1,0 +1,51 @@
+/// A pane's history is written while a cross-tab move renames it. Neither may
+/// trap or leave a torn file.
+namespace amber.state
+
+priv const HISTORY: u64 = 2097152
+
+priv fn write_or_rename(store: StateStore, job: u32) -> u32 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let failed: u32 = 0
+    for round in 0..25u32 {
+        if job == 0 {
+            let bytes: Vec<u8> = Vec.filled(HISTORY, round.to_u8())
+            let done: Result<(), amber.Error> = try store.write_scrollback("a", bytes.view_of())
+            if done.is_err() {
+                failed += 1
+            }
+        } else {
+            // A write that lands after the move leaves a file under the old
+            // name, and the move back then refuses to overwrite it.
+            let from = if store.scrollback_exists("a") { "a" } else { "b" }
+            let to = if from == "a" { "b" } else { "a" }
+            let done: Result<(), amber.Error> = try store.rename_session(from, to)
+            if done is .Err(e) {
+                if !e.message.starts_with("target session artifact already exists") && !e.message.starts_with("no such session") {
+                    failed += 1
+                }
+            }
+        }
+    }
+    failed
+}
+
+test "a_2_MiB_history_written_during_renames_is_never_torn" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = temp_dir()?
+        let store = StateStore.new(dir)
+        defer { store.close() }
+        store.write_session(sample_session("a"))?
+        let jobs: Vec<u32> = [0, 1]
+        let failed = std.tasks.par_map(jobs.view_of()) { job => write_or_rename(store, job) }
+        assert failed[0] == 0 && failed[1] == 0
+        assert session_names(store)?.len() == 1
+        for name in names_in("$dir/scrollback")? {
+            assert !name.contains(".tmp")
+            let bytes = std.sys.Fs.read("$dir/scrollback/$name")?
+            assert bytes.len() == HISTORY
+            for i in 1..bytes.len() {
+                assert bytes[i] == bytes[0]
+            }
+        }
+    }
+}

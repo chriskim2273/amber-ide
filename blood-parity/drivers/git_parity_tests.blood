@@ -1,0 +1,45 @@
+namespace amber.git
+
+@derive(std.Json)
+struct DiffDir {
+    path: str,
+    head: Option<str>,
+    branch: Option<str>,
+}
+
+@derive(std.Json)
+struct DiffHead {
+    text: str,
+    branch: Option<str>,
+}
+
+@derive(std.Json)
+struct DiffGit {
+    dirs: Vec<DiffDir>,
+    heads: Vec<DiffHead>,
+}
+
+test "generated git cases agree with rust" {
+    provide { std.sys.Host } {
+        let all: DiffGit = std.json.decode(std.sys.Fs.read_text("@WORK@/git.json")?)?
+        let bad: u64 = 0
+        let found: u64 = 0
+        for c in all.dirs {
+            let head = head_path(c.path)
+            let branch = branch_of(c.path)
+            if branch.is_some() { found += 1 }
+            if head != c.head || branch != c.branch {
+                bad += 1
+                let _ = dbg("dir ${c.path}: head ${std.json.encode(head)} want ${std.json.encode(c.head)} branch ${std.json.encode(branch)} want ${std.json.encode(c.branch)}")
+            }
+        }
+        for c in all.heads {
+            if parse_head(c.text) != c.branch {
+                bad += 1
+                let _ = dbg("head ${std.json.encode(c.text)}: ${std.json.encode(parse_head(c.text))} want ${std.json.encode(c.branch)}")
+            }
+        }
+        let _ = dbg("dirs ${all.dirs.len()} with a branch $found heads ${all.heads.len()} disagreements $bad")
+        assert bad == 0
+    }
+}

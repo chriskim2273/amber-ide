@@ -1,0 +1,773 @@
+namespace amber.proto
+
+priv fn roundtrip(f: Frame) -> Frame fails { amber.Error } {
+    let d = Decoder.new()
+    let wire = encode(f)
+    d.feed(wire)
+    match move d.next_frame()? {
+        .Some(frame) => frame,
+        .None => fail amber.Error { message: "expected one full frame" },
+    }
+}
+
+priv fn roundtrips(move msg: ControlMsg) -> bool fails { amber.Error } {
+    let f = Frame.Control(move msg)
+    roundtrip(f)? == f
+}
+
+/// Hand-encode a control frame with an arbitrary JSON body, to simulate a newer
+/// peer sending a control message this build can't decode.
+priv fn encode_raw_control(json: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be((json.len() + 1).to_u32())
+    out.push_byte(TAG_CONTROL)
+    out.push_str(json)
+    out.into_vec()
+}
+
+priv fn encode_control(move msg: ControlMsg) -> Vec<u8> {
+    encode(Frame.Control(move msg))
+}
+
+priv fn fails_to_parse(text: str) -> bool {
+    (try control_from_json(text)) is .Err(_)
+}
+
+priv fn is_invalid(move command: PiCommand) -> bool {
+    (try validate_pi_command(command)) is .Err(_)
+}
+
+priv fn is_valid(move command: PiCommand) -> bool {
+    (try validate_pi_command(command)) is .Ok(_)
+}
+
+priv fn strict_decode_fails(mut d: Decoder) -> bool {
+    (try d.next_frame()) is .Err(_)
+}
+
+priv fn lenient_decode_fails(mut d: Decoder) -> bool {
+    (try d.next_decoded()) is .Err(_)
+}
+
+priv fn chunk_fails(data: str) -> bool {
+    (try decode_pi_upload_chunk(data)) is .Err(_)
+}
+
+priv fn over_max_prefix() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be((MAX_FRAME_LEN + 1).to_u32())
+    out.push_byte(TAG_CONTROL)
+    out.into_vec()
+}
+
+priv fn attach(name: str, raw_client: bool, preview: bool, move resume: Option<AttachResume>) -> ControlMsg {
+    ControlMsg.Attach { name: name.clone(), raw_client, preview, resume }
+}
+
+priv fn strings(a: str, b: str) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push(a.clone())
+    out.push(b.clone())
+    out
+}
+
+priv fn one(a: str) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push(a.clone())
+    out
+}
+
+test "backlog_frame_roundtrips_raw_bytes_on_its_own_tag" {
+    // A scrollback dump rides its own binary tag, NOT ControlMsg.Backlog.
+    let f = Frame.Backlog { session: "amber-1-1-0-a", bytes: [0, 27, 91, 50, 74, 255, 0, 10] }
+    assert roundtrip(f)? == f
+    let wire = encode(f)
+    // backlog must use its own tag
+    assert wire[4] == 2
+}
+
+test "backlog_and_data_with_identical_payloads_stay_distinct" {
+    // They share a body layout, so a decode that ignored the tag would silently
+    // write a scrollback dump into the pane's terminal.
+    let d = Frame.Data { session: "s", bytes: [1, 2, 3] }
+    let b = Frame.Backlog { session: "s", bytes: [1, 2, 3] }
+    assert encode(d) != encode(b)
+    assert roundtrip(d)? == d
+    assert roundtrip(b)? == b
+}
+
+test "backlog_frame_survives_a_zero_length_payload" {
+    let f = Frame.Backlog { session: "s", bytes: [] }
+    assert roundtrip(f)? == f
+}
+
+test "undecodable_control_body_is_skippable_not_fatal" {
+    let d = Decoder.new()
+    let future = encode_raw_control("{\"FutureMsg\":{\"x\":1}}")
+    d.feed(future)
+    let hello = encode_control(ControlMsg.Hello)
+    d.feed(hello)
+    assert d.next_decoded()? is .Some(.UndecodableControl(_))
+    let second = d.next_decoded()?
+    match move second {
+        .Some(.Frame(frame)) => assert frame == Frame.Control(ControlMsg.Hello),
+        // stream out of sync after skip
+        _ => assert false,
+    }
+    assert d.next_decoded()?.is_none()
+}
+
+test "next_decoded_still_hard_errors_on_framing_violation" {
+    let d = Decoder.new()
+    let bytes = over_max_prefix()
+    d.feed(bytes)
+    assert lenient_decode_fails(mut d)
+}
+
+test "next_decoded_skips_unknown_but_rejects_malformed_known_control" {
+    let d = Decoder.new()
+    let bytes = encode_raw_control("{\"MemoryPressure\":{\"current_kb\":42}}")
+    d.feed(bytes)
+    // a known control with invalid fields must not be mistaken for a future variant
+    assert lenient_decode_fails(mut d)
+}
+
+test "next_frame_still_errors_on_undecodable_control" {
+    let d = Decoder.new()
+    let bytes = encode_raw_control("{\"FutureMsg\":{}}")
+    d.feed(bytes)
+    assert strict_decode_fails(mut d)
+}
+
+test "control_frame_roundtrips" {
+    assert roundtrips(attach("a", true, false, .None))?
+}
+
+test "pi_bridge_controls_roundtrip_with_closed_commands" {
+    let pane = "amber-1-1-0-pi"
+    assert roundtrips(ControlMsg.WatchPiEvents { version: 1 })?
+    assert roundtrips(ControlMsg.PiBridgeHello { name: pane.clone() })?
+    assert roundtrips(ControlMsg.PiBridgeCommand { name: pane.clone(), command: PiCommand.Prompt { message: "review this", delivery: .FollowUp } })?
+    assert roundtrips(ControlMsg.PiBridgeCommand { name: pane.clone(), command: PiCommand.SetThinkingLevel { level: "high" } })?
+    assert roundtrips(ControlMsg.PiEvent { name: pane.clone(), seq: 7, event: canonical_json("{\"kind\":\"snapshot\",\"idle\":true}")? })?
+    assert roundtrips(ControlMsg.PiBridgeStatus { name: pane.clone(), available: true })?
+    assert roundtrips(ControlMsg.PiBridgeCommand { name: pane.clone(), command: .Snapshot })?
+    assert roundtrips(ControlMsg.PiBridgeCommand { name: pane.clone(), command: .Abort })?
+}
+
+test "pi_attachment_commands_use_camel_case_fields_and_roundtrip" {
+    let command = PiCommand.PromptWithAttachments { request_id: "req-1", message: "look", delivery: .Now, attachments: one("att-1") }
+    let json = std.json.encode(command)
+    assert json == "{\"PromptWithAttachments\":{\"requestId\":\"req-1\",\"message\":\"look\",\"delivery\":\"now\",\"attachments\":[\"att-1\"]}}"
+    assert std.json.decode<PiCommand>(json)? == command
+    let upload = PiCommand.UploadChunk { request_id: "req-2", attachment_id: "att-1", offset: 3, data: "aGk=" }
+    assert std.json.decode<PiCommand>(std.json.encode(upload))? == upload
+}
+
+test "pi_subagent_commands_roundtrip_with_closed_rpc_fields" {
+    let status = PiCommand.SubagentStatus { request_id: "status-1" }
+    assert std.json.encode(status) == "{\"SubagentStatus\":{\"requestId\":\"status-1\"}}"
+    assert std.json.decode<PiCommand>(std.json.encode(status))? == status
+
+    let transcript = PiCommand.SubagentTranscript { request_id: "transcript-1", run_id: "run-1", index: .Some(2) }
+    assert std.json.encode(transcript) == "{\"SubagentTranscript\":{\"requestId\":\"transcript-1\",\"runId\":\"run-1\",\"index\":2}}"
+    assert std.json.decode<PiCommand>(std.json.encode(transcript))? == transcript
+
+    let control = PiCommand.SubagentControl { request_id: "control-1", action: .Steer, run_id: "run-1", child_id: .None, index: .None, message: .Some("continue") }
+    assert std.json.encode(control) == "{\"SubagentControl\":{\"requestId\":\"control-1\",\"action\":\"steer\",\"runId\":\"run-1\",\"message\":\"continue\"}}"
+    assert std.json.decode<PiCommand>(std.json.encode(control))? == control
+}
+
+priv fn subagent(request_id: str, action: PiSubagentAction, move child_id: Option<str>, move index: Option<u32>, move message: Option<str>) -> PiCommand {
+    PiCommand.SubagentControl { request_id: request_id.clone(), action, run_id: "run-1", child_id, index, message }
+}
+
+test "pi_subagent_validator_rejects_unsupported_targets_and_action_shapes" {
+    assert is_valid(PiCommand.SubagentStatus { request_id: "status" })
+    assert is_valid(PiCommand.SubagentTranscript { request_id: "transcript", run_id: "run-1", index: .None })
+    // child controls remain read-only until canonical identity resolution exists
+    assert is_invalid(subagent("stop", .Stop, .Some("child-1"), .None, .None))
+    // steer requires an explicit message
+    assert is_invalid(subagent("steer", .Steer, .None, .None, .None))
+    // resume rejects blank messages
+    assert is_invalid(subagent("resume", .Resume, .None, .None, .Some(" ")))
+    // child targets are unsupported
+    assert is_invalid(subagent("interrupt", .Interrupt, .Some("child-1"), .None, .None))
+    // index targets are unsupported
+    assert is_invalid(subagent("index", .Stop, .None, .Some(0), .None))
+    assert is_invalid(PiCommand.SubagentTranscript { request_id: "bad\nrequest", run_id: "run-1", index: .None })
+    assert (try std.json.decode<PiCommand>("{\"SubagentControl\":{\"requestId\":\"x\",\"action\":\"spawn\",\"runId\":\"run\"}}")) is .Err(_)
+    // Unicode whitespace must not cross the RPC boundary
+    assert is_invalid(PiCommand.SubagentTranscript { request_id: "transcript", run_id: "run\u{2003}1", index: .None })
+}
+
+priv fn upload_begin(request_id: str, size: u64) -> PiCommand {
+    PiCommand.UploadBegin { request_id: request_id.clone(), filename: "photo.png", mime_type: "image/png", size }
+}
+
+test "pi_command_validator_enforces_prompt_attachment_and_chunk_bounds" {
+    // image-only prompts are valid
+    assert is_valid(PiCommand.PromptWithAttachments { request_id: "r", message: "", delivery: .Now, attachments: one("a") })
+    assert is_invalid(PiCommand.PromptWithAttachments { request_id: "r", message: "", delivery: .Now, attachments: [] })
+    assert is_invalid(upload_begin("r", PI_ATTACHMENT_MAX_BYTES + 1))
+    // C1 controls must match char::is_control at the TS boundary
+    assert is_invalid(upload_begin("r\u{80}", 0))
+    assert is_valid(PiCommand.UploadChunk { request_id: "r", attachment_id: "a", offset: 0, data: "aGk=" })
+    assert chunk_fails("aGk")
+    assert chunk_fails("aG!k")
+    assert chunk_fails("aGk=\n")
+    assert chunk_fails("ab==")
+    let want0: Vec<u8> = [0]
+    let want1: Vec<u8> = [0, 1]
+    let want2: Vec<u8> = [0, 1, 2]
+    assert decode_pi_upload_chunk("AA==")? == want0
+    assert decode_pi_upload_chunk("AAE=")? == want1
+    assert decode_pi_upload_chunk("AAEC")? == want2
+    assert decode_pi_upload_chunk("YWJj")? == std.bytes.of_str("abc")
+    // 48 KiB of 'x' is a whole number of groups.
+    let encoded = ""
+    for _ in 0..(PI_UPLOAD_CHUNK_MAX_BYTES / 3) {
+        encoded.push("eHh4")
+    }
+    assert decode_pi_upload_chunk(encoded)?.len() == PI_UPLOAD_CHUNK_MAX_BYTES
+    encoded.push("AAAA")
+    assert chunk_fails(encoded)
+}
+
+test "attach_without_raw_client_field_defaults_to_false" {
+    // The Electron app and older binaries send Attach without `raw_client`.
+    assert control_from_json("{\"Attach\":{\"name\":\"a\"}}")? == attach("a", false, false, .None)
+}
+
+test "attach_without_preview_field_defaults_to_false" {
+    assert control_from_json("{\"Attach\":{\"name\":\"a\",\"raw_client\":true}}")? == attach("a", true, false, .None)
+}
+
+test "attach_resume_is_absent_from_the_wire_when_unset" {
+    // The KEY's presence is the opt-in for AttachBacklog replies.
+    let json = std.json.encode(attach("a", false, false, .None))
+    assert json == "{\"Attach\":{\"name\":\"a\",\"raw_client\":false,\"preview\":false}}"
+}
+
+test "attach_resume_roundtrips_with_a_string_epoch" {
+    // The epoch exceeds 2^53, so it MUST be a JSON string.
+    let msg = attach("a", false, false, .Some(AttachResume { epoch: Epoch { value: 1712345678901234567 }, offset: 42 }))
+    let f = Frame.Control(attach("a", false, false, .Some(AttachResume { epoch: Epoch { value: 1712345678901234567 }, offset: 42 })))
+    assert roundtrip(f)? == f
+    let json = std.json.encode(msg)
+    // epoch must ride as a string: $json
+    assert json.contains("\"resume\":{\"epoch\":\"1712345678901234567\",\"offset\":42}")
+    let decoded = control_from_json("{\"Attach\":{\"name\":\"a\",\"resume\":{\"epoch\":\"7\",\"offset\":9}}}")?
+    assert decoded == attach("a", false, false, .Some(AttachResume { epoch: Epoch { value: 7 }, offset: 9 }))
+}
+
+test "attach_backlog_roundtrips" {
+    // 2^53 + 1: string-encoded.
+    let msg = ControlMsg.AttachBacklog { name: "amber-1-1-0-a", epoch: Epoch { value: 9007199254740993 }, end_offset: 2048, full: false }
+    let json = std.json.encode(msg)
+    assert roundtrips(move msg)?
+    // $json
+    assert json.contains("\"epoch\":\"9007199254740993\"")
+}
+
+test "memory_budget_messages_roundtrip_with_additive_defaults" {
+    assert roundtrips(ControlMsg.SetMemoryBudget { mb: 20480 })?
+    assert roundtrips(ControlMsg.GetMemoryBudget)?
+    // A peer that predates the numeric fields decodes them as 0.
+    let applied = control_from_json("{\"BudgetApplied\":{\"mb\":20480}}")?
+    assert applied == ControlMsg.BudgetApplied { mb: 20480, effective_budget_kb: 0, cgroup_limit_kb: 0, session_high_kb: 0 }
+    assert roundtrips(ControlMsg.BudgetApplied { mb: 0, effective_budget_kb: 8388608, cgroup_limit_kb: 8388608, session_high_kb: 4194304 })?
+}
+
+priv fn full_details() -> MemoryDetailsReport {
+    let sessions: Vec<MemoryDetail> = []
+    sessions.push(MemoryDetail {
+        name: "amber-1-1-0-a",
+        slot: 3,
+        incarnation: .Some(Epoch { value: 9007199254740993 }),
+        source: MEMORY_SOURCE_CGROUP2.clone(),
+        partial: true,
+        charged_kib: .Some(3000),
+        anon_kib: .Some(1000),
+        file_kib: .Some(1500),
+        kernel_kib: .Some(500),
+        swap_kib: .None,
+        rss_kib: .None,
+    })
+    MemoryDetailsReport {
+        source: MEMORY_SOURCE_CGROUP2.clone(),
+        sampled_at_ms: 1700000000000,
+        partial: true,
+        sessions_total: 2,
+        charged_kib: .Some(3000),
+        anon_kib: .Some(1000),
+        file_kib: .Some(1500),
+        kernel_kib: .Some(500),
+        swap_kib: .None,
+        rss_kib: .None,
+        sessions,
+    }
+}
+
+test "capability_and_memory_details_messages_roundtrip" {
+    assert roundtrips(ControlMsg.GetCapabilities)?
+    assert roundtrips(ControlMsg.GetMemoryDetails)?
+    assert roundtrips(ControlMsg.Capabilities { features: supported_features() })?
+    // Golden wire shapes (externally tagged, unit variants are bare).
+    assert std.json.encode(ControlMsg.GetCapabilities) == "\"GetCapabilities\""
+    let two = strings("capabilities", "memory-details")
+    assert std.json.encode(ControlMsg.Capabilities { features: two }) == "{\"Capabilities\":{\"features\":[\"capabilities\",\"memory-details\"]}}"
+    assert roundtrips(ControlMsg.MemoryDetails { report: full_details() })?
+    // The incarnation rides as a string (beyond JS safe-integer range).
+    let json = std.json.encode(ControlMsg.MemoryDetails { report: full_details() })
+    // $json
+    assert json.contains("\"incarnation\":\"9007199254740993\"")
+    // absent counters are omitted, not zeroed: $json
+    assert !json.contains("swap_kib")
+}
+
+test "memory_details_missing_counters_decode_as_absent_not_zero" {
+    let msg = control_from_json("{\"MemoryDetails\":{\"report\":{\"source\":\"cgroup2\",\"sessions\":[{\"name\":\"s\",\"source\":\"cgroup2\"}]}}}")?
+    match msg {
+        .MemoryDetails { report } => {
+            assert report.charged_kib.is_none()
+            assert report.swap_kib.is_none()
+            assert report.sessions_total == 0
+            assert report.sessions[0].charged_kib.is_none()
+            assert report.sessions[0].anon_kib.is_none()
+            assert report.sessions[0].incarnation.is_none()
+            assert !report.sessions[0].partial
+        },
+        // expected MemoryDetails
+        _ => assert false,
+    }
+    // An explicit zero IS a measurement and survives as Some(0).
+    let msg = control_from_json("{\"MemoryDetails\":{\"report\":{\"source\":\"cgroup2\",\"swap_kib\":0,\"sessions\":[{\"name\":\"s\",\"source\":\"cgroup2\",\"swap_kib\":0}]}}}")?
+    match msg {
+        .MemoryDetails { report } => {
+            assert report.swap_kib == Option.Some(0)
+            assert report.sessions[0].swap_kib == Option.Some(0)
+        },
+        // expected MemoryDetails
+        _ => assert false,
+    }
+}
+
+test "malformed_capabilities_is_not_skipped_as_an_unknown_variant" {
+    let d = Decoder.new()
+    let bytes = encode_raw_control("{\"Capabilities\":{\"features\":\"memory-details\"}}")
+    d.feed(bytes)
+    assert lenient_decode_fails(mut d)
+    let d = Decoder.new()
+    let bytes = encode_raw_control("{\"MemoryDetails\":{\"report\":{\"source\":7}}}")
+    d.feed(bytes)
+    assert lenient_decode_fails(mut d)
+}
+
+test "snapshot_control_roundtrips" {
+    assert roundtrips(ControlMsg.Snapshot)?
+    assert roundtrips(ControlMsg.SnapshotOk)?
+}
+
+test "focus_control_roundtrips" {
+    assert roundtrips(ControlMsg.Focus { name: "amber-1-1-0-x" })?
+}
+
+priv fn critical_pressure() -> ControlMsg {
+    ControlMsg.MemoryPressure { level: "critical", current_kb: 7000000, budget_kb: 8000000, blocked: true }
+}
+
+test "memory_pressure_roundtrips_with_additive_fields" {
+    assert roundtrips(critical_pressure())?
+}
+
+test "memory_pressure_defaults_only_additive_fields" {
+    let msg = control_from_json("{\"MemoryPressure\":{\"level\":\"warning\"}}")?
+    assert msg == ControlMsg.MemoryPressure { level: "warning", current_kb: 0, budget_kb: 0, blocked: false }
+    assert fails_to_parse("{\"MemoryPressure\":{}}")
+}
+
+priv fn cpu_io_pressure() -> ControlMsg {
+    let causes: Vec<ResourcePressureCause> = []
+    causes.push(.Cpu)
+    causes.push(.Io)
+    ControlMsg.ResourcePressure { level: .Critical, causes, blocked: false }
+}
+
+test "resource_pressure_uses_the_approved_json_shape" {
+    // Watcher clients match this additive control message exactly.
+    assert std.json.encode(cpu_io_pressure()) == "{\"ResourcePressure\":{\"level\":\"critical\",\"causes\":[\"cpu\",\"io\"],\"blocked\":false}}"
+    assert roundtrips(cpu_io_pressure())?
+}
+
+test "resource_pressure_rejects_unknown_levels_and_causes" {
+    assert fails_to_parse("{\"ResourcePressure\":{\"level\":\"urgent\",\"causes\":[\"cpu\"],\"blocked\":false}}")
+    assert fails_to_parse("{\"ResourcePressure\":{\"level\":\"critical\",\"causes\":[\"network\"],\"blocked\":false}}")
+}
+
+test "malformed_resource_pressure_is_not_skipped_as_an_unknown_variant" {
+    let decoder = Decoder.new()
+    let bytes = encode_raw_control("{\"ResourcePressure\":{\"level\":\"urgent\",\"causes\":[\"cpu\"],\"blocked\":false}}")
+    decoder.feed(bytes)
+    assert lenient_decode_fails(mut decoder)
+}
+
+test "memory_pressure_serialization_remains_byte_compatible" {
+    assert std.json.encode(critical_pressure()) == "{\"MemoryPressure\":{\"level\":\"critical\",\"current_kb\":7000000,\"budget_kb\":8000000,\"blocked\":true}}"
+}
+
+test "data_frame_preserves_raw_bytes" {
+    // Bytes that look like length prefixes / contain NULs must survive.
+    let f = Frame.Data { session: "s", bytes: [0, 1, 255, 0, 0, 0, 5, 27, '[', '2', 'J'] }
+    assert roundtrip(f)? == f
+}
+
+test "data_frame_empty_bytes" {
+    let f = Frame.Data { session: "x", bytes: [] }
+    assert roundtrip(f)? == f
+}
+
+test "multibyte_session_name" {
+    let f = Frame.Data { session: "amber-≈-café", bytes: std.bytes.of_str("hi") }
+    assert roundtrip(f)? == f
+}
+
+test "decoder_returns_none_until_full_frame" {
+    let bytes = encode_control(ControlMsg.Hello)
+    let d = Decoder.new()
+    // Split across the length prefix.
+    d.feed(bytes[..2])
+    assert d.next_frame()?.is_none()
+    d.feed(bytes[2..bytes.len()])
+    assert d.next_frame()? == Option.Some(Frame.Control(ControlMsg.Hello))
+    assert d.next_frame()?.is_none()
+}
+
+test "decoder_yields_multiple_frames_from_one_buffer" {
+    let a = Frame.Control(ControlMsg.ListSessions)
+    let b = Frame.Data { session: "s", bytes: std.bytes.of_str("abc") }
+    let first = encode(a)
+    let second = encode(b)
+    let d = Decoder.new()
+    d.feed(first)
+    d.feed(second)
+    assert d.next_frame()? == Option.Some(move a)
+    assert d.next_frame()? == Option.Some(move b)
+    assert d.next_frame()?.is_none()
+}
+
+test "decoder_rejects_oversized_frame_length" {
+    let d = Decoder.new()
+    let bytes = over_max_prefix()
+    d.feed(bytes)
+    assert strict_decode_fails(mut d)
+}
+
+test "decoder_accepts_frame_at_exact_max_len" {
+    // A Data frame whose body is exactly MAX_FRAME_LEN: tag, name length, name.
+    let payload: Vec<u8> = Vec.filled(MAX_FRAME_LEN - 1 - 2 - 1, 7)
+    let f = Frame.Data { session: "s", bytes: payload }
+    let d = Decoder.new()
+    let wire = encode(f)
+    d.feed(wire)
+    assert d.next_frame()? == Option.Some(move f)
+}
+
+priv fn session(name: str, cwd: str, kind: str, alive: bool) -> SessionInfo fails { std.json.Bad } {
+    std.json.decode<SessionInfo>("{\"name\":${std.json.encode(name)},\"cwd\":${std.json.encode(cwd)},\"kind\":${std.json.encode(kind)},\"alive\":$alive}")?
+}
+
+priv fn full_session() -> SessionInfo {
+    SessionInfo {
+        branch: .None,
+        name: "amber-1-1-0-abc",
+        cwd: "/home/u/proj",
+        kind: "claude",
+        alive: true,
+        updated: 1700000000,
+        title: .Some("Project shell"),
+        run_state: .Some("claude-retrying"),
+        claude_id: .Some("sid-abc"),
+        cols: 120,
+        rows: 40,
+        slot: 3,
+        protected: false,
+        memory_limit_kb: 0,
+        memory_limit_custom: false,
+        paused: .None,
+    }
+}
+
+priv fn infos(move info: SessionInfo) -> Vec<SessionInfo> {
+    let out: Vec<SessionInfo> = []
+    out.push(move info)
+    out
+}
+
+test "session_info_variants_roundtrip" {
+    assert roundtrips(ControlMsg.Sessions { sessions: infos(full_session()) })?
+    assert roundtrips(ControlMsg.SessionsChanged { added: infos(full_session()), removed: one("amber-1-1-1-def") })?
+    assert roundtrips(ControlMsg.WatchSessions)?
+    assert roundtrips(ControlMsg.ListSessionsDetailed)?
+}
+
+priv fn full_tasks_report() -> amber.tasks.TasksReport fails { std.json.Bad } {
+    std.json.decode<amber.tasks.TasksReport>(FULL_TASKS)?
+}
+
+priv const FULL_TASKS: str = "{\"sampled_at_ms\":1798100000000,\"source\":\"cgroup2\",\"machine\":{\"cores\":16,\"cpu\":410,\"total_kb\":32000000,\"available_kb\":12000000,\"swap_total_kb\":8000000,\"swap_free_kb\":7600000},\"panes\":[{\"name\":\"amber-1-1-0-a\",\"slot\":3,\"cpu\":2120,\"memory_kb\":2200000,\"swap_kb\":0,\"process_count\":14,\"paused_count\":1,\"left_behind_count\":1,\"main\":{\"pid\":4101,\"is_agent\":true},\"history\":{\"cpu\":[0,2120],\"memory_mb\":[2100,2148]},\"processes\":[{\"pid\":5133,\"parent\":5120,\"start_time\":123456,\"name\":\"node\",\"script\":\"vite.js\",\"folder\":\"/home/u/api\",\"ports\":[5173],\"age_s\":720,\"cpu\":2080,\"memory_kb\":1500000,\"paused\":false,\"left_behind\":false}],\"not_listed\":0}],\"outside\":[{\"label\":\"firefox\",\"cpu\":380,\"memory_kb\":3400000}]}"
+
+priv fn task_action(pid: u32, start_time: u64, whole_tree: bool, action: amber.tasks.TaskSignal, pane: str) -> ControlMsg {
+    ControlMsg.TaskAction { request_id: 8, pane: pane.clone(), pid, start_time, whole_tree, action }
+}
+
+test "task_messages_round_trip" {
+    // The parsed report is the one spelled above.
+    assert std.json.encode(full_tasks_report()?) == FULL_TASKS
+    assert roundtrips(ControlMsg.GetTasks { request_id: 7, open: one("amber-1-1-0-a"), history: true })?
+    assert roundtrips(ControlMsg.Tasks { request_id: 7, report: full_tasks_report()? })?
+    assert roundtrips(ControlMsg.TaskActionDone { request_id: 8, reached: 3, error: .None })?
+    assert roundtrips(ControlMsg.TaskActionDone { request_id: 8, reached: 0, error: .Some("no") })?
+    assert roundtrips(task_action(5133, 123456, true, .Interrupt, "amber-1-1-0-a"))?
+    assert roundtrips(task_action(5133, 123456, true, .Pause, "amber-1-1-0-a"))?
+    assert roundtrips(task_action(5133, 123456, true, .Continue, "amber-1-1-0-a"))?
+    assert roundtrips(task_action(5133, 123456, true, .End, "amber-1-1-0-a"))?
+    assert roundtrips(task_action(5133, 123456, true, .ForceEnd, "amber-1-1-0-a"))?
+    // The exact shapes app/src/shared/proto.test.ts expects.
+    assert std.json.encode(ControlMsg.GetTasks { request_id: 7, open: one("s"), history: true }) == "{\"GetTasks\":{\"request_id\":7,\"open\":[\"s\"],\"history\":true}}"
+    assert std.json.encode(task_action(5, 6, false, .ForceEnd, "s")) == "{\"TaskAction\":{\"request_id\":8,\"pane\":\"s\",\"pid\":5,\"start_time\":6,\"whole_tree\":false,\"action\":\"force-end\"}}"
+}
+
+test "task_messages_are_known_variants" {
+    // GetTasks
+    assert known_control_variant("GetTasks")
+    // Tasks
+    assert known_control_variant("Tasks")
+    // TaskAction
+    assert known_control_variant("TaskAction")
+    // TaskActionDone
+    assert known_control_variant("TaskActionDone")
+}
+
+test "unmeasured_task_values_are_absent_on_the_wire" {
+    let report = full_tasks_report()?
+    report.machine = amber.tasks.MachineLoad { cores: 16, cpu: .None, total_kb: .None, available_kb: .None, swap_total_kb: .None, swap_free_kb: .None }
+    let outside = std.mem.take(mut report.outside)
+    for o in move outside {
+        let o = move o
+        o.cpu = .None
+        report.outside.push(move o)
+    }
+    let panes = std.mem.take(mut report.panes)
+    for p in move panes {
+        let p = move p
+        p.cpu = .None
+        p.memory_kb = .None
+        p.swap_kb = .None
+        p.main = .None
+        p.history = .None
+        let listed = std.mem.take(mut p.processes)
+        let kept: Vec<amber.tasks.TaskProcess> = []
+        for q in move listed.unwrap_or([]) {
+            let q = move q
+            q.script = .None
+            q.folder = .None
+            q.age_s = .None
+            q.cpu = .None
+            kept.push(move q)
+        }
+        assert kept.len() == 1
+        p.processes = .Some(move kept)
+        report.panes.push(move p)
+    }
+    let message = ControlMsg.Tasks { request_id: 1, report }
+    let json = std.json.encode(message)
+    // $json
+    assert !json.contains("null")
+    // $json
+    assert !json.contains("\"cpu\"")
+    assert control_from_json(json)? == message
+}
+
+test "pane_memory_limit_is_additive_on_the_wire" {
+    assert roundtrips(ControlMsg.SetPaneMemoryLimit { name: "s", mb: .Some(3072) })?
+    assert roundtrips(ControlMsg.SetPaneMemoryLimit { name: "s", mb: .None })?
+    let short = control_from_json("{\"SetPaneMemoryLimit\":{\"name\":\"s\"}}")?
+    assert short == ControlMsg.SetPaneMemoryLimit { name: "s", mb: .None }
+    assert known_control_variant("SetPaneMemoryLimit")
+    assert supported_features().contains(FEATURE_MEMORY_GUARD.clone())
+
+    let old = std.json.decode<SessionInfo>("{\"name\":\"s\",\"cwd\":\"/\",\"kind\":\"shell\",\"alive\":true}")?
+    assert old.memory_limit_kb == 0
+    assert !old.memory_limit_custom
+}
+
+test "a_paused_pane_is_additive_on_the_wire" {
+    let old = std.json.decode<SessionInfo>("{\"name\":\"s\",\"cwd\":\"/\",\"kind\":\"shell\",\"alive\":true}")?
+    assert old.paused.is_none()
+    assert !std.json.encode(old).contains("paused")
+
+    let paused = move old
+    paused.paused = .Some(PauseInfo {
+        since: 1,
+        grew_kb: 2,
+        over_ms: 3,
+        current_kb: 4,
+        biggest: .Some(JobInfo { label: "node", rss_kb: 5, certain: true }),
+        can_freeze: true,
+        auto_resume: true,
+    })
+    assert roundtrips(ControlMsg.Sessions { sessions: infos(move paused) })?
+
+    assert std.json.encode(PauseAction.Continue) == "\"continue\""
+    assert std.json.encode(PauseAction.StopBiggestJob) == "\"stop-biggest-job\""
+    assert std.json.encode(PauseAction.Freeze) == "\"freeze\""
+    assert roundtrips(ControlMsg.ResolvePause { name: "s", action: .Continue, since: 7 })?
+    assert roundtrips(ControlMsg.ResolvePause { name: "s", action: .StopBiggestJob, since: 7 })?
+    assert roundtrips(ControlMsg.ResolvePause { name: "s", action: .Freeze, since: 7 })?
+    assert known_control_variant("ResolvePause")
+}
+
+test "memory_guard_events_roundtrip_and_tolerate_missing_fields" {
+    assert roundtrips(ControlMsg.MemoryGuard {
+        kind: .JobKilled,
+        name: .Some("s"),
+        job: .Some(JobInfo { label: "node", rss_kb: 5, certain: true }),
+        limit_kb: 8,
+        suggested_limit_kb: 16,
+        at: 1,
+    })?
+    assert roundtrips(ControlMsg.WatchMemoryGuard { version: 1 })?
+    assert known_control_variant("MemoryGuard")
+    assert known_control_variant("WatchMemoryGuard")
+
+    let short = control_from_json("{\"MemoryGuard\":{\"kind\":\"job-killed\"}}")?
+    assert short == ControlMsg.MemoryGuard { kind: .JobKilled, name: .None, job: .None, limit_kb: 0, suggested_limit_kb: 0, at: 0 }
+}
+
+test "title_set_ack_roundtrips_with_name_and_title" {
+    assert roundtrips(ControlMsg.TitleSet { name: "amber-1-1-0-a", title: .Some("Build") })?
+    assert std.json.encode(ControlMsg.TitleSet { name: "amber-1-1-0-a", title: .None }) == "{\"TitleSet\":{\"name\":\"amber-1-1-0-a\",\"title\":null}}"
+}
+
+priv fn create_in_tmp(move title: Option<str>) -> ControlMsg {
+    ControlMsg.Create { name: "amber-1-1-0-a", cwd: "/tmp", kind: "shell", title }
+}
+
+test "friendly_title_is_optional_on_the_wire" {
+    assert std.json.encode(create_in_tmp(.None)) == "{\"Create\":{\"name\":\"amber-1-1-0-a\",\"cwd\":\"/tmp\",\"kind\":\"shell\"}}"
+    let titled = std.json.encode(create_in_tmp(.Some("Build")))
+    assert titled.contains("\"title\":\"Build\"")
+    let legacy = std.json.decode<SessionInfo>("{\"name\":\"s\",\"cwd\":\"/tmp\",\"kind\":\"shell\",\"alive\":true}")?
+    assert legacy.title.is_none()
+}
+
+test "session_info_updated_defaults_when_absent" {
+    let info = std.json.decode<SessionInfo>("{\"name\":\"s\",\"cwd\":\"/tmp\",\"kind\":\"shell\",\"alive\":true}")?
+    assert info.updated == 0
+    assert info.run_state.is_none()
+    assert info.cols == 0 && info.rows == 0
+    assert info.name == "s"
+}
+
+test "report_run_state_control_roundtrips" {
+    assert roundtrips(ControlMsg.ReportRunState { name: "amber-1-1-0-a", state: "claude-retrying", seq: .Some(7) })?
+    // Lock the externally-tagged JSON shape the supervisor emits.
+    assert std.json.encode(ControlMsg.ReportRunState { name: "s", state: "shell-fallback", seq: .None }) == "{\"ReportRunState\":{\"name\":\"s\",\"state\":\"shell-fallback\"}}"
+}
+
+test "session_info_carries_run_state_on_the_wire" {
+    let info = session("amber-1-1-0-a", "/tmp", "claude", true)?
+    info.run_state = .Some("shell-fallback")
+    info.cols = 80
+    info.rows = 24
+    info.slot = 1
+    assert roundtrips(ControlMsg.Sessions { sessions: infos(move info) })?
+}
+
+test "activity_control_roundtrips" {
+    assert roundtrips(ControlMsg.Activity { name: "amber-1-1-0-a" })?
+    // Lock the externally-tagged JSON shape the TS client decodes.
+    assert std.json.encode(ControlMsg.Activity { name: "s" }) == "{\"Activity\":{\"name\":\"s\"}}"
+}
+
+test "search_controls_roundtrip" {
+    assert roundtrips(ControlMsg.SearchScrollback { request_id: 7, query: "needle", names: strings("a", "b"), limit: 25 })?
+    let results: Vec<SearchResult> = []
+    results.push(SearchResult { name: "a", line: 3, preview: "a needle here" })
+    assert roundtrips(ControlMsg.SearchResults { request_id: 7, query: "needle", results })?
+    assert std.json.encode(ControlMsg.SearchScrollback { request_id: 7, query: "needle", names: [], limit: 0 }).contains("SearchScrollback")
+}
+
+test "recovery_controls_roundtrip" {
+    let events: Vec<RecoveryEvent> = []
+    events.push(RecoveryEvent {
+        at: 1700000000,
+        sequence: 4,
+        level: "error",
+        event: "session.restore_failed",
+        session: .Some("s"),
+        detail: "spawn failed",
+        code: .Some(127),
+    })
+    assert roundtrips(ControlMsg.ListRecoveryEvents { limit: 200 })?
+    assert roundtrips(ControlMsg.ClearRecoveryEvents)?
+    assert roundtrips(ControlMsg.RecoveryEvents { events })?
+    assert roundtrips(ControlMsg.RecoveryEventsCleared)?
+    assert control_from_json("{\"ListRecoveryEvents\":{}}")? == ControlMsg.ListRecoveryEvents { limit: 0 }
+}
+
+test "search_request_additive_fields_default" {
+    let msg = control_from_json("{\"SearchScrollback\":{\"request_id\":1,\"query\":\"x\"}}")?
+    assert msg == ControlMsg.SearchScrollback { request_id: 1, query: "x", names: [], limit: 0 }
+}
+
+test "dump_backlog_and_backlog_roundtrip" {
+    assert roundtrips(ControlMsg.DumpBacklog { name: "amber-1-1-0-a" })?
+    assert roundtrips(ControlMsg.Backlog { name: "amber-1-1-0-a", data: [0, 1, 255, 27, '[', '2', 'J'] })?
+}
+
+test "backlog_data_is_a_json_numeric_array" {
+    // `data` is a JSON array of numbers, NOT base64; proto.ts relies on it.
+    assert std.json.encode(ControlMsg.Backlog { name: "s", data: [0, 65, 255] }) == "{\"Backlog\":{\"name\":\"s\",\"data\":[0,65,255]}}"
+    assert std.json.encode(ControlMsg.DumpBacklog { name: "s" }) == "{\"DumpBacklog\":{\"name\":\"s\"}}"
+}
+
+test "control_enum_is_externally_tagged" {
+    assert std.json.encode(ControlMsg.WatchSessions) == "\"WatchSessions\""
+    assert std.json.encode(ControlMsg.SessionsChanged { added: [], removed: one("x") }) == "{\"SessionsChanged\":{\"added\":[],\"removed\":[\"x\"]}}"
+}
+
+test "decoder_handles_byte_at_a_time" {
+    let f = Frame.Data { session: "s", bytes: [0, 10, 13, 255] }
+    let bytes = encode(f)
+    let d = Decoder.new()
+    for i in 0..bytes.len() {
+        assert d.next_frame()?.is_none()
+        d.feed(bytes[i..i + 1])
+    }
+    assert d.next_frame()? == Option.Some(move f)
+}
+
+test "usage_control_roundtrips" {
+    let gauges: Vec<Gauge> = []
+    gauges.push(Gauge { kind: "session", label: "5h window", percent: 15.0, resets_at: .Some(1788321600), stale: false })
+    let providers: Vec<ProviderUsage> = []
+    providers.push(ProviderUsage { provider: "claude", plan: .Some("pro"), gauges, updated: 1788300000, state: "ok", detail: .None })
+    let msg = ControlMsg.Usage { providers }
+    assert control_from_json(std.json.encode(msg))? == msg
+}
+
+test "get_usage_is_a_unit_variant_on_the_wire" {
+    // Unit variants serialize as a bare string; the TS decoder relies on it.
+    assert std.json.encode(ControlMsg.GetUsage) == "\"GetUsage\""
+}
+
+test "provider_usage_tolerates_a_minimal_peer_payload" {
+    let p = std.json.decode<ProviderUsage>("{\"provider\":\"grok\",\"state\":\"unavailable\"}")?
+    assert p.provider == "grok"
+    assert p.gauges.is_empty()
+    assert p.plan.is_none()
+    assert p.detail.is_none()
+    assert p.updated == 0
+}

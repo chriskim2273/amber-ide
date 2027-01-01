@@ -1,0 +1,83 @@
+// Inputs that serde refuses. Found by a differential run against the Rust
+// decoder; each one was accepted here before.
+namespace amber.proto
+
+priv fn refused(json: str) -> bool {
+    match (try control_from_json(json)) {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+}
+
+priv fn accepted(json: str) -> bool {
+    !refused(json)
+}
+
+test "a nested unit variant is a string, never an object" {
+    assert accepted("{\"ResourcePressure\":{\"level\":\"critical\",\"causes\":[\"io\"]}}")
+    assert refused("{\"ResourcePressure\":{\"level\":{\"critical\":{}},\"causes\":[]}}")
+    assert refused("{\"ResourcePressure\":{\"level\":\"critical\",\"causes\":[{\"io\":{}}]}}")
+    assert refused("{\"MemoryGuard\":{\"kind\":{\"paused\":{}}}}")
+    assert refused("{\"ResolvePause\":{\"name\":\"a\",\"action\":{\"freeze\":{}},\"since\":1}}")
+    assert refused("{\"TaskAction\":{\"request_id\":1,\"pane\":\"a\",\"pid\":2,\"start_time\":3,\"action\":{\"end\":{}}}}")
+    assert refused("{\"PiBridgeCommand\":{\"name\":\"a\",\"command\":{\"Prompt\":{\"message\":\"m\",\"delivery\":{\"now\":{}}}}}}")
+    assert refused("{\"PiBridgeCommand\":{\"name\":\"a\",\"command\":{\"SubagentControl\":{\"requestId\":\"r\",\"action\":{\"stop\":{}},\"runId\":\"x\"}}}}")
+    assert accepted("{\"PiBridgeCommand\":{\"name\":\"a\",\"command\":\"Abort\"}}")
+    assert refused("{\"PiBridgeCommand\":{\"name\":\"a\",\"command\":{\"Abort\":{}}}}")
+    assert refused("{\"PiBridgeCommand\":{\"name\":\"a\",\"command\":{\"Snapshot\":{\"x\":1}}}}")
+    // Twice the same key: the last one counts, so the probe must read that one.
+    assert refused("{\"PiBridgeCommand\":{\"name\":\"a\",\"command\":\"Abort\",\"command\":{\"Abort\":{}}}}")
+    assert accepted("{\"PiBridgeCommand\":{\"name\":\"a\",\"command\":{\"Abort\":{}},\"command\":\"Abort\"}}")
+}
+
+test "a null is not the zero that may be left out" {
+    assert accepted("{\"ReportRunState\":{\"name\":\"a\",\"state\":\"claude\"}}")
+    assert accepted("{\"ReportRunState\":{\"name\":\"a\",\"state\":\"claude\",\"seq\":0}}")
+    assert refused("{\"ReportRunState\":{\"name\":\"a\",\"state\":\"claude\",\"seq\":null}}")
+    assert accepted("{\"MemoryDetails\":{\"report\":{\"source\":\"x\",\"sessions\":[{\"name\":\"a\",\"source\":\"x\"}]}}}")
+    assert refused("{\"MemoryDetails\":{\"report\":{\"source\":\"x\",\"sessions\":[{\"name\":\"a\",\"source\":\"x\",\"incarnation\":null}]}}}")
+}
+
+test "the decoder drops what it has handed out" {
+    // Chunks end in the middle of a frame, so the buffer is rarely empty.
+    let wire = encode(Frame.Data { session: "s", bytes: Vec.filled(977, 7) })
+    let all = wire.view_of()
+    let d = Decoder.new()
+    let at: u64 = 0
+    let frames: u64 = 0
+    for _ in 0..4000 {
+        let n = std.num.min(700, all.len() - at)
+        d.feed(all[at..at + n])
+        at = (at + n) % all.len()
+        loop {
+            match d.next_decoded()? {
+                .Some(_) => frames += 1,
+                .None => break,
+            }
+        }
+    }
+    assert frames == 2000
+    assert d.buf.len() < 4096
+}
+
+// Blood only: the names are written out by hand in proto_enums.blood and
+// tasks_json.blood, so each one is pinned in both directions.
+priv fn round<T: std.Json>(name: str) -> bool {
+    let text = "\"$name\""
+    match (try std.json.decode<T>(text)) {
+        .Ok(value) => std.json.encode(value) == text,
+        .Err(_) => false,
+    }
+}
+
+test "every string enum name reads and writes back" {
+    for n in ["now", "steer", "follow_up"] { assert round<PiDelivery>(n) }
+    for n in ["stop", "steer", "interrupt", "resume"] { assert round<PiSubagentAction>(n) }
+    for n in ["continue", "stop-biggest-job", "freeze"] { assert round<PauseAction>(n) }
+    for n in ["job-killed", "agent-killed", "agent-parked", "paused", "resumed", "outside-pressure", "limit-unavailable"] {
+        assert round<MemoryGuardKind>(n)
+    }
+    for n in ["normal", "critical"] { assert round<ResourcePressureLevel>(n) }
+    for n in ["cpu", "io", "memory"] { assert round<ResourcePressureCause>(n) }
+    for n in ["interrupt", "pause", "continue", "end", "force-end"] { assert round<amber.tasks.TaskSignal>(n) }
+}

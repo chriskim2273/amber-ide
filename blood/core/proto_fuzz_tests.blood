@@ -1,0 +1,284 @@
+// Hostile input: nothing traps, and the result does not depend on how the
+// bytes were split.
+namespace amber.proto
+
+/// Feed `input` in pieces and record everything the decoder says. `chunk` is
+/// the largest piece; 0 feeds it whole.
+priv fn transcript(input: [u8], mut rng: std.rand.Rng, chunk: u64) -> Vec<u8> {
+    let d = Decoder.new()
+    let seen = std.bytes.Bytes.new()
+    let at: u64 = 0
+    loop {
+        let left = input.len() - at
+        let take = if chunk == 0 || left == 0 { left } else { 1 + rng.below(std.num.min(left, chunk)) }
+        d.feed(input[at..at + take])
+        at += take
+        if !pull(mut d, mut seen) || at >= input.len() {
+            break
+        }
+    }
+    seen.into_vec()
+}
+
+/// Everything available now; false once the connection is unusable.
+priv fn pull(mut d: Decoder, mut seen: std.bytes.Bytes) -> bool {
+    loop {
+        match (try d.next_decoded()) {
+            .Ok(decoded) => {
+                match decoded {
+                    .Some(.Frame(frame)) => {
+                        let wire = encode(frame)
+                        // What was accepted must read back as itself.
+                        let again = Decoder.new()
+                        again.feed(wire)
+                        match move (try again.next_frame()) {
+                            .Ok(back) => {
+                                assert back.is_some()
+                                if back is .Some(b) {
+                                    assert encode(b) == wire
+                                }
+                            },
+                            .Err(_) => assert false,
+                        }
+                        seen.push_byte('F')
+                        seen.push_bytes(wire)
+                    },
+                    .Some(.UndecodableControl(e)) => {
+                        seen.push_byte('U')
+                        seen.push_str(e.message)
+                    },
+                    .None => return true,
+                }
+            },
+            .Err(e) => {
+                seen.push_byte('E')
+                seen.push_str(e.message)
+                return false
+            },
+        }
+    }
+}
+
+priv fn framed(body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4 + body.len())
+    out.push_u32_be(body.len().to_u32())
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+priv const PIECES: str = "{ } [ ] : , \" \\ null true false 0 -0 1e400 1.5 18446744073709551616 \\u \\ud800 Hello Kill name Attach resume epoch PiEvent event seq Usage percent ReportRunState MemoryDetails é"
+
+priv fn random_body(mut rng: std.rand.Rng, pieces: Vec<str>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let tag = rng.below(8)
+    out.push_byte(if tag > 3 { 0 } else { tag.to_u8() })
+    let n = rng.below(30)
+    for _ in 0..n {
+        let pick = rng.below(pieces.len() + 4)
+        if pick < pieces.len() {
+            let piece = pieces[pick].clone()
+            // Bare words are mostly strings in real messages.
+            if rng.below(3) == 0 {
+                out.push_byte('"')
+                out.push_str(piece)
+                out.push_byte('"')
+            } else {
+                out.push_str(piece)
+            }
+        } else {
+            out.push_byte(rng.below(256).to_u8())
+        }
+    }
+    out.into_vec()
+}
+
+priv fn mutate(mut rng: std.rand.Rng, corpus: Vec<Vec<u8>>) -> Vec<u8> {
+    let picked = rng.below(corpus.len())
+    let bytes: Vec<u8> = corpus[picked].clone()
+    // Streams of several frames, so that splits fall between them too.
+    while rng.below(3) == 0 {
+        let more = rng.below(corpus.len())
+        for i in 0..corpus[more].len() {
+            bytes.push(corpus[more][i])
+        }
+    }
+    let edits = rng.below(4)
+    for _ in 0..edits {
+        let n = bytes.len()
+        if n == 0 {
+            bytes.push(rng.below(256).to_u8())
+            continue
+        }
+        let at = rng.below(n)
+        match rng.below(6) {
+            0 => bytes[at] = rng.below(256).to_u8(),
+            1 => bytes[at] = bytes[rng.below(n)],
+            2 => {
+                let cut: Vec<u8> = bytes[..at].to_vec()
+                bytes = move cut
+            },
+            3 => {
+                let joined: Vec<u8> = bytes[..at].to_vec()
+                for i in (at + 1)..n {
+                    joined.push(bytes[i])
+                }
+                bytes = move joined
+            },
+            4 => {
+                let joined: Vec<u8> = bytes[..at].to_vec()
+                let other = rng.below(corpus.len())
+                let from = rng.below(corpus[other].len() + 1)
+                for i in from..corpus[other].len() {
+                    joined.push(corpus[other][i])
+                }
+                bytes = move joined
+            },
+            _ => {
+                let joined: Vec<u8> = bytes[..at].to_vec()
+                joined.push(rng.below(256).to_u8())
+                for i in at..n {
+                    joined.push(bytes[i])
+                }
+                bytes = move joined
+            },
+        }
+    }
+    // Usually repair the first length prefix, so the damage reaches the body.
+    if edits > 0 && bytes.len() >= 4 && rng.below(2) == 0 {
+        let body = bytes.len() - 4
+        for i in 0..4 {
+            bytes[i] = ((body >> (8 * (3 - i))) & 255).to_u8()
+        }
+    }
+    bytes
+}
+
+@timeout(ms: 120000)
+test "decoder survives random and mutated input however it is split" {
+    provide { std.sys.Host } {
+        let corpus: Vec<Vec<u8>> = []
+        for dir in ["fixtures/proto/frames", "fixtures/proto/decode"] {
+            let entries = std.sys.Fs.list(dir)?
+            let names: Vec<str> = []
+            for e in entries {
+                names.push(e.name.clone())
+            }
+            names.sort()
+            for name in names {
+                let bytes = std.sys.Fs.read("$dir/$name")?
+                if bytes.len() < 4096 {
+                    corpus.push(move bytes)
+                }
+            }
+        }
+        assert corpus.len() > 300
+        let pieces = PIECES.split(" ")
+        let rng = std.rand.seeded(0xA3BE)
+        let inputs: u64 = 120000
+        let started = std.time.Timer.start()
+        let frames: u64 = 0
+        let skipped: u64 = 0
+        let refused: u64 = 0
+        for i in 0..inputs {
+            let input: Vec<u8> = match i % 4 {
+                0 => {
+                    let raw: Vec<u8> = []
+                    let n = rng.below(48)
+                    for _ in 0..n {
+                        raw.push(rng.below(256).to_u8())
+                    }
+                    // Half of them with a length that a small body can meet.
+                    if n >= 4 && rng.below(2) == 0 {
+                        raw[0] = 0
+                        raw[1] = 0
+                        raw[2] = 0
+                        raw[3] = rng.below(48).to_u8()
+                    }
+                    raw
+                },
+                1 => {
+                    let body = random_body(mut rng, pieces)
+                    framed(body)
+                },
+                _ => mutate(mut rng, corpus),
+            }
+            let whole = transcript(input, mut rng, 0)
+            let chunk = if i % 8 == 2 { 1 } else { 1 + rng.below(64) }
+            let split = transcript(input, mut rng, chunk)
+            assert whole == split
+            if whole.len() > 0 && whole[0] == 'F' {
+                frames += 1
+            } else if whole.len() > 0 && whole[0] == 'U' {
+                skipped += 1
+            } else if whole.len() > 0 {
+                refused += 1
+            }
+        }
+        std.sys.Stdio.eprintln("fuzz: $inputs inputs, $frames began with a frame, $skipped with a skipped message, $refused with an error, ${started.elapsed_ms()} ms")
+    }
+}
+
+priv fn nest(open: str, close: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n {
+        out.push(open)
+    }
+    for _ in 0..n {
+        out.push(close)
+    }
+    out
+}
+
+priv fn pi_event(event: str) -> str {
+    "{\"PiEvent\":{\"name\":\"a\",\"seq\":1,\"event\":$event}}"
+}
+
+priv fn decodes(text: str) -> bool {
+    (try control_from_json(text)) is .Ok(_)
+}
+
+test "deeply nested JSON fails instead of overflowing the stack" {
+    // Two containers around the event: serde_json refuses the 128th.
+    assert decodes(pi_event(nest("[", "]", 125)))
+    assert !decodes(pi_event(nest("[", "]", 126)))
+    assert !decodes(pi_event(nest("[", "]", 2000000)))
+    assert !decodes(pi_event(nest("{\"a\":", "}", 2000000)))
+    let unknown = nest("[", "]", 2000000)
+    assert !decodes("{\"Kill\":{\"name\":\"a\",\"x\":$unknown}}")
+    assert !decodes("{\"Future\":$unknown}")
+    assert !decodes(unknown)
+}
+
+test "text the derived reader would judge differently follows serde" {
+    // Repeated keys: the last one wins, at every depth.
+    assert control_from_json("{\"Kill\":{\"name\":\"a\"},\"Kill\":{\"name\":\"b\",\"name\":\"c\"}}")? == ControlMsg.Kill { name: "c" }
+    assert control_from_json("{\"Hello\":null,\"Hello\":null}")? == ControlMsg.Hello
+    // A unit variant takes no object, a struct variant no bare name.
+    assert !decodes("{\"Hello\":{}}")
+    assert !decodes("\"ListRecoveryEvents\"")
+    // Skipped members are still checked.
+    assert !decodes("{\"Kill\":{\"name\":\"a\",\"x\":\"\\ud800\"}}")
+    assert !decodes("{\"Kill\":{\"name\":\"a\",\"x\":1e400}}")
+    assert decodes("{\"Kill\":{\"name\":\"a\",\"x\":0e400}}")
+    // Zero is the same as absent for the two fields left out at zero.
+    assert std.json.encode(control_from_json("{\"ReportRunState\":{\"name\":\"a\",\"state\":\"s\",\"seq\":0}}")?) == "{\"ReportRunState\":{\"name\":\"a\",\"state\":\"s\"}}"
+    let detail = control_from_json("{\"MemoryDetails\":{\"report\":{\"source\":\"s\",\"sessions\":[{\"name\":\"a\",\"source\":\"s\",\"incarnation\":\"0\"}]}}}")?
+    assert !std.json.encode(detail).contains("incarnation")
+    // Epochs are strings, read as Rust reads a u64.
+    assert decodes("{\"AttachBacklog\":{\"name\":\"a\",\"epoch\" : \"+007\" ,\"end_offset\":1,\"full\":true}}")
+    assert !decodes("{\"AttachBacklog\":{\"name\":\"a\",\"epoch\":7,\"end_offset\":1,\"full\":true}}")
+    assert !decodes("{\"AttachBacklog\":{\"name\":\"a\",\"epoch\":\"18446744073709551616\",\"end_offset\":1,\"full\":true}}")
+    assert canonical_json(" { \"b\" : -0 , \"a\" : 1E3 , \"b\" : [ -5 , 18446744073709551616 ] } ")? == "{\"a\":1000.0,\"b\":[-5,1.8446744073709552e+19]}"
+}
+
+test "numbers that do not fit are errors, not traps" {
+    let huge = nest("9", "9", 4000)
+    for n in ["99999999999999999999999", "-99999999999999999999999", "65536", "-1", "1.5", "$huge", "-0"] {
+        assert !decodes("{\"Resize\":{\"name\":\"a\",\"cols\":$n,\"rows\":1}}")
+    }
+    assert !decodes("{\"Exit\":{\"name\":\"a\",\"code\":-2147483649}}")
+    assert !decodes("{\"SetMemoryBudget\":{\"mb\":18446744073709551616}}")
+    assert !decodes("{\"Backlog\":{\"name\":\"a\",\"data\":[256]}}")
+    let long = nest("1", "1", 400)
+    assert !decodes(pi_event(long))
+}

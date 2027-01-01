@@ -1,0 +1,288 @@
+namespace amber.state
+
+
+fn name_of(i: u64) -> str { let g = i / 8 + 1; let o = i % 8; "amber-1-$g-$o-s$i" }
+fn moved(i: u64) -> str { let g = i / 8 + 1; let o = i % 8; "amber-2-$g-$o-s$i" }
+
+fn kinds() -> Vec<SessionKind> { [.Shell, .Claude, .Grok, .Codex, .OpenCode, .Hermes, .Pi, .Muse] }
+
+fn meta(i: u64) -> SessionMeta {
+    let odd = i % 2 == 1
+    let k = kinds()
+    SessionMeta {
+        name: name_of(i),
+        cwd: "/srv/demo/p$i/é \"q\" \\ \t \u{1} \u{7f} 漢🦀",
+        kind: k[i % 8],
+        updated: 1700000000 + i,
+        title: if odd { .Some("title $i </> \u{2028}") } else { .None },
+        resume_as_claude: i % 3 == 0,
+        resume_as_muse: i % 5 == 0,
+        resume_as_codex: i % 7 == 0,
+        run_state: if odd { .Some("suspended") } else { .None },
+        slot: i.to_u32() + 1,
+        protected: i % 4 == 0,
+        memory_limit_mb: if odd { .Some(1024 + i) } else { .None },
+    }
+}
+
+fn scroll(i: u64, v: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for k in 0..i * 97 + 3 {
+        out.push(((k + v) % 256).to_u8())
+    }
+    out
+}
+
+fn closed(n: u64) -> ClosedSession {
+    let k = kinds()
+    let hi = "0123456789abcdef"
+    let id = "0".repeat(30)
+    id.push(hi[n / 16..n / 16 + 1])
+    id.push(hi[n % 16..n % 16 + 1])
+    ClosedSession {
+        id: id,
+        closed_at: 1700000000 + n,
+        name: name_of(n),
+        cwd: "/srv",
+        kind: k[n % 8],
+        title: if n % 2 == 0 { .Some("  t$n\u{a0}\u{3000}") } else { .None },
+        session_id: .Some("ses_$n"),
+        session_file: .None,
+        agent_kind: .None,
+    }
+}
+
+fn event(n: u64) -> amber.proto.RecoveryEvent {
+    amber.proto.RecoveryEvent {
+        at: 1700000000 + n,
+        sequence: 0,
+        level: "warning",
+        event: "e$n",
+        session: .Some(name_of(n)),
+        detail: "d\u{1f}é".repeat(200),
+        code: .Some(0 - n.to_i32()),
+    }
+}
+
+fn health(n: u64) -> SnapshotHealth {
+    let h = SnapshotHealth.empty()
+    h.updated = 1700000000 + n
+    h.failures = n
+    h.sessions.insert(name_of(n), n)
+    h.components.insert(name_of(n), SessionComponentHealth { metadata: n, history: 0, recording: 2, error: .Some("x") })
+    h.health_write_failures = 1
+    h.last_pass_failed_sessions = [name_of(1), name_of(0)]
+    h
+}
+
+fn put(s: StateStore, i: u64, v: u64) needs { std.sys.Fs, std.sys.Process } fails { amber.Error } {
+    let b = scroll(i, v)
+    s.write_scrollback(name_of(i), b.view_of())?
+}
+
+fn write(s: StateStore, root: str) needs { std.sys.Fs, std.sys.Process } fails { amber.Error } {
+    for i in 0..50 {
+        let m = meta(i)
+        s.write_session(m)?
+        if m.kind != .Shell {
+            s.write_claude(m.name, ClaudeMeta {
+                session_id: "conv-$i",
+                cwd: m.cwd.clone(),
+                updated: i,
+                session_file: if i % 2 == 0 { .Some("/srv/s.jsonl") } else { .None },
+                agent_kind: if i % 2 == 0 { .Some(m.kind) } else { .None },
+            })?
+            let hooks = std.bytes.of_str("{\"hooks\":{}}")
+            StateStore.atomic_write("$root/claude/${m.name}.settings.json", hooks.view_of())?
+        }
+        put(s, i, 1)?
+    }
+    for n in 0..32 {
+        s.archive_closed(closed(n))?
+    }
+    for n in 0..5 {
+        let _ = s.append_recovery_event(event(n))?
+    }
+    s.write_snapshot_health(health(3))?
+}
+
+fn mutate(s: StateStore) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { amber.Error } {
+    let all = s.list_sessions()?
+    assert all.len() == 50
+    for i in 0..50 {
+        let expected = meta(i)
+        let read = s.read_session(expected.name)?
+        assert read == .Some(expected.clone())
+        let want = scroll(i, 1)
+        assert s.read_scrollback(expected.name)? == .Some(want.clone())
+        if i % 3 == 0 {
+            let changed = meta(i)
+            changed.updated += 1000
+            changed.title = .Some("changed")
+            changed.run_state = .None
+            s.write_session(changed)?
+            put(s, i, 9)?
+        }
+    }
+    for j in 0..13 {
+        s.rename_session(name_of(j * 4), moved(j * 4))?
+    }
+    for j in 0..9 {
+        s.remove_session(name_of(j * 6 + 1))?
+    }
+    s.remove_claude(name_of(2))?
+    let gone = closed(20)
+    assert s.take_closed(gone.id)?.is_some()
+    let dropped = closed(21)
+    s.forget_closed(dropped.id)?
+    s.archive_closed(closed(40))?
+    let _ = s.append_recovery_event(event(9))?
+    s.write_snapshot_health(health(7))?
+}
+
+fn dump(s: StateStore) needs { std.sys.Fs, std.sys.Stdio } fails { amber.Error, std.sys.IoError } {
+    let all = s.list_sessions()?
+    let names: Vec<str> = []
+    for m in all {
+        names.push(m.name.clone())
+    }
+    names.sort()
+    for name in names {
+        let .Some(m) = s.read_session(name)? else { continue }
+        std.sys.Stdio.write_out("${std.json.encode(m)}\n")?
+        std.sys.Stdio.write_out("${std.json.encode(s.read_claude(name)?)}\n")?
+        std.sys.Stdio.write_out("${std.json.encode(s.read_scrollback(name)?)}\n")?
+    }
+    std.sys.Stdio.write_out("${std.json.encode(s.list_closed()?)}\n")?
+    std.sys.Stdio.write_out("${std.json.encode(s.list_recovery_events(0)?)}\n")?
+    std.sys.Stdio.write_out("${std.json.encode(s.read_snapshot_health())}\n")?
+}
+
+// ---- crash churn, as in the Rust program ----
+
+fn churn_name(i: u64, side: u64) -> str { let g = side + 1; "amber-1-$g-$i-c$i" }
+
+fn churn_scroll(i: u64, round: u64) -> Vec<u8> {
+    let digits = "$round"
+    let pad = "0".repeat(8 - digits.len())
+    let text = "s$i round $pad$digits\n".repeat(3000)
+    std.bytes.of_str(text)
+}
+
+fn churn_init(s: StateStore, root: str) needs { std.sys.Fs, std.sys.Process } fails { amber.Error } {
+    for i in 0..3 {
+        let m = meta(i)
+        m.name = churn_name(i, 0)
+        m.kind = .Claude
+        s.write_session(m)?
+        s.write_claude(m.name, ClaudeMeta { session_id: "conv-$i", cwd: m.cwd.clone(), updated: 0, session_file: .None, agent_kind: .None })?
+        let braces = std.bytes.of_str("{}")
+        StateStore.atomic_write("$root/claude/${m.name}.settings.json", braces.view_of())?
+        let b = churn_scroll(i, 0)
+        s.write_scrollback(m.name, b.view_of())?
+    }
+}
+
+fn churn(s: StateStore) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { amber.Error, std.sys.IoError } {
+    std.sys.Stdio.write_out("ready\n")?
+    let round: u64 = 0
+    loop {
+        round += 1
+        let i = round % 3
+        let side: u64 = if s.read_session(churn_name(i, 0))?.is_some() { 0 } else { 1 }
+        s.rename_session(churn_name(i, side), churn_name(i, 1 - side))?
+        let name = churn_name(i, 1 - side)
+        let .Some(m) = s.read_session(name)? else {
+            fail amber.Error { message: "lost $name" }
+        }
+        m.updated = round
+        s.write_session(m)?
+        let b = churn_scroll(i, round)
+        s.write_scrollback(name, b.view_of())?
+    }
+}
+
+fn recover(s: StateStore, root: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { amber.Error, std.sys.IoError } {
+    assert s.recover_pending_rename()?
+    assert !std.sys.Fs.exists("$root/rename.json")?
+    let all = s.list_sessions()?
+    assert all.len() == 3
+    for i in 0..3 {
+        let name: str = ""
+        let found: u64 = 0
+        for m in all {
+            if m.name.ends_with("c$i") {
+                name = m.name.clone()
+                found += 1
+            }
+        }
+        assert found == 1
+        let .Some(claude) = s.read_claude(name)? else {
+            fail amber.Error { message: "no recording for $name" }
+        }
+        assert claude.session_id == "conv-$i"
+        let .Some(bytes) = s.read_scrollback(name)? else {
+            fail amber.Error { message: "no scrollback for $name" }
+        }
+        let line: u64 = 0
+        while bytes[line] != 10 {
+            line += 1
+        }
+        line += 1
+        assert bytes.len() == line * 3000
+        for k in 0..bytes.len() {
+            assert bytes[k] == bytes[k % line]
+        }
+        assert std.sys.Fs.exists("$root/claude/$name.settings.json")?
+        let other = if name.starts_with("amber-1-1-") { churn_name(i, 1) } else { churn_name(i, 0) }
+        assert !std.sys.Fs.exists("$root/sessions/$other.json")?
+        assert !std.sys.Fs.exists("$root/claude/$other.json")?
+        assert !std.sys.Fs.exists("$root/claude/$other.settings.json")?
+        assert !std.sys.Fs.exists("$root/scrollback/$other.bin")?
+        s.rename_session(name, other)?
+    }
+}
+
+fn run(command: str, root: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { amber.Error, std.sys.IoError } {
+    let s = StateStore.new(root)
+    defer {
+        s.close()
+    }
+    if command == "write" {
+        write(s, root)?
+    } else if command == "mutate" {
+        mutate(s)?
+    } else if command == "dump" {
+        dump(s)?
+    } else if command == "init" {
+        churn_init(s, root)?
+    } else if command == "churn" {
+        churn(s)?
+    } else if command == "recover" {
+        recover(s, root)?
+    } else if command == "one" {
+        s.write_session(meta(0))?
+    } else if command == "ren" {
+        s.rename_session(name_of(0), moved(0))?
+    } else {
+        fail amber.Error { message: "unknown" }
+    }
+}
+
+fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(command) = std.sys.Env.arg(0) else { return 2 }
+    let .Some(root) = std.sys.Env.arg(1) else { return 2 }
+    try {
+        run(command, root)?
+        0
+    } catch {
+        amber.Error { message } => {
+            std.sys.Stdio.eprintln(message)
+            1
+        }
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("io")
+            1
+        }
+    }
+}

@@ -1,0 +1,368 @@
+// Framing: `[u32 BE body_len][u8 tag][body]`.
+// - tag 0 = Control: body is JSON of `ControlMsg`.
+// - tag 1 = Data: body is `[u16 BE name_len][name utf8][raw bytes...]`.
+// - tag 2 = Backlog: the same layout as Data.
+//
+// Data carries pty bytes verbatim, no escaping. The `Decoder` tolerates
+// arbitrary chunk boundaries.
+namespace amber.proto
+
+@derive(Eq)
+pub enum Frame {
+    Control(ControlMsg),
+    Data { session: str, bytes: Vec<u8> },
+    /// Daemon -> client: a one-shot scrollback dump (reply to `DumpBacklog`).
+    /// A separate tag from `Data` because a dump is a reply to a request and
+    /// must not be written into the pane.
+    Backlog { session: str, bytes: Vec<u8> },
+}
+
+/// Outcome of a lenient decode (`Decoder.next_decoded`): a usable frame, or a
+/// well-framed control body that did not decode (a newer peer's message). The
+/// body is already consumed, so the stream stays in sync and the daemon can
+/// log-and-skip it instead of dropping the whole multiplexed connection.
+pub enum Decoded {
+    Frame(Frame),
+    UndecodableControl(amber.Error),
+}
+
+priv const TAG_CONTROL: u8 = 0
+priv const TAG_DATA: u8 = 1
+priv const TAG_BACKLOG: u8 = 2
+
+/// Maximum accepted frame body length. Generously above the largest legitimate
+/// frame; anything bigger is a corrupt or hostile length prefix, refused so the
+/// decoder can never be made to buffer gigabytes.
+pub const MAX_FRAME_LEN: u64 = 67108864
+
+priv fn encode_raw(tag: u8, session: str, bytes: [u8]) -> Vec<u8> {
+    let name_len = session.len()
+    let body_len = 3 + name_len + bytes.len()
+    let out = std.bytes.Bytes.with_capacity(4 + body_len)
+    out.push_u32_be((body_len & 0xFFFF_FFFF).to_u32())
+    out.push_byte(tag)
+    out.push_u16_be((name_len & 0xFFFF).to_u16())
+    out.push_str(session)
+    out.push_bytes(bytes)
+    out.into_vec()
+}
+
+/// Serialize a frame to its length-prefixed wire form.
+pub fn encode(frame: Frame) -> Vec<u8> {
+    match frame {
+        .Control(msg) => {
+            let json = std.json.encode(msg)
+            let body_len = 1 + json.len()
+            let out = std.bytes.Bytes.with_capacity(4 + body_len)
+            out.push_u32_be((body_len & 0xFFFF_FFFF).to_u32())
+            out.push_byte(TAG_CONTROL)
+            out.push_str(json)
+            out.into_vec()
+        },
+        .Data { session, bytes } => encode_raw(TAG_DATA, session, bytes),
+        .Backlog { session, bytes } => encode_raw(TAG_BACKLOG, session, bytes),
+    }
+}
+
+/// Streaming frame decoder: `feed` arbitrary chunks, then pull complete frames
+/// with `next_frame`.
+pub struct Decoder {
+    priv buf: std.bytes.Bytes
+    /// Bytes of `buf` already consumed.
+    priv start: u64
+}
+
+pub fn Decoder.new() -> Decoder {
+    Decoder { buf: std.bytes.Bytes.new(), start: 0 }
+}
+
+/// Append received bytes. Chunk boundaries are irrelevant.
+pub fn Decoder.feed(mut d: Decoder, chunk: [u8]) {
+    // Drop consumed bytes only when they are at least as many as those kept, so
+    // that a large partial frame is not moved again for every chunk.
+    if d.start > 0 && d.start >= d.buf.len() - d.start {
+        d.buf.consume(d.start)
+        d.start = 0
+    }
+    d.buf.push_bytes(chunk)
+}
+
+/// Pull the next complete frame, or `.None` if more bytes are needed.
+///
+/// Strict: a control body that does not decode is an error, dropping the
+/// connection. Used by clients, where an undecodable reply is unrecoverable.
+/// The daemon's inbound path uses `next_decoded` instead.
+pub fn Decoder.next_frame(mut d: Decoder) -> Option<Frame> fails { amber.Error } {
+    match d.next_decoded()? {
+        .Some(decoded) => {
+            match move decoded {
+                .Frame(f) => .Some(f),
+                .UndecodableControl(e) => fail e,
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// Like `next_frame` but forward-tolerant: an unknown control message yields
+/// `Decoded.UndecodableControl`. Framing violations (oversize length, truncated,
+/// malformed or unknown-tag frames) and known messages with bad fields are still
+/// errors: skipping those would mean trusting a corrupt peer.
+pub fn Decoder.next_decoded(mut d: Decoder) -> Option<Decoded> fails { amber.Error } {
+    let have = d.buf.len() - d.start
+    if have < 4 {
+        return .None
+    }
+    let len: u64 = 0
+    for i in 0..4 {
+        len = (len << 8) | d.buf.byte(d.start + i).to_u64()
+    }
+    if len > MAX_FRAME_LEN {
+        fail amber.Error { message: "frame length $len exceeds maximum $MAX_FRAME_LEN" }
+    }
+    if have < 4 + len {
+        return .None
+    }
+    let from = d.start + 4
+    // Consume BEFORE decoding the body: framing is length-prefixed, so the
+    // stream stays in sync even if the body turns out to be a message we skip.
+    d.start = from + len
+    .Some(decode_body(d.buf.view_range(from, from + len))?)
+}
+
+priv fn decode_body(body: [u8]) -> Decoded fails { amber.Error } {
+    if body.len() == 0 {
+        fail amber.Error { message: "empty frame body" }
+    }
+    let tag = body[0]
+    let rest = body[1..body.len()]
+    if tag == TAG_CONTROL {
+        decode_control(rest)?
+    } else if tag == TAG_DATA || tag == TAG_BACKLOG {
+        if rest.len() < 2 {
+            fail amber.Error { message: "truncated data frame header" }
+        }
+        let name_len = (rest[0].to_u64() << 8) | rest[1].to_u64()
+        if rest.len() < 2 + name_len {
+            fail amber.Error { message: "truncated data frame name" }
+        }
+        let session = std.text.from_utf8_slice(rest[2..2 + name_len]) catch {
+            std.Malformed { at } => fail amber.Error { message: "invalid utf-8 in the session name from index $at" },
+        }
+        let bytes = rest[2 + name_len..rest.len()].to_vec()
+        Decoded.Frame(if tag == TAG_DATA {
+            Frame.Data { session, bytes }
+        } else {
+            Frame.Backlog { session, bytes }
+        })
+    } else {
+        fail amber.Error { message: "unknown frame tag $tag" }
+    }
+}
+
+/// A message that did not decode: an error if this build knows its name, so a
+/// malformed one cannot silently weaken validation, else skippable.
+priv fn rejected(name: str, why: str) -> Decoded fails { amber.Error } {
+    if known_control_variant(name) {
+        fail amber.Error { message: why.clone() }
+    }
+    Decoded.UndecodableControl(amber.Error { message: why.clone() })
+}
+
+priv fn decode_control(text: [u8]) -> Decoded fails { amber.Error } {
+    check_json(text)?
+    let at: u64 = 0
+    skip_space(text, mut at)
+    let name = ""
+    let value_from: u64 = 0
+    let value_to: u64 = 0
+    let is_string = false
+    if peek(text, at) == '"' {
+        is_string = true
+        name = read_string(text, mut at)?
+    } else if peek(text, at) == '{' {
+        at += 1
+        let seen = false
+        loop {
+            skip_space(text, mut at)
+            if peek(text, at) == '}' {
+                break
+            }
+            let key = std.json.get_str(text, mut at) catch {
+                std.json.Bad { .. } => fail amber.Error { message: "invalid object key" },
+            }
+            if seen && key != name {
+                fail amber.Error { message: "invalid value: map, expected map with a single key" }
+            }
+            seen = true
+            name = move key
+            skip_space(text, mut at)
+            at += 1
+            skip_space(text, mut at)
+            value_from = at
+            scan_value(text, mut at, 1)?
+            value_to = at
+            skip_space(text, mut at)
+            if peek(text, at) == ',' {
+                at += 1
+            }
+        }
+        if !seen {
+            fail amber.Error { message: "invalid value: map, expected map with a single key" }
+        }
+    } else {
+        fail amber.Error { message: "invalid type: expected string or map" }
+    }
+
+    if unit_control(name) is .Some(msg) {
+        // serde reads a unit variant from its name alone or with a null.
+        if is_string || (value_to - value_from == 4 && peek(text, value_from) == 'n') {
+            return Decoded.Frame(Frame.Control(move msg))
+        }
+        return rejected(name, "invalid type: expected unit")?
+    }
+    // The derived reader takes a bare name for a variant whose fields all have
+    // defaults; serde does not.
+    if is_string {
+        return rejected(name, "invalid type: unit variant, expected struct variant, or unknown variant `$name`")?
+    }
+    match (try std.json.decode_bytes<ControlMsg>(text)) {
+        .Ok(msg) => Decoded.Frame(Frame.Control(checked(move msg, text)?)),
+        .Err(_) => {
+            // serde reads the value through a map, where a repeated key keeps
+            // its last value.
+            let whole = canonical_checked(text)?
+            match (try std.json.decode<ControlMsg>(whole)) {
+                .Ok(msg) => Decoded.Frame(Frame.Control(checked(move msg, text)?)),
+                .Err(e) => rejected(name, e.format())?,
+            }
+        },
+    }
+}
+
+// What the derived reader accepts and serde does not, and that no field type
+// can express: `{"Abort":{}}` for a command without fields, and `null` for a
+// number that may be left out. A probe type reads the text again; it is only
+// needed for the few messages concerned.
+
+@derive(std.Json)
+priv struct UnitCommandBody { priv command: str }
+
+@derive(std.Json)
+priv struct UnitCommandProbe {
+    @std.Json(rename: "PiBridgeCommand")
+    priv body: UnitCommandBody
+}
+
+@derive(std.Json, Copy)
+priv struct SeqBody { priv seq: u64 = 0 }
+
+@derive(std.Json, Copy)
+priv struct SeqProbe {
+    @std.Json(rename: "ReportRunState")
+    priv body: SeqBody
+}
+
+@derive(std.Json)
+priv struct RowProbe { priv incarnation: str = "" }
+
+@derive(std.Json)
+priv struct ReportProbe { priv sessions: Vec<RowProbe> = [] }
+
+@derive(std.Json)
+priv struct DetailsBody { priv report: ReportProbe }
+
+@derive(std.Json)
+priv struct DetailsProbe {
+    @std.Json(rename: "MemoryDetails")
+    priv body: DetailsBody
+}
+
+priv fn probe<T: std.Json>(text: [u8]) fails { amber.Error } {
+    // Canonical text, so that a repeated key has one value, the last.
+    let whole = canonical_checked(text)?
+    match (try std.json.decode<T>(whole)) {
+        .Ok(_) => {},
+        .Err(e) => fail amber.Error { message: e.format() },
+    }
+}
+
+priv fn checked(move msg: ControlMsg, text: [u8]) -> ControlMsg fails { amber.Error } {
+    match msg {
+        .PiBridgeCommand { name: _, command } => {
+            match command {
+                .Snapshot => probe<UnitCommandProbe>(text)?,
+                .Abort => probe<UnitCommandProbe>(text)?,
+                _ => {},
+            }
+        },
+        .ReportRunState { name: _, state: _, seq } => {
+            if seq.is_none() {
+                probe<SeqProbe>(text)?
+            }
+        },
+        .MemoryDetails { report } => {
+            for row in report.sessions {
+                if row.incarnation.is_none() {
+                    probe<DetailsProbe>(text)?
+                    break
+                }
+            }
+        },
+        _ => {},
+    }
+    normalized(move msg)?
+}
+
+priv fn nonzero(value: Option<u64>) -> Option<u64> {
+    if value is .Some(v) {
+        if v != 0 {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+/// Bring a decoded message to the one form the Rust types allow.
+priv fn normalized(move msg: ControlMsg) -> ControlMsg fails { amber.Error } {
+    match move msg {
+        .PiEvent { name, seq, event } => {
+            let text = std.bytes.of_str(event)
+            ControlMsg.PiEvent { name, seq, event: canonical_checked(text)? }
+        },
+        .ReportRunState { name, state, seq } => {
+            let seq = nonzero(seq)
+            ControlMsg.ReportRunState { name, state, seq }
+        },
+        .MemoryDetails { report } => {
+            let report = move report
+            let sessions = std.mem.take(mut report.sessions)
+            for row in move sessions {
+                let row = move row
+                if row.incarnation is .Some(epoch) {
+                    if epoch.value == 0 {
+                        row.incarnation = .None
+                    }
+                }
+                report.sessions.push(move row)
+            }
+            ControlMsg.MemoryDetails { report }
+        },
+        other => other,
+    }
+}
+
+/// What `serde_json::from_str::<ControlMsg>` does in the Rust build, for text
+/// that did not arrive in a frame.
+pub fn control_from_json(text: str) -> ControlMsg fails { amber.Error } {
+    let bytes = std.bytes.of_str(text)
+    match move decode_control(bytes)? {
+        .Frame(frame) => {
+            match move frame {
+                .Control(msg) => msg,
+                _ => fail amber.Error { message: "not a control message" },
+            }
+        },
+        .UndecodableControl(e) => fail e,
+    }
+}

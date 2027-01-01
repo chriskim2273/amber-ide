@@ -1,0 +1,70 @@
+/// The normal path. A trap in a `blood test` binary is not contained, so every
+/// trap case is in check.sh.
+namespace amber.host
+
+test "split_args keeps empty arguments and newlines" {
+    let args: Vec<std.bytes.Bytes> = split_args([97u8, 0u8, 0u8, 10u8, 255u8, 0u8])
+    assert args.len() == 3u64
+    assert args[0].view_of() == [97u8]
+    assert args[1].is_empty()
+    assert args[2].view_of() == [10u8, 255u8]
+    assert split_args([]).is_empty()
+}
+
+/// How many of this process's descriptors lead to `path`. Other tests open and
+/// close files at the same time, so a count of all of them would not do.
+priv fn open_on(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: u64 = 0u64
+    for entry in std.sys.Fs.list("/proc/self/fd")? {
+        // The descriptor that listed the directory is gone by now: not a match.
+        let target: Result<str, std.sys.IoError> = try std.sys.Fs.read_link("/proc/self/fd/${entry.name}")
+        if target is .Ok(leads_to) {
+            if leads_to.ends_with(path) {
+                found += 1u64
+            }
+        }
+    }
+    found
+}
+
+test "a worker's status arrives and its descriptors are closed" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, Native } {
+            let dir: std.r#test.TempDir = std.test.TempDir.with_prefix("amber-host")?
+            let kept: str = std.test.TempDir.keep(move dir)
+            let path: str = "$kept/handed-to-a-worker"
+            std.sys.write_text(path, "")?
+            let fd: i32 = std.os.into_raw(std.sys.Fs.open(path, .Read)?)
+            assert open_on(path)? == 1u64
+            let outcome: Outcome = join(spawn("echo", Work.Probe { probe: Probe.Echo { value: 7u32 } }, [fd])?)
+            assert outcome_text(outcome) == "done 7"
+            assert open_on(path)? == 0u64
+        }
+    }
+}
+
+test "a scope forgets what it gave back" {
+    provide { Native } {
+        let scope: Scope = Scope.open([])
+        scope.own(1000i32)
+        scope.own(1001i32)
+        assert scope.disown(1000i32)
+        assert !scope.disown(1000i32)
+        assert scope.disown(1001i32)
+        scope.end()
+    }
+}
+
+// A number the worker registered twice (it was closed behind the scope's back
+// and reused) must be held once: a second entry would close whatever gets the
+// number after `Scope.close`.
+test "a scope holds a reused number once" {
+    provide { Native } {
+        let scope: Scope = Scope.open([])
+        scope.own(1000i32)
+        scope.own(1000i32)
+        assert scope.disown(1000i32)
+        assert !scope.disown(1000i32)
+        scope.end()
+    }
+}

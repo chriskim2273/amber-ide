@@ -1,0 +1,392 @@
+// The closed command set of the optional Pi bridge, and its validator.
+namespace amber.proto
+
+/// How a GUI-authored prompt should enter an already-running Pi agent loop.
+@derive(Copy, Eq)
+pub enum PiDelivery {
+    Now,
+    Steer,
+    FollowUp,
+}
+
+/// Closed action set for the optional Pi subagent bridge. These names map to
+/// the public pi-subagents RPC methods; deliberately not a generic selector.
+@derive(Copy, Eq)
+pub enum PiSubagentAction {
+    Stop,
+    Steer,
+    Interrupt,
+    Resume,
+}
+
+/// Commands the optional Pi semantic pane can send to the public extension
+/// bridge. Kept closed and small: browser input must never become an arbitrary
+/// extension method invocation.
+@derive(std.Json, Eq)
+pub enum PiCommand {
+    Snapshot,
+    Prompt { message: str, delivery: PiDelivery },
+    /// Correlated prompt submission. Attachment ids refer only to completed
+    /// artifacts owned by the current Pi session.
+    PromptWithAttachments {
+        @std.Json(rename: "requestId")
+        request_id: str,
+        message: str,
+        delivery: PiDelivery,
+        attachments: Vec<str>,
+    },
+    /// Start one bounded upload. The extension allocates the opaque id.
+    UploadBegin {
+        @std.Json(rename: "requestId")
+        request_id: str,
+        filename: str,
+        @std.Json(rename: "mimeType")
+        mime_type: str,
+        size: u64,
+    },
+    UploadChunk {
+        @std.Json(rename: "requestId")
+        request_id: str,
+        @std.Json(rename: "attachmentId")
+        attachment_id: str,
+        offset: u64,
+        data: str,
+    },
+    UploadFinish {
+        @std.Json(rename: "requestId")
+        request_id: str,
+        @std.Json(rename: "attachmentId")
+        attachment_id: str,
+    },
+    UploadCancel {
+        @std.Json(rename: "requestId")
+        request_id: str,
+        @std.Json(rename: "attachmentId")
+        attachment_id: str,
+    },
+    /// Request a bounded, read-only current-session fleet snapshot.
+    SubagentStatus {
+        @std.Json(rename: "requestId")
+        request_id: str,
+    },
+    /// Request a bounded transcript projection for one package-owned run.
+    SubagentTranscript {
+        @std.Json(rename: "requestId")
+        request_id: str,
+        @std.Json(rename: "runId")
+        run_id: str,
+        @std.Json(omit_empty)
+        index: Option<u32>,
+    },
+    /// Request one of the explicitly supported package-owned controls.
+    SubagentControl {
+        @std.Json(rename: "requestId")
+        request_id: str,
+        action: PiSubagentAction,
+        @std.Json(rename: "runId")
+        run_id: str,
+        @std.Json(rename: "childId", omit_empty)
+        child_id: Option<str>,
+        @std.Json(omit_empty)
+        index: Option<u32>,
+        @std.Json(omit_empty)
+        message: Option<str>,
+    },
+    Abort,
+    SetThinkingLevel { level: str },
+}
+
+// Bounds shared by the daemon, authenticated web adapter, and the generated Pi
+// extension, so a new ingress cannot accept a larger command than the others.
+pub const PI_PROMPT_MAX_BYTES: u64 = 65536
+pub const PI_REQUEST_ID_MAX_BYTES: u64 = 128
+pub const PI_SUBAGENT_ID_MAX_BYTES: u64 = 256
+pub const PI_SUBAGENT_INDEX_MAX: u32 = 500
+pub const PI_ATTACHMENT_ID_MAX_BYTES: u64 = 128
+pub const PI_FILENAME_MAX_CHARS: u64 = 255
+pub const PI_MIME_TYPE_MAX_BYTES: u64 = 128
+pub const PI_ATTACHMENT_MAX_BYTES: u64 = 16777216
+pub const PI_ATTACHMENTS_PER_PROMPT: u64 = 8
+pub const PI_PROMPT_ATTACHMENTS_MAX_BYTES: u64 = 33554432
+pub const PI_PENDING_UPLOADS_MAX: u64 = 4
+pub const PI_ARTIFACTS_MAX_BYTES: u64 = 268435456
+pub const PI_UPLOAD_CHUNK_MAX_BYTES: u64 = 49152
+pub const PI_UPLOAD_CHUNK_MAX_ENCODED_BYTES: u64 = 65536
+
+priv fn bad(message: str) fails { amber.Error } {
+    fail amber.Error { message: message.clone() }
+}
+
+priv fn is_blank(value: str) -> bool {
+    for ch in value.chars() {
+        if !std.text.is_whitespace(ch) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_pi_identifier(value: str, max: u64, label: str) fails { amber.Error } {
+    if value.is_empty() {
+        bad("Pi $label must not be empty")?
+    }
+    if value.len() > max {
+        bad("Pi $label exceeds the $max-byte limit")?
+    }
+    for ch in value.chars() {
+        let c: u32 = ch
+        if amber.is_control(c) {
+            bad("Pi $label contains a control character")?
+        }
+    }
+}
+
+priv fn validate_pi_subagent_id(value: str, label: str) fails { amber.Error } {
+    validate_pi_identifier(value, PI_SUBAGENT_ID_MAX_BYTES, label)?
+    for ch in value.chars() {
+        let c: u32 = ch
+        if c == 47 || c == 92 || std.text.is_whitespace(ch) {
+            bad("Pi $label contains a path separator or whitespace")?
+        }
+    }
+}
+
+priv fn validate_pi_subagent_index(index: Option<u32>) fails { amber.Error } {
+    if index is .Some(i) {
+        if i > PI_SUBAGENT_INDEX_MAX {
+            bad("Pi subagent index exceeds the $PI_SUBAGENT_INDEX_MAX-child limit")?
+        }
+    }
+}
+
+priv fn validate_pi_attachment_id(value: str) fails { amber.Error } {
+    validate_pi_identifier(value, PI_ATTACHMENT_ID_MAX_BYTES, "attachment id")?
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if !ok {
+            bad("Pi attachment id contains an invalid character")?
+        }
+    }
+}
+
+priv fn validate_pi_filename(value: str) fails { amber.Error } {
+    if value.is_empty() {
+        bad("Pi attachment filename must not be empty")?
+    }
+    let count: u64 = 0
+    let forbidden = false
+    for ch in value.chars() {
+        let c: u32 = ch
+        count += 1
+        if amber.is_control(c) || c == 47 || c == 92 {
+            forbidden = true
+        }
+    }
+    if count > PI_FILENAME_MAX_CHARS {
+        bad("Pi attachment filename exceeds the 255-character limit")?
+    }
+    if forbidden {
+        bad("Pi attachment filename contains a control or path-separator character")?
+    }
+}
+
+priv fn validate_pi_mime_type(value: str) fails { amber.Error } {
+    validate_pi_identifier(value, PI_MIME_TYPE_MAX_BYTES, "attachment MIME type")?
+}
+
+priv fn validate_pi_message(message: str) fails { amber.Error } {
+    if message.len() > PI_PROMPT_MAX_BYTES {
+        bad("Pi prompt exceeds the 64 KiB limit")?
+    }
+}
+
+priv fn action_name(action: PiSubagentAction) -> str {
+    match action {
+        .Stop => "Stop",
+        .Steer => "Steer",
+        .Interrupt => "Interrupt",
+        .Resume => "Resume",
+    }
+}
+
+/// Validate every Pi bridge command before it reaches either the daemon's
+/// registered extension or the browser adapter. Attachment sizes whose values
+/// live in the extension's metadata are checked again there; this boundary
+/// enforces all limits knowable from the command alone.
+pub fn validate_pi_command(command: PiCommand) fails { amber.Error } {
+    match command {
+        .Snapshot => {},
+        .Abort => {},
+        .Prompt { message, delivery: _ } => {
+            if is_blank(message) {
+                bad("Pi prompt must not be empty")?
+            }
+            validate_pi_message(message)?
+        },
+        .PromptWithAttachments { request_id, message, delivery: _, attachments } => {
+            validate_pi_identifier(request_id, PI_REQUEST_ID_MAX_BYTES, "request id")?
+            if is_blank(message) && attachments.is_empty() {
+                bad("Pi prompt must contain text or an attachment")?
+            }
+            validate_pi_message(message)?
+            if attachments.len() > PI_ATTACHMENTS_PER_PROMPT {
+                bad("Pi prompt exceeds the 8-attachment limit")?
+            }
+            let seen = Set.new<str>()
+            for attachment in attachments {
+                validate_pi_attachment_id(attachment)?
+                if !seen.insert(attachment.clone()) {
+                    bad("Pi prompt contains a duplicate attachment id")?
+                }
+            }
+        },
+        .UploadBegin { request_id, filename, mime_type, size } => {
+            validate_pi_identifier(request_id, PI_REQUEST_ID_MAX_BYTES, "request id")?
+            validate_pi_filename(filename)?
+            validate_pi_mime_type(mime_type)?
+            if size > PI_ATTACHMENT_MAX_BYTES {
+                bad("Pi attachment exceeds the 16 MiB limit")?
+            }
+        },
+        .UploadChunk { request_id, attachment_id, offset, data } => {
+            validate_pi_identifier(request_id, PI_REQUEST_ID_MAX_BYTES, "request id")?
+            validate_pi_attachment_id(attachment_id)?
+            if offset > PI_ATTACHMENT_MAX_BYTES {
+                bad("Pi attachment offset exceeds the 16 MiB limit")?
+            }
+            let _ = decode_pi_upload_chunk(data)?
+        },
+        .UploadFinish { request_id, attachment_id } => {
+            validate_pi_identifier(request_id, PI_REQUEST_ID_MAX_BYTES, "request id")?
+            validate_pi_attachment_id(attachment_id)?
+        },
+        .UploadCancel { request_id, attachment_id } => {
+            validate_pi_identifier(request_id, PI_REQUEST_ID_MAX_BYTES, "request id")?
+            validate_pi_attachment_id(attachment_id)?
+        },
+        .SubagentStatus { request_id } => {
+            validate_pi_identifier(request_id, PI_REQUEST_ID_MAX_BYTES, "request id")?
+        },
+        .SubagentTranscript { request_id, run_id, index } => {
+            validate_pi_identifier(request_id, PI_REQUEST_ID_MAX_BYTES, "request id")?
+            validate_pi_subagent_id(run_id, "subagent run id")?
+            validate_pi_subagent_index(index)?
+        },
+        .SubagentControl { request_id, action, run_id, child_id, index, message } => {
+            validate_pi_identifier(request_id, PI_REQUEST_ID_MAX_BYTES, "request id")?
+            validate_pi_subagent_id(run_id, "subagent run id")?
+            if child_id.is_some() || index.is_some() {
+                bad("Pi subagent child targets are not supported")?
+            }
+            let name = action_name(action)
+            match action {
+                .Steer | .Resume => {
+                    match message {
+                        .None => bad("Pi subagent $name requires a message")?,
+                        .Some(text) => {
+                            if is_blank(text) {
+                                bad("Pi subagent $name message must not be empty")?
+                            }
+                            if text.len() > PI_PROMPT_MAX_BYTES {
+                                bad("Pi subagent message exceeds the 64 KiB limit")?
+                            }
+                        },
+                    }
+                },
+                .Stop | .Interrupt => {
+                    if message.is_some() {
+                        bad("Pi subagent $name does not accept a message")?
+                    }
+                },
+            }
+        },
+        .SetThinkingLevel { level } => {
+            match level {
+                "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => {},
+                _ => bad("unsupported Pi thinking level: $level")?,
+            }
+        },
+    }
+}
+
+priv fn base64_value(byte: u8) -> Option<u32> {
+    if byte >= 'A' && byte <= 'Z' {
+        .Some((byte - 'A').to_u32())
+    } else if byte >= 'a' && byte <= 'z' {
+        .Some((byte - 'a').to_u32() + 26)
+    } else if byte >= '0' && byte <= '9' {
+        .Some((byte - '0').to_u32() + 52)
+    } else if byte == '+' {
+        .Some(62)
+    } else if byte == '/' {
+        .Some(63)
+    } else {
+        .None
+    }
+}
+
+priv fn not_canonical() -> amber.Error {
+    amber.Error { message: "Pi upload chunk is not canonical base64" }
+}
+
+/// One of the four characters of a group; `=` counts as zero in the last two.
+priv fn sextet(byte: u8, may_pad: bool) -> u32 fails { amber.Error } {
+    if may_pad && byte == '=' {
+        return 0
+    }
+    match base64_value(byte) {
+        .Some(v) => v,
+        .None => fail not_canonical(),
+    }
+}
+
+/// Decode a standard padded base64 upload chunk, rejecting every noncanonical
+/// spelling before allocating the decoded buffer. Deliberately local: the
+/// browser ingress needs exactly one bounded encoding, no permissive variants.
+pub fn decode_pi_upload_chunk(data: str) -> Vec<u8> fails { amber.Error } {
+    let n = data.len()
+    if n == 0 || n > PI_UPLOAD_CHUNK_MAX_ENCODED_BYTES || n % 4 != 0 {
+        fail not_canonical()
+    }
+    let padding: u64 = 0
+    while padding < n && data.byte(n - 1 - padding) == '=' {
+        padding += 1
+    }
+    if padding > 2 {
+        fail not_canonical()
+    }
+    for i in 0..(n - padding) {
+        if data.byte(i) == '=' {
+            fail not_canonical()
+        }
+    }
+    let decoded_len = n / 4 * 3 - padding
+    if decoded_len == 0 || decoded_len > PI_UPLOAD_CHUNK_MAX_BYTES {
+        bad("Pi upload chunk exceeds the 48 KiB limit")?
+    }
+    let output: Vec<u8> = Vec.with_capacity(decoded_len)
+    for g in 0..(n / 4) {
+        let third = data.byte(g * 4 + 2)
+        let fourth = data.byte(g * 4 + 3)
+        let a = sextet(data.byte(g * 4), false)?
+        let b = sextet(data.byte(g * 4 + 1), false)?
+        let c = sextet(third, true)?
+        let d = sextet(fourth, true)?
+        if (third == '=' && fourth != '=') || (third == '=' && (b & 15) != 0) || (fourth == '=' && (c & 3) != 0) {
+            fail not_canonical()
+        }
+        let word = (a << 18) | (b << 12) | (c << 6) | d
+        output.push(((word >> 16) & 255).to_u8())
+        if third != '=' {
+            output.push(((word >> 8) & 255).to_u8())
+        }
+        if fourth != '=' {
+            output.push((word & 255).to_u8())
+        }
+    }
+    if output.len() != decoded_len {
+        fail not_canonical()
+    }
+    output
+}

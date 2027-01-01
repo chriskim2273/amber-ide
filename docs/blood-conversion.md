@@ -139,4 +139,67 @@ under 1 s after one change, and 137 s with 1.3 GB in a release build.
 **Not proven:** JSON output identical to serde_json (Phase 2 settles it), pty
 resize, exit and kill in the one-thread design, arm64, macOS, Windows.
 
-Next: decide on the C `main`, then Phase 2 (`amber-core`).
+**Decision (2027-01-01):** the daemon is a Blood static library under a small C
+`main`.
+
+## Phase 2 — `amber-core` (2027-01-01)
+
+Ring, terminal modes, git lookup, wire protocol, config and state store are in
+`blood/core/`; the C `main` and the crash containment are in `blood/host/`. No
+Rust code changed. The program itself still answers "not ported yet".
+
+Of 185 Rust tests, 182 are ported under their own names and 3 are Windows only.
+`blood/core/PORTED.md` lists them, the deferred Windows branches and every known
+difference from Rust.
+
+| Check | Result |
+|---|---|
+| `blood test --all-reaching`, `check`, `lint` in `blood/` | 226 passed, clean |
+| `blood/host/check.sh` (dev, release, static musl) | all passed |
+| `blood/core/compare-tests.sh` | 182 ported, 3 listed |
+| `blood-parity/run.sh`, seeds 77, 777 and 4242 | all agree |
+
+`blood-parity/run.sh` is the comparison to repeat after every change. It takes
+about a minute: 19,140 ring and mode steps, 40,000 control messages, 6,518
+configs, 4,059 git cases, stores that each build changes for the other, and 160
+forced kills that the other build has to recover. Four faults planted on purpose
+were each caught by it and by the unit tests.
+
+**Differences on the wire** are on input only, and no known client sends any of
+them: Blood rounds long decimals correctly where serde_json does not, refuses an
+array in place of an object and `{"Name":null}` for a nested name without
+fields, and accepts `-0` for an integer.
+
+**Speed**, Rust and Blood, optimised builds on a busy machine, three runs:
+
+| | Rust | Blood |
+|---|---|---|
+| Ring, 256-byte push at the cap | 7.7 ns | 10.2 ns |
+| Ring, 64 KiB push | 1.67 µs | 1.67 µs |
+| 2 MiB data frame, encode / decode | 548 / 219 µs | 74 / 147 µs |
+| List of 50 sessions, encode / decode | 9.3 / 96 µs | 7.7 / 42 µs |
+
+**What the crash containment does.** A worker thread started through
+`amber.host` may trap: its name, the trap code, function and line go to stderr,
+also in a release build, its registered files are closed, and the daemon goes on.
+This corrects the table in Phase 1, which said that there is no message. Measured
+cost per trap: nothing much if the thread held no heap memory, otherwise 1 MiB of
+address space and about 72 KiB of memory. A trap while holding one of the
+daemon's own locks ends the process, and systemd restarts it.
+
+**Rules added for the next phases**
+
+1. Start threads only through `amber.host`, and register descriptors in the
+   worker's `Scope`.
+2. `Vec.reserve` at least doubles. Where memory is capped, allocate with
+   `Vec.with_capacity`.
+3. `std.sys.Fs.stat` and `exists` don't follow symlinks, and `remove` also
+   removes an empty directory. Use the helpers in `state_atomic.blood`.
+4. A derived enum reader is more lenient than serde. Check new message types
+   with `blood-parity`.
+
+**Not proven:** macOS and arm64; `amber-core` in the static build, since nothing
+calls it yet; power loss on a real disk (simulated only); the daemon's deadline
+for unfinished frames. None of these checks run in CI yet (Phase 7).
+
+Next: Phase 3, the daemon core.

@@ -1,0 +1,321 @@
+// The control messages: tag 0 frames, externally tagged JSON exactly as
+// serde_json writes the Rust enum.
+namespace amber.proto
+
+@derive(std.Json, Eq)
+pub enum ControlMsg {
+    Hello,
+    ListSessions,
+    Create {
+        name: str,
+        cwd: str,
+        kind: str,
+        @std.Json(omit_empty)
+        title: Option<str>,
+    },
+    /// `raw_client` marks a plain-terminal client (`amber attach`), which
+    /// cannot safely replay historical alt-screen bytes (spec section 5).
+    Attach {
+        name: str,
+        raw_client: bool = false,
+        /// A small mosaic tile, not a full view: agent sessions get no backlog
+        /// plus a bounded repaint nudge, shell sessions a bounded tail.
+        preview: bool = false,
+        /// Delta-replay watermark. PRESENCE is the opt-in: a client that sends
+        /// it understands `AttachBacklog`; one that omits it (strict decoders)
+        /// keeps the legacy full replay and must never receive that variant.
+        @std.Json(omit_empty)
+        resume: Option<AttachResume>,
+    },
+    Detach { name: str },
+    /// Client -> daemon: mark a live terminal session as recently used. It
+    /// resumes only a memory-parked session, never a manual suspend.
+    Focus { name: str },
+    Resize { name: str, cols: u16, rows: u16 },
+    Kill { name: str },
+    Rename { from: str, to: str },
+    /// Client -> daemon: set or clear a session's friendly display title. Never
+    /// changes the daemon identity/name.
+    SetTitle { name: str, title: Option<str> },
+    /// Daemon -> client: a requested title was persisted. The explicit ack
+    /// tells a supporting daemon from an older one that skips `SetTitle`.
+    TitleSet { name: str, title: Option<str> },
+    /// Client -> daemon: an `amber run` supervisor reports its phase.
+    ReportRunState {
+        name: str,
+        state: str,
+        /// Monotonic per-supervisor sequence. `None` is the Rust build's 0, a
+        /// legacy fire-and-forget reporter, and is left out on the wire: never
+        /// store `Some(0)`. Others are acknowledged, and stale or duplicate
+        /// sequences cannot overwrite newer truth.
+        @std.Json(omit_empty)
+        seq: Option<u64>,
+    },
+    /// A Pi SessionStart/session_shutdown hook report. `pid` and
+    /// `pid_start_time` are claims until the daemon matches them to the nearest
+    /// Pi descendant of this session.
+    PiHook {
+        name: str,
+        event: str,
+        session_id: str,
+        session_file: Option<str>,
+        cwd: str,
+        pid: u32,
+        pid_start_time: u64 = 0,
+    },
+    /// Daemon reply to a validated `PiHook`.
+    PiHookAck { name: str },
+    /// Client -> daemon: an agent `SessionStart` hook just recorded a
+    /// conversation; capture the session NOW. Replied with `SnapshotOk`/`Error`
+    /// on the hook's own connection, never broadcast.
+    AgentHook { name: str },
+    /// Supervisor-only registration for the daemon's private control link.
+    SupervisorHello { name: str },
+    /// Daemon -> registered supervisor only; ignored if a client sends it.
+    SupervisorCommand { name: str, command: str },
+    /// Client -> daemon: park a claude session's child to free its RAM. The
+    /// session record, pty and attachments stay alive.
+    Suspend { name: str },
+    /// Client -> daemon: un-park a suspended claude session.
+    Resume { name: str },
+    /// Client -> daemon: protect a session from automatic parking (or clear
+    /// it). A manual `Suspend` still applies.
+    SetProtected { name: str, protected: bool },
+    /// Client -> daemon: set one pane's hard memory limit in MiB, or go back to
+    /// the default (`None`).
+    SetPaneMemoryLimit {
+        name: str,
+        mb: Option<u64>,
+    },
+    /// Client -> daemon: act on a pane paused for lack of memory. `since` is
+    /// the `PauseInfo.since` the user was shown, so that a late answer can't
+    /// act on a later pause.
+    ResolvePause { name: str, action: PauseAction, since: u64 },
+    /// Ask the daemon to flush a snapshot to the state store now.
+    Snapshot,
+    /// Daemon reply: the snapshot completed successfully.
+    SnapshotOk,
+    /// Client -> daemon: one-shot copy of a session's scrollback ring. The
+    /// reply is written off the connection read thread.
+    DumpBacklog { name: str },
+    /// Search the current retained rings; empty `names` means all sessions.
+    SearchScrollback {
+        request_id: u32,
+        query: str,
+        names: Vec<str> = [],
+        limit: u16 = 0,
+    },
+    /// Bounded printable search results. Daemon -> client only.
+    SearchResults {
+        request_id: u32,
+        query: str,
+        results: Vec<SearchResult>,
+    },
+    ListRecoveryEvents { limit: u16 = 0 },
+    ClearRecoveryEvents,
+    RecoveryEvents { events: Vec<RecoveryEvent> },
+    RecoveryEventsCleared,
+    /// Client -> daemon: list panes closed on this machine. Replied on the
+    /// requesting connection only, never a watcher broadcast.
+    ListClosed,
+    ClosedSessions { sessions: Vec<ClosedSessionInfo> },
+    /// Reopen one archived pane as a new session `name`.
+    ReopenClosed { id: str, name: str },
+    ForgetClosed { id: str },
+    /// Superseded by `Frame.Backlog` (wire tag 2) and no longer emitted, since
+    /// the bytes became a numeric JSON array. Retained so a new client still
+    /// understands an older daemon.
+    Backlog { name: str, data: Vec<u8> },
+    /// Client -> daemon: opt this connection in to pushed session-change events.
+    WatchSessions,
+    /// Client -> daemon: opt in to memory-pressure controls. Separate from
+    /// `WatchSessions` because older clients used strict decoders.
+    WatchMemoryPressure { version: u16 },
+    /// Client -> daemon: opt in to Pi semantic events. Separate for the same
+    /// reason.
+    WatchPiEvents { version: u16 },
+    /// Client -> daemon: opt in to `MemoryGuard` events. Same reason.
+    WatchMemoryGuard { version: u16 },
+    /// Pi extension -> daemon: register the semantic sideband for one live Pi
+    /// pane. Accepted only on the extension's private local connection.
+    PiBridgeHello { name: str },
+    /// GUI client -> daemon, then daemon -> registered Pi extension.
+    PiBridgeCommand { name: str, command: PiCommand },
+    /// Pi extension -> daemon -> Pi-capable clients. `event` is any JSON value,
+    /// held as its serde_json text (see `canonical_json`), which is what the
+    /// decoder stores; the encoder copies it.
+    PiEvent {
+        name: str,
+        seq: u64,
+        @std.Json(raw)
+        event: str,
+    },
+    /// Daemon -> Pi-capable clients: whether the live extension sideband exists.
+    PiBridgeStatus { name: str, available: bool },
+    /// Client -> daemon: request the full session set with metadata.
+    ListSessionsDetailed,
+    /// Daemon -> client: the full session set.
+    Sessions { sessions: Vec<SessionInfo> },
+    /// Daemon -> watchers: an incremental session-set delta.
+    SessionsChanged { added: Vec<SessionInfo>, removed: Vec<str> },
+    /// Daemon -> watchers: a session produced output (rate-limited, no bytes).
+    Activity { name: str },
+    /// Daemon -> watchers: a session's child-process-tree memory (KiB RSS).
+    /// `growing` flags a sustained upward trend.
+    MemoryStat {
+        name: str,
+        rss_kb: u64 = 0,
+        growing: bool = false,
+    },
+    /// Daemon -> guard watchers: something was killed, paused or resumed to
+    /// protect the machine.
+    MemoryGuard {
+        kind: MemoryGuardKind,
+        /// The pane. `None` for events about the whole machine.
+        name: Option<str>,
+        job: Option<JobInfo>,
+        /// The limit the pane reached. 0 when its limit was not the cause.
+        limit_kb: u64 = 0,
+        /// A higher limit worth offering, 0 for none.
+        suggested_limit_kb: u64 = 0,
+        /// Unix seconds.
+        at: u64 = 0,
+    },
+    /// Daemon -> watchers: aggregate memory pressure. `level` stays required so
+    /// a malformed sender cannot silently invent a pressure state.
+    MemoryPressure {
+        level: str,
+        current_kb: u64 = 0,
+        budget_kb: u64 = 0,
+        blocked: bool = false,
+    },
+    /// Daemon -> version-2 pressure watchers: host PSI pressure.
+    ResourcePressure {
+        level: ResourcePressureLevel,
+        causes: Vec<ResourcePressureCause>,
+        blocked: bool = false,
+    },
+    /// Daemon -> supervisor: an ordered run-state report was accepted.
+    RunStateAck { name: str, seq: u64 },
+    /// Daemon -> client: reply to an Attach that carried `resume`. Announces
+    /// the replay that follows as ONE `Data` frame: `full` means the whole
+    /// scrollback (reset the terminal first), `false` only the missing tail.
+    /// Sent ONLY to clients whose Attach carried `resume`.
+    AttachBacklog {
+        name: str,
+        epoch: Epoch,
+        end_offset: u64,
+        full: bool,
+    },
+    /// Client -> daemon: change the aggregate memory budget to `mb` MiB
+    /// (0 = auto). Replies `BudgetApplied` or `Error`.
+    SetMemoryBudget { mb: u64 },
+    /// Client -> daemon: report the current budget state.
+    GetMemoryBudget,
+    /// Daemon -> client: the memory-budget truth. `mb` is the CONFIGURED budget
+    /// (0 = auto), `effective_budget_kb` what the guardian uses now (0 = none),
+    /// `cgroup_limit_kb` the lowest finite ancestor cap (0 = none),
+    /// `session_high_kb` the default hard limit per pane (0 = off).
+    BudgetApplied {
+        mb: u64,
+        effective_budget_kb: u64 = 0,
+        cgroup_limit_kb: u64 = 0,
+        session_high_kb: u64 = 0,
+    },
+    /// Client -> daemon: which opt-in extensions does this peer support? A
+    /// missing reply means legacy behavior.
+    GetCapabilities,
+    /// Daemon -> client: the features this peer actually implements.
+    Capabilities { features: Vec<str> },
+    /// Client -> daemon: the detailed per-session memory report. Replied on
+    /// this connection only.
+    GetMemoryDetails,
+    MemoryDetails { report: MemoryDetailsReport },
+    /// Client -> daemon: list all panes, with the processes of the panes in
+    /// `open`. `request_id` comes back unchanged: one connection can serve
+    /// several browsers. An overloaded daemon may not answer.
+    GetTasks {
+        request_id: u64,
+        open: Vec<str> = [],
+        history: bool = false,
+    },
+    Tasks { request_id: u64, report: amber.tasks.TasksReport },
+    /// Client -> daemon: act on one process of one pane. `pid` and `start_time`
+    /// come from the list, so a process that took over the number is never
+    /// reached.
+    TaskAction {
+        request_id: u64,
+        pane: str,
+        pid: u32,
+        start_time: u64,
+        /// Also everything it started.
+        whole_tree: bool = false,
+        action: amber.tasks.TaskSignal,
+    },
+    /// Daemon -> client: how many processes the action reached. `error` is for
+    /// the user.
+    TaskActionDone {
+        request_id: u64,
+        reached: u32 = 0,
+        @std.Json(omit_empty)
+        error: Option<str>,
+    },
+    /// Client -> daemon: each agent provider's plan-quota snapshot, answered
+    /// from the 60 s poller cache, NEVER a live fetch on the read thread.
+    GetUsage,
+    /// Queue a coalesced background quota refresh; replies with the cache.
+    RefreshUsage,
+    /// Daemon -> client: the cached quota snapshot. Never broadcast.
+    Usage { providers: Vec<ProviderUsage> },
+    SessionList { names: Vec<str> },
+    Created { name: str },
+    Killed { name: str },
+    Exit { name: str, code: i32 },
+    Error { msg: str },
+}
+
+/// The variants without fields, by wire name.
+priv fn unit_control(name: str) -> Option<ControlMsg> {
+    match name {
+        "Hello" => .Some(ControlMsg.Hello),
+        "ListSessions" => .Some(ControlMsg.ListSessions),
+        "Snapshot" => .Some(ControlMsg.Snapshot),
+        "SnapshotOk" => .Some(ControlMsg.SnapshotOk),
+        "ClearRecoveryEvents" => .Some(ControlMsg.ClearRecoveryEvents),
+        "RecoveryEventsCleared" => .Some(ControlMsg.RecoveryEventsCleared),
+        "ListClosed" => .Some(ControlMsg.ListClosed),
+        "WatchSessions" => .Some(ControlMsg.WatchSessions),
+        "ListSessionsDetailed" => .Some(ControlMsg.ListSessionsDetailed),
+        "GetMemoryBudget" => .Some(ControlMsg.GetMemoryBudget),
+        "GetCapabilities" => .Some(ControlMsg.GetCapabilities),
+        "GetMemoryDetails" => .Some(ControlMsg.GetMemoryDetails),
+        "GetUsage" => .Some(ControlMsg.GetUsage),
+        "RefreshUsage" => .Some(ControlMsg.RefreshUsage),
+        _ => .None,
+    }
+}
+
+// Decides whether a control message that did not decode is an error or a
+// message from a newer peer. Kept exactly as in the Rust build, which omits 11
+// variants (PiHook, PiHookAck, SupervisorHello, SupervisorCommand, ListClosed,
+// ClosedSessions, ReopenClosed, ForgetClosed, GetUsage, RefreshUsage, Usage): a
+// malformed one of those is skipped like an unknown message. See
+// docs/blood-conversion.md; changing it would change what a connection survives.
+priv fn known_control_variant(name: str) -> bool {
+    match name {
+        "Hello" | "ListSessions" | "Create" | "Attach" | "Detach" | "Focus" | "Resize" | "Kill"
+        | "Rename" | "SetTitle" | "TitleSet" | "ReportRunState" | "Suspend" | "Resume"
+        | "SetProtected" | "SetPaneMemoryLimit" | "ResolvePause" | "Snapshot" | "SnapshotOk"
+        | "AgentHook" | "DumpBacklog" | "SearchScrollback" | "SearchResults"
+        | "ListRecoveryEvents" | "ClearRecoveryEvents" | "RecoveryEvents"
+        | "RecoveryEventsCleared" | "Backlog" | "WatchSessions" | "WatchMemoryPressure"
+        | "WatchPiEvents" | "WatchMemoryGuard" | "MemoryGuard" | "PiBridgeHello"
+        | "PiBridgeCommand" | "PiEvent" | "PiBridgeStatus" | "ListSessionsDetailed" | "Sessions"
+        | "SessionsChanged" | "Activity" | "MemoryStat" | "MemoryPressure" | "ResourcePressure"
+        | "RunStateAck" | "AttachBacklog" | "SetMemoryBudget" | "GetMemoryBudget"
+        | "BudgetApplied" | "GetCapabilities" | "Capabilities" | "GetMemoryDetails"
+        | "MemoryDetails" | "GetTasks" | "Tasks" | "TaskAction" | "TaskActionDone" | "SessionList"
+        | "Created" | "Killed" | "Exit" | "Error" => true,
+        _ => false,
+    }
+}

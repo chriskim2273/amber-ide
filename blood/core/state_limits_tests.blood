@@ -1,0 +1,76 @@
+/// The limits at their edges, one value on each side. The Rust tests only try
+/// values far from them.
+namespace amber.state
+
+priv fn closed_row(id: str, name: str, cwd: str, title: str, session_id: str, session_file: str) -> ClosedSession {
+    ClosedSession {
+        id: id.clone(), closed_at: 1, name: name.clone(), cwd: cwd.clone(), kind: .Pi,
+        title: .Some(title.clone()), session_id: .Some(session_id.clone()), session_file: .Some(session_file.clone()), agent_kind: .None,
+    }
+}
+
+priv fn accepted(record: ClosedSession) -> bool {
+    let checked: Result<ClosedSession, amber.Error> = try normalize_closed(record)
+    checked.is_ok()
+}
+
+test "closed_session_fields_are_limited_exactly" {
+    let id = "a".repeat(16)
+    assert accepted(closed_row(id, "n".repeat(200), "c".repeat(4096), "t".repeat(120), "s".repeat(200), "f".repeat(4096)))
+    assert !accepted(closed_row(id, "n".repeat(201), "/", "t", "s", "f"))
+    assert !accepted(closed_row(id, "n", "c".repeat(4097), "t", "s", "f"))
+    assert !accepted(closed_row(id, "n", "/", "t".repeat(121), "s", "f"))
+    assert !accepted(closed_row(id, "n", "/", "t", "s".repeat(201), "f"))
+    assert !accepted(closed_row(id, "n", "/", "t", "s", "f".repeat(4097)))
+    assert accepted(closed_row("a".repeat(64), "n", "/", "t", "s", "f"))
+    assert !accepted(closed_row("a".repeat(65), "n", "/", "t", "s", "f"))
+    assert !accepted(closed_row("a".repeat(15), "n", "/", "t", "s", "f"))
+}
+
+test "recovery_event_limits_and_list_sizes_are_exact" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let store = StateStore.new(dir)
+        defer { store.close() }
+        let many: Vec<amber.proto.RecoveryEvent> = []
+        for i in 0..500 {
+            let row = recovery("e")
+            row.sequence = i.to_u32()
+            many.push(row.clone())
+        }
+        write_json(store.recovery_events_path(), many)?
+        let long = recovery("")
+        long.event = "x".repeat(81)
+        long.session = .Some("s".repeat(201))
+        long.detail = "d".repeat(513)
+        let stored = store.append_recovery_event(long)?
+        assert stored.event.len() == 80
+        assert (stored.session ?? "").len() == 200
+        assert stored.detail.len() == 512
+        assert store.list_recovery_events(0)?.len() == 200
+        assert store.list_recovery_events(499)?.len() == 499
+        assert store.list_recovery_events(65535)?.len() == 500
+    }
+}
+
+test "the_memory_percentages_and_pane_limit_are_exact_at_their_edges" {
+    let c = MemoryConfig.default()
+    c.pause_below_pct = 2
+    c.clear_above_pct = 10
+    c.pane_max_mb = .Some(512)
+    let low = c.normalized()
+    assert low.pause_below_pct == 2 && low.clear_above_pct == 10 && low.pane_max_mb == .Some(512)
+    c.pause_below_pct = 30
+    c.clear_above_pct = 60
+    let high = c.normalized()
+    assert high.pause_below_pct == 30 && high.clear_above_pct == 60
+    c.pause_below_pct = 31
+    c.clear_above_pct = 61
+    c.pane_max_mb = .Some(511)
+    let out = c.normalized()
+    assert out.pause_below_pct == 8 && out.clear_above_pct == 25 && out.pane_max_mb == .None
+    c.pause_below_pct = 1
+    c.clear_above_pct = 9
+    let under = c.normalized()
+    assert under.pause_below_pct == 8 && under.clear_above_pct == 25
+}

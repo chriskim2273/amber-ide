@@ -1,0 +1,252 @@
+namespace amber.state
+
+test "rename_session_moves_every_artifact_and_rewrites_the_embedded_name" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let store = StateStore.new(dir)
+        defer {
+            store.close()
+        }
+        store.write_session(sample_session("amber-1-1-0-a"))?
+        store.write_claude("amber-1-1-0-a", sample_claude("sess-1", "/tmp", 1))?
+        let history = std.bytes.of_str("history")
+        store.write_scrollback("amber-1-1-0-a", history.view_of())?
+        let settings = std.path.join(dir, "claude/amber-1-1-0-a.settings.json")
+        put_file(settings, "{}")?
+
+        store.rename_session("amber-1-1-0-a", "amber-1-2-0-a")?
+
+        let .Some(moved) = store.read_session("amber-1-2-0-a")? else {
+            assert false
+            return ()
+        }
+        // embedded name must be rewritten
+        assert moved.name == "amber-1-2-0-a"
+        // other fields preserved
+        assert moved.cwd == "/tmp/proj"
+        assert store.read_session("amber-1-1-0-a")? == .None
+        assert recorded_id(store, "amber-1-2-0-a")? == .Some("sess-1")
+        assert store.read_claude("amber-1-1-0-a")? == .None
+        assert store.read_scrollback("amber-1-2-0-a")? == .Some(history.clone())
+        assert store.read_scrollback("amber-1-1-0-a")? == .None
+        assert path_exists(std.path.join(dir, "claude/amber-1-2-0-a.settings.json"))
+        assert !path_exists(settings)
+    }
+}
+
+/// A second store on the same directory renames, stopped right after the journal
+/// is written until the reader has looked.
+priv fn held_rename(root: str, ready: std.sync.Barrier, release: std.sync.Barrier) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let store = StateStore.new(root)
+    defer {
+        store.close()
+    }
+    let done = try store.rename_session_with_checkpoint("from", "to") { step =>
+        if step == 0 {
+            let _ = ready.wait()
+            let _ = release.wait()
+        }
+        .None
+    }
+    done.is_ok()
+}
+
+test "ordinary_list_does_not_consume_an_in_flight_rename_journal" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = temp_dir()?
+        let root = dir
+        let store = StateStore.new(root)
+        defer {
+            store.close()
+        }
+        store.write_session(sample_session("from"))?
+        let ready = std.sync.Barrier.new(2)
+        let release = std.sync.Barrier.new(2)
+
+        scope {
+            let worker = fork { held_rename(root, ready, release) }
+            let _ = ready.wait()
+            let names: Option<Vec<str>> = try session_names(store)
+            let journal_survived = path_exists(store.rename_journal_path())
+            let _ = release.wait()
+            assert std.tasks.Task.join_ok(move worker)
+            let expected: Vec<str> = ["from"]
+            assert names == .Some(expected)
+            // ordinary read consumed the live rename journal
+            assert journal_survived
+        }
+    }
+}
+
+test "committed_rename_survives_a_journal_unlink_failure" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let root = dir
+        let store = StateStore.new(root)
+        defer {
+            store.close()
+        }
+        let from = "amber-1-1-0-unlink"
+        let to = "amber-1-2-0-unlink"
+        store.write_session(sample_session(from))?
+
+        store.rename_session_with_checkpoint(from, to) { step =>
+            if step == 8 {
+                let done: Option<()> = try chmod("555", root)
+                assert done.is_some()
+            } else if step == 9 {
+                let done: Option<()> = try chmod("700", root)
+                assert done.is_some()
+            }
+            .None
+        }?
+
+        assert path_exists(store.rename_journal_path())
+        let expected: Vec<str> = [to.clone()]
+        assert session_names(store)? == expected
+        assert store.recover_pending_rename()?
+        store.rename_session(to, from)?
+        assert store.read_session(from)?.is_some()
+    }
+}
+
+priv fn full_source(store: StateStore, from: str, session_id: str) needs { std.sys.Fs, std.sys.Process } fails { amber.Error, std.sys.IoError } {
+    let meta = sample_session(from)
+    meta.kind = .Claude
+    store.write_session(meta)?
+    store.write_claude(from, sample_claude(session_id, "/tmp/proj", 1))?
+    put_file(store.claude_settings_path(from), "{}")?
+    let history = std.bytes.of_str("history")
+    store.write_scrollback(from, history.view_of())?
+}
+
+test "failed_losing_artifact_cleanup_keeps_journal_until_safe_retry" {
+    provide { std.sys.Host } {
+        let from = "amber-1-1-0-cleanup"
+        let to = "amber-1-2-0-cleanup"
+        for artifact in 0..3 {
+            let dir = temp_dir()?
+            let store = StateStore.new(dir)
+            defer {
+                store.close()
+            }
+            full_source(store, from, "conversation-survives")?
+            let artifacts: Vec<str> = [store.claude_path(from), store.claude_settings_path(from), store.scrollback_path(from)]
+            let losing = artifacts[artifact].clone()
+
+            store.rename_session_with_checkpoint(from, to) { step =>
+                if step == 5 {
+                    assert (try std.sys.Fs.remove(losing)).is_ok()
+                    assert (try std.sys.Fs.create_dir(losing)).is_ok()
+                }
+                .None
+            }?
+
+            // artifact $artifact lost ownership
+            assert path_exists(store.rename_journal_path())
+            let expected: Vec<str> = [to.clone()]
+            assert session_names(store)? == expected
+            assert !store.recover_pending_rename()?
+            assert path_exists(store.rename_journal_path())
+
+            std.sys.Fs.remove(losing)?
+            assert store.recover_pending_rename()?
+            assert !path_exists(store.rename_journal_path())
+            store.rename_session(to, from)?
+            assert recorded_id(store, from)? == .Some("conversation-survives")
+            let history = std.bytes.of_str("history")
+            assert store.read_scrollback(from)? == .Some(history.clone())
+            assert path_exists(store.claude_settings_path(from))
+        }
+    }
+}
+
+test "every_rename_crash_point_restores_exactly_one_name_with_its_resume_record" {
+    provide { std.sys.Host } {
+        let from = "amber-1-1-0-crash"
+        let to = "amber-1-2-0-crash"
+
+        // Interrupt right after each change, as a crash would: no rollback runs.
+        for stop_after in 0..10 {
+            let dir = temp_dir()?
+            let store = StateStore.new(dir)
+            defer {
+                store.close()
+            }
+            full_source(store, from, "conversation-survives")?
+
+            let step: u32 = 0
+            let result = try store.rename_session_with_checkpoint(from, to) { _at =>
+                let should_stop = step == stop_after.to_u32()
+                step += 1
+                if should_stop { .Some("injected crash") } else { .None }
+            }
+            // checkpoint $stop_after did not interrupt
+            assert result.is_err()
+
+            let _ = store.recover_pending_rename()?
+            let restored = store.list_sessions()?
+            // checkpoint $stop_after must restore exactly one session
+            assert restored.len() == 1
+            let name = restored[0].name.clone()
+            assert name == from || name == to
+            // checkpoint $stop_after: $name metadata has no matching resume record
+            assert recorded_id(store, name)? == .Some("conversation-survives")
+        }
+    }
+}
+
+test "rename_session_never_clobbers_orphaned_destination_metadata" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let store = StateStore.new(dir)
+        defer {
+            store.close()
+        }
+        store.write_session(sample_session("from"))?
+        let occupied = sample_session("to")
+        occupied.updated = 99
+        store.write_session(occupied)?
+
+        assert (try store.rename_session("from", "to")).is_err()
+        let .Some(source) = store.read_session("from")? else {
+            assert false
+            return ()
+        }
+        assert source.name == "from"
+        let .Some(target) = store.read_session("to")? else {
+            assert false
+            return ()
+        }
+        assert target.updated == 99
+    }
+}
+
+test "rename_session_tolerates_missing_optional_artifacts" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let store = StateStore.new(dir)
+        defer {
+            store.close()
+        }
+        store.write_session(sample_session("bare"))?
+        store.rename_session("bare", "bare-moved")?
+        assert store.read_session("bare")? == .None
+        let .Some(moved) = store.read_session("bare-moved")? else {
+            assert false
+            return ()
+        }
+        assert moved.name == "bare-moved"
+    }
+}
+
+test "rename_session_errors_when_the_source_is_missing" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let store = StateStore.new(dir)
+        defer {
+            store.close()
+        }
+        assert (try store.rename_session("ghost", "somewhere")).is_err()
+    }
+}

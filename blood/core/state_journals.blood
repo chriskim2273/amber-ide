@@ -1,0 +1,236 @@
+//! The two journals: recovery events and closed panes. Each rewrite of a file is
+//! atomic, and its lock covers the whole read-modify-write.
+namespace amber.state
+
+priv const RECOVERY_EVENT_CAP: u64 = 500
+priv const RECOVERY_DETAIL_CAP: u64 = 512
+priv const CLOSED_SESSION_CAP: u64 = 30
+priv const CLOSED_NAME_MAX: u64 = 200
+priv const CLOSED_PATH_MAX: u64 = 4096
+priv const CLOSED_TITLE_MAX: u64 = 120
+
+/// Whether `text` holds a control character.
+priv fn has_control(text: str) -> bool {
+    for c in text.chars() {
+        let u: u32 = c
+        if amber.is_control(u) {
+            return true
+        }
+    }
+    false
+}
+
+/// The first `max` characters.
+priv fn take_chars(s: str, max: u64) -> str {
+    let at: u64 = 0
+    let taken: u64 = 0
+    while at < s.len() && taken < max {
+        at += std.text.decode_char(s, at).len
+        taken += 1
+    }
+    s[0..at].clone()
+}
+
+priv fn is_closed_id(id: str) -> bool {
+    if id.len() < 16 || id.len() > 64 {
+        return false
+    }
+    for i in 0..id.len() {
+        let byte: u8 = id.byte(i)
+        if !((byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f')) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_closed_token(value: str, max: u64) -> bool {
+    !value.is_empty() && value.len() <= max && !value.contains("/") && !value.contains("\\") && !has_control(value)
+}
+
+priv fn normalize_closed(record: ClosedSession) -> ClosedSession fails { amber.Error } {
+    let out = record.clone()
+    if !is_closed_id(out.id) {
+        fail amber.Error { message: "closed session id is not 16-64 lowercase hex characters" }
+    }
+    if !is_closed_token(out.name, CLOSED_NAME_MAX) {
+        fail amber.Error { message: "closed session name is empty, too long, or contains a control or slash" }
+    }
+    if out.cwd.is_empty() || out.cwd.len() > CLOSED_PATH_MAX || has_control(out.cwd) {
+        fail amber.Error { message: "closed session cwd is empty, too long, or contains a control character" }
+    }
+    let title: Option<str> = .None
+    if record.title is .Some(written) {
+        let trimmed = amber.trim_white_space(written)
+        if !trimmed.is_empty() {
+            if trimmed.len() > CLOSED_TITLE_MAX || has_control(trimmed) {
+                fail amber.Error { message: "closed session title is too long or contains a control character" }
+            }
+            title = .Some(trimmed.clone())
+        }
+    }
+    out.title = move title
+    if record.session_id is .Some(id) {
+        if !is_closed_token(id, CLOSED_NAME_MAX) {
+            fail amber.Error { message: "closed session id is empty, too long, or contains a control or slash" }
+        }
+    }
+    if record.session_file is .Some(path) {
+        if path.is_empty() || path.len() > CLOSED_PATH_MAX || has_control(path) {
+            fail amber.Error { message: "closed session file is empty, too long, or contains a control character" }
+        }
+    }
+    out
+}
+
+/// One element of a JSON array, kept as its own text so that one bad row can be
+/// skipped.
+@derive(std.Json)
+@std.Json(transparent)
+priv struct RawRow {
+    @std.Json(raw)
+    json: str
+}
+
+fn StateStore.load_closed_rows(s: StateStore) -> Vec<ClosedSession> needs { std.sys.Fs } fails { amber.Error } {
+    let rows: Vec<ClosedSession> = []
+    let .Some(text) = read_optional_text(s.closed_sessions_path())? else {
+        return rows
+    }
+    if amber.trim_white_space(text).is_empty() {
+        return rows
+    }
+    let values: Vec<RawRow> = std.json.decode<Vec<RawRow>>(text) catch {
+        std.json.Bad { at, field, expected, found } => fail amber.Error { message: "${std.json.Bad { at, field, expected, found }}" }
+    }
+    for value in values {
+        // A record that fails is skipped: one corrupt row cannot hide the rest.
+        let row: Result<ClosedSession, std.json.Bad> = try std.json.decode<ClosedSession>(value.json)
+        if row is .Ok(decoded) {
+            let normal: Result<ClosedSession, amber.Error> = try normalize_closed(decoded)
+            if normal is .Ok(checked) {
+                rows.push(checked.clone())
+            }
+        }
+    }
+    rows
+}
+
+/// Put `record` at the front; the same id replaces its old row, and past the cap
+/// the oldest row goes. The caller holds `closed_lock`.
+fn StateStore.put_closed_front(s: StateStore, record: ClosedSession) needs { std.sys.Fs, std.sys.Process } fails { amber.Error } {
+    let rows: Vec<ClosedSession> = [record.clone()]
+    for row in s.load_closed_rows()? {
+        if row.id != record.id && rows.len() < CLOSED_SESSION_CAP {
+            rows.push(row.clone())
+        }
+    }
+    write_json(s.closed_sessions_path(), rows)?
+}
+
+/// Record a closed pane at the front of the journal.
+pub fn StateStore.archive_closed(s: StateStore, record: ClosedSession) needs { std.sys.Fs, std.sys.Process } fails { amber.Error } {
+    s.closed_lock.with { _ =>
+        let checked = normalize_closed(record)?
+        s.put_closed_front(checked)?
+    }
+}
+
+/// Newest first.
+pub fn StateStore.list_closed(s: StateStore) -> Vec<ClosedSession> needs { std.sys.Fs } fails { amber.Error } {
+    s.closed_lock.with { _ => s.load_closed_rows()? }
+}
+
+/// Remove one row and return it. A missing id is `None`.
+pub fn StateStore.take_closed(s: StateStore, id: str) -> Option<ClosedSession> needs { std.sys.Fs, std.sys.Process } fails { amber.Error } {
+    s.closed_lock.with { _ =>
+        let taken: Option<ClosedSession> = .None
+        let kept: Vec<ClosedSession> = []
+        for row in s.load_closed_rows()? {
+            if taken.is_none() && row.id == id {
+                taken = .Some(row.clone())
+            } else {
+                kept.push(row.clone())
+            }
+        }
+        if taken.is_some() {
+            write_json(s.closed_sessions_path(), kept)?
+        }
+        taken
+    }
+}
+
+/// Put a taken row back at the front, when reopen failed after consuming it.
+pub fn StateStore.restore_closed(s: StateStore, record: ClosedSession) needs { std.sys.Fs, std.sys.Process } fails { amber.Error } {
+    s.archive_closed(record)?
+}
+
+/// Drop one row; a missing id is success.
+pub fn StateStore.forget_closed(s: StateStore, id: str) needs { std.sys.Fs, std.sys.Process } fails { amber.Error } {
+    s.closed_lock.with { _ =>
+        let rows = s.load_closed_rows()?
+        let kept: Vec<ClosedSession> = []
+        for row in rows {
+            if row.id != id {
+                kept.push(row.clone())
+            }
+        }
+        if kept.len() != rows.len() {
+            write_json(s.closed_sessions_path(), kept)?
+        }
+    }
+}
+
+fn StateStore.load_recovery_events(s: StateStore) -> Vec<amber.proto.RecoveryEvent> needs { std.sys.Fs } fails { amber.Error } {
+    match read_json<Vec<amber.proto.RecoveryEvent>>(s.recovery_events_path())? {
+        .Some(events) => events.clone(),
+        .None => [],
+    }
+}
+
+/// Append one lifecycle record as a bounded atomic transaction. The store
+/// assigns the sequence and cuts long fields.
+pub fn StateStore.append_recovery_event(s: StateStore, event: amber.proto.RecoveryEvent) -> amber.proto.RecoveryEvent needs { std.sys.Fs, std.sys.Process } fails { amber.Error } {
+    s.recovery_lock.with { _ =>
+        let events = s.load_recovery_events()?
+        let stored = event.clone()
+        stored.sequence = 1
+        if events.len() > 0 {
+            let previous = events[events.len() - 1].sequence
+            if previous < std.u32.MAX {
+                stored.sequence = previous + 1
+            }
+        }
+        if stored.level != "warning" && stored.level != "error" {
+            stored.level = "info"
+        }
+        stored.event = take_chars(event.event, 80)
+        if event.session is .Some(session) {
+            stored.session = .Some(take_chars(session, 200))
+        }
+        stored.detail = take_chars(event.detail, RECOVERY_DETAIL_CAP)
+        events.push(stored.clone())
+        if events.len() > RECOVERY_EVENT_CAP {
+            events = events.slice(events.len() - RECOVERY_EVENT_CAP, events.len())
+        }
+        write_json(s.recovery_events_path(), events)?
+        stored
+    }
+}
+
+/// The newest `limit` events in file order; 0 means 200.
+pub fn StateStore.list_recovery_events(s: StateStore, limit: u16) -> Vec<amber.proto.RecoveryEvent> needs { std.sys.Fs } fails { amber.Error } {
+    s.recovery_lock.with { _ =>
+        let events = s.load_recovery_events()?
+        let wanted: u64 = if limit == 0 { 200 } else { std.num.min(limit.to_u64(), RECOVERY_EVENT_CAP) }
+        let start = std.u64.saturating_sub(events.len(), wanted)
+        events.slice(start, events.len())
+    }
+}
+
+pub fn StateStore.clear_recovery_events(s: StateStore) needs { std.sys.Fs, std.sys.Process } fails { amber.Error } {
+    s.recovery_lock.with { _ =>
+        let none: Vec<amber.proto.RecoveryEvent> = []
+        write_json(s.recovery_events_path(), none)?
+    }
+}

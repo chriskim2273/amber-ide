@@ -1,0 +1,13 @@
+namespace amber
+
+/// A failure described for a person, as `anyhow::Error` is in the Rust build.
+/// Code that has to tell failures apart uses its own enum instead.
+pub struct Error {
+    pub message: str
+}
+
+impl std.Show for Error {
+    fn show(x: Error, mut out: str) {
+        out.push(x.message)
+    }
+}

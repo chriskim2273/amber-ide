@@ -1,0 +1,383 @@
+/// Workers that misbehave on purpose, for host/check.sh. Reachable only from a
+/// binary built with `build.sh --selftest`: a normal main.c never calls
+/// `amber_selftest`.
+namespace amber.host
+
+pub enum Probe {
+    /// Registers a descriptor, allocates `words` u64 in its own frame, and
+    /// traps in a callee: 1 index, 2 overflow, 3 division, 4 assert.
+    Trap { kind: u64, words: u64 }
+    /// Registers a descriptor and ends normally with `value`.
+    Echo { value: u32 }
+    /// Traps while it holds the lock.
+    Lock { lock: std.sync.Shared<std.sync.Mutex<u64>> }
+    /// Starts a trapping worker, joins it, and answers its trap code.
+    Nest
+    /// Registers a descriptor and stays until the file appears.
+    Stay { until: str }
+}
+
+fn discard_probe(move probe: Probe) {
+    match move probe {
+        Probe.Lock { lock } => std.sync.Shared.release_mutex(move lock),
+        Probe.Trap { kind, words } => (),
+        Probe.Echo { value } => (),
+        Probe.Nest => (),
+        Probe.Stay { until } => (),
+    }
+}
+
+fn open_one(scope: Scope) needs { std.sys.Fs } {
+    try {
+        scope.own(std.os.into_raw(std.sys.Fs.open("/dev/null", .Read)?))
+    } catch {
+        std.sys.IoError { .. } => assert false,
+    }
+}
+
+/// `x` is at least 1.
+fn trap_now(kind: u64, x: u64) -> u64 {
+    if kind == 1u64 {
+        let one: Vec<u64> = [1u64]
+        one[x]
+    } else if kind == 2u64 {
+        std.u64.MAX + x
+    } else if kind == 3u64 {
+        x / (x - x)
+    } else {
+        assert x == 0u64
+        x
+    }
+}
+
+fn run_probe(move probe: Probe, scope: Scope) -> u32 needs { std.sys.Stdio, std.sys.Fs, std.sys.Threads, std.sys.Clock, Native } {
+    match move probe {
+        Probe.Trap { kind, words } => {
+            open_one(scope)
+            let held: Vec<u64> = Vec.filled(words, 1u64)
+            let n: u64 = trap_now(kind, held.len() + 1u64)
+            std.sys.Stdio.eprintln("did not trap: ${n + held.len()}")
+            0u32
+        }
+        Probe.Echo { value } => {
+            open_one(scope)
+            value
+        }
+        Probe.Lock { lock } => {
+            std.sync.Shared.with_mutex(lock) { mut held => held = held + trap_now(1u64, 1u64) }
+            std.sync.Shared.release_mutex(move lock)
+            0u32
+        }
+        Probe.Nest => match run_one("inner", Probe.Trap { kind: 3u64, words: 0u64 }) {
+            .Done { status } => 0u32,
+            .Trapped { code } => code,
+        },
+        Probe.Stay { until } => {
+            open_one(scope)
+            loop {
+                if std.sys.Fs.exists(until) catch { std.sys.IoError { .. } => true } {
+                    break
+                }
+                std.time.sleep(std.time.millis(1i64))
+            }
+            0u32
+        }
+    }
+}
+
+fn run_one(name: str, move probe: Probe) -> Outcome needs { std.sys.Threads, std.sys.Stdio, Native } {
+    try {
+        join(spawn(name, Work.Probe { probe: move probe }, [])?)
+    } catch {
+        amber.Error { message } => {
+            std.sys.Stdio.eprintln(message)
+            .Done { status: 999_999u32 }
+        }
+    }
+}
+
+fn outcome_text(o: Outcome) -> str {
+    match o {
+        .Done { status } => "done $status",
+        .Trapped { code } => "trapped $code",
+    }
+}
+
+/// `/proc/self/<file>` value after `key`, or "?".
+fn status_field(key: str) -> str needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text("/proc/thread-self/status") catch {
+        std.sys.IoError { .. } => "unreadable",
+        std.Malformed { at } => "unreadable",
+    }
+    for line in text.lines() {
+        if line.starts_with(key) {
+            return line[key.len()..line.len()].trim().clone()
+        }
+    }
+    "?"
+}
+
+fn entries(dir: str) -> u64 needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.list(dir)?.len()
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+}
+
+fn mappings() -> u64 needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text("/proc/self/maps") catch {
+        std.sys.IoError { .. } => "unreadable",
+        std.Malformed { at } => "unreadable",
+    }
+    text.lines().len()
+}
+
+fn kb(key: str) -> str needs { std.sys.Fs } {
+    status_field(key).replace(" kB", "")
+}
+
+/// One line: threads, descriptors, mappings and memory in KiB.
+fn print_state(label: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    // A joined thread can stay listed for a moment while the kernel removes it,
+    // so wait for the count to settle. One that is really left over stays.
+    let threads: u64 = entries("/proc/self/task")
+    for i in 0..1000u64 {
+        if threads == 1u64 {
+            break
+        }
+        std.time.sleep(std.time.millis(1i64))
+        threads = entries("/proc/self/task")
+    }
+    // Includes the descriptor that reads the directory, each time.
+    let fds: u64 = entries("/proc/self/fd")
+    let maps: u64 = mappings()
+    let size: str = kb("VmSize:")
+    let data: str = kb("VmData:")
+    let rss: str = kb("VmRSS:")
+    std.sys.Stdio.eprintln("$label threads=$threads fds=$fds maps=$maps vmsize=$size vmdata=$data vmrss=$rss")
+}
+
+/// `n` workers one after the other; `kind` 0 cycles through all four traps.
+/// Answers how many did not trap with the expected code.
+fn trap_row(n: u64, kind: u64, words: u64) -> u64 needs { std.sys.Threads, std.sys.Stdio, Native } {
+    let wrong: u64 = 0u64
+    for i in 0..n {
+        let k: u64 = if kind == 0u64 { 1u64 + i % 4u64 } else { kind }
+        let expected: u32 = if k == 1u64 {
+            4u32
+        } else if k == 2u64 {
+            1u32
+        } else if k == 3u64 {
+            2u32
+        } else {
+            9u32
+        }
+        match run_one("trap-$i", Probe.Trap { kind: k, words }) {
+            .Done { status } => wrong += 1u64,
+            .Trapped { code } => if code != expected {
+                wrong += 1u64
+            },
+        }
+    }
+    wrong
+}
+
+/// `n` workers alive at once, every second one trapping, reaped as they end.
+fn crowd(n: u64) needs { std.sys.Threads, std.sys.Stdio, std.sys.Clock, Native } {
+    let workers: Vec<Worker> = []
+    for i in 0..n {
+        let probe: Probe = if i % 2u64 == 0u64 {
+            Probe.Trap { kind: 1u64, words: 16u64 }
+        } else {
+            Probe.Echo { value: 1u32 }
+        }
+        try {
+            workers.push(spawn("crowd-$i", Work.Probe { probe: move probe }, [])?)
+        } catch {
+            amber.Error { message } => std.sys.Stdio.eprintln(message),
+        }
+    }
+    let trapped: u64 = 0u64
+    let done: u64 = 0u64
+    while !workers.is_empty() {
+        for ended in reap_finished(mut workers) {
+            match ended.outcome {
+                .Done { status } => done += status.to_u64(),
+                .Trapped { code } => trapped += 1u64,
+            }
+        }
+        std.time.sleep(std.time.millis(1i64))
+    }
+    std.sys.Stdio.eprintln("crowd trapped=$trapped done=$done")
+}
+
+fn number(args: Vec<std.bytes.Bytes>, i: u64) -> u64 {
+    if i >= args.len() {
+        return 0u64
+    }
+    try {
+        std.num.parse_u64(std.text.from_utf8_slice(args[i].view_of())?)?
+    } catch {
+        std.Malformed { at } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+}
+
+fn word(args: Vec<std.bytes.Bytes>, i: u64) -> str {
+    if i >= args.len() {
+        return ""
+    }
+    try {
+        std.text.from_utf8_slice(args[i].view_of())?
+    } catch {
+        std.Malformed { at } => "not utf-8",
+    }
+}
+
+fn selftest(args: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Threads, std.sys.Stdio, std.sys.Fs, std.sys.Clock, Native } {
+    let what: str = word(args, 0u64)
+    if what == "args" {
+        // Each remaining argument as hex, one per line.
+        for i in 1..args.len() {
+            let hex: str = std.enc.hex_str(args[i].view_of())
+            std.sys.Stdio.eprintln("arg $hex")
+        }
+        0u8
+    } else if what == "signals" {
+        let blocked: str = status_field("SigBlk:")
+        let ignored: str = status_field("SigIgn:")
+        let caught: str = status_field("SigCgt:")
+        let threads: u64 = entries("/proc/self/task")
+        std.sys.Stdio.eprintln("main blocked=$blocked ignored=$ignored caught=$caught threads=$threads")
+        0u8
+    } else if what == "traps" {
+        // traps N KIND WORDS: a warm-up first, so that only growth is counted.
+        let n: u64 = number(args, 1u64)
+        let kind: u64 = number(args, 2u64)
+        let words: u64 = number(args, 3u64)
+        let wrong: u64 = trap_row(50u64, kind, words)
+        print_state("before")
+        wrong += trap_row(n, kind, words)
+        print_state("after")
+        std.sys.Stdio.eprintln("traps=$n wrong=$wrong")
+        0u8
+    } else if what == "echo" {
+        let n: u64 = number(args, 1u64)
+        let sum: u64 = 0u64
+        print_state("before")
+        for i in 0..n {
+            match run_one("echo-$i", Probe.Echo { value: i.to_u32() }) {
+                .Done { status } => sum += status.to_u64(),
+                .Trapped { code } => std.sys.Stdio.eprintln("trapped $code"),
+            }
+        }
+        print_state("after")
+        std.sys.Stdio.eprintln("echo sum=$sum")
+        0u8
+    } else if what == "crowd" {
+        print_state("before")
+        crowd(number(args, 1u64))
+        print_state("after")
+        0u8
+    } else if what == "nest" {
+        let text: str = outcome_text(run_one("outer", Probe.Nest))
+        std.sys.Stdio.eprintln("nest $text")
+        0u8
+    } else if what == "backstop" {
+        // A trap outside the export, which only the join can see.
+        let scope: Scope = Scope.open([])
+        match std.sys.Thread.spawn(1u64, { move x => trap_now(1u64, x) }) {
+            .Ok(thread) => {
+                let raw: Worker = Worker { name: "raw", thread: keep(move thread), scope }
+                for i in 0..2000u64 {
+                    if finished(raw) {
+                        break
+                    }
+                    std.time.sleep(std.time.millis(1i64))
+                }
+                std.sys.Stdio.eprintln("backstop finished=${finished(raw)}")
+                let text: str = outcome_text(join(move raw))
+                std.sys.Stdio.eprintln("backstop $text")
+            }
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, error } = move e
+                std.sys.Stdio.eprintln("spawn failed")
+            }
+        }
+        0u8
+    } else if what == "stay" {
+        // stay FILE: a long-lived worker is seen only once it has ended.
+        let until: str = word(args, 1u64)
+        let workers: Vec<Worker> = []
+        try {
+            workers.push(spawn("timer", Work.Probe { probe: Probe.Stay { until: until.clone() } }, [])?)
+        } catch {
+            amber.Error { message } => std.sys.Stdio.eprintln(message),
+        }
+        std.time.sleep(std.time.millis(20i64))
+        let early: u64 = reap_finished(mut workers).len()
+        std.sys.Stdio.eprintln("early=$early running=${workers.len()}")
+        try {
+            std.sys.write_text(until, "")?
+        } catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("cannot write $until"),
+        }
+        while !workers.is_empty() {
+            for ended in reap_finished(mut workers) {
+                std.sys.Stdio.eprintln("ended ${ended.name} ${outcome_text(ended.outcome)}")
+            }
+            std.time.sleep(std.time.millis(1i64))
+        }
+        0u8
+    } else if what == "nothread" {
+        // Run under a process limit of 1: the spawn must fail and close `fds`.
+        let before: u64 = entries("/proc/self/fd")
+        let given: Vec<i32> = []
+        try {
+            given.push(std.os.into_raw(std.sys.Fs.open("/dev/null", .Read)?))
+        } catch {
+            std.sys.IoError { .. } => assert false,
+        }
+        let workers: Vec<Worker> = []
+        try {
+            workers.push(spawn("never", Work.Probe { probe: Probe.Echo { value: 1u32 } }, move given)?)
+        } catch {
+            amber.Error { message } => std.sys.Stdio.eprintln(message),
+        }
+        let closed: bool = entries("/proc/self/fd") == before
+        std.sys.Stdio.eprintln("nothread closed=$closed")
+        for ended in reap_finished(mut workers) {
+            std.sys.Stdio.eprintln("ended ${ended.name}")
+        }
+        0u8
+    } else if what == "lock" {
+        let lock: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(1u64)
+        abort_if_poisoned(lock, "healthy")
+        let text: str = outcome_text(run_one("locker", Probe.Lock { lock: lock.share() }))
+        std.sys.Stdio.eprintln("locker $text poisoned=${poisoned(lock)}")
+        // Without the check, the next locker traps too; still contained.
+        let next: str = outcome_text(run_one("second", Probe.Lock { lock: lock.share() }))
+        std.sys.Stdio.eprintln("second $next")
+        abort_if_poisoned(lock, "session table")
+        std.sys.Stdio.eprintln("NOT ABORTED")
+        std.sync.Shared.release_mutex(move lock)
+        0u8
+    } else if what == "main-trap" {
+        let n: u64 = trap_now(2u64, number(args, 1u64) + 1u64)
+        std.sys.Stdio.eprintln("did not trap: $n")
+        0u8
+    } else {
+        std.sys.Stdio.eprintln("unknown self-test '$what'")
+        2u8
+    }
+}
+
+@export("amber_selftest")
+pub fn amber_selftest(args: [u8]) -> i32 {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, Native } {
+            1i32 + selftest(split_args(args)).to_i32()
+        }
+    }
+}

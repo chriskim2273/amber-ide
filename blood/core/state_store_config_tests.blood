@@ -1,0 +1,60 @@
+//! The store's config tests. The other `config_*` tests of `state.rs` are with
+//! the configuration.
+namespace amber.state
+
+test "config_default_when_missing" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let store = StateStore.new(dir)
+        defer {
+            store.close()
+        }
+        let cfg = store.load_config()?
+        assert cfg == Config.default()
+        // Loading a missing config must not write one.
+        assert !path_exists(std.path.join(dir, "config.toml"))
+    }
+}
+
+// Not a Rust test: the store's own half of the config tests, whose text half is
+// with the configuration.
+test "store_config_file_is_saved_read_back_and_reported" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let store = StateStore.new(dir)
+        defer {
+            store.close()
+        }
+        assert store.config_stamp() == .None
+        assert !store.sets_unused_soft_limit()
+        assert store.unusable_memory_settings().is_empty()
+
+        let cfg = Config.default()
+        cfg.snapshot_interval_secs = 3
+        store.save_config(cfg)?
+        assert store.load_config()? == cfg
+        assert store.config_stamp().is_some()
+        let (loaded, normalized) = store.load_config_with_diagnostics()?
+        assert loaded == cfg
+        assert !normalized
+
+        put_file(std.path.join(dir, "config.toml"), "not = [valid")?
+        assert (try store.load_config()).is_err()
+    }
+}
+
+// Not a Rust test: Rust gets this from `toml::to_string_pretty` failing.
+test "store_config_out_of_range_number_keeps_the_old_file" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let store = StateStore.new(dir)
+        defer {
+            store.close()
+        }
+        store.save_config(Config.default())?
+        let cfg = Config.default()
+        cfg.scrollback_bytes = std.u64.MAX
+        assert (try store.save_config(cfg)).is_err()
+        assert store.load_config()? == Config.default()
+    }
+}

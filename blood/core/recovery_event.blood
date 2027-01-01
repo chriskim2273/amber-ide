@@ -1,0 +1,22 @@
+namespace amber.proto
+
+/// One bounded daemon lifecycle or recovery record, kept across restarts.
+@derive(std.Json, Eq)
+pub struct RecoveryEvent {
+    pub at: u64
+    pub sequence: u32 = 0
+    pub level: str
+    pub event: str
+    @std.Json(omit_empty)
+    pub session: Option<str>
+    pub detail: str
+    @std.Json(omit_empty)
+    pub code: Option<i32>
+}
+
+test "recovery event keeps the wire shape" {
+    let bare = std.json.decode<RecoveryEvent>("{\"at\":1,\"level\":\"info\",\"event\":\"e\",\"detail\":\"d\"}")?
+    assert std.json.encode(bare) == "{\"at\":1,\"sequence\":0,\"level\":\"info\",\"event\":\"e\",\"detail\":\"d\"}"
+    let full = "{\"at\":1,\"sequence\":2,\"level\":\"warn\",\"event\":\"e\",\"session\":\"s\",\"detail\":\"d\",\"code\":-9}"
+    assert std.json.encode(std.json.decode<RecoveryEvent>(full)?) == full
+}

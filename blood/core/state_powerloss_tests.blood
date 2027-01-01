@@ -1,0 +1,114 @@
+/// Power loss, on the simulated disk: what was not fsynced may be gone. The
+/// Rust build has no counterpart; these notice a missing or misplaced fsync,
+/// which no test on a real file system can.
+namespace amber.state
+
+/// Each seed lands a different mix of unsynced data and names.
+priv const CRASH_SEEDS: u64 = 64
+
+/// Write without the code under test: data, then the file, then the directory.
+priv fn durable_file(path: str, text: str) needs { std.sys.Fs } fails { amber.Error } {
+    try {
+        let parent = std.path.parent(path) catch { std.NotFound { .. } => "/" }
+        std.sys.Fs.make_dir_all(parent)?
+        let fd = std.sys.Fs.open(path, .CreateNew)?
+        defer {
+            std.sys.Fs.close_quiet(move fd)
+        }
+        let bytes = std.bytes.of_str(text)
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        std.sys.Fs.sync(fd, .Stable)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+    } catch {
+        std.sys.IoError { kind, path: at } => fail io_error(std.sys.IoError { kind, path: at })
+    }
+}
+
+test "atomic_write_survives_power_loss_once_it_returned" {
+    provide { std.sys.Host } {
+        for seed in 0..CRASH_SEEDS {
+            provide { std.sim.SimDisk, std.sys.SimFs } {
+                durable_file("/s/f", "old")?
+                StateStore.atomic_write("/s/f", std.bytes.of_str("new").view_of())?
+                std.sim.Disk.crash(seed)
+                assert file_text("/s/f") == "new"
+            }
+        }
+    }
+}
+
+priv fn seed_rename() needs { std.sys.Fs } fails { amber.Error } {
+    let meta = sample_session("a")
+    durable_file("/s/sessions/a.json", std.json.encode_pretty(meta))?
+    durable_file("/s/claude/a.json", std.json.encode_pretty(sample_claude("id-a", "/tmp", 1)))?
+    durable_file("/s/claude/a.settings.json", "{}")?
+    durable_file("/s/scrollback/a.bin", "history")?
+}
+
+/// Restart, recover, and check that exactly one name is left, with everything.
+priv fn one_complete_session() -> bool needs { std.sys.Fs, std.sys.Stdio } fails { amber.Error } {
+    let store = StateStore.new("/s")
+    defer { store.close() }
+    let _ = store.recover_pending_rename()?
+    let names = session_names(store)?
+    if names.len() != 1 {
+        return false
+    }
+    let name = names[0].clone()
+    recorded_id(store, name)? == .Some("id-a")
+        && file_text("/s/claude/$name.settings.json") == "{}"
+        && file_text("/s/scrollback/$name.bin") == "history"
+}
+
+test "rename_session_survives_power_loss_once_it_returned" {
+    provide { std.sys.Host } {
+        for seed in 0..CRASH_SEEDS {
+            provide { std.sim.SimDisk, std.sys.SimFs } {
+                seed_rename()?
+                let store = StateStore.new("/s")
+                let done: Result<(), amber.Error> = try store.rename_session("a", "b")
+                store.close()
+                assert done.is_ok()
+                std.sim.Disk.crash(seed)
+                assert one_complete_session()?
+                assert file_text("/s/scrollback/b.bin") == "history"
+            }
+        }
+    }
+}
+
+layer RenameCuts: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    fn setup() fails { std.sys.IoError } {
+        try {
+            seed_rename()?
+        } catch {
+            amber.Error { message } => fail std.sys.IoError { kind: .Exists, path: message.clone() }
+        }
+    }
+    fn run() fails { std.sys.IoError } {
+        let store = StateStore.new("/s")
+        let done: Result<(), amber.Error> = try store.rename_session("a", "b")
+        store.close()
+        if done is .Err(e) {
+            fail std.sys.IoError { kind: .Exists, path: e.message.clone() }
+        }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let ok: Result<bool, amber.Error> = try one_complete_session()
+        match ok {
+            .Ok(yes) => yes,
+            .Err(_) => false,
+        }
+    }
+}
+
+test "rename_session_cut_at_any_edge_recovers_one_complete_session" {
+    provide { std.sys.Host } {
+        provide { std.sim.SimDisk, std.sys.SimFs, RenameCuts } {
+            let swept = std.sim.sim_fs_cut_sweep()?
+            let _ = dbg("edges ${swept.edges()} checks ${swept.checks()} passed ${swept.passed()}")
+            assert swept.edges() > 20
+            assert swept.passed()
+        }
+    }
+}

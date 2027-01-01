@@ -1,0 +1,75 @@
+//! Shared helpers of the state tests.
+namespace amber.state
+
+/// A fresh directory; the test runner removes the tree it is under.
+priv fn temp_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.test.TempDir.with_prefix("amber-state")?
+    std.test.TempDir.keep(move dir)
+}
+
+priv fn sample_session(name: str) -> SessionMeta {
+    SessionMeta {
+        name: name.clone(),
+        cwd: "/tmp/proj",
+        kind: .Shell,
+        updated: 1700000000,
+        title: .None,
+        resume_as_claude: false,
+        resume_as_muse: false,
+        resume_as_codex: false,
+        run_state: .None,
+        slot: 1,
+        protected: false,
+        memory_limit_mb: .None,
+    }
+}
+
+priv fn sample_claude(session_id: str, cwd: str, updated: u64) -> ClaudeMeta {
+    ClaudeMeta { session_id: session_id.clone(), cwd: cwd.clone(), updated: updated, session_file: .None, agent_kind: .None }
+}
+
+priv fn put_file(path: str, bytes: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view(path) is .Some(parent) {
+        std.sys.Fs.make_dir_all(parent.to_owned())?
+    }
+    std.sys.write_text(path, bytes)?
+}
+
+priv fn file_text(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => "<unreadable>",
+        std.Malformed { .. } => "<not utf-8>",
+    }
+}
+
+priv fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(dir)? {
+        names.push(entry.name.clone())
+    }
+    names.sort()
+    names
+}
+
+priv fn session_names(store: StateStore) -> Vec<str> needs { std.sys.Fs } fails { amber.Error } {
+    let names: Vec<str> = []
+    for meta in store.list_sessions()? {
+        names.push(meta.name.clone())
+    }
+    names.sort()
+    names
+}
+
+/// `Some(session_id)` of the recording of `name`.
+priv fn recorded_id(store: StateStore, name: str) -> Option<str> needs { std.sys.Fs } fails { amber.Error } {
+    match store.read_claude(name)? {
+        .Some(meta) => .Some(meta.session_id.clone()),
+        .None => .None,
+    }
+}
+
+priv fn chmod(mode: str, path: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let command = std.sys.command("chmod")
+    command.args = [mode.clone(), path.clone()]
+    let _ = std.sys.Process.run(command)?
+}

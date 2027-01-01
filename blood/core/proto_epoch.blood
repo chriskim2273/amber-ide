@@ -1,0 +1,58 @@
+namespace amber.proto
+
+/// A ring epoch. Epochs ride the JSON wire as STRINGS: they are nanos-derived
+/// u64s whose magnitude exceeds JavaScript's 2^53 integer precision.
+/// `JSON.parse` would silently round one, and a rounded epoch fails its
+/// equality check on every re-attach, silently disabling delta replay.
+@derive(Copy, Eq)
+pub struct Epoch {
+    pub value: u64
+}
+
+/// Rust's `str::parse::<u64>`: an optional `+`, then decimal digits.
+priv fn parse_epoch(text: str) -> Option<u64> {
+    let first: u64 = if text.starts_with("+") { 1 } else { 0 }
+    if first >= text.len() {
+        return .None
+    }
+    let value: u64 = 0
+    for i in first..text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        let digit = (c - '0').to_u64()
+        if value > (std.u64.MAX - digit) / 10 {
+            return .None
+        }
+        value = value * 10 + digit
+    }
+    .Some(value)
+}
+
+priv fn epoch_from(text: str, at: u64) -> Epoch fails { std.json.Bad } {
+    match parse_epoch(text) {
+        .Some(value) => Epoch { value },
+        .None => fail std.json.Bad { at, field: .None, expected: "a u64 in a string", found: std.json.Token.Str },
+    }
+}
+
+impl std.Json for Epoch {
+    fn to_json(x: Epoch, mut out: [u8], mut at: u64) {
+        std.json.put_str(mut out, mut at, "${x.value}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Epoch fails { std.json.Bad } {
+        let text = std.json.get_str(bytes, mut at)?
+        epoch_from(text, at)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Epoch fails { std.json.Bad } {
+        let text = std.json.get_str(bytes, mut at)?
+        epoch_from(text, at)?
+    }
+
+    fn absent() -> Epoch fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "a u64 in a string", found: std.json.Token.Missing }
+    }
+}

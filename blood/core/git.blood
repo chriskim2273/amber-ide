@@ -1,0 +1,115 @@
+/// Read the git branch of a session's working directory.
+///
+/// Two panes in the same repository are the case the phone's session list
+/// cannot otherwise resolve: project, kind and slot are identical for both, and
+/// the branch is what separates them.
+///
+/// This never spawns `git`. It reads `HEAD` directly, which is enough for the
+/// branch name. A branch is display metadata only, so every failure resolves to
+/// `None` rather than an error.
+namespace amber.git
+
+/// How far up the tree to look for a repository before giving up. A session cwd
+/// is a working directory, not an arbitrary deep path, so this is generous.
+const MAX_DEPTH: u64 = 40
+
+/// Length of the abbreviated commit shown for a detached HEAD.
+const SHORT_SHA: u64 = 7
+
+/// Locate the `HEAD` file governing `cwd`, following a linked worktree's
+/// `.git` file to the real git directory. Returns `None` outside a repository.
+pub fn head_path(cwd: str) -> Option<str> needs { std.sys.Fs } {
+    let dir: Option<str> = .Some(cwd.clone())
+    for _ in 0..MAX_DEPTH {
+        let .Some(current) = dir else { return .None }
+        let dot_git = std.path.join(current, ".git")
+        match kind_of(dot_git) {
+            // A normal checkout: `.git` is the git directory itself.
+            .Some(.Dir) => return .Some(std.path.join(dot_git, "HEAD")),
+            // A linked worktree (or a submodule): `.git` is a file pointing at
+            // the real git directory, which holds this worktree's own HEAD.
+            .Some(.File) => {
+                let .Some(contents) = read_text_or_none(dot_git) else { return .None }
+                if !contents.starts_with("gitdir:") { return .None }
+                let rest: str = contents[7..contents.len()].clone()
+                let target = amber.trim_white_space(rest)
+                if target.is_empty() { return .None }
+                // `join` keeps an absolute target as it is.
+                return .Some(std.path.join(std.path.join(current, target), "HEAD"))
+            },
+            _ => {},
+        }
+        dir = parent_of(current)
+    }
+    .None
+}
+
+/// Interpret the contents of a `HEAD` file.
+///
+/// `ref: refs/heads/<name>` is a branch. A bare object id is a detached HEAD,
+/// reported as an abbreviated sha so the row still shows something stable.
+/// Anything else (an unborn ref, a packed oddity, junk) is `None`: a wrong
+/// branch label is worse than no label.
+pub fn parse_head(contents: str) -> Option<str> {
+    let head = amber.trim_white_space(contents)
+    if head.starts_with("ref:") {
+        let rest: str = head[4..head.len()].clone()
+        let reference = amber.trim_white_space(rest)
+        if !reference.starts_with("refs/heads/") { return .None }
+        // Guard against `ref: refs/heads/` with nothing after it.
+        if reference.len() == 11 { return .None }
+        return .Some(reference[11..reference.len()].clone())
+    }
+    let bytes: [u8] = head
+    if bytes.len != 40 { return .None }
+    for b in bytes {
+        let hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !hex { return .None }
+    }
+    .Some(head[0..SHORT_SHA].clone())
+}
+
+/// The branch (or short detached sha) for a working directory, or `None` when
+/// it is not in a repository or `HEAD` cannot be understood.
+pub fn branch_of(cwd: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(head) = head_path(cwd) else { return .None }
+    let .Some(contents) = read_text_or_none(head) else { return .None }
+    parse_head(contents)
+}
+
+/// What the path leads to, following symlinks; `None` when it can't be read.
+fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let found: Option<std.sys.FileKind> = try {
+        // `Fs.stat` reports a symlink as itself, and `.git` may be one.
+        .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    found
+}
+
+fn read_text_or_none(path: str) -> Option<str> needs { std.sys.Fs } {
+    let found: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    found
+}
+
+/// The parent directory as Rust's `Path::parent` gives it: trailing slashes do
+/// not count as a component, and neither the root nor "" has a parent.
+fn parent_of(path: str) -> Option<str> {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let trimmed: str = path[0..end].clone()
+    let parent: Option<str> = try {
+        .Some(std.path.parent(trimmed)?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    parent
+}

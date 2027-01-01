@@ -1,6 +1,13 @@
 Package {
     name: "amber"
-    version: "0.1.0"
-    entry: "amber.main"
+    version: "0.0.2"
     toolchain: "0.0.29"
+    deps: [Dep { name: "toml", source: .Blood }]
+    // No `entry`: the program is `--emit staticlib` linked under host/main.c
+    // (build.sh). A Blood executable would end at the first trap of any thread.
+    ffi: Ffi {
+        symbols: ["amber_*"]
+        linux: Link { c_sources: ["host/shim.c"], c_flags: ["-std=c11", "-D_GNU_SOURCE", "-Wall", "-Wextra"] }
+        macos: Link { c_sources: ["host/shim.c"], c_flags: ["-std=c11", "-Wall", "-Wextra"] }
+    }
 }

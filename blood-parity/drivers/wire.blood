@@ -1,0 +1,75 @@
+namespace amber
+
+priv fn one(wire: [u8]) -> str {
+    let d = amber.proto.Decoder.new()
+    d.feed(wire)
+    match (try d.next_decoded()) {
+        .Ok(got) => match move got {
+            .Some(decoded) => match move decoded {
+                .Frame(f) => {
+                    let v = ""
+                    match f {
+                        .Control(msg) => match msg {
+                            .PiBridgeCommand { name: _, command } => {
+                                match (try amber.proto.validate_pi_command(command)) {
+                                    .Ok(_) => v.push(" V ok"),
+                                    .Err(e) => {
+                                        v.push(" V ")
+                                        v.push(escape(e.message))
+                                    },
+                                }
+                            },
+                            _ => {},
+                        },
+                        _ => {},
+                    }
+                    let out = "A "
+                    for b in amber.proto.encode(f) {
+                        out.push(hex(b >> 4))
+                        out.push(hex(b & 15))
+                    }
+                    out.push(v)
+                    out
+                },
+                .UndecodableControl(_) => "S",
+            },
+            .None => "N",
+        },
+        .Err(_) => "R",
+    }
+}
+
+priv fn hex(n: u8) -> str {
+    match n {
+        0 => "0", 1 => "1", 2 => "2", 3 => "3", 4 => "4", 5 => "5", 6 => "6", 7 => "7",
+        8 => "8", 9 => "9", 10 => "a", 11 => "b", 12 => "c", 13 => "d", 14 => "e", _ => "f",
+    }
+}
+
+priv fn escape(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        out.push(hex(s.byte(i) >> 4))
+        out.push(hex(s.byte(i) & 15))
+    }
+    out
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let data = std.sys.Fs.read(args[0])?
+        let at: u64 = 0
+        let all = data.view_of()
+        while at < all.len() {
+            let n: u64 = 0
+            for i in 0..4 {
+                n = (n << 8) | all[at + i].to_u64()
+            }
+            let line = one(all[at..at + 4 + n])
+            line.push("\n")
+            std.sys.Stdio.write_out(line)?
+            at += 4 + n
+        }
+    }
+}

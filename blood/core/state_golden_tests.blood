@@ -1,0 +1,860 @@
+//! Golden fixtures of the files `StateStore` keeps, under `fixtures/state/`.
+//! `store/` cases are rebuilt with this store and compared byte for byte;
+//! `read/` cases are read, and the results compared with `expected.json`.
+//!
+//! Not here:
+//! - `store/config-*` and `read/config-*`: `config_golden_tests.blood`;
+//! - `read/app-*`: files of the `amber` crate (Phase 3);
+//! - `atomic-write.json`: the rules it records are tested below.
+namespace amber.state
+
+priv const GOLDEN_T: u64 = 1700000000
+priv const GOLDEN_CWD: str = "/srv/demo/project"
+priv const GOLDEN_FROM: str = "amber-1-1-0-move"
+priv const GOLDEN_TO: str = "amber-1-2-0-move"
+priv const GOLDEN_DIR: str = "fixtures/state"
+
+priv fn golden_kinds() -> Vec<SessionKind> {
+    [.Shell, .Claude, .Grok, .Codex, .OpenCode, .Hermes, .Pi, .Muse]
+}
+
+priv fn bare_session(name: str, kind: SessionKind) -> SessionMeta {
+    SessionMeta {
+        name: name.clone(),
+        cwd: GOLDEN_CWD.clone(),
+        kind: kind,
+        updated: GOLDEN_T,
+        title: .None,
+        resume_as_claude: false,
+        resume_as_muse: false,
+        resume_as_codex: false,
+        run_state: .None,
+        slot: 0,
+        protected: false,
+        memory_limit_mb: .None,
+    }
+}
+
+priv fn full_session(name: str, kind: SessionKind) -> SessionMeta {
+    let meta = bare_session(name, kind)
+    meta.title = .Some("Title \"quoted\" \\ é 漢 🦀")
+    meta.resume_as_claude = true
+    meta.resume_as_muse = true
+    meta.resume_as_codex = true
+    meta.run_state = .Some("suspended")
+    meta.slot = std.u32.MAX
+    meta.protected = true
+    meta.memory_limit_mb = .Some(std.u64.MAX)
+    meta
+}
+
+priv fn golden_claude() -> ClaudeMeta {
+    ClaudeMeta {
+        session_id: "00000000-0000-4000-8000-000000000001",
+        cwd: GOLDEN_CWD.clone(),
+        updated: GOLDEN_T,
+        session_file: .None,
+        agent_kind: .None,
+    }
+}
+
+/// `n` as 32 lowercase hex digits; `n` stays below 100 here, where hex digits of
+/// small numbers are what Rust wrote.
+priv fn golden_id(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    let text = "0".repeat(30)
+    text.push(digits[n / 16..n / 16 + 1])
+    text.push(digits[n % 16..n % 16 + 1])
+    text
+}
+
+priv fn golden_closed(n: u64) -> ClosedSession {
+    ClosedSession {
+        id: golden_id(n),
+        closed_at: GOLDEN_T + n,
+        name: "amber-1-1-$n-closed",
+        cwd: GOLDEN_CWD.clone(),
+        kind: .Shell,
+        title: .None,
+        session_id: .None,
+        session_file: .None,
+        agent_kind: .None,
+    }
+}
+
+priv fn golden_event(n: u64) -> amber.proto.RecoveryEvent {
+    amber.proto.RecoveryEvent {
+        at: GOLDEN_T + n,
+        sequence: 999,
+        level: "info",
+        event: "e",
+        session: .None,
+        detail: "$n",
+        code: .None,
+    }
+}
+
+/// Bytes a terminal can emit: every value, escapes, broken UTF-8.
+priv fn golden_scrollback() -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for b in 0..256 {
+        bytes.push(b.to_u8())
+    }
+    let tail: Vec<u8> = [27, '[', '1', ';', '3', '1', 'm', 'r', 'e', 'd', 27, '[', '0', 'm', '\r', '\n', 195, 40, 226, 130, 255, 254, 0, '\n']
+    for b in tail {
+        bytes.push(b)
+    }
+    bytes
+}
+
+// --- directory trees ---
+
+priv fn walk(root: str, rel: str, mut out: Map<str, Vec<u8>>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(root, rel)
+    for entry in std.sys.Fs.list(dir)? {
+        let name = if rel.is_empty() { entry.name.clone() } else { "$rel/${entry.name}" }
+        if entry.kind is .Dir {
+            walk(root, name, mut out)?
+        } else {
+            out.insert(name.clone(), std.sys.Fs.read(std.path.join(root, name))?)
+        }
+    }
+}
+
+/// Every file under `root` by relative path; empty when `root` is missing.
+priv fn tree(root: str) -> Map<str, Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Map<str, Vec<u8>> = Map.new()
+    if path_exists(root) {
+        walk(root, "", mut out)?
+    }
+    out
+}
+
+priv fn put_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view(path) is .Some(parent) {
+        std.sys.Fs.make_dir_all(parent.to_owned())?
+    }
+    std.sys.Fs.write(path, bytes.to_vec())?
+}
+
+priv fn copy_tree(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files = tree(from)?
+    for name in files.keys_view() {
+        let .Some(bytes) = files.get_cloned(name) else { continue }
+        put_bytes(std.path.join(to, name), bytes.view_of())?
+    }
+}
+
+/// What differs between two trees, one line a file.
+priv fn tree_differences(case: str, want: Map<str, Vec<u8>>, got: Map<str, Vec<u8>>, mut out: Vec<str>) {
+    for name in want.keys_view() {
+        match got.get_cloned(name) {
+            .Some(g) => {
+                if want.get_cloned(name) != .Some(g.clone()) {
+                    out.push("$case/$name differs")
+                }
+            }
+            .None => out.push("$case/$name is in the fixture but not produced"),
+        }
+    }
+    for name in got.keys_view() {
+        if !want.contains(name.clone()) {
+            out.push("$case/$name is produced but not in the fixture")
+        }
+    }
+}
+
+priv fn compare_store(case: str, root: str, mut failures: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let want = tree("$GOLDEN_DIR/$case")?
+    if want.len() == 0 {
+        failures.push("$case: no fixture")
+    }
+    let got = tree(root)?
+    tree_differences(case, want, got, mut failures)
+}
+
+// --- store/ cases ---
+
+priv fn build_sessions(root: str, set: bool) needs { std.sys.Fs, std.sys.Process } fails { amber.Error } {
+    let store = StateStore.new(root)
+    defer {
+        store.close()
+    }
+    let kinds = golden_kinds()
+    for i in 0..kinds.len() {
+        let spelled = kinds[i].as_str()
+        let meta = if set {
+            full_session("amber-2-1-$i-$spelled", kinds[i])
+        } else {
+            bare_session("amber-1-1-$i-$spelled", kinds[i])
+        }
+        store.write_session(meta)?
+        assert store.read_session(meta.name)? == .Some(meta.clone())
+    }
+}
+
+test "store/sessions-unset and store/sessions-set are written byte for byte" {
+    provide { std.sys.Host } {
+        let failures: Vec<str> = []
+        for set in [false, true] {
+            let dir = temp_dir()?
+            build_sessions(dir, set)?
+            compare_store(if set { "store/sessions-set" } else { "store/sessions-unset" }, dir, mut failures)?
+        }
+        dbg(failures.clone())
+        assert failures.is_empty()
+    }
+}
+
+test "store/claude, store/scrollback and store/snapshot-health are written byte for byte" {
+    provide { std.sys.Host } {
+        let failures: Vec<str> = []
+
+        let claude = temp_dir()?
+        let first = StateStore.new(claude)
+        defer {
+            first.close()
+        }
+        first.write_claude("unset", golden_claude())?
+        for kind in golden_kinds() {
+            let meta = golden_claude()
+            meta.session_file = .Some("/srv/demo/agent/session.jsonl")
+            meta.agent_kind = .Some(kind)
+            first.write_claude(kind.as_str(), meta)?
+            assert first.read_claude(kind.as_str())? == .Some(meta.clone())
+        }
+        compare_store("store/claude", claude, mut failures)?
+
+        let scroll = temp_dir()?
+        let second = StateStore.new(scroll)
+        defer {
+            second.close()
+        }
+        let binary = golden_scrollback()
+        let empty: Vec<u8> = []
+        second.write_scrollback("binary", binary.view_of())?
+        second.write_scrollback("empty", empty.view_of())?
+        assert second.read_scrollback("binary")? == .Some(binary.clone())
+        assert second.read_scrollback("empty")? == .Some(empty.clone())
+        assert second.read_scrollback("missing")? == .None
+        assert second.scrollback_exists("empty") && !second.scrollback_exists("missing")
+        compare_store("store/scrollback", scroll, mut failures)?
+
+        let full = temp_dir()?
+        let third = StateStore.new(full)
+        defer {
+            third.close()
+        }
+        let health = SnapshotHealth.empty()
+        health.updated = GOLDEN_T
+        health.failures = 3
+        health.sessions.insert("amber-1-1-0-a", GOLDEN_T - 10)
+        health.components.insert("amber-1-1-0-a", SessionComponentHealth { metadata: GOLDEN_T, history: GOLDEN_T - 10, recording: GOLDEN_T - 20, error: .Some("history: made-up write error") })
+        health.health_write_failures = 2
+        health.last_pass_failed_sessions = ["amber-1-1-1-b", "amber-1-1-0-a"]
+        third.write_snapshot_health(health)?
+        assert third.read_snapshot_health() == .Some(health.clone())
+        compare_store("store/snapshot-health", full, mut failures)?
+
+        let blank = temp_dir()?
+        let fourth = StateStore.new(blank)
+        defer {
+            fourth.close()
+        }
+        let nothing = SnapshotHealth.empty()
+        fourth.write_snapshot_health(nothing)?
+        assert fourth.read_snapshot_health() == .Some(nothing.clone())
+        compare_store("store/snapshot-health-empty", blank, mut failures)?
+
+        dbg(failures.clone())
+        assert failures.is_empty()
+    }
+}
+
+test "store/closed cases are written byte for byte" {
+    provide { std.sys.Host } {
+        let failures: Vec<str> = []
+
+        let rows_dir = temp_dir()?
+        let first = StateStore.new(rows_dir)
+        defer {
+            first.close()
+        }
+        first.archive_closed(golden_closed(1))?
+        let set = golden_closed(2)
+        set.kind = .Pi
+        set.title = .Some("  padded title  ")
+        set.session_id = .Some("ses_demo")
+        set.session_file = .Some("/srv/demo/agent/session.jsonl")
+        set.agent_kind = .Some(SessionKind.Pi)
+        first.archive_closed(set)?
+        let blank = golden_closed(3)
+        blank.title = .Some("   ")
+        first.archive_closed(blank)?
+        let rows = first.list_closed()?
+        assert rows.len() == 3 && rows[0].closed_at == GOLDEN_T + 3 && rows[2].closed_at == GOLDEN_T + 1
+        assert rows[0].title == .None && rows[1].title == .Some("padded title")
+        compare_store("store/closed", rows_dir, mut failures)?
+
+        let cap_dir = temp_dir()?
+        let second = StateStore.new(cap_dir)
+        defer {
+            second.close()
+        }
+        for n in 1..32 {
+            second.archive_closed(golden_closed(n))?
+        }
+        second.archive_closed(golden_closed(10))?
+        let capped = second.list_closed()?
+        assert capped.len() == 30
+        assert capped[0].id == golden_id(10)
+        for row in capped {
+            assert row.id != golden_id(1)
+        }
+        compare_store("store/closed-cap", cap_dir, mut failures)?
+
+        let take_dir = temp_dir()?
+        let third = StateStore.new(take_dir)
+        defer {
+            third.close()
+        }
+        for n in 1..4 {
+            third.archive_closed(golden_closed(n))?
+        }
+        let .Some(taken) = third.take_closed(golden_id(2))? else {
+            assert false
+            return ()
+        }
+        assert third.take_closed(golden_id(2))? == .None
+        third.restore_closed(taken)?
+        third.forget_closed(golden_id(3))?
+        third.forget_closed("unknown")?
+        let left: Vec<ClosedSession> = [golden_closed(2), golden_closed(1)]
+        assert third.list_closed()? == left
+        compare_store("store/closed-take-restore-forget", take_dir, mut failures)?
+
+        dbg(failures.clone())
+        assert failures.is_empty()
+    }
+}
+
+test "store/recovery-events cases are written byte for byte" {
+    provide { std.sys.Host } {
+        let failures: Vec<str> = []
+
+        let events_dir = temp_dir()?
+        let first = StateStore.new(events_dir)
+        defer {
+            first.close()
+        }
+        let _ = first.append_recovery_event(golden_event(1))?
+        let long = golden_event(2)
+        long.level = "loud"
+        long.event = "é".repeat(81)
+        long.session = .Some("ß".repeat(201))
+        long.detail = "漢".repeat(513)
+        long.code = .Some(-9)
+        let stored = first.append_recovery_event(long)?
+        assert stored.sequence == 2 && stored.level == "info"
+        // Two and three bytes a character.
+        assert stored.event.len() == 160
+        assert stored.session == .Some("ß".repeat(200))
+        assert stored.detail.len() == 1536
+        for level in ["warning", "error"] {
+            let event = golden_event(3)
+            event.level = level.clone()
+            let saved = first.append_recovery_event(event)?
+            assert saved.level == level
+        }
+        compare_store("store/recovery-events", events_dir, mut failures)?
+
+        let cap_dir = temp_dir()?
+        let second = StateStore.new(cap_dir)
+        defer {
+            second.close()
+        }
+        for n in 1..503 {
+            let _ = second.append_recovery_event(golden_event(n))?
+        }
+        let all = second.list_recovery_events(std.u16.MAX)?
+        assert all.len() == 500 && all[0].sequence == 3 && all[499].sequence == 502
+        assert second.list_recovery_events(0)?.len() == 200
+        assert second.list_recovery_events(2)? == all.slice(498, 500)
+        compare_store("store/recovery-events-cap", cap_dir, mut failures)?
+
+        let cleared_dir = temp_dir()?
+        let third = StateStore.new(cleared_dir)
+        defer {
+            third.close()
+        }
+        let _ = third.append_recovery_event(golden_event(1))?
+        third.clear_recovery_events()?
+        assert third.list_recovery_events(0)?.is_empty()
+        compare_store("store/recovery-events-cleared", cleared_dir, mut failures)?
+
+        dbg(failures.clone())
+        assert failures.is_empty()
+    }
+}
+
+priv fn rename_source(store: StateStore, root: str) needs { std.sys.Fs, std.sys.Process } fails { amber.Error, std.sys.IoError } {
+    let meta = full_session(GOLDEN_FROM, .Claude)
+    meta.slot = 4
+    meta.memory_limit_mb = .Some(4096)
+    store.write_session(meta)?
+    store.write_claude(GOLDEN_FROM, golden_claude())?
+    put_file("$root/claude/$GOLDEN_FROM.settings.json", "{\"hooks\":{}}")?
+    let bytes = golden_scrollback()
+    store.write_scrollback(GOLDEN_FROM, bytes.view_of())?
+}
+
+test "store/remove and store/rename cases are written byte for byte" {
+    provide { std.sys.Host } {
+        let failures: Vec<str> = []
+        for case in ["store/remove/before", "store/remove/after", "store/remove/claude-only", "store/rename/before", "store/rename/after"] {
+            let dir = temp_dir()?
+            let store = StateStore.new(dir)
+            defer {
+                store.close()
+            }
+            rename_source(store, dir)?
+            if case == "store/remove/before" {
+                store.write_session(bare_session("keep", .Shell))?
+            } else if case == "store/remove/after" {
+                store.write_session(bare_session("keep", .Shell))?
+                store.remove_session(GOLDEN_FROM)?
+                store.remove_session("never-existed")?
+            } else if case == "store/remove/claude-only" {
+                store.remove_claude(GOLDEN_FROM)?
+                store.remove_claude(GOLDEN_FROM)?
+            } else if case == "store/rename/after" {
+                store.rename_session(GOLDEN_FROM, GOLDEN_TO)?
+                assert store.read_session(GOLDEN_FROM)? == .None
+                let .Some(moved) = store.read_session(GOLDEN_TO)? else {
+                    assert false
+                    return ()
+                }
+                assert moved.name == GOLDEN_TO
+            }
+            compare_store(case, dir, mut failures)?
+        }
+        dbg(failures.clone())
+        assert failures.is_empty()
+    }
+}
+
+test "store/rename/journal is what a rename has on disk after its first step" {
+    provide { std.sys.Host } {
+        let failures: Vec<str> = []
+        let dir = temp_dir()?
+        let store = StateStore.new(dir)
+        defer {
+            store.close()
+        }
+        rename_source(store, dir)?
+        // Stop right after the journal, as a crash there would.
+        let stopped = try store.rename_session_with_checkpoint(GOLDEN_FROM, GOLDEN_TO) { _step => .Some("stop") }
+        assert stopped.is_err()
+        compare_store("store/rename/journal", dir, mut failures)?
+        dbg(failures.clone())
+        assert failures.is_empty()
+    }
+}
+
+// --- read/ cases ---
+
+priv fn quoted(text: str) -> str {
+    std.json.encode(text)
+}
+
+/// `{"k": v, ...}` from pairs of key and JSON text.
+priv fn object(pairs: [(str, str)]) -> str {
+    let out = "{"
+    for i in 0..pairs.len() {
+        let (key, value) = pairs[i].clone()
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(quoted(key))
+        out.push(":")
+        out.push(value)
+    }
+    out.push("}")
+    out
+}
+
+priv fn ok_json(value: str) -> str {
+    "{\"ok\":$value}"
+}
+
+priv fn error_json(message: str) -> str {
+    object([("error", quoted(message))])
+}
+
+priv fn json_or_null<T: std.Json>(value: Option<T>) -> str {
+    match value {
+        .Some(found) => std.json.encode(found),
+        .None => "null",
+    }
+}
+
+priv fn sessions_json(store: StateStore) -> str needs { std.sys.Fs } fails { amber.Error } {
+    let sessions = store.list_sessions()?
+    let names: Vec<str> = []
+    for meta in sessions {
+        names.push(meta.name.clone())
+    }
+    names.sort()
+    let sorted: Vec<str> = []
+    for name in names {
+        for meta in sessions {
+            if meta.name == name {
+                sorted.push(std.json.encode(meta))
+            }
+        }
+    }
+    let joined = std.text.join(sorted, ",")
+    "[$joined]"
+}
+
+priv fn session_result(store: StateStore, name: str) -> str needs { std.sys.Fs } {
+    let read: Result<Option<SessionMeta>, amber.Error> = try store.read_session(name)
+    match read {
+        .Ok(found) => ok_json(json_or_null(found.clone())),
+        .Err(e) => error_json(e.message),
+    }
+}
+
+priv fn claude_result(store: StateStore, name: str) -> str needs { std.sys.Fs } {
+    let read: Result<Option<ClaudeMeta>, amber.Error> = try store.read_claude(name)
+    match read {
+        .Ok(found) => ok_json(json_or_null(found.clone())),
+        .Err(e) => error_json(e.message),
+    }
+}
+
+priv fn scrollback_result(store: StateStore, name: str) -> str needs { std.sys.Fs } {
+    let read: Result<Option<Vec<u8>>, amber.Error> = try store.read_scrollback(name)
+    match read {
+        .Ok(found) => ok_json(json_or_null(found.clone())),
+        .Err(e) => error_json(e.message),
+    }
+}
+
+priv fn closed_result(store: StateStore) -> str needs { std.sys.Fs } {
+    let read: Result<Vec<ClosedSession>, amber.Error> = try store.list_closed()
+    match read {
+        .Ok(rows) => ok_json(std.json.encode(rows)),
+        .Err(e) => error_json(e.message),
+    }
+}
+
+priv fn events_result(store: StateStore) -> str needs { std.sys.Fs } {
+    let read: Result<Vec<amber.proto.RecoveryEvent>, amber.Error> = try store.list_recovery_events(0)
+    match read {
+        .Ok(events) => ok_json(std.json.encode(events)),
+        .Err(e) => error_json(e.message),
+    }
+}
+
+priv fn recover_result(store: StateStore) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    let done: Result<bool, amber.Error> = try store.recover_pending_rename()
+    match done {
+        .Ok(value) => ok_json(std.json.encode(value)),
+        .Err(e) => error_json(e.message),
+    }
+}
+
+priv fn unit_result(done: Result<(), amber.Error>) -> str {
+    match done {
+        .Ok(_) => ok_json("null"),
+        .Err(e) => error_json(e.message),
+    }
+}
+
+priv fn archive_result(store: StateStore, record: ClosedSession) -> str needs { std.sys.Fs, std.sys.Process } {
+    let done: Result<(), amber.Error> = try store.archive_closed(record)
+    unit_result(done.clone())
+}
+
+priv fn rename_result(store: StateStore, from: str, to: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let done: Result<(), amber.Error> = try store.rename_session(from, to)
+    unit_result(done.clone())
+}
+
+/// Messages the Rust code wrote itself: these must match word for word. Other
+/// error texts come from serde, toml or the OS, and only failing must match.
+priv fn own_message(text: str) -> bool {
+    for start in ["invalid pending rename journal", "pending rename ", "another session rename", "target session artifact", "no such session", "closed session"] {
+        if text.starts_with(start) {
+            return true
+        }
+    }
+    false
+}
+
+/// `value` as text that does not depend on the order of object keys.
+priv fn canonical(value: std.json.Value) -> str {
+    match value {
+        .Object { keys, values } => {
+            if keys.len() == 1 && keys[0] == "error" {
+                if values[0] is .Str { value: message } {
+                    return if own_message(message) { "{error:$message}" } else { "{error}" }
+                }
+            }
+            let members: Vec<str> = []
+            for i in 0..keys.len() {
+                let inner = canonical(values[i])
+                members.push("${quoted(keys[i])}:$inner")
+            }
+            members.sort()
+            let joined = std.text.join(members, ",")
+            "{$joined}"
+        }
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() {
+                parts.push(canonical(items[i]))
+            }
+            let joined = std.text.join(parts, ",")
+            "[$joined]"
+        }
+        _ => std.json.encode(value),
+    }
+}
+
+priv fn sample_rejects(store: StateStore) -> str needs { std.sys.Fs, std.sys.Process } {
+    let pairs: Vec<(str, str)> = []
+    let id_short = golden_closed(1)
+    id_short.id = "a".repeat(15)
+    pairs.push(("id of 15", archive_result(store, id_short)))
+    let id_long = golden_closed(1)
+    id_long.id = "a".repeat(65)
+    pairs.push(("id of 65", archive_result(store, id_long)))
+    let backslash = golden_closed(1)
+    backslash.name = "a\\b"
+    pairs.push(("name with backslash", archive_result(store, backslash)))
+    let long_name = golden_closed(1)
+    long_name.name = "n".repeat(201)
+    pairs.push(("name of 201 bytes", archive_result(store, long_name)))
+    let long_cwd = golden_closed(1)
+    long_cwd.cwd = "c".repeat(4097)
+    pairs.push(("cwd of 4097 bytes", archive_result(store, long_cwd)))
+    let long_title = golden_closed(1)
+    long_title.title = .Some("t".repeat(121))
+    pairs.push(("title of 121 bytes", archive_result(store, long_title)))
+    let newline = golden_closed(1)
+    newline.session_id = .Some("a\n")
+    pairs.push(("session_id with newline", archive_result(store, newline)))
+    let nul = golden_closed(1)
+    nul.session_file = .Some("a\0")
+    pairs.push(("session_file with NUL", archive_result(store, nul)))
+    object(pairs.view_of())
+}
+
+/// What reading the case gives, by the operations of `index.json`.
+priv fn read_case(case: str, store: StateStore, root: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { amber.Error } {
+    if case.starts_with("rename-refusals") {
+        return object([
+            ("with a journal pending", rename_result(store, GOLDEN_FROM, GOLDEN_TO)),
+            ("of a missing source", rename_result(store, "absent", GOLDEN_TO)),
+        ])
+    }
+    if case == "rename-target-taken" {
+        return object([("rename_session", rename_result(store, GOLDEN_FROM, GOLDEN_TO))])
+    }
+    if case.starts_with("rename-") {
+        // The order matters: the journal is consumed before sessions are listed.
+        let recovery = recover_result(store)
+        let sessions = sessions_json(store)?
+        let left = std.json.encode(path_exists("$root/rename.json"))
+        return object([("recover_pending_rename", recovery), ("sessions", sessions), ("journal_left", left)])
+    }
+    if case == "closed-corrupt" {
+        let listed = closed_result(store)
+        let archived = archive_result(store, golden_closed(1))
+        return object([("list_closed", listed), ("archive_closed", archived)])
+    }
+    if case == "closed-rejects" {
+        return sample_rejects(store)
+    }
+    if case.starts_with("closed-") {
+        return object([("list_closed", closed_result(store))])
+    }
+    if case == "claude" {
+        let pairs: Vec<(str, str)> = []
+        for name in ["old", "extra", "corrupt", "bad-kind", "absent"] {
+            pairs.push((name.clone(), claude_result(store, name)))
+        }
+        return object(pairs.view_of())
+    }
+    if case == "sessions-minimal" {
+        return object([("list_sessions", sessions_json(store)?), ("read_session", session_result(store, "old"))])
+    }
+    if case == "sessions-mixed" {
+        let pairs: Vec<(str, str)> = [("list_sessions", sessions_json(store)?)]
+        for name in ["corrupt", "empty", "unknown-kind", "missing-field", "absent"] {
+            pairs.push(("read_session $name", session_result(store, name)))
+        }
+        return object(pairs.view_of())
+    }
+    if case.starts_with("health-") {
+        let health = store.read_snapshot_health()
+        let stale = match health {
+            .Some(found) => {
+                let names: Vec<str> = ["fresh", "old", "never"]
+                std.json.encode(found.stale_sessions(names.view_of(), 1000, 30))
+            }
+            .None => "null",
+        }
+        return object([
+            ("read_snapshot_health", json_or_null(health.clone())),
+            ("stale_sessions at now=1000 max_age=30 of fresh,old,never", stale),
+        ])
+    }
+    if case == "recovery-corrupt" || case == "recovery-one-bad-row" {
+        let listed = events_result(store)
+        let appended: Result<amber.proto.RecoveryEvent, amber.Error> = try store.append_recovery_event(golden_event(1))
+        let result = match appended {
+            .Ok(event) => ok_json(std.json.encode(event)),
+            .Err(e) => error_json(e.message),
+        }
+        return object([("list_recovery_events(0)", listed), ("append_recovery_event", result)])
+    }
+    if case == "recovery-sequence-wrap" {
+        let appended = store.append_recovery_event(golden_event(1))?
+        return object([("append_recovery_event", ok_json(std.json.encode(appended)))])
+    }
+    if case == "recovery-minimal" {
+        return object([("list_recovery_events(0)", events_result(store))])
+    }
+    if case == "missing-everything" {
+        return object([
+            ("list_sessions", sessions_json(store)?),
+            ("read_session", session_result(store, "x")),
+            ("read_claude", claude_result(store, "x")),
+            ("read_scrollback", scrollback_result(store, "x")),
+            ("read_snapshot_health", json_or_null(store.read_snapshot_health())),
+            ("list_recovery_events", events_result(store)),
+            ("list_closed", closed_result(store)),
+            ("recover_pending_rename", recover_result(store)),
+        ])
+    }
+    fail amber.Error { message: "no operations for read/$case" }
+}
+
+@derive(std.Json)
+priv struct ListedCase {
+    path: str
+    group: str
+}
+
+@derive(std.Json)
+priv struct ListedCases {
+    cases: Vec<ListedCase>
+}
+
+priv fn check_one_read_case(case: str, mut failures: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { amber.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let fixture = "$GOLDEN_DIR/read/$case"
+    let dir = temp_dir()?
+    copy_tree("$fixture/input", dir)?
+    let store = StateStore.new(dir)
+    defer {
+        store.close()
+    }
+    let got = read_case(case, store, dir)?.replace(dir, "<root>")
+    let want = std.sys.Fs.read_text("$fixture/expected.json")?
+    let got_text = canonical(std.json.decode<std.json.Value>(got)?)
+    let want_text = canonical(std.json.decode<std.json.Value>(want)?)
+    if got_text != want_text {
+        failures.push("read/$case: got $got_text, expected $want_text")
+    }
+    if path_exists("$fixture/after") {
+        let want_tree = tree("$fixture/after")?
+        let got_tree = tree(dir)?
+        tree_differences("read/$case/after", want_tree, got_tree, mut failures)
+    }
+}
+
+test "every read case of StateStore gives what Rust recorded" {
+    provide { std.sys.Host } {
+        let index = std.json.decode<ListedCases>(std.sys.Fs.read_text("$GOLDEN_DIR/index.json")?)?
+        let failures: Vec<str> = []
+        let checked: u64 = 0
+        for listed in index.cases {
+            if listed.group != "store" || !listed.path.starts_with("read/") {
+                continue
+            }
+            let case: str = listed.path[5..listed.path.len()].clone()
+            if case.starts_with("config-") {
+                continue
+            }
+            check_one_read_case(case, mut failures)?
+            checked += 1
+        }
+        dbg(failures.clone())
+        assert failures.is_empty()
+        assert checked == 37
+    }
+}
+
+/// The observable rules of `atomic-write.json`.
+test "atomic_write follows the recorded rules" {
+    provide { std.sys.Host } {
+        let root = temp_dir()?
+        let payload = std.bytes.of_str("new")
+
+        // New files get what any new file gets: 0666 less the umask; the old
+        // mode is not carried over.
+        let plain_fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$root/plain"), .CreateNew, 438)?
+        std.sys.Fs.close(move plain_fd)?
+        StateStore.atomic_write("$root/a/b/new", payload.view_of())?
+        let plain = std.sys.Fs.lstat("$root/plain")?.mode
+        assert std.sys.Fs.lstat("$root/a/b/new")?.mode == plain
+        let done: Option<()> = try chmod("600", "$root/a/b/new")
+        assert done.is_some()
+        StateStore.atomic_write("$root/a/b/new", payload.view_of())?
+        assert std.sys.Fs.lstat("$root/a/b/new")?.mode == plain
+        let only: Vec<str> = ["new"]
+        assert names_in("$root/a/b")? == only
+
+        // A symlink is replaced by a regular file; what it pointed at is kept.
+        put_file("$root/pointee", "kept")?
+        std.sys.Fs.symlink("$root/pointee", "$root/link")?
+        StateStore.atomic_write("$root/link", payload.view_of())?
+        assert std.sys.Fs.lstat("$root/link")?.kind is .File
+        assert file_text("$root/pointee") == "kept"
+
+        std.sys.Fs.make_dir_all("$root/pointed-dir")?
+        std.sys.Fs.symlink("$root/pointed-dir", "$root/dir-link")?
+        StateStore.atomic_write("$root/dir-link", payload.view_of())?
+        assert std.sys.Fs.lstat("$root/dir-link")?.kind is .File
+
+        // A directory target fails, stays, and leaves no temporary file.
+        std.sys.Fs.make_dir_all("$root/d/target")?
+        assert (try StateStore.atomic_write("$root/d/target", payload.view_of())).is_err()
+        let target_only: Vec<str> = ["target"]
+        assert names_in("$root/d")? == target_only
+        assert std.sys.Fs.lstat("$root/d/target")?.kind is .Dir
+
+        // With every likely name taken, 1000 tries fail and nothing is touched.
+        std.sys.Fs.make_dir_all("$root/t")?
+        let pid = std.sys.Process.pid()
+        let next = std.sync.next_unique_id()
+        for n in next + 1..next + 2001 {
+            let theirs = std.bytes.of_str("theirs")
+            std.sys.Fs.write_atomic("$root/t/f.$pid.$n.tmp", theirs.view_of())?
+        }
+        let message: str = ""
+        try {
+            StateStore.atomic_write("$root/t/f", payload.view_of())?
+        } catch {
+            amber.Error { message: m } => {
+                message = m.clone()
+            }
+        }
+        assert message.starts_with("could not allocate a unique temp name for ")
+        assert !path_exists("$root/t/f")
+        assert names_in("$root/t")?.len() == 2000
+    }
+}

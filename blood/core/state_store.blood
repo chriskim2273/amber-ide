@@ -1,0 +1,251 @@
+//! The filesystem-backed state store. Missing or partial files are tolerated at
+//! restore.
+//!
+//! One store is shared by the daemon's threads: the caches and the two journals
+//! have their own locks. Nothing that can trap runs under any of them.
+namespace amber.state
+
+/// Which file a cached value was read from: identity, mtime and length.
+@derive(Eq, Copy)
+pub struct FileStamp {
+    pub modified: i64
+    pub len: u64
+    pub device: u64
+    pub inode: u64
+}
+
+priv fn FileStamp.read(path: str) -> Option<FileStamp> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    .Some(FileStamp { modified: st.modified.ns, len: st.len, device: st.dev, inode: st.inode })
+}
+
+/// Stat-keyed parse cache for small metadata files that are read far more often
+/// than they are written. A hit is one `stat`. Anything else runs `load`, whose
+/// result is kept under the stat seen BEFORE the load: if the file changes in
+/// between, the stale stamp makes the next call read again.
+///
+/// Every writer here renames a new file into place, so a changed file has a new
+/// identity, and a deleted file fails its stat and is dropped.
+///
+/// `Storable`: a cached value owns everything, no views.
+pub struct FileCache<T: std.Clone + std.Portable + std.Storable> {
+    priv entries: std.sync.Mutex<Map<str, (FileStamp, T)>>
+}
+
+pub fn FileCache.new<T: std.Clone + std.Portable + std.Storable>() -> FileCache<T> {
+    FileCache { entries: std.sync.Mutex.new(Map.new()) }
+}
+
+/// The parsed contents of `path`, running `load` only when the stamp no longer
+/// matches. `load` answers `None` for a missing file.
+pub fn FileCache.get<T: std.Clone + std.Portable + std.Storable>(c: FileCache<T>, path: str, load: str -> Option<T> fails E) -> Option<T> needs { std.sys.Fs } fails E {
+    let stamp = FileStamp.read(path)
+    if stamp is .Some(now) {
+        let hit: Option<(FileStamp, T)> = c.entries.with { entries => entries.get_cloned(path) }
+        if hit is .Some((cached_stamp, value)) {
+            if cached_stamp == now {
+                return .Some(value.clone())
+            }
+        }
+    }
+    let loaded = load(path)?
+    match stamp {
+        .Some(now) => {
+            match loaded {
+                .Some(value) => {
+                    c.entries.with { mut entries => entries.insert(path.clone(), (now, value.clone())) }
+                }
+                .None => {
+                    c.forget(path)
+                }
+            }
+        }
+        // Gone or unstattable: a stale entry must not outlive its file.
+        .None => {
+            c.forget(path)
+        }
+    }
+    loaded
+}
+
+priv fn FileCache.forget<T: std.Clone + std.Portable + std.Storable>(c: FileCache<T>, path: str) {
+    c.entries.with { mut entries =>
+        let _ = entries.remove(path.clone())
+    }
+}
+
+pub fn FileCache.close<T: std.Clone + std.Portable + std.Storable>(move c: FileCache<T>) {
+    let FileCache { entries } = move c
+    let _ = std.sync.Mutex.into_inner(move entries)
+}
+
+/// State store rooted at a directory. It holds locks, so its owner ends it with
+/// `close`; threads borrow it.
+pub struct StateStore {
+    priv root: str
+    /// Every control gesture reads all of these files, and the web mosaic reads
+    /// them once a second.
+    priv session_cache: FileCache<SessionMeta>
+    priv claude_cache: FileCache<ClaudeMeta>
+    /// Serializes the recovery journal's whole read-modify-write, so concurrent
+    /// appends are not lost.
+    priv recovery_lock: std.sync.Mutex<u8>
+    /// Its own lock, so that a long recovery rewrite does not stall reopen.
+    priv closed_lock: std.sync.Mutex<u8>
+}
+
+pub fn StateStore.new(root: str) -> StateStore {
+    StateStore {
+        root: root.clone(),
+        session_cache: FileCache.new(),
+        claude_cache: FileCache.new(),
+        recovery_lock: std.sync.Mutex.new(0),
+        closed_lock: std.sync.Mutex.new(0),
+    }
+}
+
+pub fn StateStore.close(move s: StateStore) {
+    let StateStore { root, session_cache, claude_cache, recovery_lock, closed_lock } = move s
+    let _ = root
+    session_cache.close()
+    claude_cache.close()
+    let _ = std.sync.Mutex.into_inner(move recovery_lock)
+    let _ = std.sync.Mutex.into_inner(move closed_lock)
+}
+
+fn StateStore.sessions_dir(s: StateStore) -> str {
+    std.path.join(s.root, "sessions")
+}
+
+fn StateStore.claude_dir(s: StateStore) -> str {
+    std.path.join(s.root, "claude")
+}
+
+fn StateStore.session_path(s: StateStore, name: str) -> str {
+    "${s.root}/sessions/$name.json"
+}
+
+fn StateStore.claude_path(s: StateStore, name: str) -> str {
+    "${s.root}/claude/$name.json"
+}
+
+/// The generated per-session claude settings file (the `SessionStart` hook). Its
+/// content does not name the session, so a rename only moves it.
+fn StateStore.claude_settings_path(s: StateStore, name: str) -> str {
+    "${s.root}/claude/$name.settings.json"
+}
+
+fn StateStore.scrollback_path(s: StateStore, name: str) -> str {
+    "${s.root}/scrollback/$name.bin"
+}
+
+fn StateStore.rename_journal_path(s: StateStore) -> str {
+    std.path.join(s.root, "rename.json")
+}
+
+fn StateStore.config_path(s: StateStore) -> str {
+    std.path.join(s.root, "config.toml")
+}
+
+fn StateStore.recovery_events_path(s: StateStore) -> str {
+    std.path.join(s.root, "recovery-events.json")
+}
+
+fn StateStore.closed_sessions_path(s: StateStore) -> str {
+    std.path.join(s.root, "closed-sessions.json")
+}
+
+fn StateStore.health_path(s: StateStore) -> str {
+    std.path.join(s.root, "snapshot-health.json")
+}
+
+pub fn StateStore.write_session(s: StateStore, m: SessionMeta) needs { std.sys.Fs, std.sys.Process } fails { amber.Error } {
+    write_json(s.session_path(m.name), m)?
+}
+
+pub fn StateStore.read_session(s: StateStore, name: str) -> Option<SessionMeta> needs { std.sys.Fs } fails { amber.Error } {
+    s.session_cache.get(s.session_path(name)) { path => read_json<SessionMeta>(path)? }?
+}
+
+pub fn StateStore.list_sessions(s: StateStore) -> Vec<SessionMeta> needs { std.sys.Fs } fails { amber.Error } {
+    let dir = s.sessions_dir()
+    let sessions: Vec<SessionMeta> = []
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .NotFound {
+                return sessions
+            }
+            fail io_error(std.sys.IoError { kind, path })
+        }
+    }
+    for entry in entries {
+        let is_json = match std.path.extension_view(entry.name) {
+            .Some(extension) => extension == "json",
+            .None => false,
+        }
+        if !is_json {
+            continue
+        }
+        // One bad file is skipped: it must not abort daemon start.
+        let read: Result<Option<SessionMeta>, amber.Error> = try s.session_cache.get(std.path.join(dir, entry.name)) { path => read_json<SessionMeta>(path)? }
+        if read is .Ok(.Some(meta)) {
+            sessions.push(meta.clone())
+        }
+    }
+    sessions
+}
+
+/// Delete everything kept for `name`. The metadata goes last: it is the retry
+/// record, so it stays until every optional file is gone.
+pub fn StateStore.remove_session(s: StateStore, name: str) needs { std.sys.Fs } fails { amber.Error } {
+    remove_if_exists(s.claude_path(name))?
+    remove_if_exists(s.claude_settings_path(name))?
+    remove_if_exists(s.scrollback_path(name))?
+    remove_if_exists(s.session_path(name))?
+}
+
+pub fn StateStore.write_scrollback(s: StateStore, name: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Process } fails { amber.Error } {
+    StateStore.atomic_write(s.scrollback_path(name), bytes)?
+}
+
+/// Whether a scrollback file exists. The snapshot trusts its in-memory stamp
+/// only while the file it describes is there. A directory there is not one.
+pub fn StateStore.scrollback_exists(s: StateStore, name: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(s.scrollback_path(name))) catch {
+        std.sys.IoError { .. } => return false
+    }
+    st.kind is .File
+}
+
+pub fn StateStore.read_scrollback(s: StateStore, name: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { amber.Error } {
+    read_optional(s.scrollback_path(name))?
+}
+
+pub fn StateStore.write_claude(s: StateStore, name: str, m: ClaudeMeta) needs { std.sys.Fs, std.sys.Process } fails { amber.Error } {
+    write_json(s.claude_path(name), m)?
+}
+
+pub fn StateStore.read_claude(s: StateStore, name: str) -> Option<ClaudeMeta> needs { std.sys.Fs } fails { amber.Error } {
+    s.claude_cache.get(s.claude_path(name)) { path => read_json<ClaudeMeta>(path)? }?
+}
+
+/// Remove a session's recorded agent id, if any.
+pub fn StateStore.remove_claude(s: StateStore, name: str) needs { std.sys.Fs } fails { amber.Error } {
+    remove_if_exists(s.claude_path(name))?
+}
+
+pub fn StateStore.write_snapshot_health(s: StateStore, health: SnapshotHealth) needs { std.sys.Fs, std.sys.Process } fails { amber.Error } {
+    write_json(s.health_path(), health)?
+}
+
+/// A corrupt file reads as absent: health is advisory, never a reason to fail a
+/// doctor or status run.
+pub fn StateStore.read_snapshot_health(s: StateStore) -> Option<SnapshotHealth> needs { std.sys.Fs } {
+    let read: Result<Option<SnapshotHealth>, amber.Error> = try read_json<SnapshotHealth>(s.health_path())
+    match read {
+        .Ok(health) => health.clone(),
+        .Err(_) => .None,
+    }
+}

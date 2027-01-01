@@ -1,0 +1,134 @@
+namespace amber.state
+
+@derive(std.Json)
+struct DiffCase {
+    text: str,
+    ok: bool,
+    config: str,
+    normalized: str,
+    warned: bool,
+    rendered: str,
+    unusable: Vec<str>,
+    soft: bool,
+}
+
+@derive(std.Json)
+struct DiffRender {
+    strings: Vec<Option<str>>,
+    numbers: Vec<u64>,
+    bools: Vec<bool>,
+    floats: Vec<str>,
+    ok: bool,
+    rendered: str,
+    normalized: str,
+    budgets: Vec<Option<u64>>,
+}
+
+@derive(std.Json)
+struct DiffAll {
+    reads: Vec<DiffCase>,
+    renders: Vec<DiffRender>,
+}
+
+fn diff_float(s: str) -> f64 {
+    if s == "inf" { return std.f64.INFINITY }
+    if s == "-inf" { return std.f64.NEG_INFINITY }
+    if s == "NaN" { return std.f64.NAN }
+    std.num.parse_f64(s) catch { std.Malformed { .. } => 12345.0 }
+}
+
+fn diff_read(c: DiffCase) -> str {
+    let wrong = ""
+    match try parse_config_with_diagnostics(c.text) {
+        .Ok(found) => {
+            if !c.ok { wrong.push(" accepted;") } else {
+                if std.json.encode(found.config) != c.config { wrong.push(" config=${std.json.encode(found.config)} want=${c.config};") }
+                if std.json.encode(found.config.memory.normalized()) != c.normalized { wrong.push(" normalized;") }
+                if found.pressure_was_normalized != c.warned { wrong.push(" warned;") }
+                if render_config(found.config) != c.rendered { wrong.push(" render=${render_config(found.config)};") }
+            }
+        },
+        .Err(e) => { if c.ok { wrong.push(" refused: ${e.message};") } },
+    }
+    if sets_unused_soft_limit(c.text) != c.soft { wrong.push(" soft;") }
+    let told = unusable_memory_settings(c.text)
+    if told != c.unusable { wrong.push(" unusable=${std.json.encode(told)} want=${std.json.encode(c.unusable)};") }
+    wrong
+}
+
+/// Equal text, or lines that differ only in how they spell the same f64. Both
+/// builds print the shortest form; on an exact tie (seen from about 1e14) they
+/// pick different last digits.
+fn same_numbers(a: str, b: str) -> bool {
+    if a == b { return true }
+    let left: Vec<str> = a.split("\n")
+    let right: Vec<str> = b.split("\n")
+    if left.len() != right.len() { return false }
+    for i in 0..left.len() {
+        if left[i] == right[i] { continue }
+        let x = percent_of(left[i])
+        let y = percent_of(right[i])
+        if x.is_none() || x != y { return false }
+    }
+    true
+}
+
+fn percent_of(line: str) -> Option<f64> {
+    let parts: Vec<str> = line.split("_percent = ")
+    if parts.len() != 2 { return .None }
+    let value = std.num.parse_f64(parts[1]) catch { std.Malformed { .. } => return .None }
+    .Some(value)
+}
+
+fn diff_render(c: DiffRender) -> str {
+    let n = c.numbers.clone()
+    let config = Config {
+        claude_path: c.strings[0].clone(), grok_path: c.strings[1].clone(), codex_path: c.strings[2].clone(),
+        opencode_path: c.strings[3].clone(), hermes_path: c.strings[4].clone(), pi_path: c.strings[5].clone(),
+        muse_path: c.strings[6].clone(), snapshot_interval_secs: n[0], scrollback_bytes: n[1],
+        memory: MemoryConfig {
+            enabled: c.bools[2], budget_mb: if c.bools[0] { .Some(n[2]) } else { .None }, session_high_mb: n[3],
+            pane_limit: c.bools[3], pane_max_mb: if c.bools[1] { .Some(n[4]) } else { .None },
+            emergency_pause: c.bools[4], pause_below_pct: n[5].to_u8(), clear_above_pct: n[6].to_u8(), history: c.bools[5],
+        },
+        pressure: PressureConfig {
+            cpu_some_percent: diff_float(c.floats[0]), io_full_percent: diff_float(c.floats[1]),
+            memory_full_percent: diff_float(c.floats[2]), sustain_seconds: n[7], cooldown_seconds: n[8],
+        },
+    }
+    let wrong = ""
+    let writable = try check_renderable(config)
+    if writable.is_ok() != c.ok { wrong.push(" writable;") }
+    if c.ok && !same_numbers(render_config(config), c.rendered) { wrong.push(" render=${render_config(config)} want=${c.rendered};") }
+    let m = config.memory
+    if std.json.encode(m.normalized()) != c.normalized { wrong.push(" normalized;") }
+    let budgets: Vec<Option<u64>> = [
+        m.budget_kb(.None, .None), m.budget_kb(.Some(n[0]), .None), m.budget_kb(.None, .Some(n[1])),
+        m.budget_kb(.Some(n[7]), .Some(n[8])), m.budget_kb(.Some(std.u64.MAX), .Some(std.u64.MAX)),
+    ]
+    if std.json.encode(budgets) != std.json.encode(c.budgets) { wrong.push(" budgets=${std.json.encode(budgets)} want=${std.json.encode(c.budgets)};") }
+    wrong
+}
+
+test "generated configs agree with rust" {
+    provide { std.sys.Host } {
+        let all: DiffAll = std.json.decode(std.sys.Fs.read_text("@WORK@/config.json")?)?
+        let bad: u64 = 0
+        for i in 0..all.reads.len() {
+            let wrong = diff_read(all.reads[i])
+            if !wrong.is_empty() {
+                bad += 1
+                if bad <= 12 { let _ = dbg("read $i ${std.json.encode(all.reads[i].text)}: $wrong") }
+            }
+        }
+        for i in 0..all.renders.len() {
+            let wrong = diff_render(all.renders[i])
+            if !wrong.is_empty() {
+                bad += 1
+                if bad <= 24 { let _ = dbg("render $i: $wrong") }
+            }
+        }
+        let _ = dbg("reads ${all.reads.len()} renders ${all.renders.len()} disagreements $bad")
+        assert bad == 0
+    }
+}

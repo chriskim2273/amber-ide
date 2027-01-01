@@ -1,0 +1,222 @@
+/// The config tests of `state.rs`. Where the Rust test went through
+/// `StateStore` files, the same thing is tested on the text of the file.
+namespace amber.state
+
+const BASE: str = "snapshot_interval_secs = 10\nscrollback_bytes = 2048\n"
+
+test "budget_kb_explicit_setting_overrides_the_physical_half" {
+    // Auto (None): half of physical. Explicit: the setting itself, both still
+    // capped by the OS cgroup limit, floored at 512 MiB. This pins the
+    // semantics `amber ctl budget` relies on before any wiring exists.
+    let cfg = MemoryConfig.default()
+    assert cfg.budget_kb(.Some(8388608), .None) == .Some(4194304)
+
+    let explicit = MemoryConfig.default()
+    explicit.budget_mb = .Some(20480)
+    assert explicit.budget_kb(.Some(8388608), .None) == .Some(20971520)
+    // Capped by the service MemoryHigh when the explicit ask exceeds it.
+    assert explicit.budget_kb(.Some(8388608), .Some(8388608)) == .Some(8388608)
+    // Floor holds even for a tiny explicit value.
+    let tiny = MemoryConfig.default()
+    tiny.budget_mb = .Some(1)
+    assert tiny.budget_kb(.None, .None) == .Some(512 * 1024)
+}
+
+test "config_written_before_grok_support_still_loads" {
+    // `grok_path` was added after this file format shipped.
+    let cfg = parse_config("claude_path = \"/usr/bin/claude\"\nsnapshot_interval_secs = 10\nscrollback_bytes = 2048\n")?
+    assert cfg.claude_path == .Some("/usr/bin/claude")
+    assert cfg.grok_path == .None
+}
+
+test "pi_path_defaults_to_none" {
+    assert Config.default().pi_path == .None
+}
+
+test "config_written_before_codex_support_still_loads" {
+    let cfg = parse_config("claude_path = \"/usr/bin/claude\"\ngrok_path = \"/usr/bin/grok\"\nsnapshot_interval_secs = 10\nscrollback_bytes = 2048\n")?
+    assert cfg.claude_path == .Some("/usr/bin/claude")
+    assert cfg.grok_path == .Some("/usr/bin/grok")
+    assert cfg.codex_path == .None
+    assert cfg.opencode_path == .None
+    assert cfg.hermes_path == .None
+    assert cfg.pi_path == .None
+}
+
+test "config_written_before_opencode_support_still_loads" {
+    let cfg = parse_config("claude_path = \"/usr/bin/claude\"\ngrok_path = \"/usr/bin/grok\"\ncodex_path = \"/usr/bin/codex\"\nsnapshot_interval_secs = 10\nscrollback_bytes = 2048\n")?
+    assert cfg.claude_path == .Some("/usr/bin/claude")
+    assert cfg.codex_path == .Some("/usr/bin/codex")
+    assert cfg.opencode_path == .None
+}
+
+test "config_written_before_memory_guardian_still_loads" {
+    let cfg = parse_config("claude_path = \"/usr/bin/claude\"\nsnapshot_interval_secs = 10\nscrollback_bytes = 2097152\n")?
+    assert cfg.memory == MemoryConfig.default()
+}
+
+test "config_written_before_pressure_guardian_uses_pressure_defaults" {
+    // A config from before host-pressure support has no `[pressure]` section,
+    // but must still enable the policy with its safe defaults.
+    let cfg = parse_config(BASE)?
+    assert cfg.pressure.cpu_some_percent == 25.0
+    assert cfg.pressure.io_full_percent == 20.0
+    assert cfg.pressure.memory_full_percent == 2.0
+    assert cfg.pressure.sustain_seconds == 120
+    assert cfg.pressure.cooldown_seconds == 10
+}
+
+test "pressure_config_round_trips_explicit_values" {
+    // Persisting an operator's non-default policy must retain each value;
+    // otherwise a restart can silently change when automatic parking acts.
+    let cfg = Config.default()
+    cfg.pressure = PressureConfig {
+        cpu_some_percent: 30.5,
+        io_full_percent: 12.25,
+        memory_full_percent: 4.0,
+        sustain_seconds: 240,
+        cooldown_seconds: 30,
+    }
+    assert parse_config(render_config(cfg))? == cfg
+}
+
+test "pressure_config_normalizes_invalid_thresholds_and_intervals" {
+    // Invalid operator input must not create an impossible policy or a
+    // zero-duration loop: finite percentages clamp, NaN falls back, and zero
+    // intervals fall back to their defaults.
+    let cfg = parse_config("${BASE}[pressure]\ncpu_some_percent = 150\nio_full_percent = -1\nmemory_full_percent = nan\nsustain_seconds = 0\ncooldown_seconds = 0\n")?
+    assert cfg.pressure.cpu_some_percent == 100.0
+    assert cfg.pressure.io_full_percent == 0.0
+    assert cfg.pressure.memory_full_percent == 2.0
+    assert cfg.pressure.sustain_seconds == 120
+    assert cfg.pressure.cooldown_seconds == 10
+}
+
+test "pressure_config_reports_only_explicit_values_that_were_normalized" {
+    let warned = parse_config_with_diagnostics("${BASE}[pressure]\ncpu_some_percent = 150\nsustain_seconds = 0\n")?
+    assert warned.pressure_was_normalized
+    assert warned.config.pressure.cpu_some_percent == 100.0
+    assert warned.config.pressure.sustain_seconds == 120
+
+    let fine = parse_config_with_diagnostics("${BASE}[pressure]\ncpu_some_percent = 30\nsustain_seconds = 60\n")?
+    assert !fine.pressure_was_normalized
+    assert !parse_config_with_diagnostics(BASE)?.pressure_was_normalized
+}
+
+/// A typo in the new settings must not keep the daemon from starting.
+test "unusable_memory_settings_fall_back_and_are_named" {
+    let base = "${BASE}[memory]\n"
+    let cases = [
+        ("pause_below_pct = 300", "pause_below_pct = 300 can't be used, using 8"),
+        ("pause_below_pct = -1", "pause_below_pct = -1 can't be used, using 8"),
+        ("pause_below_pct = 90", "pause_below_pct = 90 can't be used, using 8"),
+        ("clear_above_pct = 12.5", "clear_above_pct = 12.5 can't be used, using 25"),
+        ("pane_max_mb = -5", "pane_max_mb = -5 can't be used, using the default"),
+        ("pane_max_mb = 10", "pane_max_mb = 10 can't be used, using the default"),
+        ("pane_max_mb = \"8G\"", "pane_max_mb = \"8G\" can't be used, using the default"),
+        ("pane_limit = \"yes\"", "pane_limit = \"yes\" can't be used, using true"),
+        ("emergency_pause = 1", "emergency_pause = 1 can't be used, using true"),
+        ("history = 0", "history = 0 can't be used, using true"),
+    ]
+    for (line, told) in cases {
+        let text = "$base$line"
+        let config = parse_config(text)?
+        assert config.memory.normalized() == MemoryConfig.default()
+        assert unusable_memory_settings(text) == ["[memory] $told"]
+    }
+    // Only the broken one is replaced.
+    let mixed = "${base}pause_below_pct = 300\npane_max_mb = 4096\nhistory = false\nbudget_mb = 6144\n"
+    let memory = parse_config(mixed)?.memory
+    assert memory.pause_below_pct == 8
+    assert memory.pane_max_mb == .Some(4096)
+    assert !memory.history
+    assert memory.budget_mb == .Some(6144)
+    assert unusable_memory_settings(mixed).len() == 1
+
+    let good = "${base}pause_below_pct = 10\nclear_above_pct = 30\npane_max_mb = 4096\n"
+    assert unusable_memory_settings(good).is_empty()
+    // With no file there is no text, so the Rust test's last step is the empty one.
+    assert unusable_memory_settings("").is_empty()
+}
+
+test "memory_config_round_trips" {
+    let cfg = Config.default()
+    cfg.memory.enabled = false
+    cfg.memory.budget_mb = .Some(6144)
+    cfg.memory.session_high_mb = 2048
+    assert parse_config(render_config(cfg))? == cfg
+}
+
+test "the_unused_soft_limit_is_only_kept_when_someone_chose_it" {
+    let cfg = Config.default()
+    assert !sets_unused_soft_limit(render_config(cfg))
+
+    cfg.memory.session_high_mb = 2048
+    assert sets_unused_soft_limit(render_config(cfg))
+}
+
+test "partial_memory_section_uses_defaults" {
+    let cfg = parse_config("${BASE}[memory]\nenabled = false\n")?
+    assert !cfg.memory.enabled
+    assert cfg.memory.budget_mb == .None
+    assert cfg.memory.session_high_mb == 4096
+}
+
+test "memory_guard_settings_default_on_and_load_from_old_files" {
+    // Rust parses the section alone; here it is read inside a whole file.
+    let cfg = parse_config("${BASE}[memory]\nbudget_mb = 28672\nsession_high_mb = 12288\n")?.memory
+    assert cfg.pane_limit && cfg.emergency_pause && cfg.history
+    assert cfg.pause_below_pct == 8 && cfg.clear_above_pct == 25 && cfg.pane_max_mb == .None
+    // The defaults are already safe.
+    assert cfg.normalized() == cfg
+}
+
+test "nonsense_guard_settings_become_safe_ones" {
+    let bad = MemoryConfig.default()
+    bad.pause_below_pct = 90
+    bad.clear_above_pct = 5
+    bad.pane_max_mb = .Some(10)
+    let ok = bad.normalized()
+    assert ok.pause_below_pct == 8 && ok.clear_above_pct == 25 && ok.pane_max_mb == .None
+
+    let edge_in = MemoryConfig.default()
+    edge_in.pause_below_pct = 20
+    edge_in.clear_above_pct = 22
+    let edge = edge_in.normalized()
+    assert edge.pause_below_pct == 20 && edge.clear_above_pct == 25
+
+    let high_in = MemoryConfig.default()
+    high_in.pause_below_pct = 30
+    high_in.clear_above_pct = 31
+    let high = high_in.normalized()
+    assert high.pause_below_pct == 30 && high.clear_above_pct == 35
+}
+
+test "memory_budget_uses_available_sources" {
+    let cfg = MemoryConfig.default()
+    assert cfg.budget_kb(.Some(32 * 1024 * 1024), .None) == .Some(16 * 1024 * 1024)
+    assert cfg.budget_kb(.None, .Some(8 * 1024 * 1024)) == .Some(8 * 1024 * 1024)
+    assert cfg.budget_kb(.None, .None) == .None
+}
+
+test "config_corrupt_is_err" {
+    let result = try parse_config("not = [valid toml")
+    assert result.is_err()
+}
+
+test "config_save_load_round_trip" {
+    let cfg = Config {
+        claude_path: .Some("/usr/local/bin/claude"),
+        grok_path: .Some("/usr/local/bin/grok"),
+        codex_path: .Some("/usr/local/bin/codex"),
+        opencode_path: .Some("/usr/local/bin/opencode"),
+        hermes_path: .Some("/usr/local/bin/hermes"),
+        pi_path: .Some("/usr/local/bin/pi"),
+        muse_path: .Some("/usr/local/bin/muse"),
+        snapshot_interval_secs: 42,
+        scrollback_bytes: 4096,
+        memory: MemoryConfig.default(),
+        pressure: PressureConfig.default(),
+    }
+    assert parse_config(render_config(cfg))? == cfg
+}

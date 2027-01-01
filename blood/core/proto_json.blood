@@ -1,0 +1,338 @@
+// What serde_json does before a control message is typed: it checks the whole
+// text and parses it into a `Value`. The derived readers differ from that in
+// ways a peer can reach (duplicate keys, ill-formed text in skipped members,
+// number range, nesting), so both steps are done here without building a tree.
+namespace amber.proto
+
+/// serde_json refuses the 128th open array or object.
+priv const MAX_NEST: u64 = 127
+
+priv fn json_bad(what: str, at: u64) -> amber.Error {
+    amber.Error { message: "$what at byte $at" }
+}
+
+priv fn skip_space(b: [u8], mut at: u64) {
+    while at < b.len() {
+        let c = b[at]
+        if c != ' ' && c != '\n' && c != '\t' && c != '\r' {
+            return
+        }
+        at += 1
+    }
+}
+
+/// The byte at `at`, or 0 past the end (0 is never valid JSON).
+priv fn peek(b: [u8], at: u64) -> u8 {
+    if at < b.len() { b[at] } else { 0 }
+}
+
+priv fn hex_digit(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' {
+        .Some((c - '0').to_u32())
+    } else if c >= 'a' && c <= 'f' {
+        .Some((c - 'a').to_u32() + 10)
+    } else if c >= 'A' && c <= 'F' {
+        .Some((c - 'A').to_u32() + 10)
+    } else {
+        .None
+    }
+}
+
+/// Four hex digits of a `\u` escape.
+priv fn hex4(b: [u8], mut at: u64) -> u32 fails { amber.Error } {
+    let value: u32 = 0
+    for _ in 0..4 {
+        match hex_digit(peek(b, at)) {
+            .Some(d) => value = (value << 4) | d,
+            .None => fail json_bad("invalid escape", at),
+        }
+        at += 1
+    }
+    value
+}
+
+/// A string, `at` on its opening quote. UTF-8 is checked by the caller.
+priv fn scan_string(b: [u8], mut at: u64) fails { amber.Error } {
+    if peek(b, at) != '"' {
+        fail json_bad("expected a string", at)
+    }
+    at += 1
+    loop {
+        if at >= b.len() {
+            fail json_bad("EOF while parsing a string", at)
+        }
+        let c = b[at]
+        if c == '"' {
+            at += 1
+            return
+        }
+        if c < 32 {
+            fail json_bad("control character found while parsing a string", at)
+        }
+        at += 1
+        if c != '\\' {
+            continue
+        }
+        let e = peek(b, at)
+        at += 1
+        if e == 'u' {
+            let first = hex4(b, mut at)?
+            if first >= 0xDC00 && first <= 0xDFFF {
+                fail json_bad("lone surrogate in hex escape", at)
+            }
+            if first >= 0xD800 && first <= 0xDBFF {
+                if peek(b, at) != '\\' || peek(b, at + 1) != 'u' {
+                    fail json_bad("unexpected end of hex escape", at)
+                }
+                at += 2
+                let second = hex4(b, mut at)?
+                if second < 0xDC00 || second > 0xDFFF {
+                    fail json_bad("lone surrogate in hex escape", at)
+                }
+            }
+        } else if e != '"' && e != '\\' && e != '/' && e != 'b' && e != 'f' && e != 'n' && e != 'r' && e != 't' {
+            fail json_bad("invalid escape", at)
+        }
+    }
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn scan_digits(b: [u8], mut at: u64) fails { amber.Error } {
+    if !is_digit(peek(b, at)) {
+        fail json_bad("invalid number", at)
+    }
+    while is_digit(peek(b, at)) {
+        at += 1
+    }
+}
+
+/// A number. One too large for an f64 is refused, as serde_json does.
+priv fn scan_number(b: [u8], mut at: u64) fails { amber.Error } {
+    let from = at
+    if peek(b, at) == '-' {
+        at += 1
+    }
+    if peek(b, at) == '0' {
+        at += 1
+    } else {
+        scan_digits(b, mut at)?
+    }
+    let digits = at - from
+    let has_exponent = false
+    if peek(b, at) == '.' {
+        at += 1
+        scan_digits(b, mut at)?
+    }
+    if peek(b, at) == 'e' || peek(b, at) == 'E' {
+        has_exponent = true
+        at += 1
+        if peek(b, at) == '+' || peek(b, at) == '-' {
+            at += 1
+        }
+        scan_digits(b, mut at)?
+    }
+    // Only an exponent or hundreds of digits can overflow.
+    if has_exponent || digits > 300 {
+        let text = std.text.from_utf8_slice(b[from..at]) catch { std.Malformed { .. } => fail json_bad("invalid number", from) }
+        let value = std.num.parse_f64(text) catch { std.Malformed { .. } => fail json_bad("number out of range", from) }
+        if value - value != 0.0 {
+            fail json_bad("number out of range", from)
+        }
+    }
+}
+
+priv fn scan_word(b: [u8], mut at: u64, word: str) fails { amber.Error } {
+    for i in 0..word.len() {
+        if peek(b, at) != word.byte(i) {
+            fail json_bad("expected ident", at)
+        }
+        at += 1
+    }
+}
+
+/// Check one value, `depth` containers being open around it.
+priv fn scan_value(b: [u8], mut at: u64, depth: u64) fails { amber.Error } {
+    skip_space(b, mut at)
+    let c = peek(b, at)
+    if c == '"' {
+        scan_string(b, mut at)?
+    } else if c == '-' || is_digit(c) {
+        scan_number(b, mut at)?
+    } else if c == '{' || c == '[' {
+        if depth >= MAX_NEST {
+            fail json_bad("recursion limit exceeded", at)
+        }
+        let object = c == '{'
+        let close: u8 = if object { '}' } else { ']' }
+        at += 1
+        skip_space(b, mut at)
+        if peek(b, at) == close {
+            at += 1
+            return
+        }
+        loop {
+            if object {
+                skip_space(b, mut at)
+                scan_string(b, mut at)?
+                skip_space(b, mut at)
+                if peek(b, at) != ':' {
+                    fail json_bad("expected `:`", at)
+                }
+                at += 1
+            }
+            scan_value(b, mut at, depth + 1)?
+            skip_space(b, mut at)
+            let next = peek(b, at)
+            at += 1
+            if next == close {
+                return
+            }
+            if next != ',' {
+                fail json_bad("expected `,` or the end of a list", at - 1)
+            }
+        }
+    } else if c == 't' {
+        scan_word(b, mut at, "true")?
+    } else if c == 'f' {
+        scan_word(b, mut at, "false")?
+    } else if c == 'n' {
+        scan_word(b, mut at, "null")?
+    } else {
+        fail json_bad("expected value", at)
+    }
+}
+
+/// The string at `at` (already checked), unescaped.
+priv fn read_string(b: [u8], mut at: u64) -> str fails { amber.Error } {
+    std.json.get_str(b, mut at) catch { std.json.Bad { .. } => fail json_bad("invalid string", at) }
+}
+
+priv fn push_json_string(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str(mut out, s)
+}
+
+/// Write the checked value at `at` the way serde_json writes a `Value`: object
+/// keys sorted by byte with the last duplicate winning, numbers as u64, i64 or
+/// f64. Recursion is bounded by `scan_value` having passed.
+priv fn write_canonical(b: [u8], mut at: u64, mut out: std.bytes.Bytes) fails { amber.Error } {
+    skip_space(b, mut at)
+    let c = peek(b, at)
+    if c == '"' {
+        let s = std.json.get_str(b, mut at) catch { std.json.Bad { .. } => fail json_bad("invalid string", at) }
+        push_json_string(mut out, s)
+    } else if c == '{' {
+        at += 1
+        let members = std.BTreeMap.new<str, str>()
+        loop {
+            skip_space(b, mut at)
+            if peek(b, at) == '}' {
+                at += 1
+                break
+            }
+            let key = std.json.get_str(b, mut at) catch { std.json.Bad { .. } => fail json_bad("invalid string", at) }
+            skip_space(b, mut at)
+            at += 1
+            let value = std.bytes.Bytes.new()
+            write_canonical(b, mut at, mut value)?
+            let text = value.to_str() catch { std.Malformed { .. } => fail json_bad("invalid string", at) }
+            members.insert(move key, move text)
+            skip_space(b, mut at)
+            if peek(b, at) == ',' {
+                at += 1
+            }
+        }
+        out.push_byte('{')
+        let first = true
+        for (key, value) in members.entries_cloned() {
+            if !first {
+                out.push_byte(',')
+            }
+            first = false
+            push_json_string(mut out, key)
+            out.push_byte(':')
+            out.push_str(value)
+        }
+        out.push_byte('}')
+    } else if c == '[' {
+        at += 1
+        out.push_byte('[')
+        let first = true
+        loop {
+            skip_space(b, mut at)
+            if peek(b, at) == ']' {
+                at += 1
+                break
+            }
+            if !first {
+                out.push_byte(',')
+            }
+            first = false
+            write_canonical(b, mut at, mut out)?
+            skip_space(b, mut at)
+            if peek(b, at) == ',' {
+                at += 1
+            }
+        }
+        out.push_byte(']')
+    } else if c == '-' || is_digit(c) {
+        let from = at
+        scan_number(b, mut at)?
+        let text = std.text.from_utf8_slice(b[from..at]) catch { std.Malformed { .. } => fail json_bad("invalid number", from) }
+        write_number(text, mut out)?
+    } else {
+        let from = at
+        scan_value(b, mut at, 0)?
+        out.push_bytes(b[from..at])
+    }
+}
+
+priv fn write_number(text: str, mut out: std.bytes.Bytes) fails { amber.Error } {
+    let integral = !text.contains(".") && !text.contains("e") && !text.contains("E")
+    // serde_json reads `-0` as the float -0.0.
+    if integral && text != "-0" {
+        if text.starts_with("-") {
+            let signed: Option<i64> = try std.num.parse_i64(text)
+            if signed is .Some(i) {
+                out.push_i64(i)
+                return
+            }
+        } else {
+            let unsigned: Option<u64> = try std.num.parse_u64(text)
+            if unsigned is .Some(u) {
+                out.push_u64(u)
+                return
+            }
+        }
+    }
+    let value = std.num.parse_f64(text) catch { std.Malformed { .. } => fail json_bad("invalid number", 0) }
+    let written = std.json.encode(value)
+    out.push_str(written)
+}
+
+/// The whole of `b` as one JSON value, or why it is not one.
+priv fn check_json(b: [u8]) fails { amber.Error } {
+    std.bytes.validate_utf8(b) catch { std.Malformed { at } => fail json_bad("invalid unicode code point", at) }
+    let at: u64 = 0
+    scan_value(b, mut at, 0)?
+    skip_space(b, mut at)
+    if at != b.len() {
+        fail json_bad("trailing characters", at)
+    }
+}
+
+/// The serde_json text of any JSON value: what `ControlMsg.PiEvent.event` holds.
+pub fn canonical_json(text: str) -> str fails { amber.Error } {
+    let b = std.bytes.of_str(text)
+    check_json(b)?
+    canonical_checked(b)?
+}
+
+priv fn canonical_checked(b: [u8]) -> str fails { amber.Error } {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    write_canonical(b, mut at, mut out)?
+    out.to_str() catch { std.Malformed { at } => fail json_bad("invalid string", at) }
+}

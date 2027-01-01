@@ -1,0 +1,531 @@
+/// Daemon-wide settings, persisted as `config.toml`. Everything here is a pure
+/// function of text: StateStore does the file access.
+namespace amber.state
+
+/// Daemon-wide configuration, persisted as `config.toml`.
+@derive(std.Json, std.Eq)
+pub struct Config {
+    pub claude_path: Option<str>,
+    /// Resolved `grok` binary, cached the same way `claude_path` is (login-shell
+    /// resolution, never the daemon's own PATH). Optional so a config.toml
+    /// written before grok support still loads.
+    pub grok_path: Option<str>,
+    /// Resolved `codex` binary (OpenAI Codex CLI).
+    pub codex_path: Option<str>,
+    /// Resolved `opencode` binary.
+    pub opencode_path: Option<str>,
+    /// Resolved `hermes` binary.
+    pub hermes_path: Option<str>,
+    /// Resolved `pi` binary.
+    pub pi_path: Option<str>,
+    /// Resolved `muse` binary (Muse Code CLI).
+    pub muse_path: Option<str>,
+    pub snapshot_interval_secs: u64,
+    pub scrollback_bytes: u64,
+    pub memory: MemoryConfig,
+    /// Host PSI thresholds and timing for automatic resource-pressure parking.
+    /// Optional in the file, so files written before this policy stay valid.
+    pub pressure: PressureConfig,
+}
+
+@derive(std.Json, std.Eq, Copy)
+pub struct MemoryConfig {
+    pub enabled: bool,
+    pub budget_mb: Option<u64>,
+    /// No longer used: panes have a hard limit (`pane_max_mb`) instead of a
+    /// soft one. Still parsed so existing files load and doctor can say so.
+    pub session_high_mb: u64,
+    /// Give every pane a hard memory limit.
+    pub pane_limit: bool,
+    /// Default hard limit per pane. `None` = 25% of RAM.
+    pub pane_max_mb: Option<u64>,
+    /// Pause the pane that is exhausting the machine's memory.
+    pub emergency_pause: bool,
+    /// Free memory, in percent, below which a pane may be paused.
+    pub pause_below_pct: u8,
+    /// Free memory, in percent, above which paused panes resume.
+    pub clear_above_pct: u8,
+    /// Record per-pane memory history.
+    pub history: bool,
+}
+
+/// Configurable Linux PSI policy thresholds and timings.
+///
+/// Percentages are PSI `avg10` percentages. They are normalized while parsing
+/// so malformed configuration cannot accidentally create a permanently
+/// disabled or hot-looping policy.
+@derive(std.Json, std.Eq, Copy)
+pub struct PressureConfig {
+    pub cpu_some_percent: f64,
+    pub io_full_percent: f64,
+    pub memory_full_percent: f64,
+    pub sustain_seconds: u64,
+    pub cooldown_seconds: u64,
+}
+
+/// A parsed file and whether any explicit pressure value was clamped or
+/// replaced with a safe default, for a one-time startup warning.
+pub struct ParsedConfig {
+    pub config: Config,
+    pub pressure_was_normalized: bool,
+}
+
+const UNUSED_SOFT_LIMIT_MB: u64 = 4096
+
+pub fn Config.default() -> Config {
+    Config {
+        claude_path: .None,
+        grok_path: .None,
+        codex_path: .None,
+        opencode_path: .None,
+        hermes_path: .None,
+        pi_path: .None,
+        muse_path: .None,
+        snapshot_interval_secs: 10,
+        scrollback_bytes: 2 * 1024 * 1024,
+        memory: MemoryConfig.default(),
+        pressure: PressureConfig.default(),
+    }
+}
+
+pub fn MemoryConfig.default() -> MemoryConfig {
+    MemoryConfig {
+        enabled: true,
+        budget_mb: .None,
+        session_high_mb: UNUSED_SOFT_LIMIT_MB,
+        pane_limit: true,
+        pane_max_mb: .None,
+        emergency_pause: true,
+        pause_below_pct: 8,
+        clear_above_pct: 25,
+        history: true,
+    }
+}
+
+pub fn PressureConfig.default() -> PressureConfig {
+    PressureConfig {
+        cpu_some_percent: 25.0,
+        io_full_percent: 20.0,
+        memory_full_percent: 2.0,
+        sustain_seconds: 120,
+        cooldown_seconds: 10,
+    }
+}
+
+/// Replace values that would pause or kill everything with safe ones. A typo in
+/// a hand-edited file must never take the panes down.
+pub fn MemoryConfig.normalized(c: MemoryConfig) -> MemoryConfig {
+    let defaults = MemoryConfig.default()
+    let pause_below_pct = if c.pause_below_pct >= 2 && c.pause_below_pct <= 30 {
+        c.pause_below_pct
+    } else {
+        defaults.pause_below_pct
+    }
+    let wanted = if c.clear_above_pct >= 10 && c.clear_above_pct <= 60 {
+        c.clear_above_pct
+    } else {
+        defaults.clear_above_pct
+    }
+    // pause_below_pct is at most 30 here, so this cannot overflow.
+    let floor = pause_below_pct + 5
+    let pane_max_mb: Option<u64> = match c.pane_max_mb {
+        .Some(mb) if mb >= 512 => .Some(mb),
+        _ => .None,
+    }
+    MemoryConfig {
+        enabled: c.enabled,
+        budget_mb: c.budget_mb,
+        session_high_mb: c.session_high_mb,
+        pane_limit: c.pane_limit,
+        pane_max_mb,
+        emergency_pause: c.emergency_pause,
+        pause_below_pct,
+        clear_above_pct: if wanted > floor { wanted } else { floor },
+        history: c.history,
+    }
+}
+
+pub fn MemoryConfig.budget_kb(c: MemoryConfig, physical_kb: Option<u64>, cgroup_limit_kb: Option<u64>) -> Option<u64> {
+    let asked: u64 = match (c.budget_mb, physical_kb, cgroup_limit_kb) {
+        (.Some(mb), _, _) => if mb > std.u64.MAX / 1024 { std.u64.MAX } else { mb * 1024 },
+        (.None, .Some(kb), _) => kb / 2,
+        (.None, .None, .Some(limit)) => limit,
+        (.None, .None, .None) => return .None,
+    }
+    let requested = if asked > 512 * 1024 { asked } else { 512 * 1024 }
+    match cgroup_limit_kb {
+        .Some(limit) => .Some(if requested < limit { requested } else { limit }),
+        .None => .Some(requested),
+    }
+}
+
+// --- reading ---
+
+pub fn parse_config(text: str) -> Config fails { amber.Error } {
+    parse_config_with_diagnostics(text)?.config
+}
+
+pub fn parse_config_with_diagnostics(text: str) -> ParsedConfig fails { amber.Error } {
+    let document = parse_document(text)?
+    let memory = match document.get("memory") {
+        .Some(v) => memory_from(v)?,
+        .None => MemoryConfig.default(),
+    }
+    // Start from the defaults; a missing pressure table keeps them.
+    let pressure_raw = match document.get("pressure") {
+        .Some(v) => raw_pressure(v)?,
+        .None => RawPressureConfig.empty(),
+    }
+    let config = Config {
+        claude_path: path_field(document, "claude_path")?,
+        grok_path: path_field(document, "grok_path")?,
+        codex_path: path_field(document, "codex_path")?,
+        opencode_path: path_field(document, "opencode_path")?,
+        hermes_path: path_field(document, "hermes_path")?,
+        pi_path: path_field(document, "pi_path")?,
+        muse_path: path_field(document, "muse_path")?,
+        snapshot_interval_secs: required_u64(document, "snapshot_interval_secs")?,
+        scrollback_bytes: required_u64(document, "scrollback_bytes")?,
+        memory,
+        pressure: pressure_raw.normalized(),
+    }
+    ParsedConfig { config, pressure_was_normalized: pressure_raw.was_normalized() }
+}
+
+/// Whether the settings text still sets `session_high_mb`, which has no effect
+/// any more.
+pub fn sets_unused_soft_limit(text: str) -> bool {
+    try {
+        let document = parse_document(text)?
+        match document.get("memory") {
+            .Some(memory) => memory.get("session_high_mb").is_some(),
+            .None => false,
+        }
+    } catch {
+        amber.Error { .. } => false,
+    }
+}
+
+/// One line for each `[memory]` value in the config file that is replaced by a
+/// safe one, for logs and `amber ctl doctor`.
+pub fn unusable_memory_settings(text: str) -> Vec<str> {
+    try {
+        let document = parse_document(text)?
+        let .Some(written) = document.get("memory") else { return [] }
+        let .Table { .. } = written else { return [] }
+        let used = memory_from(written)?.normalized()
+        let told: Vec<str> = []
+        for key in ["pane_limit", "pane_max_mb", "emergency_pause", "pause_below_pct", "clear_above_pct", "history"] {
+            let .Some(wrote) = written.get(key) else { continue }
+            let instead: Option<toml.Value> = match key {
+                "pane_limit" => .Some(.Bool { v: used.pane_limit }),
+                "pane_max_mb" => match used.pane_max_mb {
+                    .Some(mb) => int_value(mb),
+                    .None => .None,
+                },
+                "emergency_pause" => .Some(.Bool { v: used.emergency_pause }),
+                "pause_below_pct" => .Some(.Int { v: used.pause_below_pct.to_i64() }),
+                "clear_above_pct" => .Some(.Int { v: used.clear_above_pct.to_i64() }),
+                _ => .Some(.Bool { v: used.history }),
+            }
+            // Only booleans and integers are compared, and a value of another
+            // type is never equal to them.
+            let same = match instead {
+                .Some(other) => same_scalar(wrote, other),
+                .None => false,
+            }
+            if !same {
+                let replacement = match instead {
+                    .Some(other) => display_toml_value(other),
+                    .None => "the default",
+                }
+                told.push("[memory] $key = ${display_toml_value(wrote)} can't be used, using $replacement")
+            }
+        }
+        told
+    } catch {
+        amber.Error { .. } => [],
+    }
+}
+
+fn int_value(n: u64) -> Option<toml.Value> {
+    if n > std.i64.MAX.to_u64() { return .None }
+    .Some(.Int { v: n.to_i64() })
+}
+
+fn same_scalar(a: toml.Value, b: toml.Value) -> bool {
+    match (a, b) {
+        (.Bool { v: x }, .Bool { v: y }) => x == y,
+        (.Int { v: x }, .Int { v: y }) => x == y,
+        _ => false,
+    }
+}
+
+fn invalid(what: str) -> amber.Error {
+    amber.Error { message: "invalid config: $what" }
+}
+
+/// The document as a table, with the same grammar as the Rust build: TOML 1.0,
+/// an optional byte order mark, and no float that overflows to `+inf`.
+fn parse_document(text: str) -> toml.Value fails { amber.Error } {
+    let body = if text.starts_with("\u{feff}") { text[3..text.len()].clone() } else { text.clone() }
+    let document = toml.parse_with(body, .V1_0) catch {
+        e => fail amber.Error { message: "TOML parse error at line ${e.line}, column ${e.col}: ${e.msg}" },
+    }
+    // The toml package reads `1e400` as infinity; the Rust parser refuses it.
+    if has_positive_infinity(document) && has_overflowing_float(body)? {
+        fail amber.Error { message: "TOML parse error: floating-point number overflow" }
+    }
+    document
+}
+
+fn has_positive_infinity(v: toml.Value) -> bool {
+    match v {
+        .Float { v: x } => x == std.f64.INFINITY,
+        .Array { items } => {
+            for item in items {
+                if has_positive_infinity(item) { return true }
+            }
+            false
+        },
+        .Table { entries } => {
+            for entry in entries {
+                if has_positive_infinity(entry.value) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Whether some number that is not spelled `inf` reads as `+inf`. Only the
+/// source text can tell the two apart.
+fn has_overflowing_float(text: str) -> bool fails { amber.Error } {
+    let bytes: [u8] = text
+    let cst = toml.parse_cst_bytes_with(bytes, .V1_0) catch {
+        e => fail amber.Error { message: "TOML parse error: ${e.msg}" },
+    }
+    for section in cst.sections {
+        for item in section.items {
+            let .Entry { entry } = item else { continue }
+            if value_overflows(text, entry.value) { return true }
+        }
+    }
+    false
+}
+
+fn value_overflows(text: str, v: toml.CstValue) -> bool {
+    match v {
+        .Scalar { span } => {
+            if span.end > text.len() || span.start >= span.end { return false }
+            let raw: str = text[span.start..span.end].clone()
+            let token: str = raw.replace("_", "")
+            if token.starts_with("\"") || token.starts_with("'") || token.contains("inf") { return false }
+            let x = std.num.parse_f64(token) catch { std.Malformed { .. } => return false }
+            x == std.f64.INFINITY
+        },
+        .Array { arr } => {
+            for item in arr.items {
+                if value_overflows(text, item.value) { return true }
+            }
+            false
+        },
+        .InlineTable { table } => {
+            for entry in table.entries {
+                if value_overflows(text, entry.value) { return true }
+            }
+            false
+        },
+    }
+}
+
+/// The values of a struct's fields, as serde reads a struct: by name from a
+/// table, by position from an array (the first `required` must be there, extra
+/// elements are ignored), and as an empty table from a date-time.
+fn struct_fields(v: toml.Value, names: [str], required: u64) -> Vec<Option<toml.Value>> fails { amber.Error } {
+    let fields: Vec<Option<toml.Value>> = []
+    match v {
+        .Table { .. } => for name in names {
+            fields.push(v.get(name))
+        },
+        .DateTime { .. } => for _name in names {
+            fields.push(.None)
+        },
+        .Array { items } => {
+            if items.len() < required { fail invalid("too few elements in an array used as a table") }
+            for i in 0..names.len {
+                fields.push(items.get_cloned(i))
+            }
+        },
+        _ => fail invalid("expected a table"),
+    }
+    fields
+}
+
+fn path_field(document: toml.Value, name: str) -> Option<str> fails { amber.Error } {
+    match document.get(name) {
+        .None => .None,
+        .Some(.Str { v }) => .Some(v.clone()),
+        .Some(_) => fail invalid("$name must be a string"),
+    }
+}
+
+fn required_u64(document: toml.Value, name: str) -> u64 fails { amber.Error } {
+    let .Some(v) = document.get(name) else { fail invalid("missing field `$name`") }
+    let .Some(n) = usable_u64(v) else { fail invalid("$name must be a whole number") }
+    n
+}
+
+fn usable_bool(v: toml.Value) -> Option<bool> {
+    match v {
+        .Bool { v: b } => .Some(b),
+        _ => .None,
+    }
+}
+
+fn usable_u64(v: toml.Value) -> Option<u64> {
+    match v {
+        .Int { v: n } => if n >= 0 { .Some(n.to_u64()) } else { .None },
+        _ => .None,
+    }
+}
+
+fn usable_u8(v: toml.Value) -> Option<u8> {
+    match usable_u64(v) {
+        .Some(n) => if n <= 255 { .Some(n.to_u8()) } else { .None },
+        .None => .None,
+    }
+}
+
+/// `[memory]` as written by hand. From `pane_limit` on, a value of the wrong
+/// type or size counts as missing: the daemon refuses to start with a file it
+/// can't parse, and then no pane comes back. The three older keys stay strict.
+fn memory_from(v: toml.Value) -> MemoryConfig fails { amber.Error } {
+    let names = [
+        "enabled", "budget_mb", "session_high_mb", "pane_limit", "pane_max_mb",
+        "emergency_pause", "pause_below_pct", "clear_above_pct", "history",
+    ]
+    let fields = struct_fields(v, names, 3)?
+    let out = MemoryConfig.default()
+    for i in 0..fields.len() {
+        let .Some(field) = fields[i] else { continue }
+        match i {
+            0 => {
+                let .Some(b) = usable_bool(field) else { fail invalid("memory.enabled must be true or false") }
+                out.enabled = b
+            },
+            1 => {
+                let .Some(n) = usable_u64(field) else { fail invalid("memory.budget_mb must be a whole number") }
+                out.budget_mb = .Some(n)
+            },
+            2 => {
+                let .Some(n) = usable_u64(field) else { fail invalid("memory.session_high_mb must be a whole number") }
+                out.session_high_mb = n
+            },
+            3 => {
+                if usable_bool(field) is .Some(b) { out.pane_limit = b }
+            },
+            4 => {
+                out.pane_max_mb = usable_u64(field)
+            },
+            5 => {
+                if usable_bool(field) is .Some(b) { out.emergency_pause = b }
+            },
+            6 => {
+                if usable_u8(field) is .Some(n) { out.pause_below_pct = n }
+            },
+            7 => {
+                if usable_u8(field) is .Some(n) { out.clear_above_pct = n }
+            },
+            _ => {
+                if usable_bool(field) is .Some(b) { out.history = b }
+            },
+        }
+    }
+    out
+}
+
+struct RawPressureConfig {
+    cpu_some_percent: Option<f64>,
+    io_full_percent: Option<f64>,
+    memory_full_percent: Option<f64>,
+    sustain_seconds: Option<u64>,
+    cooldown_seconds: Option<u64>,
+}
+
+fn RawPressureConfig.empty() -> RawPressureConfig {
+    RawPressureConfig {
+        cpu_some_percent: .None,
+        io_full_percent: .None,
+        memory_full_percent: .None,
+        sustain_seconds: .None,
+        cooldown_seconds: .None,
+    }
+}
+
+fn percent_field(field: Option<toml.Value>) -> Option<f64> fails { amber.Error } {
+    match field {
+        .None => .None,
+        .Some(.Float { v }) => .Some(v),
+        .Some(.Int { v }) => .Some(v.to_f64()),
+        .Some(_) => fail invalid("a pressure percentage must be a number"),
+    }
+}
+
+fn interval_field(field: Option<toml.Value>) -> Option<u64> fails { amber.Error } {
+    let .Some(v) = field else { return .None }
+    let .Some(n) = usable_u64(v) else { fail invalid("a pressure interval must be a whole number") }
+    .Some(n)
+}
+
+fn raw_pressure(v: toml.Value) -> RawPressureConfig fails { amber.Error } {
+    let names = ["cpu_some_percent", "io_full_percent", "memory_full_percent", "sustain_seconds", "cooldown_seconds"]
+    let fields = struct_fields(v, names, 5)?
+    RawPressureConfig {
+        cpu_some_percent: percent_field(fields[0].clone())?,
+        io_full_percent: percent_field(fields[1].clone())?,
+        memory_full_percent: percent_field(fields[2].clone())?,
+        sustain_seconds: interval_field(fields[3].clone())?,
+        cooldown_seconds: interval_field(fields[4].clone())?,
+    }
+}
+
+fn normalized_percent(value: Option<f64>, default: f64) -> f64 {
+    match value {
+        .Some(x) if std.f64.is_finite(x) => if x < 0.0 { 0.0 } else if x > 100.0 { 100.0 } else { x },
+        _ => default,
+    }
+}
+
+fn normalized_interval(value: Option<u64>, default: u64) -> u64 {
+    match value {
+        .Some(n) if n != 0 => n,
+        _ => default,
+    }
+}
+
+fn percent_was_replaced(value: Option<f64>) -> bool {
+    match value {
+        .Some(x) => !std.f64.is_finite(x) || x < 0.0 || x > 100.0,
+        .None => false,
+    }
+}
+
+fn RawPressureConfig.normalized(raw: RawPressureConfig) -> PressureConfig {
+    let defaults = PressureConfig.default()
+    PressureConfig {
+        cpu_some_percent: normalized_percent(raw.cpu_some_percent, defaults.cpu_some_percent),
+        io_full_percent: normalized_percent(raw.io_full_percent, defaults.io_full_percent),
+        memory_full_percent: normalized_percent(raw.memory_full_percent, defaults.memory_full_percent),
+        sustain_seconds: normalized_interval(raw.sustain_seconds, defaults.sustain_seconds),
+        cooldown_seconds: normalized_interval(raw.cooldown_seconds, defaults.cooldown_seconds),
+    }
+}
+
+fn RawPressureConfig.was_normalized(raw: RawPressureConfig) -> bool {
+    percent_was_replaced(raw.cpu_some_percent)
+        || percent_was_replaced(raw.io_full_percent)
+        || percent_was_replaced(raw.memory_full_percent)
+        || raw.sustain_seconds == .Some(0)
+        || raw.cooldown_seconds == .Some(0)
+}

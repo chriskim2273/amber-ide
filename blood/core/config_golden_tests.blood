@@ -1,0 +1,133 @@
+/// Every config case of `fixtures/state`, as the Rust build recorded it, read
+/// and written through `StateStore`.
+namespace amber.state
+
+@derive(std.Json)
+struct GoldenCase {
+    path: str,
+}
+
+@derive(std.Json)
+struct GoldenIndex {
+    cases: Vec<GoldenCase>,
+}
+
+@derive(std.Json)
+struct GoldenLoad {
+    ok: Option<Config>,
+    memory_normalized: Option<MemoryConfig>,
+    error: Option<str>,
+}
+
+@derive(std.Json)
+struct GoldenExpected {
+    load_config: GoldenLoad,
+    pressure_was_normalized: Option<bool>,
+    sets_unused_soft_limit: bool,
+    unusable_memory_settings: Vec<str>,
+}
+
+const FIXTURES: str = "fixtures/state"
+
+fn check_read_case(path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    // `blood test` shows this only when the case fails.
+    let _ = dbg(path.clone())
+    let dir = std.path.join(FIXTURES, path)
+    let expected: GoldenExpected = std.json.decode(std.sys.Fs.read_text(std.path.join(dir, "expected.json"))?)?
+    // A case without `input/config.toml` is the missing file.
+    let store = StateStore.new(std.path.join(dir, "input"))
+    defer {
+        store.close()
+    }
+    let loaded = try store.load_config()
+    match loaded {
+        .Ok(found) => {
+            assert expected.load_config.error == .None
+            assert expected.load_config.ok == .Some(found.clone())
+            assert expected.load_config.memory_normalized == .Some(found.memory.normalized())
+        },
+        .Err(_) => {
+            assert expected.load_config.error.is_some()
+        },
+    }
+    let diagnosed = try store.load_config_with_diagnostics()
+    match diagnosed {
+        .Ok((_, normalized)) => {
+            assert expected.pressure_was_normalized == .Some(normalized)
+        },
+        .Err(_) => {
+            // A file that is not text fails before pressure is looked at.
+            assert expected.pressure_was_normalized == .None || expected.load_config.error.is_some()
+        },
+    }
+    assert store.sets_unused_soft_limit() == expected.sets_unused_soft_limit
+    assert store.unusable_memory_settings() == expected.unusable_memory_settings
+}
+
+/// What `save_config` writes into an empty directory, and what is read back.
+fn check_store_case(path: str, config: Config) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { amber.Error, std.sys.IoError, std.Malformed } {
+    let golden = std.sys.Fs.read_text(std.path.join(FIXTURES, path))?
+    let dir = temp_dir()?
+    let store = StateStore.new(dir)
+    defer {
+        store.close()
+    }
+    store.save_config(config)?
+    assert std.sys.Fs.read_text(std.path.join(dir, "config.toml"))? == golden
+    assert store.load_config()? == config
+}
+
+test "every config case under fixtures/state/read reads as Rust read it" {
+    provide { std.sys.Host } {
+        let index: GoldenIndex = std.json.decode(std.sys.Fs.read_text(std.path.join(FIXTURES, "index.json"))?)?
+        let seen: u64 = 0
+        for case in index.cases {
+            if case.path.starts_with("read/config-") {
+                check_read_case(case.path)?
+                seen += 1
+            }
+        }
+        assert seen == 18
+    }
+}
+
+test "config.toml from the defaults is written byte for byte" {
+    provide { std.sys.Host } {
+        check_store_case("store/config-default/config.toml", Config.default())?
+    }
+}
+
+test "config.toml with every value set is written byte for byte" {
+    provide { std.sys.Host } {
+        let full = Config {
+            claude_path: .Some("/opt/demo/bin/claude"),
+            grok_path: .Some("/opt/demo/bin/grok"),
+            codex_path: .Some("/opt/demo/bin/codex"),
+            opencode_path: .Some("/opt/demo/bin/opencode"),
+            hermes_path: .Some("/opt/demo/bin/hermes"),
+            pi_path: .Some("/opt/demo/bin/pi"),
+            muse_path: .Some("/opt/demo/bin/muse"),
+            snapshot_interval_secs: 30,
+            scrollback_bytes: 1048576,
+            memory: MemoryConfig {
+                enabled: false,
+                budget_mb: .Some(8192),
+                session_high_mb: 2048,
+                pane_limit: false,
+                pane_max_mb: .Some(4096),
+                emergency_pause: false,
+                pause_below_pct: 5,
+                clear_above_pct: 40,
+                history: false,
+            },
+            pressure: PressureConfig {
+                cpu_some_percent: 50.5,
+                io_full_percent: 0.0,
+                memory_full_percent: 100.0,
+                sustain_seconds: 1,
+                cooldown_seconds: 3600,
+            },
+        }
+        check_store_case("store/config-full/config.toml", full)?
+    }
+}

@@ -1,0 +1,233 @@
+namespace amber.ring
+
+// Capped raw-byte scrollback ring: append bytes, keep only the newest `cap`.
+//
+// This is a true circular buffer. The first Rust form was a Vec with a drain at
+// the front, which retained 2x the cap and moved about 2 MiB on every push once
+// full. So: grow geometrically up to `cap` (an idle pane must not cost a
+// cap-sized allocation), then wrap in place. A push at the cap copies only the
+// pushed bytes and allocates nothing.
+
+/// First allocation once a ring starts filling. Small enough that an idle pane
+/// costs nothing, big enough that a chatty one is not re-growing constantly.
+const MIN_ALLOC: u64 = 8192
+
+/// Identity and position of one ring's byte stream at a moment in time. A
+/// scrollback file on disk is "this ring, up to here" only when BOTH halves
+/// match: the byte count alone cannot tell a recreated session that pushed the
+/// same number of bytes from the session whose bytes are saved.
+@derive(Eq, Hash, std.Copy, Show)
+pub struct HistoryStamp {
+    pub epoch: u64
+    pub written: u64
+}
+
+/// A byte buffer that retains at most `cap` bytes, discarding the oldest on
+/// overflow. The per-session scrollback, held in memory and flushed to
+/// `scrollback/<name>.bin`.
+///
+/// Invariants: `buf.len() <= cap`, and `head < cap` (or `head == 0` while
+/// `buf.len() < cap`, before the first wrap). Capacity does not exceed `cap`,
+/// except that the runtime rounds an allocation under 1 KiB up to its size
+/// class (cap 61 allocates 64).
+pub struct Ring {
+    priv cap: u64
+    priv buf: Vec<u8>
+    // Index of the OLDEST byte once the buffer is full, where the next write
+    // lands. Always 0 while still filling.
+    priv head: u64
+    // Total bytes ever pushed. Monotonic; the snapshot timer compares it to
+    // skip rewriting a scrollback file whose ring has not changed.
+    priv written: u64
+    // Identity of THIS ring's byte stream. It differs between rings and between
+    // daemon restarts, so a client's "I have seen N bytes" watermark from an
+    // earlier spawn can never address this stream.
+    priv epoch: u64
+}
+
+/// A new epoch, never 0 (clients use 0 to mean "no watermark").
+///
+/// Rust seeds one process-wide counter once from wall time and pid. Blood has no
+/// mutable globals and wall time is an effect, so the low half is the runtime's
+/// process-wide id counter (unique per ring) and the high half hashes the
+/// monotonic clock and pid (differs across daemon restarts).
+fn next_epoch() -> u64 {
+    let n = std.sync.next_unique_id()
+    let seed = std.rand.splitmix_mix(std.perf.now_ns() ^ (std.os.current_pid().to_u64() << 32u64))
+    let value = (seed & 0xFFFF_FFFF_0000_0000u64) | (n & 0xFFFF_FFFFu64)
+    if value == 0u64 { 1u64 } else { value }
+}
+
+/// New empty ring holding at most `cap` bytes.
+pub fn Ring.new(cap: u64) -> Ring {
+    Ring { cap: cap, buf: Vec.new<u8>(), head: 0u64, written: 0u64, epoch: next_epoch() }
+}
+
+/// Reload a ring from persisted bytes, keeping only the newest `cap`.
+pub fn Ring.from_bytes(cap: u64, bytes: [u8]) -> Ring {
+    let r = Ring.new(cap)
+    r.push(bytes)
+    r
+}
+
+/// Append `data`, discarding oldest bytes beyond `cap`.
+pub fn Ring.push(mut r: Ring, data: [u8]) {
+    if r.cap == 0u64 || data.len() == 0u64 {
+        return
+    }
+    let count = data.len()
+    r.written = r.written.saturating_add(count)
+    // Only the newest `cap` bytes of an oversized push can survive, so skip the
+    // rest before touching the buffer.
+    let from = if count > r.cap { count - r.cap } else { 0u64 }
+    // Still filling: append, never past `cap`.
+    if r.buf.len() < r.cap {
+        let take = std.num.min(r.cap - r.buf.len(), count - from)
+        r.reserve_up_to_cap(take)
+        let _ = r.buf.write_spare_u8(take) { w => w.push_bytes(data[from..from + take]) }
+        if take == count - from {
+            return
+        }
+        // Just reached exactly `cap` with bytes left over. `head` is still 0, so
+        // the rest overwrites from the start.
+        r.write_wrapping(data, from + take)
+        return
+    }
+    // Full: overwrite in place from `head`.
+    r.write_wrapping(data, from)
+}
+
+/// Grow towards `cap` geometrically, never past it.
+///
+/// This moves to a new exact-size buffer. `Vec.reserve` is not `reserve_exact`:
+/// it at least doubles, so a 100000-byte cap ended up with 187420 bytes.
+fn Ring.reserve_up_to_cap(mut r: Ring, additional: u64) {
+    let needed = r.buf.len() + additional
+    if r.buf.cap() >= needed {
+        return
+    }
+    let doubled = r.buf.cap().saturating_mul(2u64)
+    let want = std.num.min(std.num.max(std.num.max(doubled, MIN_ALLOC), needed), r.cap)
+    let grown = Vec.with_capacity<u8>(want)
+    let _ = grown.write_spare_u8(r.buf.len()) { w => w.push_bytes(r.buf.view_of()) }
+    r.buf = grown
+}
+
+/// Overwrite `data[from..]` (no longer than `cap`) at `head`, wrapping once at
+/// the end of the buffer. Requires `buf.len() == cap`.
+fn Ring.write_wrapping(mut r: Ring, data: [u8], from: u64) {
+    let n = data.len() - from
+    let first = std.num.min(r.cap - r.head, n)
+    r.buf.copy_from_slice(r.head, data, from, first)
+    if first < n {
+        r.buf.copy_from_slice(0u64, data, from + first, n - first)
+    }
+    r.head = (r.head + n) % r.cap
+}
+
+// The newest `n` bytes, oldest first, in one allocation of exactly `n`.
+// `n <= len`.
+fn Ring.newest(r: Ring, n: u64) -> Vec<u8> {
+    let len = r.buf.len()
+    let out = Vec.with_capacity<u8>(n)
+    if n == 0u64 {
+        return out
+    }
+    let all = r.buf.view_of()
+    // Position of the first wanted byte, counting from `head`.
+    let skip = len - n
+    let older = len - r.head
+    let _ = out.write_spare_u8(n) { w =>
+        if skip < older {
+            w.push_bytes(all[r.head + skip..len])
+            w.push_bytes(all[0u64..r.head])
+        } else {
+            w.push_bytes(all[skip - older..r.head])
+        }
+    }
+    out
+}
+
+/// Current contents, oldest byte first.
+pub fn Ring.snapshot(r: Ring) -> Vec<u8> {
+    r.newest(r.buf.len())
+}
+
+pub fn Ring.len(r: Ring) -> u64 {
+    r.buf.len()
+}
+
+pub fn Ring.is_empty(r: Ring) -> bool {
+    r.buf.len() == 0u64
+}
+
+/// Bytes allocated for the contents. Holding this at `cap` is what the type is
+/// for, so it is observable and tested.
+pub fn Ring.allocated(r: Ring) -> u64 {
+    r.buf.cap()
+}
+
+/// Total bytes ever pushed (monotonic, survives eviction). An unchanged counter
+/// means an unchanged scrollback, so a snapshot can skip the copy and the write.
+pub fn Ring.written(r: Ring) -> u64 {
+    r.written
+}
+
+/// The identity of this ring's byte stream; see `since`.
+pub fn Ring.epoch(r: Ring) -> u64 {
+    r.epoch
+}
+
+/// Epoch and byte counter read together, so a stamp can never pair one ring's
+/// identity with another's counter.
+pub fn Ring.stamp(r: Ring) -> HistoryStamp {
+    HistoryStamp { epoch: r.epoch, written: r.written }
+}
+
+/// The bytes a snapshot must write, with the stamp that describes them. `saved`
+/// is the stamp of the last durably written copy; `.None` comes back when the
+/// ring has not changed since.
+///
+/// The counters and the bytes are read under the caller's one lock: a push that
+/// lands later advances `written` past the returned stamp, so the next capture
+/// rewrites, and a stamp is never recorded ahead of the bytes written.
+pub fn Ring.capture_history(r: Ring, saved: Option<HistoryStamp>) -> Option<(HistoryStamp, Vec<u8>)> {
+    let stamp = r.stamp()
+    if saved is .Some(s) {
+        if s == stamp {
+            return .None
+        }
+    }
+    .Some((stamp, r.snapshot()))
+}
+
+/// The bytes pushed after absolute stream offset `offset`, if the ring still
+/// retains every one of them: the delta replay for a client that was fed up to
+/// `(epoch, offset)`. `.None` means "replay everything": the offset is in the
+/// future (another stream) or older than the oldest retained byte. The caller
+/// checks `epoch` FIRST.
+pub fn Ring.since(r: Ring, offset: u64) -> Option<Vec<u8>> {
+    if offset > r.written {
+        return .None
+    }
+    let have = r.written - offset
+    if have > r.buf.len() {
+        return .None
+    }
+    .Some(r.newest(have))
+}
+
+/// The last `n` bytes, trimmed forward to just after the first `\n` in the cut
+/// window so a preview never begins mid-escape-sequence. With `n` bytes or fewer
+/// everything is returned untrimmed (no cut was made). A window without `\n` is
+/// returned unchanged.
+pub fn Ring.tail(r: Ring, n: u64) -> Vec<u8> {
+    if r.buf.len() <= n {
+        return r.snapshot()
+    }
+    let window = r.newest(n)
+    match std.bytes.find_byte_opt(window.view_of(), '\n') {
+        .Some(i) => window.view_of()[i + 1u64..].to_vec(),
+        .None => window,
+    }
+}

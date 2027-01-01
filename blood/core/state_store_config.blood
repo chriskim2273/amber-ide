@@ -1,0 +1,57 @@
+//! The store's side of `config.toml`; the types and the TOML are in
+//! `config.blood`.
+namespace amber.state
+
+/// Whether the file still sets `session_high_mb`, which has no effect any more.
+pub fn StateStore.sets_unused_soft_limit(s: StateStore) -> bool needs { std.sys.Fs } {
+    let read: Result<Option<str>, amber.Error> = try read_optional_text(s.config_path())
+    match read {
+        .Ok(.Some(text)) => amber.state.sets_unused_soft_limit(text),
+        _ => false,
+    }
+}
+
+pub fn StateStore.load_config(s: StateStore) -> Config needs { std.sys.Fs } fails { amber.Error } {
+    let (config, _) = s.load_config_with_diagnostics()?
+    config
+}
+
+/// One line for each `[memory]` value in the file that is replaced by a safe
+/// one, for logs and `amber ctl doctor`.
+pub fn StateStore.unusable_memory_settings(s: StateStore) -> Vec<str> needs { std.sys.Fs } {
+    let read: Result<Option<str>, amber.Error> = try read_optional_text(s.config_path())
+    match read {
+        .Ok(.Some(text)) => amber.state.unusable_memory_settings(text),
+        _ => [],
+    }
+}
+
+/// Changes whenever the config file does: mtime in nanoseconds and length.
+/// `None` when there is no file.
+pub fn StateStore.config_stamp(s: StateStore) -> Option<(i64, u64)> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(s.config_path())) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    .Some((st.modified.ns, st.len))
+}
+
+/// The configuration, and whether explicit pressure values were clamped or
+/// replaced (a one-shot startup diagnostic).
+pub fn StateStore.load_config_with_diagnostics(s: StateStore) -> (Config, bool) needs { std.sys.Fs } fails { amber.Error } {
+    match read_optional_text(s.config_path())? {
+        .Some(text) => {
+            let parsed = parse_config_with_diagnostics(text)?
+            let ParsedConfig { config, pressure_was_normalized } = move parsed
+            (config, pressure_was_normalized)
+        }
+        .None => (Config.default(), false),
+    }
+}
+
+pub fn StateStore.save_config(s: StateStore, c: Config) needs { std.sys.Fs, std.sys.Process } fails { amber.Error } {
+    // A value TOML cannot hold must leave the old file, as in Rust.
+    check_renderable(c)?
+    let text = render_config(c)
+    let bytes = std.bytes.of_str(text)
+    StateStore.atomic_write(s.config_path(), bytes.view_of())?
+}

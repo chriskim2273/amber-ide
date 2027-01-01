@@ -1,0 +1,105 @@
+namespace amber.state
+
+test "snapshot_health_roundtrips_and_flags_stale_sessions" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let store = StateStore.new(dir)
+        defer {
+            store.close()
+        }
+        assert store.read_snapshot_health().is_none()
+        let health = SnapshotHealth.empty()
+        health.updated = 1000
+        health.failures = 2
+        health.sessions.insert("fresh", 990)
+        health.sessions.insert("old", 100)
+        health.components.insert("fresh", SessionComponentHealth { metadata: 990, history: 995, recording: 0, error: .None })
+        health.health_write_failures = 3
+        health.last_pass_failed_sessions = ["old"]
+        store.write_snapshot_health(health)?
+        assert store.read_snapshot_health() == .Some(health.clone())
+        health.sessions.insert("fresh", 990)
+        let names: Vec<str> = ["fresh", "old", "never"]
+        let expected: Vec<str> = ["old", "never"]
+        assert health.stale_sessions(names.view_of(), 1000, 30) == expected
+    }
+}
+
+test "agent_kinds_are_the_supervised_ones" {
+    assert SessionKind.Claude.is_agent()
+    assert SessionKind.Grok.is_agent()
+    assert SessionKind.Codex.is_agent()
+    assert SessionKind.OpenCode.is_agent()
+    assert SessionKind.Hermes.is_agent()
+    assert SessionKind.Pi.is_agent()
+    assert !SessionKind.Shell.is_agent()
+}
+
+test "grok_kind_serializes_lowercase" {
+    assert std.json.encode(SessionKind.Grok) == "\"grok\""
+}
+
+test "codex_kind_serializes_lowercase" {
+    assert std.json.encode(SessionKind.Codex) == "\"codex\""
+}
+
+test "opencode_kind_serializes_lowercase" {
+    assert std.json.encode(SessionKind.OpenCode) == "\"opencode\""
+}
+
+test "hermes_kind_serializes_lowercase" {
+    assert std.json.encode(SessionKind.Hermes) == "\"hermes\""
+}
+
+test "pi_kind_serializes_lowercase_and_is_an_agent" {
+    assert std.json.encode(SessionKind.Pi) == "\"pi\""
+    assert std.json.decode<SessionKind>("\"pi\"")? == SessionKind.Pi
+    assert SessionKind.Pi.is_agent()
+    assert SessionKind.Pi.as_str() == "pi"
+}
+
+test "session_metadata_without_a_custom_limit_is_unchanged_on_disk" {
+    let meta = sample_session("s")
+    assert !std.json.encode(meta).contains("memory_limit_mb")
+    meta.memory_limit_mb = .Some(3072)
+    let back = std.json.decode<SessionMeta>(std.json.encode(meta))?
+    assert back.memory_limit_mb == .Some(3072)
+}
+
+test "old_snapshot_health_json_still_parses" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let store = StateStore.new(dir)
+        defer {
+            store.close()
+        }
+        put_file(std.path.join(dir, "snapshot-health.json"), "{\"updated\":1000,\"failures\":2,\"sessions\":{\"fresh\":990}}")?
+        let .Some(health) = store.read_snapshot_health() else {
+            // old health must parse
+            assert false
+            return ()
+        }
+        assert health.updated == 1000
+        assert health.failures == 2
+        assert health.sessions.get_cloned("fresh") == .Some(990)
+        assert health.components.len() == 0
+        assert health.health_write_failures == 0
+        assert health.last_pass_failed_sessions.is_empty()
+    }
+}
+
+test "snapshot_health_write_failure_is_reported_not_swallowed" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        std.sys.Fs.make_dir_all(std.path.join(dir, "snapshot-health.json"))?
+        let store = StateStore.new(dir)
+        defer {
+            store.close()
+        }
+        let health = SnapshotHealth.empty()
+        health.updated = 1
+        let written = try store.write_snapshot_health(health)
+        // health write over a directory must error
+        assert written.is_err()
+    }
+}

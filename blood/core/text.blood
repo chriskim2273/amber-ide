@@ -1,0 +1,31 @@
+//! Text rules of Rust's `str` and `char` that several modules need. `str.trim`
+//! and `std.text.trim` cut ASCII white space only.
+namespace amber
+
+/// `s` without leading or trailing Unicode White_Space, as Rust's `str::trim`.
+pub fn trim_white_space(s: str) -> str {
+    let start = s.len()
+    let end: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let decoded = std.text.decode_char(s, at)
+        let next = at + decoded.len
+        if !std.text.is_whitespace(decoded.c) {
+            if start == s.len() {
+                start = at
+            }
+            end = next
+        }
+        at = next
+    }
+    if start >= end {
+        ""
+    } else {
+        s[start..end].clone()
+    }
+}
+
+/// Unicode general category Cc, as `char::is_control`.
+pub fn is_control(c: u32) -> bool {
+    c < 32 || (c >= 127 && c <= 159)
+}

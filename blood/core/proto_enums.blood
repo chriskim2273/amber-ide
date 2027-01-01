@@ -1,0 +1,165 @@
+// The string enums of the wire, read by hand. The derived reader also takes
+// `{"Name":{..}}` for a variant without fields, which serde refuses.
+// (serde also takes `{"Name":null}`; that stays refused, an accepted
+// difference.)
+namespace amber.proto
+
+priv fn unknown_name(at: u64, expected: str) -> std.json.Bad {
+    std.json.Bad { at, field: .None, expected: expected.clone(), found: std.json.Token.Str }
+}
+
+impl std.Json for PiDelivery {
+    fn to_json(x: PiDelivery, mut out: [u8], mut at: u64) {
+        let name = match x { .Now => "now", .Steer => "steer", .FollowUp => "follow_up" }
+        std.json.put_str(mut out, mut at, name)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> PiDelivery fails { std.json.Bad } {
+        match std.json.get_str(bytes, mut at)? {
+            "now" => .Now,
+            "steer" => .Steer,
+            "follow_up" => .FollowUp,
+            _ => fail unknown_name(at, "a Pi delivery"),
+        }
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> PiDelivery fails { std.json.Bad } {
+        PiDelivery.from_json(bytes, mut at)?
+    }
+
+    fn absent() -> PiDelivery fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "a Pi delivery", found: std.json.Token.Missing }
+    }
+}
+
+impl std.Json for PiSubagentAction {
+    fn to_json(x: PiSubagentAction, mut out: [u8], mut at: u64) {
+        let name = match x { .Stop => "stop", .Steer => "steer", .Interrupt => "interrupt", .Resume => "resume" }
+        std.json.put_str(mut out, mut at, name)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> PiSubagentAction fails { std.json.Bad } {
+        match std.json.get_str(bytes, mut at)? {
+            "stop" => .Stop,
+            "steer" => .Steer,
+            "interrupt" => .Interrupt,
+            "resume" => .Resume,
+            _ => fail unknown_name(at, "a Pi subagent action"),
+        }
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> PiSubagentAction fails { std.json.Bad } {
+        PiSubagentAction.from_json(bytes, mut at)?
+    }
+
+    fn absent() -> PiSubagentAction fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "a Pi subagent action", found: std.json.Token.Missing }
+    }
+}
+
+impl std.Json for PauseAction {
+    fn to_json(x: PauseAction, mut out: [u8], mut at: u64) {
+        let name = match x { .Continue => "continue", .StopBiggestJob => "stop-biggest-job", .Freeze => "freeze" }
+        std.json.put_str(mut out, mut at, name)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> PauseAction fails { std.json.Bad } {
+        match std.json.get_str(bytes, mut at)? {
+            "continue" => .Continue,
+            "stop-biggest-job" => .StopBiggestJob,
+            "freeze" => .Freeze,
+            _ => fail unknown_name(at, "a pause action"),
+        }
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> PauseAction fails { std.json.Bad } {
+        PauseAction.from_json(bytes, mut at)?
+    }
+
+    fn absent() -> PauseAction fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "a pause action", found: std.json.Token.Missing }
+    }
+}
+
+impl std.Json for MemoryGuardKind {
+    fn to_json(x: MemoryGuardKind, mut out: [u8], mut at: u64) {
+        let name = match x {
+            .JobKilled => "job-killed",
+            .AgentKilled => "agent-killed",
+            .AgentParked => "agent-parked",
+            .Paused => "paused",
+            .Resumed => "resumed",
+            .OutsidePressure => "outside-pressure",
+            .LimitUnavailable => "limit-unavailable",
+        }
+        std.json.put_str(mut out, mut at, name)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> MemoryGuardKind fails { std.json.Bad } {
+        match std.json.get_str(bytes, mut at)? {
+            "job-killed" => .JobKilled,
+            "agent-killed" => .AgentKilled,
+            "agent-parked" => .AgentParked,
+            "paused" => .Paused,
+            "resumed" => .Resumed,
+            "outside-pressure" => .OutsidePressure,
+            "limit-unavailable" => .LimitUnavailable,
+            _ => fail unknown_name(at, "a memory guard kind"),
+        }
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> MemoryGuardKind fails { std.json.Bad } {
+        MemoryGuardKind.from_json(bytes, mut at)?
+    }
+
+    fn absent() -> MemoryGuardKind fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "a memory guard kind", found: std.json.Token.Missing }
+    }
+}
+
+impl std.Json for ResourcePressureLevel {
+    fn to_json(x: ResourcePressureLevel, mut out: [u8], mut at: u64) {
+        let name = match x { .Normal => "normal", .Critical => "critical" }
+        std.json.put_str(mut out, mut at, name)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> ResourcePressureLevel fails { std.json.Bad } {
+        match std.json.get_str(bytes, mut at)? {
+            "normal" => .Normal,
+            "critical" => .Critical,
+            _ => fail unknown_name(at, "a pressure level"),
+        }
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ResourcePressureLevel fails { std.json.Bad } {
+        ResourcePressureLevel.from_json(bytes, mut at)?
+    }
+
+    fn absent() -> ResourcePressureLevel fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "a pressure level", found: std.json.Token.Missing }
+    }
+}
+
+impl std.Json for ResourcePressureCause {
+    fn to_json(x: ResourcePressureCause, mut out: [u8], mut at: u64) {
+        let name = match x { .Cpu => "cpu", .Io => "io", .Memory => "memory" }
+        std.json.put_str(mut out, mut at, name)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> ResourcePressureCause fails { std.json.Bad } {
+        match std.json.get_str(bytes, mut at)? {
+            "cpu" => .Cpu,
+            "io" => .Io,
+            "memory" => .Memory,
+            _ => fail unknown_name(at, "a pressure cause"),
+        }
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ResourcePressureCause fails { std.json.Bad } {
+        ResourcePressureCause.from_json(bytes, mut at)?
+    }
+
+    fn absent() -> ResourcePressureCause fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "a pressure cause", found: std.json.Token.Missing }
+    }
+}

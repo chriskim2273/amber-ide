@@ -1,0 +1,166 @@
+namespace amber.git
+
+fn repo(root: str, head: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dot_git = std.path.join(root, ".git")
+    std.sys.Fs.make_dir_all(dot_git)?
+    std.sys.write_text(std.path.join(dot_git, "HEAD"), head)?
+}
+
+test "a_checkout_reports_its_branch" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("amber-git")?
+        defer { dir.close() catch { e => { let _ = dbg("temp dir not removed: $e") } } }
+        repo(dir.path(), "ref: refs/heads/main\n")?
+        assert branch_of(dir.path()) == .Some("main")
+    }
+}
+
+test "a_branch_name_keeps_its_slashes" {
+    // The names this feature exists to tell apart look like this.
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("amber-git")?
+        defer { dir.close() catch { e => { let _ = dbg("temp dir not removed: $e") } } }
+        repo(dir.path(), "ref: refs/heads/feat/pocket-mobile-ux\n")?
+        assert branch_of(dir.path()) == .Some("feat/pocket-mobile-ux")
+    }
+}
+
+test "a_subdirectory_finds_the_repository_above_it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("amber-git")?
+        defer { dir.close() catch { e => { let _ = dbg("temp dir not removed: $e") } } }
+        repo(dir.path(), "ref: refs/heads/main\n")?
+        let deep = std.path.join(dir.path(), "crates/amber/src")
+        std.sys.Fs.make_dir_all(deep)?
+        assert branch_of(deep) == .Some("main")
+    }
+}
+
+test "a_linked_worktree_reports_its_own_branch" {
+    // The worktree's `.git` is a FILE naming the real git dir; its HEAD is NOT
+    // the parent repository's HEAD. Amber panes live in worktrees, so getting
+    // this wrong would label every worktree with the main branch.
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("amber-git")?
+        defer { dir.close() catch { e => { let _ = dbg("temp dir not removed: $e") } } }
+        let main = std.path.join(dir.path(), "repo")
+        let gitdir = std.path.join(main, ".git/worktrees/wt")
+        std.sys.Fs.make_dir_all(gitdir)?
+        std.sys.write_text(std.path.join(main, ".git/HEAD"), "ref: refs/heads/main\n")?
+        std.sys.write_text(std.path.join(gitdir, "HEAD"), "ref: refs/heads/side\n")?
+
+        let wt = std.path.join(dir.path(), "wt")
+        std.sys.Fs.make_dir_all(wt)?
+        std.sys.write_text(std.path.join(wt, ".git"), "gitdir: $gitdir\n")?
+
+        assert branch_of(wt) == .Some("side")
+    }
+}
+
+test "a_relative_gitdir_resolves_against_the_worktree" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("amber-git")?
+        defer { dir.close() catch { e => { let _ = dbg("temp dir not removed: $e") } } }
+        let gitdir = std.path.join(dir.path(), "real")
+        std.sys.Fs.make_dir_all(gitdir)?
+        std.sys.write_text(std.path.join(gitdir, "HEAD"), "ref: refs/heads/rel\n")?
+        let wt = std.path.join(dir.path(), "wt")
+        std.sys.Fs.make_dir_all(wt)?
+        std.sys.write_text(std.path.join(wt, ".git"), "gitdir: ../real\n")?
+        assert branch_of(wt) == .Some("rel")
+    }
+}
+
+test "a_detached_head_reports_a_short_sha" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("amber-git")?
+        defer { dir.close() catch { e => { let _ = dbg("temp dir not removed: $e") } } }
+        repo(dir.path(), "3ff2d2d0e1c4a5b697f8d2c1a0b9e8d7c6f5a4b3\n")?
+        assert branch_of(dir.path()) == .Some("3ff2d2d")
+    }
+}
+
+test "a_directory_outside_any_repository_has_no_branch" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("amber-git")?
+        defer { dir.close() catch { e => { let _ = dbg("temp dir not removed: $e") } } }
+        assert branch_of(dir.path()) == .None
+    }
+}
+
+test "unreadable_head_contents_are_no_branch_rather_than_a_guess" {
+    for junk in ["", "\n", "ref:", "ref: refs/heads/", "ref: refs/tags/v1", "not-a-sha", "abc123"] {
+        // A failure prints the branch that was produced for this case.
+        assert parse_head(junk) == .None
+    }
+}
+
+test "an_empty_gitdir_pointer_is_not_a_repository" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("amber-git")?
+        defer { dir.close() catch { e => { let _ = dbg("temp dir not removed: $e") } } }
+        std.sys.write_text(std.path.join(dir.path(), ".git"), "gitdir:\n")?
+        assert branch_of(dir.path()) == .None
+    }
+}
+
+// Not in the Rust build.
+
+test "a symlinked .git directory or file is followed" {
+    // `Fs.stat` does not follow links; the Rust build's `is_dir` does.
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("amber-git")?
+        defer { dir.close() catch { e => { let _ = dbg("temp dir not removed: $e") } } }
+        let real = std.path.join(dir.path(), "real")
+        repo(real, "ref: refs/heads/linked\n")?
+        let pointer = std.path.join(dir.path(), "pointer")
+        std.sys.write_text(pointer, "gitdir: real/.git\n")?
+        let by_dir = std.path.join(dir.path(), "by-dir")
+        let by_file = std.path.join(dir.path(), "by-file")
+        std.sys.Fs.make_dir_all(by_dir)?
+        std.sys.Fs.make_dir_all(by_file)?
+        std.sys.Fs.symlink("../real/.git", std.path.join(by_dir, ".git"))?
+        std.sys.write_text(std.path.join(dir.path(), "by-file/pointer-target"), "gitdir: ../real/.git\n")?
+        std.sys.Fs.symlink("pointer-target", std.path.join(by_file, ".git"))?
+        assert branch_of(by_dir) == .Some("linked")
+        assert branch_of(by_file) == .Some("linked")
+    }
+}
+
+fn run_git(cwd: str, args: [str]) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let command = std.sys.command("git")
+    command.cwd = cwd.clone()
+    for arg in ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false"] {
+        command.args.push(arg.clone())
+    }
+    for arg in args {
+        command.args.push(arg.clone())
+    }
+    let _ = std.sys.Process.run(command)?
+}
+
+test "real repositories, a linked worktree and a detached HEAD report what git says" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("amber-git")?
+        defer { dir.close() catch { e => { let _ = dbg("temp dir not removed: $e") } } }
+        let main = std.path.join(dir.path(), "main")
+        let side = std.path.join(dir.path(), "side")
+        std.sys.Fs.make_dir_all(main)?
+        run_git(main, ["init", "-q"])?
+        assert branch_of(main) == .Some("main")
+        run_git(main, ["commit", "-q", "--allow-empty", "-m", "a"])?
+        run_git(main, ["worktree", "add", "-q", side.clone(), "-b", "feat/side"])?
+        let deep = std.path.join(side, "a/b")
+        std.sys.Fs.make_dir_all(deep)?
+        assert branch_of(deep) == .Some("feat/side")
+        assert branch_of(main) == .Some("main")
+
+        run_git(side, ["checkout", "-q", "--detach"])?
+        let command = std.sys.command("git")
+        command.cwd = side.clone()
+        command.args.push("rev-parse")
+        command.args.push("HEAD")
+        let full = std.sys.Process.run(command)?.stdout.clone()
+        assert branch_of(side) == .Some(full[0..7].clone())
+    }
+}

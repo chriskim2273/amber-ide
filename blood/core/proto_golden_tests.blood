@@ -1,0 +1,446 @@
+// The Rust build's wire fixtures (fixtures/proto, see its README).
+namespace amber.proto
+
+@derive(std.Json)
+priv struct IndexEntry {
+    priv name: str
+    priv file: str
+    priv variant: str
+    priv json: Option<str>
+    priv expect: str
+    priv error: Option<str>
+    priv reencoded_json: Option<str>
+}
+
+@derive(std.Json, Eq)
+priv struct Outcome {
+    priv outcome: str
+    @std.Json(omit_empty)
+    priv kind: Option<str>
+    @std.Json(omit_empty)
+    priv variant: Option<str>
+    @std.Json(omit_empty)
+    priv json: Option<str>
+    @std.Json(omit_empty)
+    priv session: Option<str>
+    @std.Json(omit_empty)
+    priv payload_hex: Option<str>
+    @std.Json(omit_empty)
+    priv error: Option<str>
+    @std.Json(omit_empty)
+    priv payload_len: Option<u64>
+    @std.Json(omit_empty)
+    priv payload_fill_byte: Option<u8>
+}
+
+@derive(std.Json)
+priv struct Synth {
+    priv prefix_hex: str
+    priv fill_byte: u8
+    priv fill_count: u64
+}
+
+@derive(std.Json)
+priv struct DecodeCase {
+    priv name: str
+    priv file: Option<str>
+    priv feed: str
+    priv input: Option<Synth>
+    priv outcomes: Vec<Outcome>
+}
+
+@derive(std.Json)
+priv struct DecodeFile {
+    priv cases: Vec<DecodeCase>
+    priv max_frame_len: u64
+}
+
+priv fn fixture(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("fixtures/proto/$path")?
+}
+
+priv fn hex(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for i in 0..bytes.len() {
+        out.push_hex(bytes[i].to_u64(), 2, std.enc.Case.Lower)
+    }
+    out.into_str_lossy()
+}
+
+priv fn variant_of(json: str) -> str {
+    if json.starts_with("\"") {
+        json[1..json.len() - 1].clone()
+    } else {
+        let end = json.find_from("\"", 2) catch { NotFound {} => 2 }
+        json[2..end].clone()
+    }
+}
+
+priv fn blank(outcome: str) -> Outcome {
+    Outcome {
+        outcome: outcome.clone(),
+        kind: .None,
+        variant: .None,
+        json: .None,
+        session: .None,
+        payload_hex: .None,
+        error: .None,
+        payload_len: .None,
+        payload_fill_byte: .None,
+    }
+}
+
+priv fn binary_outcome(kind: str, session: str, bytes: [u8], summarize: bool) -> Outcome {
+    let out = blank("frame")
+    out.kind = .Some(kind.clone())
+    out.session = .Some(session.clone())
+    if summarize {
+        out.payload_len = .Some(bytes.len())
+        let fill: u8 = if bytes.len() > 0 { bytes[0] } else { 0 }
+        for i in 0..bytes.len() {
+            assert bytes[i] == fill
+        }
+        out.payload_fill_byte = .Some(fill)
+    } else {
+        out.payload_hex = .Some(hex(bytes))
+    }
+    out
+}
+
+priv fn frame_outcome(frame: Frame, summarize: bool) -> Outcome {
+    match frame {
+        .Control(msg) => {
+            let out = blank("frame")
+            let json = std.json.encode(msg)
+            out.kind = .Some("control")
+            out.variant = .Some(variant_of(json))
+            out.json = .Some(move json)
+            out
+        },
+        .Data { session, bytes } => binary_outcome("data", session, bytes, summarize),
+        .Backlog { session, bytes } => binary_outcome("backlog", session, bytes, summarize),
+    }
+}
+
+/// Pull until the decoder wants more or fails.
+priv fn drain(mut d: Decoder, mut out: Vec<Outcome>, summarize: bool) {
+    loop {
+        match (try d.next_decoded()) {
+            .Ok(decoded) => {
+                match decoded {
+                    .Some(.Frame(frame)) => out.push(frame_outcome(frame, summarize)),
+                    .Some(.UndecodableControl(e)) => {
+                        let o = blank("undecodable-control")
+                        o.error = .Some(e.message.clone())
+                        out.push(move o)
+                    },
+                    .None => {
+                        out.push(blank("needs-more"))
+                        return
+                    },
+                }
+            },
+            .Err(e) => {
+                let o = blank("hard-error")
+                o.error = .Some(e.message.clone())
+                out.push(move o)
+                return
+            },
+        }
+    }
+}
+
+/// Messages amber writes itself; other texts come from serde or std.
+priv fn own_error(text: str) -> bool {
+    text.starts_with("frame length") || text == "empty frame body" || text.starts_with("truncated data frame") || text.starts_with("unknown frame tag")
+}
+
+priv fn comparable(expected: Outcome, actual: Outcome) -> bool {
+    let want = expected.error ?? ""
+    let got = actual.error ?? ""
+    let texts_matter = own_error(want) || own_error(got)
+    expected.outcome == actual.outcome
+        && expected.kind == actual.kind
+        && expected.variant == actual.variant
+        && expected.json == actual.json
+        && expected.session == actual.session
+        && expected.payload_hex == actual.payload_hex
+        && expected.payload_len == actual.payload_len
+        && expected.payload_fill_byte == actual.payload_fill_byte
+        && expected.error.is_some() == actual.error.is_some()
+        && (!texts_matter || want == got)
+}
+
+priv fn same(expected: Vec<Outcome>, actual: Vec<Outcome>) -> bool {
+    if expected.len() != actual.len() {
+        return false
+    }
+    for i in 0..expected.len() {
+        if !comparable(expected[i], actual[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Cases where this port is allowed to differ from the Rust build, each with
+/// its reason. A listed case that no longer differs fails the test.
+priv fn allowed_difference(name: str) -> Option<str> {
+    match name {
+        "float_parsing" => .Some("Blood rounds floats correctly where serde_json does not"),
+        _ => .None,
+    }
+}
+
+priv fn run_case(case: DecodeCase) -> Vec<Outcome> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Outcome> = []
+    match case.feed {
+        "whole" => {
+            let bytes = fixture(case.file ?? "")?
+            let d = Decoder.new()
+            d.feed(bytes)
+            drain(mut d, mut out, false)
+        },
+        "split-every-boundary" => {
+            let bytes = fixture(case.file ?? "")?
+            for k in 0..=bytes.len() {
+                let d = Decoder.new()
+                let seen: Vec<Outcome> = []
+                d.feed(bytes[..k])
+                drain(mut d, mut seen, false)
+                if k < bytes.len() {
+                    assert seen.len() == 1 && seen[0].outcome == "needs-more"
+                    seen.clear()
+                    d.feed(bytes[k..bytes.len()])
+                    drain(mut d, mut seen, false)
+                }
+                if k > 0 {
+                    assert seen == out
+                }
+                out = move seen
+            }
+        },
+        "synthesized" => {
+            assert case.input.is_some()
+            if case.input is .Some(synth) {
+                let wire = std.bytes.Bytes.new()
+                let _ = wire.push_hex_decoded(synth.prefix_hex) catch { std.Malformed { .. } => 0 }
+                wire.resize(wire.len() + synth.fill_count, synth.fill_byte)
+                let d = Decoder.new()
+                d.feed(wire.view_of())
+                drain(mut d, mut out, true)
+            }
+        },
+        _ => assert false,
+    }
+    out
+}
+
+test "every index.json frame decodes and encodes byte for byte" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("fixtures/proto/index.json")?
+        let entries = std.json.decode<Vec<IndexEntry>>(text)?
+        assert entries.len() == 220
+        let failed: Vec<str> = []
+        let frames: u64 = 0
+        for entry in entries {
+            let bytes = fixture(entry.file)?
+            let d = Decoder.new()
+            d.feed(bytes)
+            let seen: Vec<Outcome> = []
+            drain(mut d, mut seen, false)
+            let ok = seen.len() > 0 && seen[0].outcome == entry.expect
+            if ok && entry.expect == "frame" {
+                frames += 1
+                let again = Decoder.new()
+                again.feed(bytes)
+                match move (try again.next_frame()) {
+                    .Ok(frame) => {
+                        match move frame {
+                            .Some(frame) => {
+                                // Blood rounds floats correctly, so this holds
+                                // for the entries with `reencoded_json` too.
+                                ok = encode(frame) == bytes
+                                if entry.json is .Some(want) {
+                                    ok = ok && seen[0].json == Option.Some(want.clone()) && seen[0].variant == Option.Some(entry.variant.clone())
+                                }
+                            },
+                            .None => ok = false,
+                        }
+                    },
+                    .Err(_) => ok = false,
+                }
+            }
+            if !ok {
+                failed.push("${entry.name}: ${std.json.encode(seen)}")
+            }
+        }
+        for line in failed {
+            std.sys.Stdio.eprintln(line)
+        }
+        std.sys.Stdio.eprintln("index.json: ${entries.len()} entries, $frames frames, ${failed.len()} failed")
+        assert failed.is_empty()
+    }
+}
+
+test "every decode.json case gives the same outcomes" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("fixtures/proto/decode.json")?
+        let file = std.json.decode<DecodeFile>(text)?
+        assert file.max_frame_len == MAX_FRAME_LEN
+        assert file.cases.len() > 150
+        let unexpected: Vec<str> = []
+        let listed: u64 = 0
+        for case in file.cases {
+            let actual = run_case(case)?
+            let matches = same(case.outcomes, actual)
+            match allowed_difference(case.name) {
+                .Some(_) => {
+                    listed += 1
+                    if matches {
+                        unexpected.push("${case.name}: listed as different but no longer differs")
+                    }
+                },
+                .None => {
+                    if !matches {
+                        unexpected.push("${case.name}:\n  want ${std.json.encode(case.outcomes)}\n  got  ${std.json.encode(actual)}")
+                    }
+                },
+            }
+        }
+        for line in unexpected {
+            std.sys.Stdio.eprintln(line)
+        }
+        std.sys.Stdio.eprintln("decode.json: ${file.cases.len()} cases, $listed listed differences, ${unexpected.len()} unexpected")
+        assert unexpected.is_empty()
+    }
+}
+
+// ---- pi_validation.json
+
+/// Write a fixture value as JSON, expanding `{"$repeat": c, "count": n,
+/// "tail": t}` to the string it stands for.
+priv fn expand(v: std.json.Value, mut out: str) {
+    match v {
+        .Object { keys, values } => {
+            if keys.len() == 3 && keys[0] == "$$repeat" {
+                let unit = match values[0] {
+                    .Str { value } => value.clone(),
+                    _ => "",
+                }
+                let count = std.num.parse_u64(std.json.encode(values[1])) catch {
+                    std.Malformed { .. } => 0,
+                    std.Overflow { .. } => 0,
+                }
+                let text = ""
+                for _ in 0..count {
+                    text.push(unit)
+                }
+                if values[2] is .Str { value } {
+                    text.push(value)
+                }
+                out.push(std.json.encode(text))
+                return
+            }
+            out.push("{")
+            for i in 0..keys.len() {
+                if i > 0 {
+                    out.push(",")
+                }
+                out.push(std.json.encode(keys[i]))
+                out.push(":")
+                expand(values[i], mut out)
+            }
+            out.push("}")
+        },
+        .List { items } => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 {
+                    out.push(",")
+                }
+                expand(items[i], mut out)
+            }
+            out.push("]")
+        },
+        _ => out.push(std.json.encode(v)),
+    }
+}
+
+priv fn expanded(v: std.json.Value) -> str {
+    let out = ""
+    expand(v, mut out)
+    out
+}
+
+@derive(std.Json)
+priv struct CommandCase {
+    priv name: str
+    priv command: std.json.Value
+    priv ok: bool
+    priv error: Option<str>
+}
+
+@derive(std.Json)
+priv struct ChunkCase {
+    priv name: str
+    priv input: std.json.Value
+    priv ok: bool
+    priv error: Option<str>
+    priv decoded_len: Option<u64>
+    priv decoded_hex: std.json.Value
+}
+
+@derive(std.Json)
+priv struct PiFile {
+    priv validate_pi_command: Vec<CommandCase>
+    priv decode_pi_upload_chunk: Vec<ChunkCase>
+}
+
+test "every pi_validation.json case has the same result and text" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("fixtures/proto/pi_validation.json")?
+        let file = std.json.decode<PiFile>(text)?
+        assert file.validate_pi_command.len() >= 99
+        let failed: u64 = 0
+        for case in file.validate_pi_command {
+            let command = std.json.decode<PiCommand>(expanded(case.command))?
+            let error: Option<str> = match (try validate_pi_command(command)) {
+                .Ok(_) => .None,
+                .Err(e) => .Some(e.message.clone()),
+            }
+            if error.is_none() != case.ok || error != case.error {
+                failed += 1
+                std.sys.Stdio.eprintln("${case.name}: ${error ?? "ok"}")
+            }
+        }
+        for case in file.decode_pi_upload_chunk {
+            let input = std.json.decode<str>(expanded(case.input))?
+            match (try decode_pi_upload_chunk(input)) {
+                .Ok(bytes) => {
+                    let hex_ok = match case.decoded_hex {
+                        .Str { value } => value == hex(bytes),
+                        // `{"$repeat_byte": 0, "count": n}`
+                        .Object { .. } => {
+                            let zeroes: Vec<u8> = Vec.filled(bytes.len(), 0)
+                            bytes == zeroes
+                        },
+                        _ => false,
+                    }
+                    if !case.ok || case.decoded_len != Option.Some(bytes.len()) || !hex_ok {
+                        failed += 1
+                        std.sys.Stdio.eprintln("${case.name}: decoded ${bytes.len()} bytes")
+                    }
+                },
+                .Err(e) => {
+                    if case.ok || case.error != Option.Some(e.message.clone()) {
+                        failed += 1
+                        std.sys.Stdio.eprintln("${case.name}: ${e.message}")
+                    }
+                },
+            }
+        }
+        std.sys.Stdio.eprintln("pi_validation.json: ${file.validate_pi_command.len()} commands, ${file.decode_pi_upload_chunk.len()} chunks, $failed failed")
+        assert failed == 0
+    }
+}

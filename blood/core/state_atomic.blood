@@ -1,0 +1,227 @@
+//! Atomic and durable file operations. A crash at any moment leaves either the
+//! old file or the new one. Rules: fixtures/state/atomic-write.md.
+//!
+//! Windows (MoveFileExW write-through, tombstones, sharing-violation retries:
+//! state.rs:862-920, 928-1020) is deferred.
+namespace amber.state
+
+/// The steps of `atomic_write`, in order. The hook runs before each one, so that
+/// a test can make any step fail; in production it does nothing.
+@derive(Eq, Copy)
+pub enum AtomicStep {
+    Create
+    Write
+    SyncFile
+    Replace
+    SyncDir
+}
+
+priv fn io_error(e: std.sys.IoError) -> amber.Error {
+    amber.Error { message: "${e}" }
+}
+
+/// Whether something stands at `path`, following symlinks. Any failure is "no",
+/// as `Path::exists` answers.
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok()
+}
+
+/// `unlink(2)`. `std.sys.Fs.remove` also removes an empty directory, which must
+/// stay an error here, so a directory is refused first.
+priv fn unlink(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(path)?
+    if st.kind is .Dir {
+        fail std.sys.IoError { kind: .IsDir, path: path.clone() }
+    }
+    std.sys.Fs.remove(path)?
+}
+
+/// Remove a file if it exists; a missing file is not an error.
+priv fn remove_if_exists(path: str) needs { std.sys.Fs } fails { amber.Error } {
+    try {
+        unlink(path)?
+    } catch {
+        std.sys.IoError { kind, path: at } => {
+            if !(kind is .NotFound) {
+                fail io_error(std.sys.IoError { kind, path: at })
+            }
+        }
+    }
+}
+
+priv fn sync_dir(path: str) needs { std.sys.Fs } fails { amber.Error } {
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))?
+    } catch {
+        std.sys.IoError { kind, path: at } => fail io_error(std.sys.IoError { kind, path: at })
+    }
+}
+
+/// Unlink, then fsync the parent; a missing file is success.
+priv fn remove_durable(path: str) needs { std.sys.Fs } fails { amber.Error } {
+    try {
+        unlink(path)?
+    } catch {
+        std.sys.IoError { kind, path: at } => {
+            if kind is .NotFound {
+                return ()
+            }
+            fail io_error(std.sys.IoError { kind, path: at })
+        }
+    }
+    let parent = std.path.parent(path) catch {
+        std.NotFound { .. } => return ()
+    }
+    sync_dir(parent)?
+}
+
+/// Atomically replace a daemon-owned file: parent directories, an exclusively
+/// created temporary beside the target, fsync, rename, fsync of the directory.
+pub fn StateStore.atomic_write(path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Process } fails { amber.Error } {
+    atomic_write_inner(path, bytes) { _step => .None }?
+}
+
+/// `at` answers the message to fail with at a step, or nothing.
+priv fn atomic_write_inner(path: str, bytes: [u8], at: AtomicStep -> Option<str>) needs { std.sys.Fs, std.sys.Process } fails { amber.Error } {
+    let parent = std.path.parent(path) catch {
+        std.NotFound { .. } => fail amber.Error { message: "path has no parent: $path" }
+    }
+    if !parent.is_empty() {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            std.sys.IoError { kind, path: dir } => fail io_error(std.sys.IoError { kind, path: dir })
+        }
+    }
+    let file_name = std.path.file_name(path) catch {
+        std.NotFound { .. } => fail amber.Error { message: "path has no file name: $path" }
+    }
+    let (tmp, fd) = create_temp(path, parent, file_name) { step => at(step) }?
+
+    // From here every failure before the rename removes OUR temporary (created
+    // exclusively above) and keeps the first error. After the rename the
+    // temporary is the target and must never be deleted.
+    let renamed = false
+    defer {
+        if !renamed {
+            let _ = try std.sys.Fs.remove(tmp)
+        }
+    }
+    write_and_sync(move fd, bytes) { step => at(step) }?
+    if at(.Replace) is .Some(injected) {
+        fail amber.Error { message: injected.clone() }
+    }
+    try {
+        std.sys.Fs.rename(tmp, path)?
+    } catch {
+        std.sys.IoError { kind, path: moved } => fail io_error(std.sys.IoError { kind, path: moved })
+    }
+    renamed = true
+    if at(.SyncDir) is .Some(injected) {
+        fail amber.Error { message: injected.clone() }
+    }
+    sync_dir(parent)?
+}
+
+/// Exclusive creation: a temporary name that already exists belongs to someone
+/// else (a crashed writer whose pid and sequence we reused, or a plant) and is
+/// never touched; take the next sequence.
+priv fn create_temp(path: str, parent: str, file_name: str, at: AtomicStep -> Option<str>) -> (str, std.os.Fd) needs { std.sys.Fs, std.sys.Process } fails { amber.Error } {
+    let pid = std.sys.Process.pid()
+    let attempts: u32 = 0
+    while true {
+        if at(.Create) is .Some(injected) {
+            fail amber.Error { message: injected.clone() }
+        }
+        attempts += 1
+        let seq = std.sync.next_unique_id()
+        let tmp = std.path.join(parent, "$file_name.$pid.$seq.tmp")
+        // 438 = 0o666, less the umask, as any new file.
+        let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 438)
+        match move opened {
+            .Ok(fd) => {
+                return (tmp, fd)
+            }
+            .Err(e) => {
+                if !(e.kind is .Exists) {
+                    fail io_error(e.clone())
+                }
+                if attempts >= 1000 {
+                    // Bounds a directory full of planted names.
+                    fail amber.Error { message: "could not allocate a unique temp name for $path: ${e}" }
+                }
+            }
+        }
+    }
+    fail amber.Error { message: "could not allocate a unique temp name for $path" }
+}
+
+/// Write and fsync. The descriptor is closed on every path.
+priv fn write_and_sync(move fd: std.os.Fd, bytes: [u8], at: AtomicStep -> Option<str>) needs { std.sys.Fs } fails { amber.Error } {
+    defer {
+        std.sys.Fs.close_quiet(move fd)
+    }
+    if at(.Write) is .Some(injected) {
+        fail amber.Error { message: injected.clone() }
+    }
+    try {
+        std.sys.Fs.write_all(fd, bytes)?
+    } catch {
+        std.sys.IoError { kind, path } => fail io_error(std.sys.IoError { kind, path })
+    }
+    if at(.SyncFile) is .Some(injected) {
+        fail amber.Error { message: injected.clone() }
+    }
+    try {
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch {
+        std.sys.IoError { kind, path } => fail io_error(std.sys.IoError { kind, path })
+    }
+}
+
+/// The whole file, or `None` when there is none.
+priv fn read_optional(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { amber.Error } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, path: at } => {
+            if kind is .NotFound {
+                return .None
+            }
+            fail io_error(std.sys.IoError { kind, path: at })
+        }
+    }
+    .Some(bytes)
+}
+
+/// The whole file as text, or `None` when there is none. Bytes that are not
+/// UTF-8 are an error.
+priv fn read_optional_text(path: str) -> Option<str> needs { std.sys.Fs } fails { amber.Error } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, path: at } => {
+            if kind is .NotFound {
+                return .None
+            }
+            fail io_error(std.sys.IoError { kind, path: at })
+        }
+        std.Malformed { .. } => fail amber.Error { message: "stream did not contain valid UTF-8" }
+    }
+    .Some(text)
+}
+
+/// Read and decode a JSON file: `None` if it doesn't exist, an error if it
+/// exists but fails to parse.
+priv fn read_json<T: std.Json>(path: str) -> Option<T> needs { std.sys.Fs } fails { amber.Error } {
+    let .Some(bytes) = read_optional(path)? else {
+        return .None
+    }
+    let value: T = std.json.decode_bytes<T>(bytes.view_of()) catch {
+        std.json.Bad { at, field, expected, found } => fail amber.Error { message: "${std.json.Bad { at, field, expected, found }}" }
+    }
+    .Some(value)
+}
+
+/// Write `value` as the Rust build does (serde_json pretty, no final newline).
+priv fn write_json<T: std.Json>(path: str, value: T) needs { std.sys.Fs, std.sys.Process } fails { amber.Error } {
+    let text = std.json.encode_pretty(value)
+    let bytes = std.bytes.of_str(text)
+    StateStore.atomic_write(path, bytes.view_of())?
+}

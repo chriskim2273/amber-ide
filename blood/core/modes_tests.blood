@@ -1,0 +1,157 @@
+namespace amber.modes
+
+// The Rust unit tests of modes.rs, one for one, under the same names.
+
+/// Pi's real startup sequence (from `beforeTerminalStart`), plus the clear and
+/// cursor hide it follows with.
+const PI_START: str = "\x1b[?1049h\x1b[?7l\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1004h\x1b[?1006h\x1b[2J\x1b[H\x1b[?25l"
+
+// Feed a string's bytes, and read a preamble back as a string.
+priv fn feed(mut m: TerminalModes, text: str) {
+    m.feed(std.bytes.of_str(text))
+}
+
+priv fn preamble(m: TerminalModes) -> str {
+    m.replay_preamble().to_str() ?? "<not utf-8>"
+}
+
+test "fresh_tracker_has_no_modes_and_no_preamble" {
+    let m = TerminalModes.new()
+    assert !m.alt_screen()
+    assert !m.mouse_tracking()
+    assert !m.bracketed_paste()
+    assert !m.cursor_hidden()
+    assert preamble(m) == ""
+}
+
+test "pi_startup_is_recognized_whole" {
+    let m = TerminalModes.new()
+    feed(mut m, PI_START)
+    assert m.alt_screen()
+    assert m.mouse_tracking()
+    assert m.cursor_hidden()
+    assert preamble(m) == "\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1004h\x1b[?1006h\x1b[?25l"
+}
+
+test "sequences_split_across_frames_are_still_recognized" {
+    // One byte at a time is the strongest form of a split across `Data` frames.
+    let m = TerminalModes.new()
+    for byte in std.bytes.of_str(PI_START) {
+        m.feed([byte])
+    }
+    assert m.alt_screen()
+    assert m.mouse_tracking()
+    assert m.cursor_hidden()
+}
+
+test "leaving_the_alt_screen_empties_the_preamble" {
+    // The gate: a shell must never have mouse reporting re-asserted by a replay.
+    let m = TerminalModes.new()
+    feed(mut m, PI_START)
+    feed(mut m, "\x1b[?25h\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1049l")
+    assert !m.alt_screen()
+    assert !m.mouse_tracking()
+    assert !m.cursor_hidden()
+    assert preamble(m) == ""
+}
+
+test "a_stale_mouse_mode_outside_the_alt_screen_is_not_asserted" {
+    // A TUI dies without disabling its modes: the tracker knows the mode, but
+    // with no alt screen the preamble stays empty.
+    let m = TerminalModes.new()
+    feed(mut m, "\x1b[?1000h\x1b[?1006h")
+    assert m.mouse_tracking()
+    assert preamble(m) == ""
+}
+
+test "individual_modes_toggle_without_disturbing_the_rest" {
+    let m = TerminalModes.new()
+    feed(mut m, PI_START)
+    feed(mut m, "\x1b[?1003l")
+    assert m.alt_screen()
+    assert m.mouse_tracking() // 1000/1002 still report
+    assert preamble(m) == "\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1004h\x1b[?1006h\x1b[?25l"
+    feed(mut m, "\x1b[?1000l\x1b[?1002l\x1b[?1006l\x1b[?1004l")
+    assert !m.mouse_tracking()
+    assert preamble(m) == "\x1b[?1049h\x1b[?25l"
+}
+
+test "combined_parameters_are_applied" {
+    // `CSI ? 1 ; 1049 h` (screen's idiom) and a multi-mode set.
+    let m = TerminalModes.new()
+    feed(mut m, "\x1b[?1;1049h")
+    assert m.alt_screen()
+    feed(mut m, "\x1b[?1000;1006h")
+    assert m.mouse_tracking()
+    assert preamble(m) == "\x1b[?1049h\x1b[?1000h\x1b[?1006h"
+}
+
+test "older_alt_screen_modes_count_and_are_re_emitted_as_themselves" {
+    let m = TerminalModes.new()
+    feed(mut m, "\x1b[?47h")
+    assert m.alt_screen()
+    assert preamble(m) == "\x1b[?47h"
+    feed(mut m, "\x1b[?1047h")
+    assert preamble(m) == "\x1b[?47h\x1b[?1047h"
+    feed(mut m, "\x1b[?47l")
+    assert m.alt_screen() // 1047 is still held
+}
+
+test "bracketed_paste_is_restored_without_a_mouse_protocol" {
+    // A pager in the alt screen: paste mode belongs to it, mouse does not.
+    let m = TerminalModes.new()
+    feed(mut m, "\x1b[?1049h\x1b[?2004h")
+    assert m.bracketed_paste()
+    assert !m.mouse_tracking()
+    assert preamble(m) == "\x1b[?1049h\x1b[?2004h"
+}
+
+test "non_mode_sequences_and_binary_output_are_ignored" {
+    let m = TerminalModes.new()
+    // A DA1 reply, an OSC title, SGR colors, a DECSTBM margin, UTF-8 text, and a
+    // truncated mode candidate that never completes.
+    feed(mut m, "\x1b[?1;2c\x1b]0;title\x07\x1b[38;2;1;2;3m\x1b[1;10r\u{2500}text")
+    feed(mut m, "\x1b[?10")
+    assert !m.alt_screen()
+    assert !m.mouse_tracking()
+    assert !m.cursor_hidden()
+    assert preamble(m) == ""
+}
+
+test "a_runaway_parameter_candidate_is_dropped_without_wedging" {
+    let m = TerminalModes.new()
+    feed(mut m, "\x1b[?")
+    let one: u8 = '1'
+    m.feed(Vec.filled(4096, one))
+    feed(mut m, "h")
+    assert !m.alt_screen()
+    // The recognizer still works after the oversized candidate.
+    feed(mut m, "\x1b[?1049h")
+    assert m.alt_screen()
+}
+
+test "a_stray_escape_before_a_real_sequence_does_not_hide_it" {
+    let m = TerminalModes.new()
+    feed(mut m, "\x1b\x1b[?1049h") // e.g. a truncated write, then the real thing
+    assert m.alt_screen()
+}
+
+test "cursor_state_is_independent_of_the_alt_gate" {
+    let m = TerminalModes.new()
+    feed(mut m, "\x1b[?1049h\x1b[?25l\x1b[?25h")
+    assert !m.cursor_hidden()
+    assert preamble(m) == "\x1b[?1049h"
+    feed(mut m, "\x1b[?25l")
+    assert preamble(m) == "\x1b[?1049h\x1b[?25l"
+}
+
+// Blood only: no test in either build pinned the length limit itself.
+test "a parameter run of 64 bytes is read, 65 is dropped" {
+    let zeros = std.text.repeat("0", 60)
+    let longest = TerminalModes.new()
+    longest.feed(std.bytes.of_str("\x1b[?${zeros}1049h").view_of())
+    assert longest.alt_screen()
+    let too_long = TerminalModes.new()
+    too_long.feed(std.bytes.of_str("\x1b[?0${zeros}1049h").view_of())
+    assert !too_long.alt_screen()
+}

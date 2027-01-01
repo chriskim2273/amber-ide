@@ -1,0 +1,266 @@
+// Wire protocol types (client <-> daemon). The framing is in
+// proto_codec.blood, the control messages in proto_control.blood.
+namespace amber.proto
+
+@derive(std.Json, Eq)
+pub struct SessionInfo {
+    pub name: str
+    pub cwd: str
+    pub kind: str
+    pub alive: bool
+    /// Optional friendly title chosen by the user. Kept apart from `name`:
+    /// names encode workspace/tab grouping and are the daemon's identity, while
+    /// titles are display metadata that survive a rename/move unchanged.
+    @std.Json(omit_empty)
+    pub title: Option<str>
+    /// Git branch of the session's cwd (or a short sha when HEAD is detached),
+    /// `None` outside a repository. It is what tells two panes in the SAME
+    /// repository apart on the phone's session list.
+    @std.Json(omit_empty)
+    pub branch: Option<str>
+    /// Unix seconds of the session's last state-store write, the ordering key
+    /// for "most recent".
+    pub updated: u64 = 0
+    /// Claude supervision phase: "claude", "claude-retrying" or
+    /// "shell-fallback". `None` for a shell session or before the first report.
+    pub run_state: Option<str>
+    /// The last Claude Code session id recorded for this session, if any.
+    pub claude_id: Option<str>
+    /// The session pty's CURRENT winsize. A pty has ONE winsize shared by every
+    /// subscriber, so a client that must not resize it (`amber web`) needs the
+    /// real geometry to render at. 0 when the size cannot be read.
+    pub cols: u16 = 0
+    pub rows: u16 = 0
+    /// The session's STABLE number, what `amber ls` prints and
+    /// `amber attach <n>` resolves. 0 = unassigned, which never resolves.
+    pub slot: u32 = 0
+    /// Manual user protection from automatic suspension.
+    pub protected: bool = false
+    /// The hard memory limit in force for this pane, 0 when there is none.
+    pub memory_limit_kb: u64 = 0
+    /// Whether the user chose a limit for this pane.
+    pub memory_limit_custom: bool = false
+    /// Set while the pane is paused because the machine is low on memory.
+    @std.Json(omit_empty)
+    pub paused: Option<PauseInfo>
+}
+
+/// One bounded, printable hit from a daemon-side retained-scrollback search.
+@derive(std.Json, Eq)
+pub struct SearchResult {
+    pub name: str
+    /// One-based logical line within the sanitized retained ring.
+    pub line: u32
+    pub preview: str
+}
+
+/// A closed pane the user can reopen. The resume id stays on the daemon;
+/// `resumable` only says an agent conversation was recorded.
+@derive(std.Json, Eq)
+pub struct ClosedSessionInfo {
+    pub id: str
+    pub closed_at: u64
+    pub name: str
+    pub cwd: str
+    pub kind: str
+    @std.Json(omit_empty)
+    pub title: Option<str>
+    pub resumable: bool = false
+}
+
+/// A job in a pane: the program's name and its memory. Never a command line,
+/// which could hold a password.
+@derive(std.Json, Eq)
+pub struct JobInfo {
+    pub label: str
+    /// 0 when unknown.
+    pub rss_kb: u64 = 0
+    /// Whether this is surely the one. If not, say "likely".
+    pub certain: bool = false
+}
+
+/// Why a pane is paused, and what can be done about it.
+@derive(std.Json, Eq)
+pub struct PauseInfo {
+    /// Unix seconds.
+    pub since: u64
+    /// How much the pane grew before it was paused, and over how long.
+    pub grew_kb: u64 = 0
+    pub over_ms: u64 = 0
+    /// What it holds now, in RAM and swap.
+    pub current_kb: u64 = 0
+    /// What `PauseAction.StopBiggestJob` would stop.
+    pub biggest: Option<JobInfo>
+    /// Whether `PauseAction.Freeze` is possible.
+    pub can_freeze: bool = false
+    /// Whether it goes on by itself once there is enough memory again.
+    pub auto_resume: bool = false
+}
+
+/// What the user wants to happen with a paused pane.
+@derive(Copy, Eq)
+pub enum PauseAction {
+    /// Go on, and don't pause it again for a minute.
+    Continue,
+    /// Kill the job that was shown, then go on.
+    StopBiggestJob,
+    /// Stop the agent to free its memory, as with `ControlMsg.Suspend`.
+    Freeze,
+}
+
+/// What a `ControlMsg.MemoryGuard` event reports.
+@derive(Copy, Eq)
+pub enum MemoryGuardKind {
+    /// A job was killed. The agent or shell is still running.
+    JobKilled,
+    /// The agent itself was killed. Its conversation is being resumed.
+    AgentKilled,
+    /// The agent kept running out of memory, so its pane was frozen.
+    AgentParked,
+    /// The machine is nearly out of memory, so a pane was paused.
+    Paused,
+    Resumed,
+    /// Memory is nearly gone because of an app outside Amber.
+    OutsidePressure,
+    /// Panes run without a memory limit here.
+    LimitUnavailable,
+}
+
+/// Feature string advertised in `ControlMsg.Capabilities`. Clients must ignore
+/// feature strings they do not know, and treat a missing reply as a legacy peer.
+pub const FEATURE_CAPABILITIES: str = "capabilities"
+/// The solicited, read-only detailed memory report.
+pub const FEATURE_MEMORY_DETAILS: str = "memory-details"
+/// Hard pane limits, kill reports and pausing under memory pressure.
+pub const FEATURE_MEMORY_GUARD: str = "memory-guard"
+/// Listing the processes of every pane and acting on one of them.
+pub const FEATURE_TASK_MANAGER: str = "task-manager"
+
+/// Memory counters came from each session leaf's cgroup2 files (parent-level
+/// charges, counted once per session).
+pub const MEMORY_SOURCE_CGROUP2: str = "cgroup2"
+/// Memory counters are a process-tree RSS estimate. Unsupported fields are
+/// absent, never zero-filled.
+pub const MEMORY_SOURCE_PROCESS_TREE_RSS: str = "process-tree-rss"
+/// No usable memory source for this row/report.
+pub const MEMORY_SOURCE_UNAVAILABLE: str = "unavailable"
+
+/// The features this build actually implements. Keep in lockstep with the
+/// daemon dispatch and the TS decoder.
+pub fn supported_features() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push(FEATURE_CAPABILITIES.clone())
+    out.push(FEATURE_MEMORY_DETAILS.clone())
+    out.push(FEATURE_MEMORY_GUARD.clone())
+    out.push(FEATURE_TASK_MANAGER.clone())
+    out
+}
+
+/// One session's detailed memory observation (explicit request only). Every
+/// counter is optional: an unreadable or unsupported field is ABSENT, never 0.
+@derive(std.Json, Eq)
+pub struct MemoryDetail {
+    pub name: str
+    /// Stable session slot the cgroup leaf is keyed by (0 = unassigned).
+    pub slot: u32 = 0
+    /// Ring epoch of the live session this row was measured against. `None` is
+    /// unknown (the Rust build's 0) and is left out on the wire: never store
+    /// `Some` of 0. A row whose epoch no longer matches is stale.
+    @std.Json(omit_empty)
+    pub incarnation: Option<Epoch>
+    pub source: str
+    pub partial: bool = false
+    @std.Json(omit_empty)
+    pub charged_kib: Option<u64>
+    @std.Json(omit_empty)
+    pub anon_kib: Option<u64>
+    @std.Json(omit_empty)
+    pub file_kib: Option<u64>
+    @std.Json(omit_empty)
+    pub kernel_kib: Option<u64>
+    @std.Json(omit_empty)
+    pub swap_kib: Option<u64>
+    @std.Json(omit_empty)
+    pub rss_kib: Option<u64>
+}
+
+/// A solicited detailed-memory snapshot: per-session rows plus totals, with
+/// exactly one charge per session. A total is `None` when no row carried it.
+@derive(std.Json, Eq)
+pub struct MemoryDetailsReport {
+    /// Dominant row source: cgroup2, process-tree-rss or unavailable.
+    pub source: str
+    /// Unix epoch milliseconds when this snapshot was collected.
+    pub sampled_at_ms: u64 = 0
+    /// True when any expected session/field was missing, capped, or stale.
+    pub partial: bool = false
+    /// Live sessions in scope when collected (coverage denominator).
+    pub sessions_total: u32 = 0
+    @std.Json(omit_empty)
+    pub charged_kib: Option<u64>
+    @std.Json(omit_empty)
+    pub anon_kib: Option<u64>
+    @std.Json(omit_empty)
+    pub file_kib: Option<u64>
+    @std.Json(omit_empty)
+    pub kernel_kib: Option<u64>
+    @std.Json(omit_empty)
+    pub swap_kib: Option<u64>
+    @std.Json(omit_empty)
+    pub rss_kib: Option<u64>
+    pub sessions: Vec<MemoryDetail> = []
+}
+
+/// A client's "I have already been fed up to here" watermark, sent on an Attach
+/// that wants delta backlog replay. `epoch` identifies the ring lifetime,
+/// `offset` the absolute byte position within it.
+@derive(std.Json, Copy, Eq)
+pub struct AttachResume {
+    pub epoch: Epoch
+    pub offset: u64
+}
+
+/// Valid host resource-pressure levels on the control wire.
+@derive(Copy, Eq)
+pub enum ResourcePressureLevel {
+    Normal,
+    Critical,
+}
+
+/// A Linux PSI source contributing to host resource pressure.
+@derive(Copy, Eq)
+pub enum ResourcePressureCause {
+    Cpu,
+    Io,
+    Memory,
+}
+
+/// One quota window a provider reports about itself. `percent` is USED,
+/// 0..=100, exactly as the provider states it: amber never computes a
+/// percentage of its own.
+@derive(std.Json, Eq)
+pub struct Gauge {
+    /// The provider's own window identity: "session" (5h) | "weekly" | other.
+    pub kind: str
+    /// Short human label: "5h window", "weekly".
+    pub label: str
+    pub percent: f64
+    /// Unix seconds this window resets. `None` when the provider omits it.
+    pub resets_at: Option<i64>
+    /// `resets_at` is in the past: the UI must render this as "rolled", never
+    /// as a number.
+    pub stale: bool = false
+}
+
+/// One provider's quota snapshot. `state` is "ok", "unavailable", "needs-auth"
+/// or "error"; anything but "ok" renders as words, not numbers.
+@derive(std.Json, Eq)
+pub struct ProviderUsage {
+    pub provider: str
+    pub plan: Option<str>
+    pub gauges: Vec<Gauge> = []
+    /// Unix seconds of this sample.
+    pub updated: u64 = 0
+    pub state: str
+    pub detail: Option<str>
+}

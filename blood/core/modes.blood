@@ -1,0 +1,250 @@
+namespace amber.modes
+
+// The private-terminal-mode state of a session's live application, tracked from
+// its output bytes.
+//
+// A COLD terminal (fresh pane, refresh, reconnect, phone) has to rebuild the
+// application's mode state from the bytes the ring still holds, and usually
+// cannot: a full-screen TUI writes its private-mode enables ONCE, at startup,
+// long before the capped window (measured: 2 MiB of a live Pi pane held no
+// `ESC [ ? 1049 h` at all). The replay then paints into the wrong buffer and the
+// wheel stops reaching the application. So keep the STATE: a bounded,
+// split-safe recognizer fed the same bytes as the ring, O(1) and never evicted.
+//
+// `replay_preamble` is deliberately EMPTY unless the ALT SCREEN is on:
+// - a mode left behind by a crashed TUI must never be re-asserted into a shell
+//   ("every click spams mouse reports");
+// - a full-screen application is exactly the case a terminal cannot re-derive.
+
+/// Alt-screen mode 47 (older, does not clear on entry).
+const BIT_ALT_47: u32 = 1
+/// Alt-screen mode 1047 (clears the alternate buffer on exit).
+const BIT_ALT_1047: u32 = 2
+/// Alt-screen mode 1049 (save cursor + clear), what modern TUIs use.
+const BIT_ALT_1049: u32 = 4
+/// X10/VT200 mouse reporting; the WHEEL event type lives here.
+const BIT_MOUSE_1000: u32 = 8
+/// Cell-motion (drag) mouse reporting.
+const BIT_MOUSE_1002: u32 = 16
+/// All-motion mouse reporting (what Pi negotiates outside tmux).
+const BIT_MOUSE_1003: u32 = 32
+/// Focus in/out reporting.
+const BIT_FOCUS_1004: u32 = 64
+/// SGR mouse encoding; without it coordinates break past column 223.
+const BIT_MOUSE_1006: u32 = 128
+/// urxvt mouse encoding.
+const BIT_MOUSE_1015: u32 = 256
+/// SGR-pixels mouse encoding.
+const BIT_MOUSE_1016: u32 = 512
+/// Bracketed paste. A cold renderer that never saw the enable sends a paste as
+/// if it were typed.
+const BIT_BRACKETED_PASTE: u32 = 1024
+/// Cursor hidden (`ESC [ ? 25 l`). INVERTED on purpose; see `apply`.
+const BIT_CURSOR_HIDDEN: u32 = 2048
+
+const ALT_BITS: u32 = BIT_ALT_47 | BIT_ALT_1047 | BIT_ALT_1049
+const MOUSE_BITS: u32 = BIT_MOUSE_1000 | BIT_MOUSE_1002 | BIT_MOUSE_1003 | BIT_MOUSE_1006 | BIT_MOUSE_1015 | BIT_MOUSE_1016
+
+/// Every mode this tracker owns, in ascending mode order, which is the order
+/// `replay_preamble` asserts them in. 25's bit is the inverted "hidden" one.
+const TRACKED: [(u16, u32); 12] = [
+    (25, BIT_CURSOR_HIDDEN),
+    (47, BIT_ALT_47),
+    (1000, BIT_MOUSE_1000),
+    (1002, BIT_MOUSE_1002),
+    (1003, BIT_MOUSE_1003),
+    (1004, BIT_FOCUS_1004),
+    (1006, BIT_MOUSE_1006),
+    (1015, BIT_MOUSE_1015),
+    (1016, BIT_MOUSE_1016),
+    (1047, BIT_ALT_1047),
+    (1049, BIT_ALT_1049),
+    (2004, BIT_BRACKETED_PASTE),
+]
+
+/// Longest parameter run accepted inside `ESC [ ? ... h|l`. The widest real
+/// sequence is Pi's `?1000;1002;1003;1004;1006h`; anything longer is not a mode
+/// set we own, and dropping it bounds memory on arbitrary binary output.
+const MAX_PARAMS: u64 = 64
+
+@derive(std.Copy, Eq)
+enum ModeParse {
+    Normal,
+    Esc, // saw ESC
+    Csi, // saw ESC [
+    Priv, // saw ESC [ ?, collecting parameter bytes
+}
+
+/// Streaming state of the private modes a session's application has asserted.
+///
+/// Not a terminal emulator: it recognizes exactly `ESC [ ? <params> h|l`. The
+/// candidate survives `feed` calls, because a sequence can be split across
+/// daemon `Data` frames.
+pub struct TerminalModes {
+    priv enabled: u32
+    priv state: ModeParse
+    // Parameter bytes of the candidate, meaningful while `state` is `Priv`. A
+    // field (not a variant payload) so one buffer is reused.
+    priv params: Vec<u8>
+}
+
+pub fn TerminalModes.new() -> TerminalModes {
+    TerminalModes { enabled: 0u32, state: ModeParse.Normal, params: Vec.new<u8>() }
+}
+
+/// Feed output bytes; afterwards the getters describe the state at the end of
+/// the stream. Ordinary output allocates nothing.
+pub fn TerminalModes.feed(mut m: TerminalModes, bytes: [u8]) {
+    for b in bytes {
+        m.step(b)
+    }
+}
+
+fn TerminalModes.step(mut m: TerminalModes, b: u8) {
+    match m.state {
+        .Normal => {
+            if b == 0x1b {
+                m.state = .Esc
+            }
+        }
+        .Esc => {
+            // A second ESC restarts the candidate rather than dropping it (the
+            // first was a stray, e.g. from a truncated write).
+            if b == '[' {
+                m.state = .Csi
+            } else if b != 0x1b {
+                m.state = .Normal
+            }
+        }
+        .Csi => {
+            if b == '?' {
+                m.params.clear()
+                m.state = .Priv
+            } else if b == 0x1b {
+                m.state = .Esc
+            } else {
+                m.state = .Normal
+            }
+        }
+        .Priv => {
+            if b == 'h' || b == 'l' {
+                m.apply_params(b == 'h')
+                m.state = .Normal
+            } else if (b >= '0' && b <= '9') || b == ';' {
+                if m.params.len() < MAX_PARAMS {
+                    m.params.push_byte(b)
+                } else {
+                    m.state = .Normal
+                }
+            } else if b == 0x1b {
+                m.state = .Esc
+            } else {
+                m.state = .Normal
+            }
+        }
+    }
+}
+
+/// Apply one recognized `DECSET`/`DECRST`: `set` is true for `h`. `params` holds
+/// only digits and `;`; an empty or over-`u16` parameter is skipped.
+fn TerminalModes.apply_params(mut m: TerminalModes, set: bool) {
+    let mode: u32 = 0
+    let digits = false
+    let too_big = false
+    let n = m.params.len()
+    for i in 0u64..=n {
+        let b: u8 = if i < n { m.params[i] } else { ';' }
+        if b == ';' {
+            if digits && !too_big {
+                m.apply(mode, set)
+            }
+            mode = 0u32
+            digits = false
+            too_big = false
+        } else {
+            digits = true
+            if !too_big {
+                // At most 65535 * 10 + 9, well inside u32.
+                mode = mode * 10u32 + (b - '0').to_u32()
+                too_big = mode > 65535u32
+            }
+        }
+    }
+}
+
+fn TerminalModes.apply(mut m: TerminalModes, mode: u32, set: bool) {
+    if mode == 25u32 {
+        // INVERTED: `?25l` (hidden) is the state worth restoring, `?25h` is the
+        // emulator's default, which a replay must not have to assert.
+        m.set_bit(BIT_CURSOR_HIDDEN, !set)
+        return
+    }
+    for (tracked, bit) in TRACKED {
+        if tracked.to_u32() == mode {
+            m.set_bit(bit, set)
+            return
+        }
+    }
+}
+
+fn TerminalModes.set_bit(mut m: TerminalModes, bit: u32, on: bool) {
+    if on {
+        m.enabled = m.enabled | bit
+    } else {
+        m.enabled = m.enabled & ~bit
+    }
+}
+
+/// Is the application on the alternate screen right now?
+pub fn TerminalModes.alt_screen(m: TerminalModes) -> bool {
+    (m.enabled & ALT_BITS) != 0u32
+}
+
+/// Is any mouse protocol (and therefore the wheel) routed to the application?
+pub fn TerminalModes.mouse_tracking(m: TerminalModes) -> bool {
+    (m.enabled & MOUSE_BITS) != 0u32
+}
+
+/// Has the application enabled bracketed paste?
+pub fn TerminalModes.bracketed_paste(m: TerminalModes) -> bool {
+    (m.enabled & BIT_BRACKETED_PASTE) != 0u32
+}
+
+/// Has the application hidden the cursor?
+pub fn TerminalModes.cursor_hidden(m: TerminalModes) -> bool {
+    (m.enabled & BIT_CURSOR_HIDDEN) != 0u32
+}
+
+/// Bytes to write to a COLD terminal, before a full replay of the ring, to put
+/// it into this session's modes. Empty when no full-screen application owns the
+/// screen.
+///
+/// Order: the alt-screen modes first, so the window is parsed into the alternate
+/// buffer; then the reporting and paste modes ascending, because xterm's
+/// `activeProtocol` is last-writer-wins and `?1000h ?1002h ?1003h` must land on
+/// ANY-motion; the hidden cursor last, since entering the alt buffer
+/// re-initializes cursor bookkeeping. One `ESC [ ? ... h` per mode, so a capture
+/// is self-describing.
+pub fn TerminalModes.replay_preamble(m: TerminalModes) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    if !m.alt_screen() {
+        return out
+    }
+    // Pass one is the alt screen (buffer choice), pass two everything else.
+    for alt_pass in [true, false] {
+        for (mode, bit) in TRACKED {
+            if mode == 25u16 || ((bit & ALT_BITS) != 0u32) != alt_pass {
+                continue
+            }
+            if (m.enabled & bit) != 0u32 {
+                out.push_str("\x1b[?")
+                out.push_u64(mode.to_u64())
+                out.push_byte('h')
+            }
+        }
+    }
+    if m.cursor_hidden() {
+        out.push_str("\x1b[?25l")
+    }
+    out
+}

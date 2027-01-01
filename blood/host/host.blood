@@ -1,0 +1,310 @@
+/// How the Blood daemon is built: a static library under main.c, with every
+/// thread started here so that a trap ends one worker and not every session.
+///
+/// To add a worker kind, add a variant to `Work` and an arm to `dispatch` and to
+/// `discard`, then start it with `spawn`. Don't start threads any other way: an
+/// uncontained trap keeps its descriptors open and is only seen when somebody joins.
+///
+/// Why a central enum: the trap message has the source location only on the
+/// thread that trapped, so the body must run inside one `@export` there, and
+/// neither an export nor a `fn` value with `needs` can be passed to it.
+///
+/// What a trap does NOT do: run `defer`, close anything, or free what the
+/// frames above it owned. Register descriptors in the worker's `Scope`; clean
+/// up anything else in the caller when `join` answers `Trapped`.
+///
+/// Measured cost of a trap (0.0.29): nothing if the abandoned frames held no
+/// heap block. Otherwise the blocks leak and the thread's 1 MiB arena stays
+/// mapped (a few KiB resident). Linux allows about 65,000 mappings, so a trap
+/// that a client can repeat at will still has to be fixed.
+namespace amber.host
+
+/// shim.c. Stateless and thread-safe.
+pub shareable extern service Native {
+    fn contain(job: u64, name: [u8], mut status: u32) -> u32 = "amber_contain"
+    fn join(thread: u64, name: [u8], mut result: u64) -> u32 = "amber_join"
+    fn close(fd: i32) = "amber_close"
+    fn die(reason: [u8]) = "amber_die"
+}
+
+/// Every kind of thread the program starts.
+pub enum Work {
+    Probe { probe: Probe }
+}
+
+fn dispatch(move work: Work, scope: Scope) -> u32 needs { std.sys.Stdio, std.sys.Fs, std.sys.Threads, std.sys.Clock, Native } {
+    match move work {
+        Work.Probe { probe } => run_probe(move probe, scope),
+    }
+}
+
+/// Releases what a job holds when its thread could not be started.
+fn discard(move work: Work) {
+    match move work {
+        Work.Probe { probe } => discard_probe(move probe),
+    }
+}
+
+/// The descriptors a worker owns. The list lives outside the thread, so it
+/// survives a trap; whatever is still in it when the worker is joined is closed.
+@derive(Copy)
+pub struct Scope {
+    priv fds: u64
+}
+
+/// Registers `fd`. Do it right after opening, before anything that can trap.
+/// A number is held once: two entries would close it twice, the second time
+/// after somebody else may have been given it.
+pub fn Scope.own(s: Scope, fd: i32) {
+    let found: Option<()> = std.hot.try_with_box_mut<Vec<i32>, ()>(s.fds, { mut fds =>
+        if !fds.contains(fd) {
+            fds.push(fd)
+        }
+    })
+    assert found.is_some()
+}
+
+/// Gives `fd` back without closing it. False if it was not registered.
+pub fn Scope.disown(s: Scope, fd: i32) -> bool {
+    std.hot.try_with_box_mut<Vec<i32>, bool>(s.fds, { mut fds =>
+        let rest: Vec<i32> = []
+        let found: bool = false
+        for held in fds {
+            if held == fd && !found {
+                found = true
+            } else {
+                rest.push(held)
+            }
+        }
+        fds = move rest
+        found
+    }) ?? false
+}
+
+/// Closes a registered `fd`. Use this, not a plain close: a closed number that
+/// stays registered would be closed again after it has been reused.
+pub fn Scope.close(s: Scope, fd: i32) needs { Native } {
+    if s.disown(fd) {
+        Native.close(fd)
+    }
+}
+
+// `box_new` traps only when the runtime's table of boxes is full. The program
+// can't go on then.
+fn Scope.open(move fds: Vec<i32>) -> Scope {
+    let once: Vec<i32> = []
+    for fd in fds {
+        if !once.contains(fd) {
+            once.push(fd)
+        }
+    }
+    Scope { fds: std.hot.box_new_shared(move once) }
+}
+
+fn Scope.end(s: Scope) needs { Native } {
+    if std.hot.try_box_into_inner<Vec<i32>>(s.fds) is .Some(fds) {
+        for fd in fds {
+            Native.close(fd)
+        }
+    }
+}
+
+/// A started worker. Pass it to `join` exactly once; that frees its stack.
+pub struct Worker {
+    pub name: str
+    priv thread: u64
+    priv scope: Scope
+}
+
+@derive(Copy)
+pub enum Outcome {
+    /// It ended normally with this status (at most 1,000,000).
+    Done { status: u32 }
+    /// It trapped; the reason is already on stderr.
+    Trapped { code: u32 }
+}
+
+pub struct Ended {
+    pub name: str
+    pub outcome: Outcome
+}
+
+struct Spawned {
+    name: str
+    scope: Scope
+    work: Work
+}
+
+/// Starts `work` on its own thread. `fds` become the worker's: they are closed
+/// when it has ended and been joined, or here if it can't be started.
+pub fn spawn(name: str, move work: Work, move fds: Vec<i32>) -> Worker needs { std.sys.Threads, Native } fails { amber.Error } {
+    let scope: Scope = Scope.open(move fds)
+    let options: std.sys.Thread.Options = std.sys.Thread.Options { name: .Some(name.clone()) }
+    let job: Spawned = Spawned { name: name.clone(), scope, work: move work }
+    match std.sys.Thread.spawn(move job, options, { move j => thread_main(move j) }) {
+        .Ok(thread) => Worker { name: name.clone(), thread: keep(move thread), scope },
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            let Spawned { name: unused, scope: same, work: unstarted } = move arg
+            discard(move unstarted)
+            scope.end()
+            fail amber.Error { message: "cannot start worker thread $name: $error" }
+        }
+    }
+}
+
+// A linear value can't use `box_new`: these two take back what did not fit into
+// the runtime's table of boxes, and then end the program.
+fn keep(move thread: std.sys.Thread<u64>) -> u64 needs { Native } {
+    match std.hot.try_box_new_shared(move thread) {
+        .Ok(id) => id,
+        .Err(back) => {
+            die("no room for a worker thread handle")
+            let _: u64 = std.sys.Thread.join(move back)
+            0u64
+        }
+    }
+}
+
+/// The thread. Its answer is `trap code << 32 | status`.
+fn thread_main(move job: Spawned) -> u64 needs { Native } {
+    let name: Vec<u8> = std.bytes.of_str(job.name)
+    match std.hot.try_box_new(move job) {
+        .Ok(id) => {
+            let status: u32 = 0u32
+            let code: u32 = Native.contain(id, name, mut status)
+            (code.to_u64() << 32u64) | status.to_u64()
+        }
+        .Err(back) => {
+            die("no room for a worker's job")
+            let Spawned { name: unused, scope, work } = move back
+            discard(move work)
+            0u64
+        }
+    }
+}
+
+/// The body of a worker thread, called by `amber_contain` on that thread.
+@export("amber_work")
+pub fn amber_work(job: u64) -> i32 {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, Native } {
+            match std.hot.try_box_into_inner<Spawned>(job) {
+                .Some(spawned) => {
+                    let Spawned { name, scope, work } = move spawned
+                    let status: u32 = dispatch(move work, scope)
+                    // A status of i32.MAX and up would not fit "1 + status".
+                    1i32 + std.num.min(status, 1_000_000u32).to_i32()
+                }
+                .None => {
+                    die("worker job is missing")
+                    1i32
+                }
+            }
+        }
+    }
+}
+
+/// The join of a worker, called by `amber_join`.
+@export("amber_join_thread")
+pub fn amber_join_thread(thread: u64) -> u64 {
+    provide { Native } {
+        match std.hot.try_box_into_inner<std.sys.Thread<u64>>(thread) {
+            .Some(handle) => 1u64 + std.sys.Thread.join(move handle),
+            .None => {
+                die("worker thread joined twice")
+                1u64
+            }
+        }
+    }
+}
+
+/// True once the worker has ended, normally or not, so that `join` won't block.
+/// Nothing reports a long-lived worker's end by itself: poll this.
+pub fn finished(w: Worker) -> bool {
+    std.hot.try_with_box<std.sys.Thread<u64>, bool>(w.thread, { t => std.sys.Thread.is_finished(t) }) ?? false
+}
+
+/// Waits for the worker, closes what it still had registered and says how it ended.
+pub fn join(move w: Worker) -> Outcome needs { Native } {
+    let Worker { name, thread, scope } = move w
+    let packed: u64 = 0u64
+    let joined: u32 = Native.join(thread, std.bytes.of_str(name), mut packed)
+    scope.end()
+    let code: u32 = if joined != 0u32 { joined } else { (packed >> 32u64).to_u32() }
+    if code != 0u32 {
+        .Trapped { code }
+    } else {
+        .Done { status: (packed & 0xffff_ffffu64).to_u32() }
+    }
+}
+
+/// Joins every finished worker and takes it out of `workers`. Never blocks.
+pub fn reap_finished(mut workers: Vec<Worker>) -> Vec<Ended> needs { Native } {
+    let running: Vec<Worker> = []
+    let ended: Vec<Ended> = []
+    loop {
+        let w: Worker = workers.pop() catch { NotFound {} => break }
+        if finished(w) {
+            let name: str = w.name.clone()
+            ended.push(Ended { name, outcome: join(move w) })
+        } else {
+            running.push(move w)
+        }
+    }
+    loop {
+        let w: Worker = running.pop() catch { NotFound {} => break }
+        workers.push(move w)
+    }
+    ended
+}
+
+// A trap while a lock is held leaves it poisoned, and every later lock of it
+// traps. Two cases:
+//   - The data is the daemon's own (session table, store, subscriber list):
+//     call `abort_if_poisoned` after any `Trapped` outcome and before locking
+//     from a long-lived worker or the main thread. Going on would leave a
+//     daemon that looks alive and does nothing; systemd restarts a dead one,
+//     and it restores the sessions.
+//   - The data belongs to one connection or one request: don't abort. Drop the
+//     object; only the workers that share it are affected.
+
+pub fn poisoned<T: ?Discard + std.Portable>(lock: view std.sync.Shared<std.sync.Mutex<T>>) -> bool {
+    std.sync.Shared.with(lock, { m => std.sync.Mutex.is_poisoned(m) })
+}
+
+pub fn abort_if_poisoned<T: ?Discard + std.Portable>(lock: view std.sync.Shared<std.sync.Mutex<T>>, what: str) needs { Native } {
+    if poisoned(lock) {
+        die("a worker trapped while holding the $what lock")
+    }
+}
+
+/// Ends the process at once with exit code 101. Nothing is flushed or saved.
+pub fn die(reason: str) needs { Native } {
+    Native.die(std.bytes.of_str(reason))
+}
+
+/// main.c's argument buffer: each argument followed by NUL.
+pub fn split_args(raw: [u8]) -> Vec<std.bytes.Bytes> {
+    let args: Vec<std.bytes.Bytes> = []
+    let one: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..raw.len() {
+        let byte: u8 = raw[i]
+        if byte == 0u8 {
+            args.push(std.mem.replace(mut one, std.bytes.Bytes.new()))
+        } else {
+            one.push_byte(byte)
+        }
+    }
+    args
+}
+
+/// The program's entry, called by main.c. Answers 1 + the exit status.
+@export("amber_main")
+pub fn amber_main(args: [u8]) -> i32 {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, Native } {
+            1i32 + amber.run(split_args(args)).to_i32()
+        }
+    }
+}

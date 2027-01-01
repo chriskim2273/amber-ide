@@ -1,0 +1,330 @@
+namespace amber.ring
+
+// The Rust unit tests of ring.rs, one for one, under the same names.
+
+test "new_ring_is_empty" {
+    let r = Ring.new(16)
+    assert r.is_empty()
+    assert r.len() == 0
+    assert r.snapshot() == []
+}
+
+test "push_under_cap_returns_exactly_what_was_pushed" {
+    let r = Ring.new(16)
+    r.push(b"hello")
+    assert r.snapshot() == b"hello"
+    assert r.len() == 5
+    assert !r.is_empty()
+}
+
+test "accumulates_across_pushes_under_cap" {
+    let r = Ring.new(16)
+    r.push(b"foo")
+    r.push(b"bar")
+    assert r.snapshot() == b"foobar"
+}
+
+test "over_cap_keeps_only_newest_bytes" {
+    let r = Ring.new(4)
+    r.push(b"abcdef") // 6 bytes into cap 4
+    assert r.snapshot() == b"cdef"
+    assert r.len() == 4
+}
+
+test "overflow_spans_multiple_pushes" {
+    let r = Ring.new(4)
+    r.push(b"ab")
+    r.push(b"cd")
+    r.push(b"ef") // newest 4 across pushes = "cdef"
+    assert r.snapshot() == b"cdef"
+}
+
+test "single_chunk_larger_than_cap_keeps_tail" {
+    let r = Ring.new(3)
+    r.push(b"abcdefgh")
+    assert r.snapshot() == b"fgh"
+}
+
+test "from_bytes_truncates_to_newest_cap" {
+    let r = Ring.from_bytes(3, b"abcdef")
+    assert r.snapshot() == b"def"
+    assert r.len() == 3
+}
+
+test "from_bytes_under_cap_keeps_all" {
+    let r = Ring.from_bytes(8, b"abc")
+    assert r.snapshot() == b"abc"
+}
+
+test "zero_cap_never_stores" {
+    let r = Ring.new(0)
+    r.push(b"anything")
+    assert r.is_empty()
+    assert r.snapshot() == []
+}
+
+test "allocation_never_exceeds_the_cap" {
+    // A Vec that grows by doubling settles at 2x the cap and stays there for
+    // the session's life (2 MiB cap fed 256 KiB batches).
+    let cap: u64 = 2 * 1024 * 1024
+    let r = Ring.new(cap)
+    let byte: u8 = 'x'
+    let chunk = Vec.filled(256 * 1024, byte)
+    for _ in 0u64..40u64 {
+        r.push(chunk)
+    }
+    assert r.len() == cap // "ring should be full"
+    assert r.allocated() <= cap // "ring allocated ${r.allocated()} bytes for a $cap-byte cap"
+}
+
+test "allocation_stays_small_while_the_ring_is_far_under_cap" {
+    // A 2 MiB cap must not mean 2 MiB resident for a session that has printed
+    // one prompt.
+    let r = Ring.new(2 * 1024 * 1024)
+    r.push(b"$ ")
+    assert r.allocated() < 64 * 1024 // "allocated ${r.allocated()}"
+}
+
+test "wrapped_content_is_still_the_newest_bytes_in_order" {
+    // Many pushes whose sizes do not divide the cap, so the head lands at every
+    // offset.
+    let cap: u64 = 61 // prime, so chunk sizes never align with it
+    let r = Ring.new(cap)
+    let all = Vec.new<u8>()
+    for i in 0u32..200u32 {
+        let chunk = Vec.new<u8>()
+        for k in 0u32..(i % 17) + 1 {
+            chunk.push((i.wrapping_add(k) % 256).to_u8())
+        }
+        r.push(chunk)
+        all.append_copy(chunk)
+        let want = all[all.len().saturating_sub(cap)..].to_vec()
+        assert r.snapshot() == want // "mismatch after push $i"
+        assert r.len() == want.len()
+    }
+}
+
+test "a_push_spanning_the_wrap_point_keeps_byte_order" {
+    // The two-part copy is where an off-by-one reverses or drops a segment.
+    let r = Ring.new(8)
+    r.push(b"abcdefgh") // exactly full, head back at 0
+    r.push(b"ijk") // wraps: overwrites a,b,c
+    assert r.snapshot() == b"defghijk"
+    r.push(b"lmnopqrs") // a full-cap push onto a mid-wrap ring
+    assert r.snapshot() == b"lmnopqrs"
+}
+
+test "written_counts_every_byte_pushed_even_after_eviction" {
+    // Counts PUSHED bytes, not retained ones: a ring at cap still changes on
+    // every push.
+    let r = Ring.new(4)
+    assert r.written() == 0
+    r.push(b"abc")
+    assert r.written() == 3
+    r.push(b"defgh") // over cap: content fully replaced, still 5 more bytes
+    assert r.written() == 8
+    r.push(b"")
+    assert r.written() == 8 // "an empty push is not a change"
+}
+
+test "tail_of_empty_ring_is_empty" {
+    let r = Ring.new(16)
+    assert r.tail(8) == []
+}
+
+test "tail_of_zero_is_empty" {
+    let r = Ring.new(16)
+    r.push(b"hello")
+    assert r.tail(0) == []
+}
+
+test "tail_returns_everything_untrimmed_when_ring_holds_n_or_fewer_bytes" {
+    let r = Ring.new(16)
+    r.push(b"hi\nthere") // 8 bytes, contains a \n, must NOT be trimmed
+    assert r.tail(8) == b"hi\nthere"
+    assert r.tail(100) == b"hi\nthere"
+}
+
+test "tail_trims_forward_to_after_the_first_newline_in_the_cut_window" {
+    let r = Ring.new(64)
+    r.push(b"abcd\nefghij") // 11 bytes total
+    // The window "d\nefghij" has the \n at index 1, so the trim is forward from
+    // the newline, not "drop the first byte".
+    assert r.tail(8) == b"efghij"
+}
+
+test "tail_returns_the_last_n_bytes" {
+    let r = Ring.new(64)
+    r.push(b"0123456789")
+    assert r.tail(4) == b"6789"
+}
+
+test "tail_with_no_newline_in_window_returns_window_unchanged" {
+    let r = Ring.new(64)
+    r.push(b"xxxxxxxxxx") // no newlines anywhere
+    assert r.tail(4) == b"xxxx"
+}
+
+test "tail_works_after_the_ring_has_wrapped" {
+    // The case a naive slice on the raw (unlinearised) buffer gets wrong.
+    let r = Ring.new(8)
+    r.push(b"abcdefgh")
+    r.push(b"ijk") // ring is "defghijk"
+    assert r.snapshot() == b"defghijk"
+    assert r.tail(4) == b"hijk"
+    assert r.tail(8) == b"defghijk"
+}
+
+test "tail_trim_after_wrap_with_newline_in_window" {
+    let r = Ring.new(8)
+    r.push(b"ab\ncdefg") // fills to cap, head at 0
+    r.push(b"hij") // ring is "cdefghij"
+    assert r.snapshot() == b"cdefghij"
+    assert r.tail(5) == b"fghij"
+}
+
+test "zero_cap_ring_reports_no_writes" {
+    // cap 0 stores nothing, so it never "changes": the snapshot skip must not
+    // rewrite an always-empty file forever.
+    let r = Ring.new(0)
+    r.push(b"anything")
+    assert r.written() == 0
+    assert r.allocated() == 0
+}
+
+test "epochs_are_nonzero_and_unique_per_ring" {
+    // 0 means "no watermark"; two rings, even back-to-back, must never share an
+    // epoch, or a stale watermark would address the wrong stream.
+    let a = Ring.new(16)
+    let b = Ring.new(16)
+    assert a.epoch() != 0
+    assert b.epoch() != 0
+    assert a.epoch() != b.epoch()
+}
+
+test "since_returns_the_bytes_after_an_offset" {
+    let r = Ring.new(64)
+    r.push(b"hello ")
+    let mark = r.written()
+    r.push(b"world")
+    let want: Vec<u8> = b"world"
+    assert r.since(mark) == .Some(want)
+}
+
+test "since_at_the_current_offset_is_empty_not_none" {
+    // An empty delta means "nothing missed", which differs from "cannot serve".
+    let r = Ring.new(64)
+    r.push(b"data")
+    assert r.since(r.written()) == .Some([])
+}
+
+test "since_serves_a_delta_across_the_wrap_point" {
+    // The retained bytes are logically contiguous but physically split.
+    let r = Ring.new(8)
+    r.push(b"abcdefgh") // exactly full
+    let mark = r.written() // = 8
+    r.push(b"ijk") // ring holds "defghijk"
+    let after_mark: Vec<u8> = b"ijk"
+    assert r.since(mark) == .Some(after_mark)
+    // From BEFORE the wrap and still fully retained.
+    let after_five: Vec<u8> = b"fghijk"
+    assert r.since(5) == .Some(after_five)
+}
+
+test "since_refuses_evicted_offsets" {
+    let r = Ring.new(4)
+    r.push(b"abcdef") // retains "cdef", written = 6
+    assert r.since(1) == .None // byte 1 was evicted
+    let all: Vec<u8> = b"cdef"
+    assert r.since(2) == .Some(all) // exactly the retained window
+}
+
+test "since_refuses_future_offsets" {
+    // A future offset means the caller's stream is not this stream.
+    let r = Ring.new(64)
+    r.push(b"abc")
+    assert r.since(r.written() + 1) == .None
+}
+
+test "capture_history_is_none_only_for_the_exact_saved_stamp" {
+    let r = Ring.new(64)
+    r.push(b"abc")
+    let .Some((stamp, bytes)) = r.capture_history(.None) else {
+        assert false // "no saved copy is dirty"
+        return
+    }
+    assert bytes == b"abc"
+    assert stamp.epoch == r.epoch()
+    assert stamp.written == 3
+    // The exact stamp just saved: clean, nothing to write.
+    assert r.capture_history(.Some(stamp)) == .None
+    // Same byte count, different ring: NOT clean (a recreated session with a
+    // reused name).
+    let foreign = HistoryStamp { epoch: stamp.epoch.wrapping_add(1), written: stamp.written }
+    let .Some((stamp2, bytes2)) = r.capture_history(.Some(foreign)) else {
+        assert false // "a foreign epoch must recapture"
+        return
+    }
+    assert bytes2 == b"abc"
+    assert stamp2 == stamp
+    // More bytes after the save: dirty again, and the stamp covers them.
+    r.push(b"de")
+    let .Some((stamp3, bytes3)) = r.capture_history(.Some(stamp)) else {
+        assert false // "new output must recapture"
+        return
+    }
+    assert bytes3 == b"abcde"
+    assert stamp3.written == 5
+    assert stamp3.epoch == stamp.epoch
+}
+
+test "capture_history_stamp_never_runs_ahead_of_its_bytes" {
+    // A push during the (unlocked) disk write must stay dirty.
+    let r = Ring.new(64)
+    r.push(b"abc")
+    let .Some((stamp, bytes)) = r.capture_history(.None) else {
+        assert false
+        return
+    }
+    assert bytes == b"abc"
+    r.push(b"xyz") // arrives while the captured bytes are being written
+    assert r.capture_history(.Some(stamp)).is_some() // "bytes pushed during the write were silently marked saved"
+}
+
+test "since_on_an_empty_ring_only_accepts_zero" {
+    let r = Ring.new(16)
+    assert r.since(0) == .Some([])
+    assert r.since(1) == .None
+}
+
+// Blood only: uneven batches. `Vec.reserve` doubles past the cap here, which the
+// 256 KiB batches of `allocation_never_exceeds_the_cap` never show.
+test "uneven_batches_never_allocate_past_the_cap" {
+    let cap: u64 = 100000
+    let r = Ring.new(cap)
+    let byte: u8 = 'x'
+    let chunk = Vec.filled(7001, byte)
+    for _ in 0u64..40u64 {
+        r.push(chunk)
+        assert r.allocated() <= cap
+    }
+    assert r.len() == cap
+}
+
+// Blood only: a push at the cap allocates nothing (the budget traps if it does).
+@budget(max_heap_allocs: 0)
+priv fn push_without_allocating(mut r: Ring, data: [u8]) {
+    for _ in 0u64..1000u64 {
+        r.push(data)
+    }
+}
+
+test "pushing_at_the_cap_allocates_nothing" {
+    let byte: u8 = 'x'
+    let r = Ring.from_bytes(100000, Vec.filled(100000, byte))
+    let chunk = Vec.filled(257, byte)
+    let big = Vec.filled(300000, byte)
+    push_without_allocating(mut r, chunk)
+    push_without_allocating(mut r, big)
+    assert r.len() == 100000
+}

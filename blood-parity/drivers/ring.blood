@@ -1,0 +1,187 @@
+namespace amber
+
+struct Gen {
+    x: u64
+}
+
+fn Gen.next(mut g: Gen) -> u64 {
+    let x = g.x
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    g.x = x
+    x
+}
+
+fn Gen.below(mut g: Gen, n: u64) -> u64 {
+    g.next() % n
+}
+
+fn fnv(b: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for c in b {
+        h = (h ^ c.to_u64()).wrapping_mul(0x100000001b3u64)
+    }
+    h
+}
+
+fn bytes(mut g: Gen, n: u64) -> Vec<u8> {
+    let s = Gen { x: g.next() | 1u64 }
+    let v = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        let b = ((s.next() >> 24u64) & 255u64).to_u8()
+        v.push_byte(if b < 16 { '\n' } else { b })
+    }
+    v
+}
+
+const CAPS: [u64; 12] = [0, 1, 2, 7, 8, 61, 4096, 5000, 8192, 8193, 100000, 2097152]
+
+fn push_len(mut g: Gen, cap: u64) -> u64 {
+    match g.below(10) {
+        0 => 0u64,
+        1 => cap,
+        2 => cap + 1,
+        3 => g.below(cap * 3 + 1),
+        4 => g.below(cap + 1),
+        _ => g.below(cap / 7 + 20),
+    }
+}
+
+fn ring_run(seed: u64, episodes: u64, mut out: std.bytes.Bytes) {
+    let g = Gen { x: seed }
+    for e in 0u64..episodes {
+        let cap = if e % 20 == 19 { CAPS[11] } else { CAPS[g.below(11)] }
+        let steps: u64 = if cap > 100000 { 30 } else { 60 }
+        let r = amber.ring.Ring.new(cap)
+        let saved: Option<amber.ring.HistoryStamp> = .None
+        out.push_str("E $e $cap\n")
+        for s in 0u64..steps {
+            let op = g.below(10)
+            let len: u64 = 0
+            let h: u64 = 0
+            match op {
+                0 | 1 | 2 | 3 | 4 => {
+                    let n = push_len(mut g, cap)
+                    let d = bytes(mut g, n)
+                    r.push(d)
+                    let snap = r.snapshot()
+                    len = snap.len()
+                    h = fnv(snap)
+                }
+                5 => {
+                    let pick = g.below(5)
+                    let n = match pick {
+                        0 => 0u64,
+                        1 => r.len(),
+                        2 => r.len() + 1,
+                        _ => g.below(r.len() + 2),
+                    }
+                    let t = r.tail(n)
+                    len = t.len()
+                    h = fnv(t)
+                }
+                6 | 7 => {
+                    let w = r.written()
+                    let l = r.len()
+                    let off = match g.below(6) {
+                        0 => w,
+                        1 => w + 1,
+                        2 => w - l,
+                        3 => (w - l).saturating_sub(1u64),
+                        4 => g.below(w + 2),
+                        _ => w - g.below(l + 1),
+                    }
+                    if r.since(off) is .Some(t) {
+                        len = t.len()
+                        h = fnv(t)
+                    } else {
+                        len = std.u64.MAX
+                    }
+                }
+                8 => {
+                    let with: Option<amber.ring.HistoryStamp> = if g.below(2) == 0 { saved } else { .None }
+                    if r.capture_history(with) is .Some((st, b)) {
+                        saved = .Some(st)
+                        len = st.written
+                        h = fnv(b)
+                    } else {
+                        len = std.u64.MAX
+                        h = 1
+                    }
+                }
+                _ => {
+                    if g.below(3) == 0 {
+                        let n = push_len(mut g, cap)
+                        let d = bytes(mut g, n)
+                        r = amber.ring.Ring.from_bytes(cap, d)
+                        saved = .None
+                    }
+                    let snap = r.snapshot()
+                    len = snap.len()
+                    h = fnv(snap)
+                }
+            }
+            let alloc: u64 = if cap >= 4096 { r.allocated() } else { 0 }
+            out.push_str("R $s $op ${r.len()} ${r.written()} ${r.is_empty()} $alloc $len $h\n")
+        }
+    }
+}
+
+const FRAGS: [str; 40] = [
+    "\x1b", "\x1b[", "\x1b[?", "[", "?", ";", "h", "l", "0", "1", "25", "47", "1000", "1002", "1003",
+    "1004", "1006", "1015", "1016", "1047", "1049", "2004", "7", "0025", "65535", "65536", "66585",
+    "99999999999999999999", "4294968321", ";;", "\x1b[?25l", "\x1b[?25h", "\x1b[?1049h", "\x1b[?1049l",
+    "text ", "\x1b[38;2;1;2;3m", "\x1b]0;t\x07", "1111111111111111", "\x1b[?1000;1002;1003;1004;1006h", "~",
+]
+
+fn modes_run(seed: u64, steps: u64, mut out: std.bytes.Bytes) {
+    let g = Gen { x: seed }
+    let m = amber.modes.TerminalModes.new()
+    let whole = amber.modes.TerminalModes.new()
+    for s in 0u64..steps {
+        let d = Vec.new<u8>()
+        let parts = g.below(12) + 1
+        for _ in 0u64..parts {
+            match g.below(12) {
+                0 => {
+                    let n = g.below(5)
+                    d.append_copy(bytes(mut g, n))
+                }
+                1 | 2 | 3 => {
+                    d.push_str("\x1b[?")
+                    let count = g.below(if g.below(8) == 0 { 30u64 } else { 4u64 })
+                    for _ in 0u64..count {
+                        d.push_str(FRAGS[9 + g.below(20)])
+                        d.push_byte(';')
+                    }
+                    d.push_str(FRAGS[9 + g.below(20)])
+                    d.push_byte(if g.below(3) == 0 { 'l' } else { 'h' })
+                }
+                _ => d.push_str(FRAGS[g.below(40)]),
+            }
+        }
+        if g.below(4) == 0 {
+            d.push_str("\x1b[?47;1047;1049l")
+        }
+        let at: u64 = 0
+        while at < d.len() {
+            let n = std.num.min(g.below(7) + 1, d.len() - at)
+            m.feed(d.view_of()[at..at + n])
+            at += n
+        }
+        let p = m.replay_preamble()
+        whole.feed(d)
+        assert whole.replay_preamble() == p
+        out.push_str("M $s ${m.alt_screen()} ${m.mouse_tracking()} ${m.bracketed_paste()} ${m.cursor_hidden()} ${p.len()} ${fnv(p)}\n")
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    for seed in [1u64, 0x9e3779b97f4a7c15u64, 12345u64] {
+        ring_run(seed, 40, mut out)
+        modes_run(seed, 4000, mut out)
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}
