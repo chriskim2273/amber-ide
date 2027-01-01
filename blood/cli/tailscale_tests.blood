@@ -1,0 +1,83 @@
+namespace amber.tailscale
+
+// Trimmed shape of `tailscale status --json`. Only the fields we read.
+priv const STATUS_UP: str = r#"{
+  "BackendState": "Running",
+  "Self": { "DNSName": "desk.tailnet-abc.ts.net.", "Online": true }
+}"#
+
+priv const STATUS_LOGGED_OUT: str = r#"{
+  "BackendState": "NeedsLogin",
+  "Self": { "DNSName": "", "Online": false }
+}"#
+
+// `tailscale serve status --json` with 7717 mapped.
+priv const SERVE_MAPPED: str = r#"{
+  "TCP": { "443": { "HTTPS": true } },
+  "Web": { "desk.tailnet-abc.ts.net:443": { "Handlers": {
+      "/": { "Proxy": "http://127.0.0.1:7717" } } } }
+}"#
+
+priv const SERVE_OTHER_PORT: str = r#"{
+  "Web": { "desk.tailnet-abc.ts.net:443": { "Handlers": {
+      "/": { "Proxy": "http://127.0.0.1:8080" } } } }
+}"#
+
+priv fn refused(text: str) -> bool {
+    (try parse_status(text)).is_err()
+}
+
+test "status_yields_dns_name_without_trailing_dot" {
+    let parsed: Result<(str, bool), amber.Error> = try parse_status(STATUS_UP)
+    assert parsed is .Ok(_)
+    if parsed is .Ok((host, logged_in)) {
+        assert host == "desk.tailnet-abc.ts.net"
+        assert logged_in
+    }
+}
+
+test "logged_out_is_reported_not_guessed" {
+    let parsed: Result<(str, bool), amber.Error> = try parse_status(STATUS_LOGGED_OUT)
+    assert parsed is .Ok(_)
+    if parsed is .Ok((_, logged_in)) {
+        assert !logged_in
+    }
+}
+
+test "malformed_status_is_an_error_not_a_panic" {
+    assert refused("not json")
+    assert refused("{}")
+}
+
+test "serve_mapping_matches_only_our_port" {
+    assert parse_serve(SERVE_MAPPED, 7717u16)
+    assert !parse_serve(SERVE_MAPPED, 8080u16)
+    assert !parse_serve(SERVE_OTHER_PORT, 7717u16)
+    assert !parse_serve("not json", 7717u16)
+}
+
+test "url_puts_the_token_in_the_fragment_and_targets_the_app_build" {
+    let u = https_url("desk.tailnet-abc.ts.net", "abc123")
+    assert u == "https://desk.tailnet-abc.ts.net/app#t=abc123"
+    // The token must never precede the '#': everything before it is sent to the
+    // server and lands in logs.
+    let parts = u.split("#")
+    assert parts.len() == 2u64
+    let before: str = parts.get_cloned(0u64) ?? "abc123"
+    assert !before.contains("abc123")
+}
+
+test "labels_are_the_json_contract_the_app_matches_on" {
+    let absent: TailState = .NotInstalled
+    let stopped: TailState = .NotRunning
+    let out: TailState = .NotLoggedIn
+    let unmapped: TailState = .ServeNotMapped { host: "h" }
+    let serving: TailState = .Serving { host: "h" }
+    assert absent.label() == "not-installed"
+    assert stopped.label() == "not-running"
+    assert out.label() == "not-logged-in"
+    assert unmapped.label() == "serve-not-mapped"
+    assert serving.label() == "serving"
+    assert serving.host() == "h"
+    assert stopped.host() == ""
+}

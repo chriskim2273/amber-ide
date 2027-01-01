@@ -1,0 +1,564 @@
+//! clap's texts: usage lines, help pages and errors, plain or with its styles.
+namespace amber.args
+
+@derive(Copy)
+pub struct Context {
+    pub color_out: bool
+    pub color_err: bool
+}
+
+/// The styles of `clap::builder::Styles::styled`, or none.
+@derive(Copy)
+pub struct Pen {
+    pub on: bool
+}
+
+fn styled(p: Pen, start: str, text: str) -> str {
+    if !p.on {
+        return text.clone()
+    }
+    let out = start.clone()
+    out.push(text)
+    out.push("\x1b[0m")
+    out
+}
+
+fn literal(p: Pen, text: str) -> str {
+    styled(p, "\x1b[1m", text)
+}
+
+fn header(p: Pen, text: str) -> str {
+    styled(p, "\x1b[1m\x1b[4m", text)
+}
+
+pub fn valid(p: Pen, text: str) -> str {
+    styled(p, "\x1b[32m", text)
+}
+
+pub fn invalid(p: Pen, text: str) -> str {
+    styled(p, "\x1b[33m", text)
+}
+
+pub fn strong(p: Pen, text: str) -> str {
+    literal(p, text)
+}
+
+/// The placeholder of a positional, as `<NAME>`, `[NAME]` or `<NAME>...`.
+fn position(a: ArgSpec, required: bool) -> str {
+    let value: str = a.value.clone()
+    let shown = if required { "<$value>" } else { "[$value]" }
+    if a.kind == .Trailing {
+        shown.push("...")
+    }
+    shown
+}
+
+/// clap's `Display` of an argument: how errors name it.
+pub fn display(a: ArgSpec) -> str {
+    option_text(a, Pen { on: false }, a.required)
+}
+
+fn option_text(a: ArgSpec, p: Pen, required: bool) -> str {
+    if a.long.is_empty() {
+        return position(a, required)
+    }
+    let long: str = a.long.clone()
+    let out = literal(p, "--$long")
+    if !a.value.is_empty() {
+        let value: str = a.value.clone()
+        out.push(" <$value>")
+    }
+    out
+}
+
+fn has_subcommands(c: CmdSpec) -> bool {
+    !c.subs.is_empty()
+}
+
+/// Every command with subcommands but the root needs one.
+pub fn needs_subcommand(c: CmdSpec) -> bool {
+    !c.subs.is_empty() && c.name != "amber"
+}
+
+fn contains(list: Vec<u64>, x: u64) -> bool {
+    for i in 0..list.len() {
+        if list[i] == x {
+            return true
+        }
+    }
+    false
+}
+
+fn trimmed_end(text: str) -> str {
+    let end = text.len()
+    while end > 0u64 && (text.byte(end - 1u64) == 32u8 || text.byte(end - 1u64) == 10u8) {
+        end -= 1u64
+    }
+    text[0u64..end].clone()
+}
+
+/// The usage line without its title. `used` are the arguments given so far;
+/// with none it is the line of the help page.
+pub fn usage(c: CmdSpec, name: str, used: Vec<u64>, p: Pen) -> str {
+    let out = literal(p, name)
+    out.push(" ")
+    if used.is_empty() {
+        for i in 0..c.args.len() {
+            let a = c.args[i]
+            if !a.long.is_empty() && a.kind != .HelpFlag && !a.hidden && !a.required {
+                out.push("[OPTIONS] ")
+                break
+            }
+        }
+    }
+    let options: Vec<u64> = []
+    for i in 0..c.args.len() {
+        if c.args[i].required && !c.args[i].long.is_empty() {
+            options.push(i)
+        }
+    }
+    for k in 0..used.len() {
+        let i = used[k]
+        if !c.args[i].long.is_empty() && !contains(options, i) {
+            options.push(i)
+        }
+    }
+    for k in 0..options.len() {
+        out.push(option_text(c.args[options[k]], p, true))
+        out.push(" ")
+    }
+    for i in 0..c.args.len() {
+        let a = c.args[i]
+        if a.long.is_empty() && !a.hidden {
+            out.push(position(a, a.required || contains(used, i)))
+            out.push(" ")
+        }
+    }
+    if needs_subcommand(c) {
+        out.push("<COMMAND>")
+    } else if used.is_empty() && has_subcommands(c) {
+        out.push("[COMMAND]")
+    }
+    trimmed_end(out)
+}
+
+/// Whether clap's group of a command's arguments holds this one: not `--help`,
+/// and not an option a subcommand got from its parent.
+pub fn in_group(c: CmdSpec, a: ArgSpec) -> bool {
+    a.kind != .HelpFlag && !(a.global && c.subs.is_empty())
+}
+
+/// The usage line with the group `<a|b|c>` in it: the arguments of `used`
+/// outside the group, then the group.
+pub fn group_usage(c: CmdSpec, name: str, used: Vec<u64>, p: Pen) -> str {
+    let out = literal(p, name)
+    out.push(" ")
+    for k in 0..used.len() {
+        let a = c.args[used[k]]
+        if !in_group(c, a) {
+            out.push(option_text(a, p, true))
+            out.push(" ")
+        }
+    }
+    out.push("<")
+    let first = true
+    for i in 0..c.args.len() {
+        let a = c.args[i]
+        if !in_group(c, a) {
+            continue
+        }
+        if !first {
+            out.push("|")
+        }
+        first = false
+        if a.long.is_empty() {
+            out.push(a.value)
+        } else {
+            out.push(option_text(a, p, true))
+        }
+    }
+    out.push(">")
+    if needs_subcommand(c) {
+        out.push(" <COMMAND>")
+    }
+    out
+}
+
+/// What anstream leaves of a text written to a stream without colour: escape
+/// sequences and control characters other than white space are gone. The states
+/// are those of its parser (anstyle-parse), as far as they print differently.
+pub fn strip_ansi(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let state: StripState = .Ground
+    // Bytes still to come of the character that is being kept.
+    let rest = 0u64
+    // The parser reads a byte as if in the ground state right after it kept one,
+    // and stays in its state if that byte does not change it.
+    let keeping = false
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if rest > 0u64 {
+            out.push_byte(b)
+            rest -= 1u64
+            if rest == 0u64 {
+                state = .Ground
+            }
+            continue
+        }
+        let printed = false
+        if keeping {
+            let step = strip_step(.Ground, b)
+            state = step.0 ?? state
+            printed = step.1
+        }
+        if !printed {
+            let step = strip_step(state, b)
+            state = step.0 ?? state
+            printed = step.1
+        }
+        keeping = printed
+        if printed {
+            out.push_byte(b)
+            if b >= 0xc2u8 && b <= 0xf4u8 {
+                rest = if b >= 0xf0u8 { 3u64 } else if b >= 0xe0u8 { 2u64 } else { 1u64 }
+            }
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+@derive(Copy, Eq)
+enum StripState {
+    Ground
+    Escape
+    EscapeIntermediate
+    Csi
+    Osc
+    /// DCS before its final byte.
+    DcsHead
+    /// The other strings, which the byte 0x9c ends.
+    Text
+}
+
+/// The new state, if the byte changes it, and whether the byte is kept.
+fn strip_step(state: StripState, b: u8) -> (Option<StripState>, bool) {
+    if b == 0x18u8 || b == 0x1au8 {
+        return (.Some(.Ground), false)
+    }
+    if b == 0x1bu8 {
+        return (.Some(.Escape), false)
+    }
+    let space = b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8
+    match state {
+        .Ground => {
+            if b >= 0xc2u8 && b <= 0xf4u8 {
+                return (.None, true)
+            }
+            (.None, space || (b >= 0x20u8 && b < 0x7fu8))
+        }
+        .Escape => {
+            let next: Option<StripState> = if b >= 0x20u8 && b <= 0x2fu8 {
+                .Some(.EscapeIntermediate)
+            } else if b == '[' {
+                .Some(.Csi)
+            } else if b == ']' {
+                .Some(.Osc)
+            } else if b == 'P' {
+                .Some(.DcsHead)
+            } else if b == 'X' || b == '^' || b == '_' {
+                .Some(.Text)
+            } else if b >= 0x30u8 && b <= 0x7eu8 {
+                .Some(.Ground)
+            } else {
+                .None
+            }
+            (next, space)
+        }
+        .EscapeIntermediate => (if b >= 0x30u8 && b <= 0x7eu8 { .Some(.Ground) } else { .None }, space),
+        .Csi => (if b >= 0x40u8 && b <= 0x7eu8 { .Some(.Ground) } else { .None }, space),
+        .Osc => (if b == 7u8 { .Some(.Ground) } else { .None }, false),
+        .DcsHead => (if b >= 0x40u8 && b <= 0x7eu8 { .Some(.Text) } else { .None }, false),
+        .Text => (if b == 0x9cu8 { .Some(.Ground) } else { .None }, false),
+    }
+}
+
+fn usage_block(line: str, p: Pen) -> str {
+    let out = header(p, "Usage:")
+    out.push(" ")
+    out.push(line)
+    out
+}
+
+fn pad(mut out: str, n: u64) {
+    for _ in 0..n {
+        out.push(" ")
+    }
+}
+
+/// Display width: the texts here have no wide characters.
+fn width(text: str) -> u64 {
+    let n = 0u64
+    for _ in text.chars() {
+        n += 1u64
+    }
+    n
+}
+
+fn command_list(c: CmdSpec, p: Pen) -> str {
+    let longest = 2u64
+    for i in 0..c.subs.len() {
+        if !c.subs[i].hidden && width(c.subs[i].name) > longest {
+            longest = width(c.subs[i].name)
+        }
+    }
+    let out = header(p, "Commands:")
+    for i in 0..c.subs.len() {
+        let sub = c.subs[i]
+        if sub.hidden {
+            continue
+        }
+        out.push("\n  ")
+        out.push(literal(p, sub.name))
+        pad(mut out, longest + 2u64 - width(sub.name))
+        out.push(sub.about)
+        if !sub.alias.is_empty() {
+            if !sub.about.is_empty() {
+                out.push(" ")
+            }
+            let alias: str = sub.alias.clone()
+            out.push("[aliases: $alias]")
+        }
+    }
+    out
+}
+
+fn help_of(a: ArgSpec, long_exists: bool, use_long: bool) -> str {
+    if a.kind != .HelpFlag || !long_exists {
+        return a.help.clone()
+    }
+    if use_long {
+        "Print help (see a summary with '-h')"
+    } else {
+        "Print help (see more with '--help')"
+    }
+}
+
+fn spec_values(a: ArgSpec) -> str {
+    if a.kind == .Role {
+        return "[possible values: supervisor, workload]"
+    }
+    if a.default.is_empty() || a.value.is_empty() {
+        return ""
+    }
+    let value: str = a.default.clone()
+    "[default: $value]"
+}
+
+/// The `Arguments` or `Options` section; empty when nothing shows.
+fn arg_list(c: CmdSpec, positionals: bool, long_exists: bool, use_long: bool, p: Pen) -> str {
+    let longest = 2u64
+    let shown: Vec<u64> = []
+    for i in 0..c.args.len() {
+        let a = c.args[i]
+        if a.hidden || a.long.is_empty() != positionals {
+            continue
+        }
+        shown.push(i)
+        let w = width(display(a)) + (if positionals { 0u64 } else { 4u64 })
+        if w > longest {
+            longest = w
+        }
+    }
+    if shown.is_empty() {
+        return ""
+    }
+    let out = header(p, if positionals { "Arguments:" } else { "Options:" })
+    for k in 0..shown.len() {
+        let a = c.args[shown[k]]
+        if use_long && k != 0u64 {
+            out.push("\n")
+        }
+        out.push("\n  ")
+        let used = width(display(a))
+        if a.kind == .HelpFlag {
+            out.push(literal(p, "-h"))
+            out.push(", ")
+            out.push(literal(p, "--help"))
+            used += 4u64
+        } else if !a.long.is_empty() {
+            out.push("    ")
+            out.push(option_text(a, p, true))
+            used += 4u64
+        } else {
+            out.push(position(a, a.required))
+        }
+        let help = help_of(a, long_exists, use_long)
+        if use_long {
+            out.push("\n          ")
+            out.push(help)
+            let values = spec_values(a)
+            if !values.is_empty() {
+                if !help.is_empty() {
+                    out.push("\n          \n          ")
+                }
+                out.push(values)
+            }
+        } else {
+            pad(mut out, (longest + 2u64).saturating_sub(used))
+            let values = spec_values(a)
+            out.push(help)
+            if !values.is_empty() {
+                if !help.is_empty() {
+                    out.push(" ")
+                }
+                out.push(values)
+            }
+        }
+    }
+    out
+}
+
+fn add_section(mut out: str, section: str) {
+    if section.is_empty() {
+        return
+    }
+    out.push("\n\n")
+    out.push(section)
+}
+
+/// The help page. `wants_long` is `--help` and `help x`; only a command with a
+/// longer description has a second form.
+pub fn help_page(c: CmdSpec, name: str, wants_long: bool, p: Pen) -> str {
+    let long_exists = !c.long_about.is_empty()
+    let use_long = wants_long && long_exists
+    let out = ""
+    let about: str = if use_long { c.long_about.clone() } else { c.about.clone() }
+    if !about.is_empty() {
+        out.push(about)
+        out.push("\n\n")
+    }
+    out.push(usage_block(usage(c, name, [], p), p))
+    if has_subcommands(c) {
+        add_section(mut out, command_list(c, p))
+    }
+    add_section(mut out, arg_list(c, true, long_exists, use_long, p))
+    add_section(mut out, arg_list(c, false, long_exists, use_long, p))
+    let done = trimmed_end(out)
+    done.push("\n")
+    done
+}
+
+/// An error as clap prints it. `usage_line` is empty for the errors that show
+/// no usage.
+pub fn error_text(body: str, usage_line: str, help: bool, p: Pen) -> str {
+    let out = styled(p, "\x1b[1m\x1b[31m", "error:")
+    out.push(" ")
+    out.push(body)
+    if !usage_line.is_empty() {
+        out.push("\n\n")
+        out.push(usage_block(usage_line, p))
+    }
+    if help {
+        out.push("\n\nFor more information, try '")
+        out.push(literal(p, "--help"))
+        out.push("'.\n")
+    } else {
+        out.push("\n")
+    }
+    out
+}
+
+/// `strsim::jaro` over characters.
+pub fn jaro(a: str, b: str) -> f64 {
+    let x = characters(a)
+    let y = characters(b)
+    let n = x.len()
+    let m = y.len()
+    if n == 0u64 && m == 0u64 {
+        return 1.0
+    }
+    if n == 0u64 || m == 0u64 {
+        return 0.0
+    }
+    let longer = if n > m { n } else { m }
+    let range = (longer / 2u64).saturating_sub(1u64)
+    let x_flags: Vec<bool> = Vec.filled(n, false)
+    let y_flags: Vec<bool> = Vec.filled(m, false)
+    let matches = 0u64
+    for i in 0..n {
+        let low = i.saturating_sub(range)
+        let high = if m < i + range + 1u64 { m } else { i + range + 1u64 }
+        for j in 0..high {
+            if low <= j && x[i] == y[j] && !y_flags[j] {
+                x_flags[i] = true
+                y_flags[j] = true
+                matches += 1u64
+                break
+            }
+        }
+    }
+    if matches == 0u64 {
+        return 0.0
+    }
+    let transpositions = 0u64
+    let next = 0u64
+    for i in 0..n {
+        if !x_flags[i] {
+            continue
+        }
+        while next < m {
+            let j = next
+            next += 1u64
+            if y_flags[j] {
+                if x[i] != y[j] {
+                    transpositions += 1u64
+                }
+                break
+            }
+        }
+    }
+    transpositions /= 2u64
+    let found = matches.to_f64()
+    (found / n.to_f64() + found / m.to_f64() + (matches - transpositions).to_f64() / found) / 3.0
+}
+
+fn characters(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in text.chars() {
+        let code: u32 = c
+        out.push(code)
+    }
+    out
+}
+
+/// The names close to `word`, the closest last.
+pub fn did_you_mean(word: str, names: Vec<str>) -> Vec<str> {
+    let found: Vec<str> = []
+    let scores: Vec<f64> = []
+    for i in 0..names.len() {
+        let score = jaro(word, names[i])
+        if !(score > 0.7) {
+            continue
+        }
+        let at = 0u64
+        while at < scores.len() && !(scores[at] > score) {
+            at += 1u64
+        }
+        let next_scores: Vec<f64> = []
+        let next_found: Vec<str> = []
+        for k in 0..=scores.len() {
+            if k == at {
+                next_scores.push(score)
+                next_found.push(names[i].clone())
+            }
+            if k < scores.len() {
+                next_scores.push(scores[k])
+                next_found.push(found[k].clone())
+            }
+        }
+        scores = move next_scores
+        found = move next_found
+    }
+    found
+}

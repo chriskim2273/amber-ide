@@ -1,0 +1,402 @@
+/// `amber attach`, the `tmux attach` replacement: what it decides, apart from
+/// the terminal and the socket.
+///
+/// The client connects to the daemon, attaches a session and passes raw bytes
+/// both ways. Replaying raw history with alt-screen or cursor sequences into a
+/// cold terminal can corrupt it, so it resets the terminal (`TERM_RESET`)
+/// before any replayed byte and attaches with `raw_client: true`, which keeps
+/// the daemon from replaying an alt-screen session's history.
+///
+/// The Windows console branches of attach.rs (attach.rs:434-905, tests
+/// 1893-1927) are not ported.
+namespace amber.attach
+
+/// Written once per attach, before any replayed bytes: a soft reset (autowrap,
+/// origin, cursor keys; no clear), leave the alternate screen in case an
+/// earlier attach died in a full-screen program, and show the cursor.
+pub const TERM_RESET: str = "\x1b[!p\x1b[?1049l\x1b[?25h"
+
+/// Written on detach and exit. The client is a raw pipe, so every mode the
+/// session's output set reached the user's own terminal and stays set. Without
+/// this, mouse tracking spams the shell and a full-screen program's picture
+/// stays. Mouse (all encodings) and bracketed paste off, soft reset, leave the
+/// alternate screen, show the cursor.
+pub const TERM_RESTORE: str = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l\x1b[?2004l\x1b[!p\x1b[?1049l\x1b[?25h"
+
+/// XTPOPTITLE: restores the title `title_set` saved.
+pub const TITLE_POP: str = "\x1b[23;2t"
+
+/// DECSTBM reset to the full screen.
+pub const SCROLL_RESET: str = "\x1b[r"
+
+/// Why the client loop ended.
+@derive(Eq)
+pub enum ClientEnd {
+    /// Local standard input ended.
+    StdinEof,
+    /// The daemon closed the socket.
+    SocketClosed,
+    /// The session's child exited with this code.
+    SessionExit(i32),
+    /// The detach hotkey. The session goes on in the daemon.
+    Detached,
+    /// The daemon refused the attach ("no such session"). Without this a bad
+    /// attach left a dead terminal behind.
+    Rejected(str),
+}
+
+/// Default detach prefix: Ctrl-b, as tmux.
+pub const DEFAULT_PREFIX: u8 = 2u8
+
+pub struct PrefixResolution {
+    /// The byte to intercept, or `None` when interception is off.
+    pub prefix: Option<u8>
+    /// For the caller to print; the prefix is still usable.
+    pub warning: Option<str>
+}
+
+/// `--no-prefix` turns it off; else `AMBER_PREFIX` (`C-a`.., `none` or empty),
+/// else Ctrl-b. A value that can't be read falls back with a warning.
+pub fn resolve_prefix(no_prefix: bool, env: Option<str>) -> PrefixResolution {
+    if no_prefix {
+        return PrefixResolution { prefix: .None, warning: .None }
+    }
+    let .Some(raw) = env else { return PrefixResolution { prefix: .Some(DEFAULT_PREFIX), warning: .None } }
+    match parse_prefix_env(raw) {
+        .Ok(prefix) => PrefixResolution { prefix, warning: .None },
+        .Err(_) => {
+            let shown = amber.platform.debug_quoted(raw)
+            PrefixResolution { prefix: .Some(DEFAULT_PREFIX), warning: .Some("ignoring invalid AMBER_PREFIX $shown; using Ctrl-b") }
+        }
+    }
+}
+
+/// `.Ok(.None)` is disabled, `.Ok(.Some(b))` the control byte of `C-<letter>`.
+fn parse_prefix_env(raw: str) -> Result<Option<u8>, ()> {
+    let lower = std.text.ascii_lower_str(amber.trim_white_space(raw))
+    if lower.is_empty() || lower == "none" {
+        return .Ok(.None)
+    }
+    if lower.len() == 3u64 && lower.starts_with("c-") {
+        let letter = lower.byte(2u64)
+        if letter >= 'a' && letter <= 'z' {
+            return .Ok(.Some(letter - 'a' + 1u8))
+        }
+    }
+    .Err(())
+}
+
+/// `Ctrl-b` for 0x02; a hex form outside the control letters.
+pub fn prefix_key_name(prefix: u8) -> str {
+    if prefix >= 1u8 && prefix <= 26u8 {
+        let letters = "abcdefghijklmnopqrstuvwxyz"
+        let at = (prefix - 1u8).to_u64()
+        let letter = letters[at..(at + 1u64)]
+        "Ctrl-$letter"
+    } else {
+        let digits = "0123456789abcdef"
+        let high = (prefix >> 4u8).to_u64()
+        let low = (prefix & 15u8).to_u64()
+        "0x".concat(digits[high..(high + 1u64)]).concat(digits[low..(low + 1u64)])
+    }
+}
+
+/// The live session written last, for `amber attach` without a name. Ties go
+/// to the greater name.
+pub fn pick_newest(sessions: [amber.proto.SessionInfo]) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..sessions.len() {
+        if !sessions[i].alive {
+            continue
+        }
+        let better = match best {
+            .None => true,
+            .Some(b) => sessions[i].updated > sessions[b].updated
+                || (sessions[i].updated == sessions[b].updated && sessions[i].name > sessions[b].name),
+        }
+        if better {
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+/// The session holding `slot`, the stable number `amber ls` prints. Dead ones
+/// count. No positional fallback; 0 is "unassigned" and never matches.
+pub fn pick_by_slot(sessions: [amber.proto.SessionInfo], slot: u32) -> Option<u64> {
+    if slot == 0u32 {
+        return .None
+    }
+    for i in 0..sessions.len() {
+        if sessions[i].slot == slot {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Rust's `str::parse::<u32>`, which takes one leading plus sign.
+pub fn parse_u32(arg: str) -> Option<u32> {
+    let bytes = std.bytes.of_str(arg)
+    let from = if arg.starts_with("+") { 1u64 } else { 0u64 }
+    if bytes.len() <= from {
+        return .None
+    }
+    let n = 0u64
+    for i in from..bytes.len() {
+        let b = bytes[i]
+        if b < '0' || b > '9' {
+            return .None
+        }
+        n = n.saturating_mul(10u64).saturating_add((b - '0').to_u64())
+        if n > std.u32.MAX.to_u64() {
+            return .None
+        }
+    }
+    .Some(n.to_u32())
+}
+
+/// A slot (`amber kill 2`) or a session name. A number is always a slot; a
+/// missing slot or name is an error.
+pub fn resolve_name_or_slot(arg: str, sessions: [amber.proto.SessionInfo]) -> Result<str, str> {
+    if parse_u32(arg) is .Some(slot) {
+        return match pick_by_slot(sessions, slot) {
+            .Some(i) => .Ok(sessions[i].name.clone()),
+            .None => .Err("no session with slot $slot (see `amber ls`)"),
+        }
+    }
+    for i in 0..sessions.len() {
+        if sessions[i].name == arg {
+            return .Ok(arg.clone())
+        }
+    }
+    .Err("no such session: $arg")
+}
+
+/// The name a bare `amber` gives its session: the lowest free `s<n>`. The `s`
+/// keeps it out of the way of `amber attach <n>`, where a number is a slot.
+pub fn next_session_name(existing: [str]) -> str {
+    let n = 1u64
+    loop {
+        let candidate = "s$n"
+        let taken = false
+        for i in 0..existing.len() {
+            if existing[i] == candidate {
+                taken = true
+            }
+        }
+        // There are at most `len` names, so one of the first `len + 1` is free.
+        if !taken || n > existing.len() {
+            return candidate
+        }
+        n += 1u64
+    }
+}
+
+/// One chunk of standard input after `scan_prefix`.
+pub struct ScanResult {
+    /// Bytes for the child, in order.
+    pub forward: Vec<u8>
+    /// The chunk ended right after an unused prefix.
+    pub armed: bool
+    /// Prefix then `d`; nothing after it is forwarded.
+    pub detach: bool
+}
+
+/// Prefix then `d` detaches; prefix twice is one literal prefix; prefix and
+/// any other byte drops both (tmux's unbound key). `armed` carries a prefix
+/// that ended the last chunk.
+pub fn scan_prefix(chunk: [u8], prefix: u8, armed: bool) -> ScanResult {
+    let forward: Vec<u8> = Vec.with_capacity<u8>(chunk.len())
+    let waiting = armed
+    for i in 0..chunk.len() {
+        let b = chunk[i]
+        if waiting {
+            waiting = false
+            if b == 'd' {
+                return ScanResult { forward: move forward, armed: false, detach: true }
+            } else if b == prefix {
+                forward.push(prefix)
+            }
+        } else if b == prefix {
+            waiting = true
+        } else {
+            forward.push(b)
+        }
+    }
+    ScanResult { forward: move forward, armed: waiting, detach: false }
+}
+
+// ---- session indicator: title and best-effort bottom bar ------------------
+
+/// What an interactive attach draws. All off when input is not a terminal.
+pub struct StatusUi {
+    /// Set the terminal title (`amber: <name>`), pushed and popped.
+    pub title: bool
+    /// Keep the last row for the status bar.
+    pub bar: bool
+    /// The detach key in the bar; `None` leaves the hint out.
+    pub hint: Option<str>
+}
+
+pub fn StatusUi.none() -> StatusUi {
+    StatusUi { title: false, bar: false, hint: .None }
+}
+
+/// OSC 2, after XTPUSHTITLE so that `TITLE_POP` can restore the old one.
+pub fn title_set(name: str) -> str {
+    "\x1b[22;2t\x1b]2;amber: $name\x07"
+}
+
+/// DECSTBM: scroll rows 1..=bottom only, which keeps the bar's row clear.
+pub fn set_scroll_region(bottom: u16) -> str {
+    "\x1b[1;${bottom}r"
+}
+
+/// Draws `line` on row `row`, keeping the child's cursor.
+pub fn draw_bar(row: u16, line: str) -> str {
+    "\x1b7\x1b[$row;1H\x1b[7m$line\x1b[0m\x1b8"
+}
+
+/// Erases row `row`, keeping the cursor.
+pub fn clear_row(row: u16) -> str {
+    "\x1b7\x1b[$row;1H\x1b[2K\x1b8"
+}
+
+/// The bar's text, cut or padded to exactly `cols` characters.
+pub fn render_status_line(name: str, cols: u16, hint: Option<str>) -> str {
+    let text = "amber: $name"
+    if hint is .Some(h) {
+        text.push(" · $h d detach")
+    }
+    let width = cols.to_u64()
+    let chars = 0u64
+    let at = 0u64
+    while at < text.len() && chars < width {
+        at = at + std.text.decode_char(text, at).len
+        chars += 1u64
+    }
+    if at < text.len() {
+        return text[0u64..at].clone()
+    }
+    for _ in chars..width {
+        text.push(" ")
+    }
+    text
+}
+
+@derive(Copy)
+pub enum AltState {
+    Normal,
+    /// Saw ESC.
+    Esc,
+    /// Saw ESC [.
+    Csi,
+    /// Saw ESC [ ?, collecting parameters.
+    Priv,
+}
+
+/// Follows DEC private modes in the output: 47, 1047 and 1049 switch the
+/// alternate screen. It only keeps the bar from painting over a full-screen
+/// program; it is no terminal emulator. A sequence may span two chunks.
+@derive(Copy)
+pub struct AltScreenTracker {
+    priv alt: bool
+    priv state: AltState
+    /// The parameter being read, as far as it can still be one of the three.
+    priv param: u32
+    priv digits: u32
+    /// An earlier parameter of this sequence was one of the three.
+    priv hit: bool
+}
+
+pub fn AltScreenTracker.new() -> AltScreenTracker {
+    AltScreenTracker { alt: false, state: .Normal, param: 0u32, digits: 0u32, hit: false }
+}
+
+pub fn AltScreenTracker.is_alt(t: AltScreenTracker) -> bool {
+    t.alt
+}
+
+// "047" is not "47": the Rust build compares the text.
+fn alt_mode(param: u32, digits: u32) -> bool {
+    (param == 47u32 && digits == 2u32) || ((param == 1047u32 || param == 1049u32) && digits == 4u32)
+}
+
+/// Takes output bytes in; answers whether the alternate screen is on after.
+pub fn AltScreenTracker.feed(mut t: AltScreenTracker, bytes: [u8]) -> bool {
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        match t.state {
+            .Normal => {
+                if b == 27u8 {
+                    t.state = .Esc
+                }
+            }
+            .Esc => {
+                t.state = if b == '[' { .Csi } else if b == 27u8 { .Esc } else { .Normal }
+            }
+            .Csi => {
+                if b == '?' {
+                    t.state = .Priv
+                    t.param = 0u32
+                    t.digits = 0u32
+                    t.hit = false
+                } else {
+                    t.state = if b == 27u8 { .Esc } else { .Normal }
+                }
+            }
+            .Priv => {
+                if b == 'h' || b == 'l' {
+                    if t.hit || alt_mode(t.param, t.digits) {
+                        t.alt = b == 'h'
+                    }
+                    t.state = .Normal
+                } else if b >= '0' && b <= '9' {
+                    // Four digits are the most that can match; more never will.
+                    if t.digits < 5u32 {
+                        t.digits += 1u32
+                        if t.digits < 5u32 {
+                            t.param = t.param * 10u32 + (b - '0').to_u32()
+                        }
+                    }
+                } else if b == ';' {
+                    t.hit = t.hit || alt_mode(t.param, t.digits)
+                    t.param = 0u32
+                    t.digits = 0u32
+                } else {
+                    t.state = if b == 27u8 { .Esc } else { .Normal }
+                }
+            }
+        }
+    }
+    t.alt
+}
+
+/// Why attaching from inside an amber pane is refused, unless `force`.
+pub fn nest_refusal(amber_session: Option<str>, force: bool) -> Option<str> {
+    let .Some(s) = amber_session else { return .None }
+    if force {
+        return .None
+    }
+    .Some("already inside amber session '$s'; refusing to nest (use --force or AMBER_ALLOW_NEST=1 to override)")
+}
+
+/// What undoes the decoration and the modes the session's output left set.
+/// Nothing off a terminal. The modes are restored even without bar or title:
+/// an agent pane has no bar and still leaves the mouse and alternate screen on.
+pub fn restore_bytes(ui: StatusUi, rows: u16) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    if !(ui.title || ui.bar) {
+        return std.bytes.Bytes.into_vec(move b)
+    }
+    if ui.bar && rows >= 2u16 {
+        b.push_str(SCROLL_RESET)
+        b.push_str(clear_row(rows))
+    }
+    if ui.title {
+        b.push_str(TITLE_POP)
+    }
+    b.push_str(TERM_RESTORE)
+    std.bytes.Bytes.into_vec(move b)
+}

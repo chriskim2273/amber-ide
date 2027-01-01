@@ -1,0 +1,179 @@
+namespace amber.browser_ops
+
+priv const OPEN: str = r#"{"version":1,"requestId":"open","kind":"command","command":{"type":"open"}}"#
+priv const OK: str = r#"{"ok":true}"#
+priv const OPENED: str = r#"{"version":1,"requestId":"open","ok":true,"result":{"id":"browser-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","presentation":"remote"}}"#
+
+priv fn value(text: str) -> amber.json.Value {
+    let parsed: Result<amber.json.Value, amber.Error> = try amber.json.parse_str(text)
+    assert parsed.is_ok()
+    match move parsed {
+        .Ok(v) => move v,
+        .Err(_) => .Null,
+    }
+}
+
+priv struct Outcome {
+    status: u16
+    message: str
+    presentation: str
+    rendered: str
+    seen: Vec<str>
+}
+
+priv fn presentation_of(reply: UiReply) -> str {
+    let .Some(result) = reply.value.get("result") else { return "" }
+    string_at(result, "presentation") ?? ""
+}
+
+/// One exchange with a fake host. `root` is set to go through `send_on`.
+priv fn against(
+    dir: str,
+    move replies: Vec<str>,
+    requests: [amber.json.Value],
+    through_root: bool,
+) -> Outcome needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc, std.sys.Threads, amber.host.Native } fails { std.sys.IoError } {
+    let socket = std.path.join(dir, "browser-host.sock")
+    let listener = amber.browser_host_ctl.fake_listen(socket)?
+    let host = amber.browser_host_ctl.FakeHost { listener: move listener, replies: move replies, wait_for: .None, path: socket.clone() }
+    let out = Outcome { status: 0, message: "", presentation: "", rendered: "", seen: [] }
+    match std.sys.Thread.spawn(move host, std.sys.Thread.Options {}, { move h => amber.browser_host_ctl.fake_host_serve(move h) }) {
+        .Ok(thread) => {
+            let reply: Result<UiReply, OpsError> = if through_root {
+                try send_on(dir, socket, requests)
+            } else {
+                try ui_roundtrip(socket, amber.browser_host_ctl.FAKE_TOKEN, requests)
+            }
+            let heard: str = thread.join()
+            for line in heard.lines() {
+                out.seen.push(line.clone())
+            }
+            match move reply {
+                .Ok(r) => {
+                    out.presentation = presentation_of(r)
+                    out.rendered = json_ok(r)
+                }
+                .Err(e) => {
+                    out.status = e.status
+                    out.message = e.message.clone()
+                }
+            }
+        }
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move e
+            let amber.browser_host_ctl.FakeHost { listener: held, replies: _, wait_for: _, path: _ } = move arg
+            std.sys.Net.close_quiet(move held)
+            assert false
+        }
+    }
+    let _removed = try std.sys.Fs.remove(socket)
+    out
+}
+
+priv fn open_in(dir: str) needs {
+    std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc, std.sys.Threads, amber.host.Native,
+} fails { std.sys.IoError } {
+    let replies: Vec<str> = [OK.clone(), OK.clone(), OPENED.clone()]
+    let requests: Vec<amber.json.Value> = [value(OPEN)]
+    let got = against(dir, move replies, requests.view_of(), false)?
+    assert got.presentation == "remote"
+    assert !got.rendered.contains(amber.browser_host_ctl.FAKE_TOKEN)
+    assert got.rendered.contains("remote")
+    assert got.seen.len() == 3u64
+    assert got.seen[0u64] == "{\"token\":\"${amber.browser_host_ctl.FAKE_TOKEN}\"}"
+    assert got.seen[1u64] == r#"{"role":"ui","version":1}"#
+    assert got.seen[2u64].contains(r#""kind":"command""#)
+    assert !got.seen[2u64].contains("token")
+}
+
+test "ui_roundtrip_does_not_echo_the_token_and_returns_the_host_result" {
+    provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live, amber.host.Native } {
+        let dir = std.test.TempDir.with_prefix("amber-bo")?
+        let root: str = dir.path().clone()
+        defer { let _ = try std.test.TempDir.close(move dir) }
+        open_in(root)?
+    }
+}
+
+priv fn outdated_in(dir: str) needs {
+    std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc, std.sys.Threads, amber.host.Native,
+} fails { std.sys.IoError } {
+    let replies: Vec<str> = [OK.clone(), r#"{"ok":false,"error":"INVALID_REQUEST"}"#]
+    let requests: Vec<amber.json.Value> = [value(OPEN)]
+    let got = against(dir, move replies, requests.view_of(), false)?
+    assert got.status == 503u16
+    assert got.message.contains("BROWSER_HOST_OUTDATED")
+    assert got.seen.len() == 2u64
+    assert got.seen[1u64].contains(r#""role":"ui""#)
+}
+
+test "ui_role_rejected_as_invalid_request_is_reported_as_outdated_host" {
+    provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live, amber.host.Native } {
+        let dir = std.test.TempDir.with_prefix("amber-bo")?
+        let root: str = dir.path().clone()
+        defer { let _ = try std.test.TempDir.close(move dir) }
+        outdated_in(root)?
+    }
+}
+
+priv fn shared_in(dir: str) needs {
+    std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc, std.sys.Threads, amber.host.Native,
+} fails { std.sys.IoError } {
+    let replies: Vec<str> = [
+        OK.clone(),
+        OK.clone(),
+        r#"{"version":1,"requestId":"c","ok":true,"result":{"workspace":1,"tab":2}}"#,
+        r#"{"version":1,"requestId":"o","ok":true,"result":{"id":"browser-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","presentation":"remote"}}"#,
+    ]
+    let requests: Vec<amber.json.Value> = [
+        value(r#"{"version":1,"requestId":"c","kind":"context","workspace":1,"tab":2,"collapsed":false}"#),
+        value(r#"{"version":1,"requestId":"o","kind":"command","command":{"type":"open"}}"#),
+    ]
+    let got = against(dir, move replies, requests.view_of(), false)?
+    assert got.presentation == "remote"
+    assert got.seen.len() == 4u64
+    assert got.seen[2u64].contains(r#""kind":"context""#)
+    assert got.seen[2u64].contains(r#""workspace":1"#)
+    assert got.seen[3u64].contains(r#""kind":"command""#)
+    assert got.seen[3u64].contains(r#""type":"open""#)
+}
+
+test "context_then_command_share_one_connection" {
+    provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live, amber.host.Native } {
+        let dir = std.test.TempDir.with_prefix("amber-bo")?
+        let root: str = dir.path().clone()
+        defer { let _ = try std.test.TempDir.close(move dir) }
+        shared_in(root)?
+    }
+}
+
+priv fn live_in(dir: str) needs {
+    std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, std.os.Libc, std.sys.Threads, amber.host.Native,
+} fails { std.sys.IoError, amber.Error } {
+    let mode: Vec<str> = ["700", dir.clone()]
+    let _chmod = amber.loopback.output("chmod", mode.view_of())
+    let token_path = std.path.join(dir, "browser-host-token")
+    amber.loopback.write_with_parent(token_path, "${amber.browser_host_ctl.FAKE_TOKEN}\n")?
+    let secret: Vec<str> = ["600", token_path.clone()]
+    let _secret = amber.loopback.output("chmod", secret.view_of())
+    let replies: Vec<str> = [OK.clone(), OK.clone(), r#"{"version":1,"requestId":"open","ok":true,"result":{"presentation":"remote"}}"#]
+    let requests: Vec<amber.json.Value> = [value(OPEN)]
+    let got = against(dir, move replies, requests.view_of(), true)?
+    assert got.presentation == "remote"
+}
+
+test "send_talks_to_a_live_host_without_registering_a_launcher" {
+    provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live, amber.host.Native } {
+        let dir = std.test.TempDir.with_prefix("amber-bo")?
+        let root: str = dir.path().clone()
+        defer { let _ = try std.test.TempDir.close(move dir) }
+        live_in(root)?
+    }
+}
+
+test "json_err_never_includes_a_token_field" {
+    let (status, body) = json_err(ops(503u16, "BROWSER_HOST_UNAVAILABLE"))
+    assert status == 503u16
+    assert body == r#"{"error":"BROWSER_HOST_UNAVAILABLE","ok":false}"#
+    assert !body.contains("token")
+}

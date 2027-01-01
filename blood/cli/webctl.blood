@@ -1,0 +1,188 @@
+/// Lifecycle control for the `amber web` boot unit.
+///
+/// The units already ship in `infra/daemon/` and are installed by
+/// `install.sh --web`. That path needs a git checkout, which a packaged
+/// AppImage does not have (its first-run install writes only the DAEMON unit),
+/// so the templates are embedded here and `amber ctl` writes them itself. One
+/// implementation serves the repo install, the packaged install and the app's
+/// Remote access dialog.
+namespace amber.webctl
+
+/// systemd user unit file name (matches `infra/daemon/amber-web.service`).
+pub const SYSTEMD_UNIT_NAME: str = "amber-web.service"
+/// launchd label (matches `infra/daemon/com.amber-ide.web.plist.in`).
+pub const LAUNCHD_LABEL: str = "com.amber-ide.web"
+
+/// One command to run. Mirrors the app's `serviceManager.ts` `Argv` shape so
+/// both sides of the boundary describe a process the same way.
+pub struct Argv {
+    pub cmd: str
+    pub args: Vec<str>
+}
+
+pub fn argv(cmd: str, args: [str]) -> Argv {
+    let owned: Vec<str> = []
+    for i in 0..args.len() {
+        owned.push(args[i].clone())
+    }
+    Argv { cmd: cmd.clone(), args: move owned }
+}
+
+/// The systemd unit with an ABSOLUTE binary path substituted for the shipped
+/// `%h/.local/bin/amber`: the packaged app may install `amber` elsewhere, and
+/// `%h` would silently point at a binary that is not the one we control.
+///
+/// STRUCTURAL, not textual: an exact-string replace of the whole `ExecStart=`
+/// line silently no-ops the day someone reformats the shipped unit, and the
+/// packaged app would then enable a service pointing at the shipped path and
+/// port regardless of its arguments. Rewrite the line by prefix instead.
+pub fn render_systemd_unit(bin: str, port: u16) -> str {
+    rewrite_exec_start(SYSTEMD_TEMPLATE, "ExecStart=$bin web --port $port")
+}
+
+pub fn rewrite_exec_start(template: str, line: str) -> str {
+    let out = ""
+    for part in template.lines() {
+        if part.starts_with("ExecStart=") {
+            out.push(line)
+        } else {
+            out.push(part)
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// The launchd agent with the binary path and port substituted.
+///
+/// Same reasoning as the systemd path, and the plist is worse: a bare
+/// `<string>7717</string>` could appear for an unrelated reason in a future
+/// template. Rewrite the argument that FOLLOWS `--port`, positionally.
+pub fn render_launchd_plist(bin: str, port: u16) -> str needs { std.sys.Env } {
+    render_launchd_plist_with_home(bin, port, std.sys.Env.var("HOME") ?? "/")
+}
+
+/// Split out so the substitution is testable without touching the process
+/// environment.
+pub fn render_launchd_plist_with_home(bin: str, port: u16, home: str) -> str {
+    rewrite_plist(LAUNCHD_TEMPLATE, "__AMBER_BIN__", bin, port, home)
+}
+
+pub fn rewrite_plist(template: str, placeholder: str, bin: str, port: u16, home: str) -> str {
+    let out = ""
+    let after_port_flag = false
+    for line in template.lines() {
+        // The log path the app's log panel reads: launchd has no journal.
+        let replaced: str = line.replace(placeholder, bin).replace("__HOME__", home)
+        let trimmed: str = replaced.trim().clone()
+        if after_port_flag && trimmed.starts_with("<string>") {
+            let i: u64 = 0
+            while i < replaced.len() && (replaced.byte(i) == ' ' || replaced.byte(i) == '\t') {
+                i += 1u64
+            }
+            out.push(replaced[0u64..i])
+            out.push("<string>$port</string>\n")
+            after_port_flag = false
+            continue
+        }
+        after_port_flag = trimmed == "<string>--port</string>"
+        out.push(replaced)
+        out.push("\n")
+    }
+    out
+}
+
+/// Where the unit file belongs for this platform.
+pub fn unit_path(home: str) -> str {
+    if std.os.target() is .MacOs {
+        std.path.join(std.path.join(std.path.join(home, "Library"), "LaunchAgents"), "$LAUNCHD_LABEL.plist")
+    } else {
+        std.path.join(std.path.join(std.path.join(std.path.join(home, ".config"), "systemd"), "user"), SYSTEMD_UNIT_NAME)
+    }
+}
+
+/// Install-and-start. `__UNIT__` / `__UID__` are substituted by the caller,
+/// which is the only party that knows the home dir and uid.
+pub fn enable_argv() -> Vec<Argv> {
+    if std.os.target() is .MacOs {
+        [argv("launchctl", ["load", "-w", "__UNIT__"])]
+    } else {
+        [
+            argv("systemctl", ["--user", "daemon-reload"]),
+            argv("systemctl", ["--user", "enable", SYSTEMD_UNIT_NAME]),
+            // `enable --now` does not restart an already-running unit, so an
+            // upgrade could leave the old binary resident indefinitely.
+            argv("systemctl", ["--user", "restart", SYSTEMD_UNIT_NAME]),
+        ]
+    }
+}
+
+pub fn disable_argv() -> Vec<Argv> {
+    if std.os.target() is .MacOs {
+        [argv("launchctl", ["unload", "-w", "__UNIT__"])]
+    } else {
+        [
+            argv("systemctl", ["--user", "stop", SYSTEMD_UNIT_NAME]),
+            argv("systemctl", ["--user", "disable", SYSTEMD_UNIT_NAME]),
+        ]
+    }
+}
+
+pub fn start_argv() -> Argv {
+    if std.os.target() is .MacOs {
+        argv("launchctl", ["load", "__UNIT__"])
+    } else {
+        argv("systemctl", ["--user", "start", SYSTEMD_UNIT_NAME])
+    }
+}
+
+pub fn stop_argv() -> Argv {
+    if std.os.target() is .MacOs {
+        argv("launchctl", ["unload", "__UNIT__"])
+    } else {
+        argv("systemctl", ["--user", "stop", SYSTEMD_UNIT_NAME])
+    }
+}
+
+pub fn restart_argv() -> Argv {
+    if std.os.target() is .MacOs {
+        argv("launchctl", ["kickstart", "-k", "gui/__UID__/$LAUNCHD_LABEL"])
+    } else {
+        argv("systemctl", ["--user", "restart", SYSTEMD_UNIT_NAME])
+    }
+}
+
+pub fn is_active_argv() -> Argv {
+    if std.os.target() is .MacOs {
+        argv("launchctl", ["print", "gui/__UID__/$LAUNCHD_LABEL"])
+    } else {
+        argv("systemctl", ["--user", "is-active", SYSTEMD_UNIT_NAME])
+    }
+}
+
+/// Run one `Argv`, substituting the placeholders the pure builders leave for
+/// the caller. Only launchd needs the uid, and `id -u` is portable to exactly
+/// the platform that needs it.
+pub fn run_argv(a: Argv, unit: str) -> Result<amber.loopback.Ran, amber.loopback.RunError> needs { std.sys.Process } {
+    let uid = current_uid()
+    let args: Vec<str> = []
+    for s in a.args {
+        args.push(s.replace("__UNIT__", unit).replace("__UID__", uid))
+    }
+    amber.loopback.output(a.cmd, args.view_of())
+}
+
+priv fn current_uid() -> str needs { std.sys.Process } {
+    match amber.loopback.output("id", ["-u"]) {
+        .Ok(ran) => amber.trim_white_space(ran.stdout).clone(),
+        .Err(_) => "",
+    }
+}
+
+/// How the service manager sees a unit, as the `--json` contracts name it.
+pub fn unit_state(a: Argv, unit: str) -> str needs { std.sys.Process } {
+    match run_argv(a, unit) {
+        .Ok(ran) => if ran.success { "active" } else { "inactive" },
+        .Err(_) => "unknown",
+    }
+}

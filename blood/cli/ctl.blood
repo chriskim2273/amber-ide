@@ -1,0 +1,151 @@
+/// `amber ctl`: what the commands share, and `status` and `snapshot-now`.
+namespace amber.ctl
+
+pub const DAEMON_REPLY_TIMEOUT_MS: u64 = 5000
+
+/// What `main` of the Rust build prints for an error, and its exit status.
+pub fn fail_line(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Error: $message")
+    1u8
+}
+
+/// `println!`.
+pub fn say(line: str) needs { std.sys.Stdio } {
+    emit("$line\n")
+}
+
+pub fn emit(text: str) needs { std.sys.Stdio } {
+    amber.platform.print_out(text)
+}
+
+pub fn dial(socket: str) -> amber.loopback.Conn needs { std.sys.Unix, std.sys.Net } fails { amber.Error } {
+    let opened: Result<amber.loopback.Conn, amber.Error> = try amber.loopback.Conn.open_unix(socket, DAEMON_REPLY_TIMEOUT_MS)
+    match move opened {
+        .Ok(conn) => move conn,
+        .Err(e) => fail amber.Error { message: "daemon unreachable at $socket: ${e.message}" },
+    }
+}
+
+pub fn send_msg(conn: amber.loopback.Conn, move message: amber.proto.ControlMsg) needs { std.sys.Net, std.os.Libc, std.sys.Clock } fails { amber.Error } {
+    let bytes = amber.proto.encode(amber.proto.Frame.Control(move message))
+    conn.send_bytes(bytes.view_of())?
+}
+
+/// The next bytes of a reply, within what is left of `limit_ms`. 0 is the end
+/// of the stream.
+pub fn read_daemon_reply_chunk(
+    conn: amber.loopback.Conn,
+    mut buf: std.bytes.Bytes,
+    timer: std.time.Timer,
+    limit_ms: u64,
+) -> u64 needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { amber.Error } {
+    let spent = timer.elapsed_ms()
+    if spent >= limit_ms {
+        fail amber.Error { message: "timed out waiting for the daemon's reply" }
+    }
+    let .Some(n) = conn.read_chunk(mut buf, 8192u64, limit_ms - spent)? else {
+        fail amber.Error { message: "timed out waiting for the daemon's reply" }
+    }
+    n
+}
+
+priv fn read_into(
+    conn: amber.loopback.Conn,
+    mut decoder: amber.proto.Decoder,
+    timer: std.time.Timer,
+) -> u64 needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { amber.Error } {
+    let buf = std.bytes.Bytes.new()
+    let n = read_daemon_reply_chunk(conn, mut buf, timer, DAEMON_REPLY_TIMEOUT_MS)?
+    decoder.feed(buf.view_of())
+    n
+}
+
+priv fn session_names(socket_conn: amber.loopback.Conn) -> Vec<str> needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { amber.Error } {
+    send_msg(socket_conn, amber.proto.ControlMsg.ListSessions)?
+    let decoder = amber.proto.Decoder.new()
+    let timer: std.time.Timer = std.time.Timer.start()
+    loop {
+        if decoder.next_frame()? is .Some(frame) {
+            if move frame is .Control(message) {
+                if move message is .SessionList { names } {
+                    return names
+                }
+            }
+        }
+        if read_into(socket_conn, mut decoder, timer)? == 0u64 {
+            fail amber.Error { message: "daemon closed the connection before replying" }
+        }
+    }
+}
+
+/// Connect to the daemon and report liveness and the session count.
+pub fn run_status(socket: str) -> u8 needs {
+    std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Fs, Volume,
+} {
+    let opened: Result<amber.loopback.Conn, amber.Error> = try amber.loopback.Conn.open_unix(socket, DAEMON_REPLY_TIMEOUT_MS)
+    let root = amber.platform.state_root()
+    match move opened {
+        .Ok(conn) => {
+            let listed: Result<Vec<str>, amber.Error> = try session_names(conn)
+            conn.close()
+            match move listed {
+                .Ok(names) => {
+                    say("daemon: up ($socket) — ${names.len()} session(s)")
+                    print_snapshot_health(root, .Some(move names))
+                    print_crash_report()
+                    0u8
+                }
+                .Err(e) => fail_line(e.message),
+            }
+        }
+        .Err(_) => {
+            say("daemon: unreachable at $socket")
+            // Offline triage: last-known on-disk health, labelled advisory
+            // inside, never presented as live daemon health.
+            print_snapshot_health(root, .None)
+            print_crash_report()
+            1u8
+        }
+    }
+}
+
+priv fn snapshot(conn: amber.loopback.Conn) needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { amber.Error } {
+    send_msg(conn, amber.proto.ControlMsg.Snapshot)?
+    let decoder = amber.proto.Decoder.new()
+    let timer: std.time.Timer = std.time.Timer.start()
+    loop {
+        if decoder.next_frame()? is .Some(frame) {
+            if move frame is .Control(message) {
+                match move message {
+                    .SnapshotOk => return,
+                    .Error { msg } => fail amber.Error { message: "snapshot failed: $msg" },
+                    _ => {}
+                }
+            }
+        }
+        if read_into(conn, mut decoder, timer)? == 0u64 {
+            fail amber.Error { message: "daemon closed the connection before replying" }
+        }
+    }
+}
+
+/// Ask the daemon for an immediate snapshot and wait for the ack.
+pub fn run_snapshot_now(socket: str) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
+    let done: Result<(), amber.Error> = try snapshot_now(socket)
+    match done {
+        .Ok(_) => {
+            say("snapshot written")
+            0u8
+        }
+        .Err(e) => fail_line(e.message),
+    }
+}
+
+priv fn snapshot_now(socket: str) needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc } fails { amber.Error } {
+    let conn = dial(socket)?
+    let done: Result<(), amber.Error> = try snapshot(conn)
+    conn.close()
+    if done is .Err(e) {
+        fail e
+    }
+}

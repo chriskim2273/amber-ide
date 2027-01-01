@@ -1,0 +1,333 @@
+/// Every route of one HTTP request.
+namespace amber.web
+
+/// What a connection thread reads of the server.
+pub struct Served {
+    pub root: str
+    pub port: u16
+}
+
+priv fn path_of(path: str) -> str {
+    let found: Result<u64, std.NotFound> = try path.find("?")
+    match move found {
+        .Ok(at) => path[0u64..at].clone(),
+        .Err(_) => path.clone(),
+    }
+}
+
+priv fn query_of(path: str) -> str {
+    let found: Result<u64, std.NotFound> = try path.find("?")
+    match move found {
+        .Ok(at) => path[at + 1u64..path.len()].clone(),
+        .Err(_) => "",
+    }
+}
+
+priv fn same_origin(req: Request) -> bool {
+    origin_ok(req.header("origin"), req.header("host"), req.header("x-forwarded-host"))
+}
+
+priv fn authorized(auth: std.sync.Shared<Auth>, peer: str, req: Request) -> bool {
+    auth.with { a => a.authorized(peer, req) }
+}
+
+/// Reads from `fd` into `buf`; false at the end of the stream.
+priv fn read_more(fd: i32, mut buf: std.bytes.Bytes, mut chunk: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { amber.Error } {
+    chunk.clear()
+    let n: u64 = recv_some(fd, mut chunk, 4096u64, HTTP_READ_TIMEOUT_MS)?
+    if n == 0u64 {
+        return false
+    }
+    buf.push_bytes(chunk.view_of())
+    true
+}
+
+pub const HTTP_READ_TIMEOUT_MS: u64 = 30000
+
+/// Answers one connection. True when the route took the socket over as a
+/// WebSocket: the 101 is written, and the caller runs the session.
+pub fn handle_conn(fd: i32, hub: std.sync.Shared<Hub>, auth: std.sync.Shared<Auth>, served: Served, peer: str) -> bool needs {
+    amber.assets.Embedded, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.os.Libc, amber.host.Native,
+} fails { amber.Error } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    // Uploads are authorized from the head, before their larger bodies.
+    let head: Head = loop {
+        if parse_head(buf.view_of())? is .Some(found) {
+            break found.clone()
+        }
+        if !read_more(fd, mut buf, mut chunk)? {
+            return false
+        }
+    }
+    if head.method == "POST" && path_of(head.path) == "/api/clipboard-image" {
+        let from: u64 = std.num.min(head.body_start, buf.len())
+        clipboard_image(fd, move head, buf.view_range(from, buf.len()), hub, auth, peer)?
+        return false
+    }
+    let req: Request = loop {
+        if parse_request(buf.view_of())? is .Some(found) {
+            break found.clone()
+        }
+        if !read_more(fd, mut buf, mut chunk)? {
+            return false
+        }
+    }
+    route(fd, req, hub, auth, served, peer)?
+}
+
+priv fn route(fd: i32, req: Request, hub: std.sync.Shared<Hub>, auth: std.sync.Shared<Auth>, served: Served, peer: str) -> bool needs {
+    amber.assets.Embedded, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.os.Libc, amber.host.Native,
+} fails { amber.Error } {
+    let path: str = path_of(req.path)
+    let query: str = query_of(req.path)
+    let method: str = req.method.clone()
+    if method == "POST" && path == "/api/auth" {
+        authenticate(fd, req, auth, peer)?
+        return false
+    }
+    if path.starts_with("/api/") && is_api(method, path) {
+        if !authorized(auth, peer, req) {
+            respond_empty(fd, "401 Unauthorized")?
+            return false
+        }
+        if needs_origin(path) && !same_origin(req) {
+            respond_empty(fd, "403 Forbidden")?
+            return false
+        }
+        if path.starts_with("/api/router/") {
+            router_route(fd, req, path, query, served)?
+        } else if path.starts_with("/api/browser/") {
+            browser_route(fd, req, path, query, hub, served)?
+        } else {
+            api_route(fd, req, path, hub, served)?
+        }
+        return false
+    }
+    if method == "GET" && path == "/ws" {
+        if !authorized(auth, peer, req) {
+            respond_empty(fd, "401 Unauthorized")?
+            return false
+        }
+        // Defence in depth: a malicious page on the phone must not drive this
+        // socket with the ambient cookie.
+        if !same_origin(req) {
+            respond_empty(fd, "403 Forbidden")?
+            return false
+        }
+        let .Some(key) = req.header("sec-websocket-key") else {
+            respond_empty(fd, "400 Bad Request")?
+            return false
+        }
+        let accept: str = amber.web.ws.accept_key(key)
+        let upgrade: std.bytes.Bytes = std.bytes.Bytes.new()
+        upgrade.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n")
+        send_all(fd, upgrade, 0u64)?
+        return true
+    }
+    static_route(fd, req, path, served)?
+    false
+}
+
+/// The method and path pairs behind the session cookie. Anything else under
+/// `/api/` falls through to the static routes, as a 404 or 405.
+priv fn is_api(method: str, path: str) -> bool {
+    let get: bool = method == "GET"
+    let post: bool = method == "POST"
+    match path {
+        "/api/sessions" | "/api/status" | "/api/bootstrap" => get,
+        "/api/usage" | "/api/layout" => get || post,
+        "/api/router/status" | "/api/router/key" | "/api/router/log" => get,
+        "/api/router/slots" => get || method == "PUT",
+        "/api/router/action" => post,
+        "/api/browser/context" | "/api/browser/command" | "/api/browser/recovery" | "/api/browser/import" => post,
+        "/api/browser/snapshot" | "/api/browser/frame" => get,
+        _ => false,
+    }
+}
+
+priv fn needs_origin(path: str) -> bool {
+    path == "/api/usage" || path.starts_with("/api/browser/")
+}
+
+priv fn authenticate(fd: i32, req: Request, auth: std.sync.Shared<Auth>, peer: str) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc } fails { amber.Error } {
+    // Old bookmarked fragments are redundant behind the gateway. Never
+    // exchange one for a second browser session on this route.
+    if auth.with({ a => a.gateway_access(peer, req) }) is .Some(allowed) {
+        respond_empty(fd, if allowed { "204 No Content" } else { "401 Unauthorized" })?
+        return
+    }
+    if auth.with({ a => a.throttled(peer) }) {
+        respond_empty(fd, "429 Too Many Requests")?
+        return
+    }
+    match auth.with({ a => a.authenticate(peer, req.body.view_of()) }) {
+        .Some(id) => {
+            // `Secure` only when the hop really was https, which is when
+            // `tailscale serve` terminated TLS.
+            let secure: bool = match req.header("x-forwarded-proto") {
+                .Some(v) => v == "https",
+                .None => false,
+            }
+            let suffix: str = if secure { "; Secure" } else { "" }
+            let cookie: [str; 1] = ["Set-Cookie: $COOKIE_NAME=$id; HttpOnly; SameSite=Strict; Path=/$suffix"]
+            respond(fd, "204 No Content", "", cookie, std.bytes.of_str("").view_of())?
+        }
+        .None => respond_empty(fd, "401 Unauthorized")?,
+    }
+}
+
+priv fn api_route(fd: i32, req: Request, path: str, hub: std.sync.Shared<Hub>, served: Served) needs {
+    std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc,
+} fails { amber.Error } {
+    match path {
+        "/api/sessions" => respond_json(fd, "200 OK", hub.with { h => h.sessions_json() })?,
+        // The browser control whitelist is NOT widened for the plan quota:
+        // the server owns this fetch.
+        "/api/usage" => {
+            let post: bool = req.method == "POST"
+            let body: str = hub.with { h =>
+                h.ask_if_linked(if post { amber.proto.ControlMsg.RefreshUsage } else { amber.proto.ControlMsg.GetUsage })
+                h.usage_json()
+            }
+            respond_json(fd, "200 OK", body)?
+        }
+        "/api/status" => respond_json(fd, "200 OK", hub.with { h => h.status_json(served.port) })?,
+        // `home` is a value, not a probe: a browser knows no server home. An
+        // empty one would become `cwd: ""` and silently fail every `+ Pane`.
+        "/api/bootstrap" => {
+            let home: str = match std.sys.Env.var_non_empty("HOME") {
+                .Some(h) => h.clone(),
+                .None => "/",
+            }
+            let o: Obj = Obj.new()
+            o.text("home", home)
+            respond_json(fd, "200 OK", (move o).json())?
+        }
+        // The browser and the desktop app both write `ui-layout.json`, so it
+        // goes through the compare-and-swap of `layout_cas`.
+        _ => {
+            if req.method == "GET" {
+                let loaded: amber.layout_cas.Loaded = amber.layout_cas.load(served.root)
+                let o: Obj = Obj.new()
+                o.maybe_text("text", loaded.text)
+                o.maybe_text("version", loaded.version)
+                respond_json(fd, "200 OK", (move o).json())?
+            } else {
+                save_layout(fd, req, served)?
+            }
+        }
+    }
+}
+
+priv fn body_json(req: Request) -> Option<amber.json.Value> {
+    let text: Result<str, std.Malformed> = try std.text.from_utf8(req.body)
+    let .Ok(doc) = move text else { return .None }
+    let parsed: Result<amber.json.Value, amber.Error> = try amber.json.parse_str(doc)
+    match move parsed {
+        .Ok(v) => .Some(move v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn member_text(v: amber.json.Value, key: str) -> Option<str> {
+    let .Some(found) = v.get(key) else { return .None }
+    found.as_str()
+}
+
+priv fn save_layout(fd: i32, req: Request, served: Served) needs {
+    std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc,
+} fails { amber.Error } {
+    let .Some(body) = body_json(req) else {
+        respond_empty(fd, "400 Bad Request")?
+        return
+    }
+    let .Some(text) = member_text(body, "text") else {
+        respond_empty(fd, "400 Bad Request")?
+        return
+    }
+    match amber.layout_cas.save(served.root, text, member_text(body, "version")) {
+        .Ok { version } => {
+            let o: Obj = Obj.new()
+            o.flag("ok", true)
+            o.text("version", version)
+            respond_json(fd, "200 OK", (move o).json())?
+        }
+        .Conflict { text: current, version } => {
+            let o: Obj = Obj.new()
+            o.flag("conflict", true)
+            o.maybe_text("text", current)
+            o.maybe_text("version", version)
+            respond_json(fd, "409 Conflict", (move o).json())?
+        }
+        .Error { message } => {
+            let o: Obj = Obj.new()
+            o.text("error", message)
+            respond_json(fd, "500 Internal Server Error", (move o).json())?
+        }
+    }
+}
+
+// ---- static files -------------------------------------------------------------
+
+priv fn static_route(fd: i32, req: Request, path: str, served: Served) needs { amber.assets.Embedded, std.sys.Net, std.sys.Fs, std.os.Libc } fails { amber.Error } {
+    let head_only: bool = req.method == "HEAD"
+    let read: bool = req.method == "GET" || head_only
+    if read && (path == "/app" || path == "/app/") {
+        match web_asset(served.root, "index.html") {
+            .Some((body, ctype)) => respond_inner(fd, "200 OK", ctype, [], body.view_of(), CACHE_NO_STORE, head_only)?,
+            .None => respond_inner(fd, "404 Not Found", "", [], std.bytes.of_str("web bundle not built - run `npm run build:web` in app/").view_of(), CACHE_NO_STORE, head_only)?,
+        }
+    } else if read && path.starts_with("/assets/") {
+        bundle_asset(fd, req, path, served, head_only)?
+    } else if read && path == "/manifest.webmanifest" {
+        // The PWA install surface: public like the bundle, no secrets.
+        match web_asset(served.root, "manifest.webmanifest") {
+            .Some((body, _)) => respond_inner(fd, "200 OK", CT_MANIFEST, [], body.view_of(), CACHE_NO_STORE, head_only)?,
+            .None => respond_inner(fd, "404 Not Found", "", [], std.bytes.of_str("").view_of(), CACHE_NO_STORE, head_only)?,
+        }
+    } else if read && path == "/icon.png" {
+        match web_asset(served.root, "icon.png") {
+            .Some((body, _)) => respond_inner(fd, "200 OK", CT_PNG, [], body.view_of(), CACHE_NO_STORE, head_only)?,
+            .None => respond_inner(fd, "404 Not Found", "", [], std.bytes.of_str("").view_of(), CACHE_NO_STORE, head_only)?,
+        }
+    } else if read {
+        match asset(path) {
+            .Some((body, ctype)) => respond_inner(fd, "200 OK", ctype, [], std.bytes.of_str(body).view_of(), CACHE_NO_STORE, head_only)?,
+            .None => {
+                // Rust's `HEAD` arm matches embedded pages only.
+                respond_empty(fd, if head_only { "405 Method Not Allowed" } else { "404 Not Found" })?
+            }
+        }
+    } else {
+        respond_empty(fd, "405 Method Not Allowed")?
+    }
+}
+
+priv fn bundle_asset(fd: i32, req: Request, path: str, served: Served, head_only: bool) needs { std.sys.Net, std.sys.Fs, std.os.Libc } fails { amber.Error } {
+    let accept: Option<str> = accept_encoding_header(req)
+    let found: Result<StaticAsset, StaticAssetError> = try web_asset_negotiated(served.root, path, accept)
+    match move found {
+        .Ok(file) => {
+            let extra: Vec<str> = []
+            if file.encoding is .Some(encoding) {
+                extra.push("Content-Encoding: ${encoding.token()}")
+            }
+            let cache: str = if file.immutable {
+                // The bytes at this URL depend on Accept-Encoding, so caches
+                // key on it even for identity answers.
+                extra.push("Vary: Accept-Encoding")
+                CACHE_IMMUTABLE
+            } else {
+                CACHE_NO_STORE
+            }
+            respond_inner(fd, "200 OK", file.ctype, extra.view_of(), file.body.view_of(), cache, head_only)?
+        }
+        .Err(why) => {
+            match why {
+                .NotAcceptable => respond_empty(fd, "406 Not Acceptable")?,
+                .NotFound => respond_inner(fd, "404 Not Found", "", [], std.bytes.of_str("").view_of(), CACHE_NO_STORE, head_only)?,
+            }
+        }
+    }
+}

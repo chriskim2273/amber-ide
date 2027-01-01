@@ -1,0 +1,28 @@
+namespace amber.cmd_hook
+
+test "a_refused_hook_payload_is_worded_as_serde_words_it" {
+    let refused: Result<HookInput, amber.Error> = try parse_hook_input("not json")
+    let said = match move refused {
+        .Ok(_) => "",
+        .Err(error) => hook_refusal("not json", error),
+    }
+    assert said == "expected ident at line 1 column 2"
+}
+
+priv fn refused(input: str) -> str {
+    let read: Result<HookInput, amber.Error> = try parse_hook_input(input)
+    match move read {
+        .Ok(_) => "",
+        .Err(error) => hook_refusal(input, error),
+    }
+}
+
+test "a_field_given_twice_is_refused_as_serde_refuses_it" {
+    assert refused(r#"{"session_id":"a","session_id":"b","cwd":"/x"}"#) == "duplicate field `session_id` at line 1 column 30"
+    assert refused(r#"{"cwd":null,"session_id":"a","cwd":"/x"}"#) == "duplicate field `cwd` at line 1 column 34"
+    assert refused(r#"{"session_id":"a","session\u005fid":"b"}"#) == "duplicate field `session_id` at line 1 column 35"
+    // The first fault in reading order wins.
+    assert refused(r#"{"session_id":"a","session_id":"b",}"#) == "duplicate field `session_id` at line 1 column 30"
+    // Fields that are not ours may repeat.
+    assert refused(r#"{"session_id":"a","x":1,"x":2,"n":{"cwd":1,"cwd":2}}"#) == ""
+}

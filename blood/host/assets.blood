@@ -1,0 +1,26 @@
+//! The files of crates/amber/assets, which host/assets.c puts into the
+//! program. Blood cannot borrow C memory as a slice, so a reader gets a copy.
+namespace amber.assets
+
+pub extern service Embedded {
+    fn size(id: u32) -> u64 = "amber_asset_size"
+    fn copy(id: u32, mut out: [u8]) = "amber_asset_copy"
+}
+
+pub const INDEX_HTML: u32 = 0u32
+pub const APP_JS: u32 = 1u32
+pub const STYLE_CSS: u32 = 2u32
+pub const XTERM_JS: u32 = 3u32
+pub const XTERM_UNICODE_GRAPHEMES_JS: u32 = 4u32
+pub const XTERM_CSS: u32 = 5u32
+
+pub fn bytes(id: u32) -> Vec<u8> needs { Embedded } {
+    let out: Vec<u8> = Vec.filled<u8>(Embedded.size(id), 0u8)
+    Embedded.copy(id, mut out)
+    out
+}
+
+/// An asset as text; all of them are UTF-8.
+pub fn text(id: u32) -> str needs { Embedded } {
+    std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(bytes(id)))
+}

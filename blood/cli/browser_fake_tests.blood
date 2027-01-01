@@ -1,0 +1,81 @@
+/// A stand-in browser host for the tests of both browser modules.
+namespace amber.browser_host_ctl
+
+pub const FAKE_TOKEN: str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
+pub struct FakeHost {
+    pub listener: std.os.Fd
+    /// One reply for each frame read, in order.
+    pub replies: Vec<str>
+    /// When set, the socket, bound under another name, appears at `path` only
+    /// after this file exists, as the started app's would.
+    pub wait_for: Option<str>
+    pub path: str
+}
+
+/// Answers the frames it read, one to a line. Every wait has a limit.
+pub fn fake_host_serve(move host: FakeHost) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let FakeHost { listener, replies, wait_for, path } = move host
+    let seen = ""
+    if wait_for is .Some(marker) {
+        let waiting: std.time.Timer = std.time.Timer.start()
+        while !amber.loopback.exists(marker) && waiting.elapsed_ms() < 5000u64 {
+            std.time.sleep(std.time.millis(5i64))
+        }
+        let _moved = try std.sys.Fs.rename("$path.pending", path)
+    }
+    let raw = listener.borrow().raw_fd()
+    if std.os.term_poll(raw, std.os.POLLIN, 5000i32) <= 0i32 {
+        std.sys.Net.close_quiet(move listener)
+        return seen
+    }
+    let accepted: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(listener)
+    match move accepted {
+        .Ok(fd) => {
+            let _set = try std.sys.Net.set_nonblocking(fd, true)
+            let conn = amber.loopback.Conn.from_fd(move fd, 5000u64)
+            for reply in replies {
+                let read: Result<str, amber.Error> = try fake_read(conn)
+                let .Ok(request) = move read else { break }
+                seen.push(request)
+                seen.push("\n")
+                let frame = std.bytes.Bytes.new()
+                frame.push_u32_be(reply.len().to_u32())
+                frame.push_str(reply)
+                let sent: Result<(), amber.Error> = try conn.send_bytes(frame.view_of())
+                if sent.is_err() {
+                    break
+                }
+            }
+            conn.close()
+        }
+        .Err(_) => {}
+    }
+    std.sys.Net.close_quiet(move listener)
+    seen
+}
+
+priv fn fake_read(conn: amber.loopback.Conn) -> str needs { std.sys.Net, std.os.Libc } fails { amber.Error } {
+    let prefix = conn.read_exact(4u64)?
+    let length: u64 = 0
+    for b in prefix {
+        length = length * 256u64 + b.to_u64()
+    }
+    if length > 1048576u64 {
+        fail amber.Error { message: "oversized" }
+    }
+    let body = conn.read_exact(length)?
+    std.text.from_utf8_lossy(body.view_of())
+}
+
+pub fn fake_listen(path: str) -> std.os.Fd needs { std.sys.Unix } fails { std.sys.IoError } {
+    std.sys.Unix.listen(path, 4i32)?
+}
+
+pub fn fake_replies(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        out.push(items[i].clone())
+    }
+    out
+}

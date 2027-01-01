@@ -1,0 +1,548 @@
+namespace amber.web
+
+priv fn map_session(name: str, kind: str) -> amber.proto.SessionInfo {
+    amber.proto.SessionInfo {
+        name: name.clone(),
+        cwd: "/tmp",
+        kind: kind.clone(),
+        alive: true,
+        title: .None,
+        branch: .None,
+        updated: 0,
+        run_state: .None,
+        claude_id: .None,
+        cols: 80,
+        rows: 24,
+        slot: 1,
+        protected: false,
+        memory_limit_kb: 0,
+        memory_limit_custom: false,
+        paused: .None,
+    }
+}
+
+priv fn map_live(pairs: [(str, str)]) -> Vec<amber.proto.SessionInfo> {
+    let out: Vec<amber.proto.SessionInfo> = []
+    for i in 0..pairs.len() {
+        out.push(map_session(pairs[i].0, pairs[i].1))
+    }
+    out
+}
+
+priv fn map_run(msg: BrowserMsg, open: Option<str>, live: Vec<amber.proto.SessionInfo>) -> Vec<amber.proto.ControlMsg> needs { std.sys.Fs } {
+    map_browser_msg(msg, open, live.view_of())
+}
+
+priv fn map_parses(text: str, expected: BrowserMsg) -> bool {
+    match parse_browser_msg(text) {
+        .Some(found) => found == expected,
+        .None => false,
+    }
+}
+
+priv fn map_ignored(text: str) -> bool {
+    parse_browser_msg(text).is_none()
+}
+
+/// What the daemon would be sent for one browser frame.
+priv fn map_ask(text: str, live: Vec<amber.proto.SessionInfo>) -> Vec<amber.proto.ControlMsg> needs { std.sys.Fs } {
+    match parse_browser_msg(text) {
+        .Some(msg) => map_run(msg, .None, live),
+        .None => Vec.new<amber.proto.ControlMsg>(),
+    }
+}
+
+priv fn map_attach(name: str) -> amber.proto.ControlMsg {
+    .Attach { name: name.clone(), raw_client: false, preview: false, resume: .None }
+}
+
+priv fn map_pi(command: amber.proto.PiCommand) -> amber.proto.ControlMsg {
+    .PiBridgeCommand { name: "pi", command: command.clone() }
+}
+
+/// Every control message the browser must never be able to cause.
+/// `Snapshot`/`ReportRunState` are daemon and supervisor internal; `Resize` is
+/// deliberately NOT here: it is validated (live + bounds), not forbidden, and
+/// so is `DumpBacklog`.
+priv fn map_forbidden(msg: amber.proto.ControlMsg) -> bool {
+    match msg {
+        .Snapshot | .ReportRunState { .. } | .SupervisorHello { .. } | .SupervisorCommand { .. } | .WatchMemoryGuard { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn map_whitelisted(msg: amber.proto.ControlMsg) -> bool {
+    match msg {
+        .Attach { .. } | .Detach { .. } | .Focus { .. } | .Create { .. } | .Kill { .. } | .Rename { .. } | .Suspend { .. } | .Resume { .. } => true,
+        .DumpBacklog { .. } | .Resize { .. } | .WatchPiEvents { .. } | .PiBridgeCommand { .. } | .ResolvePause { .. } | .GetTasks { .. } | .TaskAction { .. } => true,
+        .SetPaneMemoryLimit { mb, .. } => match mb {
+            .Some(size) => size >= 512 && size <= 1048576,
+            .None => true,
+        },
+        _ => false,
+    }
+}
+
+priv fn map_one(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push(s.clone())
+    out
+}
+
+test "release_maps_to_no_daemon_control_message" {
+    provide { std.sys.Host } {
+        // It acts on Hub state only; the restore Resize it triggers is built by
+        // `map_browser_msg` itself, so a browser can never name a geometry.
+        let live = map_live([("amber-1-1-0-a", "claude")])
+        assert map_run(.Release, .Some("amber-1-1-0-a"), live).len() == 0
+    }
+}
+
+test "parse_browser_msg_accepts_the_whole_whitelist" {
+    assert map_parses(r#"{"t":"open","name":"amber-1-1-0-a"}"#, .Open { name: "amber-1-1-0-a", cursor: .None })
+    assert map_parses(r#"{"t":"close","name":"s"}"#, .Close { name: "s" })
+    assert map_parses(r#"{"t":"focus","name":"s"}"#, .Focus { name: "s" })
+    assert map_parses(r#"{"t":"create","name":"s","cwd":"/tmp","kind":"shell"}"#, .Create { name: "s", cwd: "/tmp", kind: "shell", title: .None })
+    assert map_parses(r#"{"t":"set-title","name":"s","title":"Build"}"#, .SetTitle { name: "s", title: .Some("Build") })
+    assert map_parses(r#"{"t":"set-title","name":"s","title":null}"#, .SetTitle { name: "s", title: .None })
+    assert map_parses(r#"{"t":"kill","name":"s"}"#, .Kill { name: "s" })
+    assert map_parses(r#"{"t":"move","from":"s","to":"t"}"#, .Move { from: "s", to: "t" })
+    assert map_parses(r#"{"t":"suspend","name":"s"}"#, .Suspend { name: "s" })
+    assert map_parses(r#"{"t":"resume","name":"s"}"#, .Resume { name: "s" })
+    assert map_parses(r#"{"t":"set-protected","name":"s","protected":true}"#, .SetProtected { name: "s", protected: true })
+    assert map_parses(r#"{"t":"resize","name":"s","cols":80,"rows":24}"#, .Resize { name: "s", cols: 80, rows: 24 })
+    assert map_parses(r#"{"t":"piOpen","name":"pi"}"#, .PiOpen { name: "pi" })
+    assert map_parses(r#"{"t":"piPrompt","name":"pi","message":"hi","delivery":"follow_up"}"#, .PiPrompt { name: "pi", message: "hi", delivery: .FollowUp })
+    assert map_parses(r#"{"t":"piPromptWithAttachments","name":"pi","requestId":"req-1","message":"","delivery":"now","attachments":["att-1"]}"#, .PiPromptWithAttachments { name: "pi", request_id: "req-1", message: "", delivery: .Now, attachments: map_one("att-1") })
+    assert map_parses(r#"{"t":"piUploadChunk","name":"pi","requestId":"req-2","attachmentId":"att-1","offset":0,"data":"YWJj"}"#, .PiUploadChunk { name: "pi", request_id: "req-2", attachment_id: "att-1", offset: 0, data: "YWJj" })
+    assert map_parses(r#"{"t":"piUploadFinish","name":"pi","requestId":"req-3","attachmentId":"att-1"}"#, .PiUploadFinish { name: "pi", request_id: "req-3", attachment_id: "att-1" })
+    assert map_parses(r#"{"t":"piSubagentStatus","name":"pi","requestId":"status-1"}"#, .PiSubagentStatus { name: "pi", request_id: "status-1" })
+    assert map_parses(r#"{"t":"piSubagentTranscript","name":"pi","requestId":"transcript-1","runId":"run-1","index":2}"#, .PiSubagentTranscript { name: "pi", request_id: "transcript-1", run_id: "run-1", index: .Some(2) })
+    assert map_parses(r#"{"t":"piSubagentControl","name":"pi","requestId":"control-1","action":"steer","runId":"run-1","message":"continue"}"#, .PiSubagentControl { name: "pi", request_id: "control-1", action: .Steer, run_id: "run-1", child_id: .None, index: .None, message: .Some("continue") })
+    assert map_ignored(r#"{"t":"piSubagentControl","name":"pi","requestId":"indexed","action":"steer","runId":"run-1","index":2,"message":"continue"}"#)
+    assert map_ignored(r#"{"t":"piSubagentControl","name":"pi","requestId":"child","action":"stop","runId":"run-1","childId":"child-1"}"#)
+    assert map_parses(r#"{"t":"piAbort","name":"pi"}"#, .PiAbort { name: "pi" })
+    assert map_parses(r#"{"t":"piThinking","name":"pi","level":"high"}"#, .PiThinking { name: "pi", level: "high" })
+    let junk = [
+        "",
+        "not json",
+        "[]",
+        r#"{"t":"rename","from":"s","to":"t"}"#,
+        r#"{"t":"snapshot"}"#,
+        r#"{"t":"dumpbacklog","name":"s"}"#,
+        r#"{"t":"reportrunstate","name":"s","state":"claude"}"#,
+        r#"{"t":"open"}"#,
+        r#"{"t":"open","name":123}"#,
+        r#"{"name":"s"}"#,
+        r#"{"t":"resize","name":"s","cols":"wide","rows":24}"#,
+        r#"{"t":"resize","name":"s","cols":999999,"rows":24}"#,
+        r#"{"t":"resize","name":"s","rows":24}"#,
+        r#"{"t":"piPrompt","name":"pi","message":"hi","delivery":"later"}"#,
+        r#"{"t":"piSubagentControl","name":"pi","requestId":"x","action":"spawn","runId":"run"}"#,
+        r#"{"t":"piSubagentTranscript","name":"pi","requestId":"x","runId":"run","index":-1}"#,
+        r#"{"t":"tasks","open":[],"history":true}"#,
+        r#"{"t":"tasks","id":-1,"open":[],"history":true}"#,
+        r#"{"t":"tasks","id":1,"open":[1],"history":true}"#,
+        r#"{"t":"task-action","id":2,"name":"s","pid":-1,"startTime":7,"wholeTree":false,"action":"end"}"#,
+        r#"{"t":"task-action","id":2,"name":"s","pid":"1","startTime":7,"wholeTree":false,"action":"end"}"#,
+        r#"{"t":"task-action","id":2,"name":"s","pid":4294967337,"startTime":7,"wholeTree":false,"action":"end"}"#,
+        r#"{"t":"task-action","id":2,"name":"s","pid":41,"wholeTree":false,"action":"end"}"#,
+        r#"{"t":"task-action","id":2,"name":"s","pid":41,"startTime":7,"action":"end"}"#,
+        r#"{"t":"task-action","id":2,"name":"s","pid":41,"startTime":7,"wholeTree":false,"action":"kill"}"#,
+        r#"{"t":"task-action","name":"s","pid":41,"startTime":7,"wholeTree":false,"action":"end"}"#,
+    ]
+    // Each of these must be ignored.
+    for text in junk {
+        assert map_ignored(text)
+    }
+}
+
+test "pause_and_limit_messages_need_a_live_session_and_a_sane_value" {
+    provide { std.sys.Host } {
+        let live = map_live([("s", "shell")])
+        let pauses: Vec<(str, amber.proto.PauseAction)> = [("continue", amber.proto.PauseAction.Continue), ("stop-biggest-job", amber.proto.PauseAction.StopBiggestJob), ("freeze", amber.proto.PauseAction.Freeze)]
+        for pair in pauses {
+            let text = pair.0
+            let sent: Vec<amber.proto.ControlMsg> = [amber.proto.ControlMsg.ResolvePause { name: "s", action: pair.1, since: 7 }]
+            assert map_ask("{\"t\":\"resolve-pause\",\"name\":\"s\",\"action\":\"$text\",\"since\":7}", live) == sent
+        }
+        let limits: Vec<(str, Option<u64>)> = [("null", .None), ("512", .Some(512)), ("1048576", .Some(1048576))]
+        for pair in limits {
+            let text = pair.0
+            let sent: Vec<amber.proto.ControlMsg> = [amber.proto.ControlMsg.SetPaneMemoryLimit { name: "s", mb: pair.1 }]
+            assert map_ask("{\"t\":\"set-memory-limit\",\"name\":\"s\",\"mb\":$text}", live) == sent
+        }
+        let refused = [
+            r#"{"t":"resolve-pause","name":"ghost","action":"continue","since":7}"#,
+            r#"{"t":"resolve-pause","name":"s","action":"kill-everything","since":7}"#,
+            r#"{"t":"resolve-pause","name":"s","since":7}"#,
+            r#"{"t":"resolve-pause","name":"s","action":"continue"}"#,
+            r#"{"t":"resolve-pause","name":"s","action":"continue","since":-7}"#,
+            r#"{"t":"set-memory-limit","name":"ghost","mb":600}"#,
+            r#"{"t":"set-memory-limit","name":"ghost","mb":null}"#,
+            r#"{"t":"set-memory-limit","name":"s"}"#,
+            r#"{"t":"set-memory-limit","name":"s","mb":"600"}"#,
+            r#"{"t":"set-memory-limit","name":"s","mb":0}"#,
+            r#"{"t":"set-memory-limit","name":"s","mb":511}"#,
+            r#"{"t":"set-memory-limit","name":"s","mb":1048577}"#,
+            r#"{"t":"set-memory-limit","name":"s","mb":-600}"#,
+            r#"{"t":"set-memory-limit","name":"s","mb":600.5}"#,
+            r#"{"t":"agent-turn","name":"s","state":"idle"}"#,
+            r#"{"t":"watch-memory-guard","version":1}"#,
+        ]
+        for text in refused {
+            assert map_ask(text, live).len() == 0
+        }
+    }
+}
+
+test "pi_browser_commands_are_pi_only_bounded_and_never_attach_the_pty" {
+    provide { std.sys.Host } {
+        let live = map_live([("pi", "pi"), ("shell", "shell")])
+        {
+            let sent: Vec<amber.proto.ControlMsg> = [amber.proto.ControlMsg.WatchPiEvents { version: 1 }, map_pi(.Snapshot)]
+            assert map_run(.PiOpen { name: "pi" }, .None, live) == sent
+        }
+        {
+            let sent: Vec<amber.proto.ControlMsg> = [amber.proto.ControlMsg.Detach { name: "pi" }, amber.proto.ControlMsg.WatchPiEvents { version: 1 }, map_pi(.Snapshot)]
+            assert map_run(.PiOpen { name: "pi" }, .Some("pi"), live) == sent
+        }
+        assert map_run(.PiOpen { name: "shell" }, .None, live).len() == 0
+        {
+            let sent: Vec<amber.proto.ControlMsg> = [map_pi(.Prompt { message: "hello", delivery: .Now })]
+            assert map_run(.PiPrompt { name: "pi", message: "hello", delivery: .Now }, .None, live) == sent
+        }
+        assert map_run(.PiPrompt { name: "pi", message: " ", delivery: .Now }, .None, live).len() == 0
+        let long: Vec<u8> = Vec.filled(64 * 1024 + 1, 'x')
+        let oversized: str = match (try std.text.from_utf8_slice(long.view_of())) {
+            .Ok(text) => text.clone(),
+            .Err(_) => "",
+        }
+        assert oversized.len() == 64 * 1024 + 1
+        assert map_run(.PiPrompt { name: "pi", message: oversized, delivery: .Now }, .None, live).len() == 0
+        {
+            let sent: Vec<amber.proto.ControlMsg> = [map_pi(.PromptWithAttachments { request_id: "req-1", message: "", delivery: .Now, attachments: map_one("att-1") })]
+            assert map_run(.PiPromptWithAttachments { name: "pi", request_id: "req-1", message: "", delivery: .Now, attachments: map_one("att-1") }, .None, live) == sent
+        }
+        {
+            let sent: Vec<amber.proto.ControlMsg> = [map_pi(.SubagentStatus { request_id: "status-1" })]
+            assert map_run(.PiSubagentStatus { name: "pi", request_id: "status-1" }, .None, live) == sent
+        }
+        {
+            let sent: Vec<amber.proto.ControlMsg> = [map_pi(.SubagentTranscript { request_id: "transcript-1", run_id: "run-1", index: .Some(2) })]
+            assert map_run(.PiSubagentTranscript { name: "pi", request_id: "transcript-1", run_id: "run-1", index: .Some(2) }, .None, live) == sent
+        }
+        {
+            let sent: Vec<amber.proto.ControlMsg> = [map_pi(.SubagentControl { request_id: "control-1", action: .Steer, run_id: "run-1", child_id: .None, index: .None, message: .Some("continue") })]
+            assert map_run(.PiSubagentControl { name: "pi", request_id: "control-1", action: .Steer, run_id: "run-1", child_id: .None, index: .None, message: .Some("continue") }, .None, live) == sent
+        }
+        // Browser index controls remain unsupported.
+        assert map_run(.PiSubagentControl { name: "pi", request_id: "indexed", action: .Steer, run_id: "run-1", child_id: .None, index: .Some(2), message: .Some("continue") }, .None, live).len() == 0
+        // Browser child controls remain unsupported.
+        assert map_run(.PiSubagentControl { name: "pi", request_id: "child", action: .Stop, run_id: "run-1", child_id: .Some("child-1"), index: .None, message: .None }, .None, live).len() == 0
+        // Fleet keys and child ids must not be interchangeable with steer targets.
+        assert map_run(.PiSubagentControl { name: "pi", request_id: "bad", action: .Steer, run_id: "fleet-1", child_id: .Some("child-1"), index: .None, message: .Some("continue") }, .None, live).len() == 0
+        {
+            let sent: Vec<amber.proto.ControlMsg> = [map_pi(.UploadChunk { request_id: "req-2", attachment_id: "att-1", offset: 0, data: "YWJj" })]
+            assert map_run(.PiUploadChunk { name: "pi", request_id: "req-2", attachment_id: "att-1", offset: 0, data: "YWJj" }, .None, live) == sent
+        }
+        assert map_run(.PiPromptWithAttachments { name: "shell", request_id: "req", message: "x", delivery: .Now, attachments: map_one("att") }, .None, live).len() == 0
+        assert map_run(.PiThinking { name: "pi", level: "extreme" }, .None, live).len() == 0
+    }
+}
+
+test "map_browser_msg_attaches_and_detaches_only" {
+    provide { std.sys.Host } {
+        let live = map_live([("s", "shell"), ("t", "shell")])
+        // open with nothing open -> just Attach.
+        {
+            let sent: Vec<amber.proto.ControlMsg> = [map_attach("s")]
+            assert map_run(.Open { name: "s", cursor: .None }, .None, live) == sent
+        }
+        // open while another is open -> switch (Detach old, Attach new).
+        {
+            let sent: Vec<amber.proto.ControlMsg> = [amber.proto.ControlMsg.Detach { name: "s" }, map_attach("t")]
+            assert map_run(.Open { name: "t", cursor: .None }, .Some("s"), live) == sent
+        }
+        // re-open the same session -> no churn.
+        {
+            let sent: Vec<amber.proto.ControlMsg> = [map_attach("s")]
+            assert map_run(.Open { name: "s", cursor: .None }, .Some("s"), live) == sent
+        }
+        // close -> Detach.
+        {
+            let sent: Vec<amber.proto.ControlMsg> = [amber.proto.ControlMsg.Detach { name: "s" }]
+            assert map_run(.Close { name: "s" }, .Some("s"), live) == sent
+        }
+    }
+}
+
+test "map_browser_msg_ignores_names_not_in_the_live_set" {
+    provide { std.sys.Host } {
+        // A browser naming a session the daemon does not have must not reach the
+        // daemon at all.
+        let live = map_live([("s", "shell")])
+        assert map_run(.Open { name: "ghost", cursor: .None }, .None, live).len() == 0
+        assert map_run(.Close { name: "ghost" }, .None, live).len() == 0
+        assert map_run(.Focus { name: "ghost" }, .None, live).len() == 0
+    }
+}
+
+test "browser_focus_reaches_only_live_sessions" {
+    provide { std.sys.Host } {
+        let live = map_live([("live", "shell")])
+        {
+            let sent: Vec<amber.proto.ControlMsg> = [amber.proto.ControlMsg.Focus { name: "live" }]
+            assert map_run(.Focus { name: "live" }, .None, live) == sent
+        }
+        assert map_run(.Focus { name: "missing" }, .None, live).len() == 0
+    }
+}
+
+test "set_title_reaches_only_a_known_session" {
+    provide { std.sys.Host } {
+        let live = map_live([("amber-1-1-0-aa", "shell")])
+        {
+            let sent: Vec<amber.proto.ControlMsg> = [amber.proto.ControlMsg.SetTitle { name: "amber-1-1-0-aa", title: .Some("Build") }]
+            assert map_run(.SetTitle { name: "amber-1-1-0-aa", title: .Some("Build") }, .None, live) == sent
+        }
+        assert map_run(.SetTitle { name: "missing", title: .None }, .None, live).len() == 0
+    }
+}
+
+test "create_requires_the_pane_grammar_and_a_known_kind" {
+    provide { std.sys.Host } {
+        let live = map_live([("amber-1-1-0-aa", "shell")])
+        assert map_run(.Create { name: "amber-1-1-1-bb", cwd: "/tmp", kind: "shell", title: .None }, .None, live).len() == 1
+        assert map_run(.Create { name: "amber-1-1-1-bb", cwd: "/tmp", kind: "grok", title: .None }, .None, live).len() == 1
+        assert map_run(.Create { name: "amber-1-1-1-bb", cwd: "/tmp", kind: "opencode", title: .None }, .None, live).len() == 1
+        // Outside the pane grammar: no pane could ever show it, and `s<n>` would
+        // shadow the bare-`amber` CLI namespace.
+        assert map_run(.Create { name: "s3", cwd: "/tmp", kind: "shell", title: .None }, .None, live).len() == 0
+        assert map_run(.Create { name: "amber-1-1-1-bb!", cwd: "/tmp", kind: "shell", title: .None }, .None, live).len() == 0
+        assert map_run(.Create { name: "browser-1-1-1-bb", cwd: "/tmp", kind: "shell", title: .None }, .None, live).len() == 0
+        // Unknown kind.
+        assert map_run(.Create { name: "amber-1-1-1-bb", cwd: "/tmp", kind: "bash", title: .None }, .None, live).len() == 0
+        // A name that is already live.
+        assert map_run(.Create { name: "amber-1-1-0-aa", cwd: "/tmp", kind: "shell", title: .None }, .None, live).len() == 0
+    }
+}
+
+test "create_requires_an_existing_cwd" {
+    provide { std.sys.Host } {
+        let live = map_live([])
+        // A non-existent cwd must be refused.
+        assert map_run(.Create { name: "amber-1-1-0-aa", cwd: "/definitely/not/a/real/dir", kind: "shell", title: .None }, .None, live).len() == 0
+    }
+}
+
+test "kill_and_move_only_touch_live_sessions_and_valid_targets" {
+    provide { std.sys.Host } {
+        let live = map_live([("amber-1-1-0-aa", "shell")])
+        {
+            let sent: Vec<amber.proto.ControlMsg> = [amber.proto.ControlMsg.Kill { name: "amber-1-1-0-aa" }]
+            assert map_run(.Kill { name: "amber-1-1-0-aa" }, .None, live) == sent
+        }
+        assert map_run(.Kill { name: "nope" }, .None, live).len() == 0
+        {
+            let sent: Vec<amber.proto.ControlMsg> = [amber.proto.ControlMsg.Rename { from: "amber-1-1-0-aa", to: "amber-2-1-0-aa" }]
+            assert map_run(.Move { from: "amber-1-1-0-aa", to: "amber-2-1-0-aa" }, .None, live) == sent
+        }
+        // Target outside the grammar.
+        assert map_run(.Move { from: "amber-1-1-0-aa", to: "s9" }, .None, live).len() == 0
+        // Source not live.
+        assert map_run(.Move { from: "ghost", to: "amber-2-1-0-aa" }, .None, live).len() == 0
+    }
+}
+
+test "suspend_and_resume_are_refused_for_non_agent_sessions" {
+    provide { std.sys.Host } {
+        let live = map_live([("amber-1-1-0-aa", "shell"), ("amber-1-1-1-bb", "claude"), ("amber-1-1-2-cc", "grok"), ("amber-1-1-3-dd", "opencode")])
+        for agent in ["amber-1-1-1-bb", "amber-1-1-2-cc", "amber-1-1-3-dd"] {
+            assert map_run(.Suspend { name: agent.clone() }, .None, live).len() == 1
+            assert map_run(.Resume { name: agent.clone() }, .None, live).len() == 1
+        }
+        // A shell has no supervisor to signal: refuse before the daemon has to.
+        assert map_run(.Suspend { name: "amber-1-1-0-aa" }, .None, live).len() == 0
+        assert map_run(.Resume { name: "amber-1-1-0-aa" }, .None, live).len() == 0
+    }
+}
+
+test "dump_backlog_is_gated_on_liveness_like_kill" {
+    provide { std.sys.Host } {
+        let live = map_live([("amber-1-1-0-aa", "shell")])
+        assert map_parses(r#"{"t":"dumpBacklog","name":"amber-1-1-0-aa"}"#, .DumpBacklog { name: "amber-1-1-0-aa" })
+        {
+            let sent: Vec<amber.proto.ControlMsg> = [amber.proto.ControlMsg.DumpBacklog { name: "amber-1-1-0-aa" }]
+            assert map_run(.DumpBacklog { name: "amber-1-1-0-aa" }, .None, live) == sent
+        }
+        // A dump request for a dead or unknown session must not reach the daemon.
+        assert map_run(.DumpBacklog { name: "ghost" }, .None, live).len() == 0
+    }
+}
+
+test "snapshot_and_reportrunstate_remain_unreachable" {
+    // There is no BrowserMsg that parses to them, so no mapping exists.
+    for text in [
+        r#"{"t":"snapshot"}"#,
+        r#"{"t":"dumpbacklog","name":"amber-1-1-0-aa"}"#,
+        r#"{"t":"reportrunstate","name":"amber-1-1-0-aa","state":"claude"}"#,
+    ] {
+        assert map_ignored(text)
+    }
+}
+
+test "map_browser_msg_resize_validates_session_and_bounds" {
+    provide { std.sys.Host } {
+        let live = map_live([("s", "shell")])
+        // Live session, in-bounds size: built from the checked name, cols and rows.
+        {
+            let sent: Vec<amber.proto.ControlMsg> = [amber.proto.ControlMsg.Resize { name: "s", cols: 80, rows: 24 }]
+            assert map_run(.Resize { name: "s", cols: 80, rows: 24 }, .None, live) == sent
+        }
+        // Dead or unknown session.
+        assert map_run(.Resize { name: "ghost", cols: 80, rows: 24 }, .None, live).len() == 0
+        // Below the floor: rejected, never clamped up.
+        assert map_run(.Resize { name: "s", cols: 1, rows: 1 }, .None, live).len() == 0
+        assert map_run(.Resize { name: "s", cols: RESIZE_MIN_COLS - 1, rows: 24 }, .None, live).len() == 0
+        assert map_run(.Resize { name: "s", cols: 80, rows: RESIZE_MIN_ROWS - 1 }, .None, live).len() == 0
+        // Above the ceiling.
+        assert map_run(.Resize { name: "s", cols: RESIZE_MAX_COLS + 1, rows: 24 }, .None, live).len() == 0
+        assert map_run(.Resize { name: "s", cols: 80, rows: RESIZE_MAX_ROWS + 1 }, .None, live).len() == 0
+        // Exactly at the floor and the ceiling (inclusive bounds).
+        {
+            let sent: Vec<amber.proto.ControlMsg> = [amber.proto.ControlMsg.Resize { name: "s", cols: RESIZE_MIN_COLS, rows: RESIZE_MIN_ROWS }]
+            assert map_run(.Resize { name: "s", cols: RESIZE_MIN_COLS, rows: RESIZE_MIN_ROWS }, .None, live) == sent
+        }
+        {
+            let sent: Vec<amber.proto.ControlMsg> = [amber.proto.ControlMsg.Resize { name: "s", cols: RESIZE_MAX_COLS, rows: RESIZE_MAX_ROWS }]
+            assert map_run(.Resize { name: "s", cols: RESIZE_MAX_COLS, rows: RESIZE_MAX_ROWS }, .None, live) == sent
+        }
+    }
+}
+
+test "no_browser_input_can_reach_a_forbidden_control_message" {
+    provide { std.sys.Host } {
+        // Every kind of frame, crossed with every open state and live set.
+        let live = map_live([("s", "shell"), ("t", "shell"), ("pi", "pi")])
+        let texts = [
+            r#"{"t":"open","name":"s"}"#,
+            r#"{"t":"open","name":"ghost"}"#,
+            r#"{"t":"close","name":"s"}"#,
+            r#"{"t":"close","name":"ghost"}"#,
+            r#"{"t":"focus","name":"s"}"#,
+            r#"{"t":"resize","name":"s","cols":80,"rows":24}"#,
+            r#"{"t":"kill","name":"s"}"#,
+            r#"{"t":"create","name":"s","cwd":"/tmp","kind":"shell"}"#,
+            r#"{"t":"rename","from":"s","to":"t"}"#,
+            r#"{"t":"move","from":"s","to":"amber-1-1-0-aa"}"#,
+            r#"{"t":"suspend","name":"s"}"#,
+            r#"{"t":"resume","name":"s"}"#,
+            r#"{"t":"dumpbacklog","name":"s"}"#,
+            r#"{"t":"dumpBacklog","name":"s"}"#,
+            r#"{"t":"piOpen","name":"pi"}"#,
+            r#"{"t":"piPrompt","name":"pi","message":"hi","delivery":"now"}"#,
+            r#"{"t":"piAbort","name":"pi"}"#,
+            r#"{"t":"piThinking","name":"pi","level":"high"}"#,
+            r#"{"t":"resolve-pause","name":"s","action":"stop-biggest-job","since":7}"#,
+            r#"{"t":"set-memory-limit","name":"s","mb":600}"#,
+            r#"{"t":"set-memory-limit","name":"s","mb":9000000}"#,
+            r#"{"t":"set-memory-limit","name":"s","mb":null}"#,
+            r#"{"t":"tasks","id":1,"open":["s","ghost"],"history":true}"#,
+            r#"{"t":"task-action","id":2,"name":"s","pid":41,"startTime":7,"wholeTree":true,"action":"force-end"}"#,
+            r#"{"t":"task-action","id":2,"name":"ghost","pid":41,"startTime":7,"wholeTree":true,"action":"end"}"#,
+            r#"{"t":"agent-turn","name":"s"}"#,
+            r#"{"t":"watch-memory-guard","version":1}"#,
+            r#"{"t":"snapshot"}"#,
+            r#"{"t":"input","name":"s","data":"eA=="}"#,
+            "garbage",
+        ]
+        let opens: Vec<Option<str>> = [.None, .Some("s"), .Some("t")]
+        let produced: u64 = 0
+        for text in texts {
+            let .Some(msg) = parse_browser_msg(text) else {
+                continue
+            }
+            for open in opens {
+                for set in [live.clone(), map_live([])] {
+                    for out in map_run(msg, open, set) {
+                        produced += 1
+                        assert !map_forbidden(out)
+                        assert map_whitelisted(out)
+                        // A Resize that did make it out must be within bounds.
+                        if out is .Resize { cols, rows, .. } {
+                            assert cols >= RESIZE_MIN_COLS && cols <= RESIZE_MAX_COLS && rows >= RESIZE_MIN_ROWS && rows <= RESIZE_MAX_ROWS
+                        }
+                    }
+                }
+            }
+        }
+        assert produced > 0
+    }
+}
+
+test "task_messages_reach_only_live_sessions" {
+    provide { std.sys.Host } {
+        let live = map_live([("a", "shell"), ("b", "claude")])
+        {
+            let sent: Vec<amber.proto.ControlMsg> = [amber.proto.ControlMsg.GetTasks { request_id: 1, open: map_one("b"), history: true }]
+            assert map_ask(r#"{"t":"tasks","id":1,"open":["b","ghost","b"],"history":true}"#, live) == sent
+        }
+        {
+            let sent: Vec<amber.proto.ControlMsg> = [amber.proto.ControlMsg.TaskAction { request_id: 2, pane: "a", pid: 41, start_time: 7, whole_tree: true, action: .ForceEnd }]
+            assert map_ask(r#"{"t":"task-action","id":2,"name":"a","pid":41,"startTime":7,"wholeTree":true,"action":"force-end"}"#, live) == sent
+        }
+        assert map_ask(r#"{"t":"task-action","id":2,"name":"ghost","pid":41,"startTime":7,"wholeTree":true,"action":"end"}"#, live).len() == 0
+    }
+}
+
+test "closed_history_reopen_requires_a_new_pane_name_and_a_32_hex_id" {
+    provide { std.sys.Host } {
+        let id = "abababababababababababababababab"
+        let live = map_live([("amber-1-1-0-a", "shell")])
+        {
+            let sent: Vec<amber.proto.ControlMsg> = [amber.proto.ControlMsg.ListClosed]
+            assert map_run(.ListClosed, .None, map_live([])) == sent
+        }
+        {
+            let sent: Vec<amber.proto.ControlMsg> = [amber.proto.ControlMsg.ReopenClosed { id: id.clone(), name: "amber-1-1-1-b" }]
+            assert map_run(.ReopenClosed { id: id.clone(), name: "amber-1-1-1-b" }, .None, live) == sent
+        }
+        // A live name must not be reopened over.
+        assert map_run(.ReopenClosed { id: id.clone(), name: "amber-1-1-0-a" }, .None, live).len() == 0
+        assert map_run(.ReopenClosed { id: "not-an-id", name: "amber-1-1-1-b" }, .None, map_live([])).len() == 0
+        assert map_run(.ReopenClosed { id: id.clone(), name: "amber-+1-1-0-b" }, .None, map_live([])).len() == 0
+        {
+            let sent: Vec<amber.proto.ControlMsg> = [amber.proto.ControlMsg.ForgetClosed { id: id.clone() }]
+            assert map_run(.ForgetClosed { id: id.clone() }, .None, map_live([])) == sent
+        }
+        assert map_run(.ForgetClosed { id: "../closed" }, .None, map_live([])).len() == 0
+        let msgs: Vec<BrowserMsg> = [.ListClosed, .ReopenClosed { id: id.clone(), name: "amber-1-1-1-b" }, .ForgetClosed { id: "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd" }]
+        for msg in msgs {
+            for control in map_run(msg, .None, live) {
+                assert !(control is .GetUsage) && !(control is .Snapshot) && !(control is .ReportRunState { .. })
+            }
+        }
+    }
+}
+
+test "no_browser_message_can_reach_get_usage" {
+    provide { std.sys.Host } {
+        // Usage stays on the HTTP route. Closed-history messages are on the
+        // whitelist and still cannot reach these controls.
+        let live = map_live([("a", "shell"), ("b", "claude")])
+        let msgs: Vec<BrowserMsg> = [
+            .Open { name: "a", cursor: .None },
+            .Close { name: "a" },
+            .Focus { name: "a" },
+            .Resize { name: "a", cols: 80, rows: 24 },
+            .ListClosed,
+            .ForgetClosed { id: "abababababababababababababababab" },
+        ]
+        for msg in msgs {
+            for control in map_run(msg, .None, live) {
+                assert !(control is .GetUsage) && !(control is .Snapshot) && !(control is .ReportRunState { .. })
+            }
+        }
+    }
+}

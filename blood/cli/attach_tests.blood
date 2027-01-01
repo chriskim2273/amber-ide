@@ -1,0 +1,615 @@
+namespace amber.attach
+
+// The daemon's side is played on the test's own thread: the client is driven
+// one `turn` at a time, so nothing races. Every wait has a limit.
+
+const ESC_RESET: str = "\x1b[!p\x1b[?1049l\x1b[?25h"
+const WAIT_MS: u64 = 5000u64
+
+struct Harness {
+    server: i32
+    /// Written into to type; -1 once closed.
+    feeder: i32
+    client: Client
+    decoder: amber.proto.Decoder
+    /// How the client ended, once a turn said so.
+    end: Option<ClientEnd>
+    winch: bool
+}
+
+// Two connected descriptors, both the caller's to close.
+fn socket_pair() -> (i32, i32) needs { std.sys.Unix, std.os.Libc } {
+    let made = try std.sys.Unix.pair()
+    match move made {
+        .Ok(ends) => {
+            let (a, b) = move ends
+            (std.os.into_raw(move a), std.os.into_raw(move b))
+        }
+        .Err(_) => {
+            assert false // no socket pair
+            (-1i32, -1i32)
+        }
+    }
+}
+
+fn start_client_full(prefix: Option<u8>, move ui: StatusUi) -> Harness needs { amber.tty.Sys, std.sys.Unix, std.os.Libc } fails { amber.Error } {
+    let (client_sock, server) = socket_pair()
+    let (feeder, stdin_read) = socket_pair()
+    let client = Client.start(client_sock, stdin_read, Output.collect(), "s", prefix, move ui)?
+    Harness { server, feeder, client: move client, decoder: amber.proto.Decoder.new(), end: .None, winch: false }
+}
+
+fn start_client_with(prefix: Option<u8>) -> Harness needs { amber.tty.Sys, std.sys.Unix, std.os.Libc } fails { amber.Error } {
+    start_client_full(prefix, StatusUi.none())?
+}
+
+fn start_client() -> Harness needs { amber.tty.Sys, std.sys.Unix, std.os.Libc } fails { amber.Error } {
+    start_client_with(.Some(DEFAULT_PREFIX))?
+}
+
+fn Harness.turn(mut h: Harness) needs { amber.tty.Sys } fails { amber.Error } {
+    if h.end is .None {
+        let winch = h.winch
+        h.winch = false
+        h.end = h.client.turn(winch)?
+    }
+}
+
+/// Reads at the daemon's end until a frame matches, driving the client.
+fn Harness.server_read_until(mut h: Harness, wanted: amber.proto.Frame -> bool) -> amber.proto.Frame needs { amber.tty.Sys, std.sys.Clock } fails { amber.Error } {
+    let clock = std.time.Timer.start()
+    let buf: Vec<u8> = Vec.filled<u8>(8192, 0u8)
+    loop {
+        while h.decoder.next_frame()? is .Some(frame) {
+            if wanted(frame) {
+                return frame
+            }
+        }
+        let ready = amber.tty.Sys.wait(h.server, -1i32, 0i32)
+        if (ready & 1i32) != 0i32 {
+            let n = amber.tty.read_some(h.server, mut buf)?
+            if n == 0u64 {
+                fail amber.Error { message: "client closed its socket unexpectedly" }
+            }
+            h.decoder.feed(buf.view_of()[0u64..n])
+        } else {
+            h.turn()?
+        }
+        if clock.elapsed_ms() > WAIT_MS {
+            fail amber.Error { message: "server read timed out" }
+        }
+    }
+}
+
+fn Harness.attach_and_initial_resize(mut h: Harness) needs { amber.tty.Sys, std.sys.Clock } fails { amber.Error } {
+    let _ = h.server_read_until({ f => f is .Control(.Attach { .. }) })?
+    let _ = h.server_read_until({ f => f is .Control(.Resize { .. }) })?
+}
+
+fn Harness.finish(mut h: Harness) -> ClientEnd needs { amber.tty.Sys, std.sys.Clock } fails { amber.Error } {
+    let clock = std.time.Timer.start()
+    loop {
+        h.turn()?
+        if h.end is .Some(end) {
+            return end.copy_end()
+        }
+        if clock.elapsed_ms() > WAIT_MS {
+            fail amber.Error { message: "client did not exit" }
+        }
+    }
+}
+
+fn ClientEnd.copy_end(end: ClientEnd) -> ClientEnd {
+    match end {
+        .StdinEof => .StdinEof,
+        .SocketClosed => .SocketClosed,
+        .SessionExit(code) => .SessionExit(code),
+        .Detached => .Detached,
+        .Rejected(message) => .Rejected(message.clone()),
+    }
+}
+
+fn Harness.reply(h: Harness, move message: amber.proto.ControlMsg) needs { amber.tty.Sys } fails { amber.Error } {
+    let bytes = amber.proto.encode(amber.proto.Frame.Control(move message))
+    amber.tty.write_all(h.server, bytes.view_of())?
+}
+
+fn Harness.output_from_daemon(h: Harness, text: str) needs { amber.tty.Sys } fails { amber.Error } {
+    let bytes = amber.proto.encode(amber.proto.Frame.Data { session: "s", bytes: std.bytes.of_str(text) })
+    amber.tty.write_all(h.server, bytes.view_of())?
+}
+
+fn Harness.type_in(h: Harness, bytes: [u8]) needs { amber.tty.Sys } fails { amber.Error } {
+    amber.tty.write_all(h.feeder, bytes)?
+}
+
+fn Harness.close_daemon(mut h: Harness) needs { amber.tty.Sys } {
+    amber.tty.Sys.close(h.server)
+    h.server = -1i32
+}
+
+fn Harness.close_input(mut h: Harness) needs { amber.tty.Sys } {
+    amber.tty.Sys.close(h.feeder)
+    h.feeder = -1i32
+}
+
+fn data_is(frame: amber.proto.Frame, expected: [u8]) -> bool {
+    if frame is .Data { session, bytes } {
+        return session == "s" && bytes.view_of() == expected
+    }
+    false
+}
+
+test "client_exits_when_daemon_closes_socket" {
+    provide { std.sys.Host, std.os.Libc, amber.tty.Sys } {
+        let h = start_client()?
+        h.attach_and_initial_resize()?
+        h.close_daemon()
+        assert h.finish()? == .SocketClosed
+        h.close_input()
+    }
+}
+
+test "client_sends_resize_when_winch_flag_set" {
+    provide { std.sys.Host, std.os.Libc, amber.tty.Sys } {
+        let h = start_client()?
+        h.attach_and_initial_resize()?
+        h.winch = true
+        // A second Resize must arrive without any other traffic.
+        let _ = h.server_read_until({ f => f is .Control(.Resize { .. }) })?
+        h.close_daemon()
+        let _ = h.finish()?
+        h.close_input()
+    }
+}
+
+test "client_surfaces_error_frame_as_rejected" {
+    provide { std.sys.Host, std.os.Libc, amber.tty.Sys } {
+        let h = start_client()?
+        h.attach_and_initial_resize()?
+        h.reply(amber.proto.ControlMsg.Error { msg: "no such session: s" })?
+        assert h.finish()? == .Rejected("no such session: s")
+        h.close_daemon()
+        h.close_input()
+    }
+}
+
+test "client_exits_on_session_exit_frame" {
+    provide { std.sys.Host, std.os.Libc, amber.tty.Sys } {
+        let h = start_client()?
+        h.attach_and_initial_resize()?
+        h.reply(amber.proto.ControlMsg.Exit { name: "s", code: 7i32 })?
+        assert h.finish()? == .SessionExit(7i32)
+        h.close_daemon()
+        h.close_input()
+    }
+}
+
+test "client_exits_on_stdin_eof_and_forwards_input" {
+    provide { std.sys.Host, std.os.Libc, amber.tty.Sys } {
+        let h = start_client()?
+        h.attach_and_initial_resize()?
+        h.type_in(std.bytes.of_str("typed").view_of())?
+        let frame = h.server_read_until({ f => f is .Data { .. } })?
+        assert data_is(frame, std.bytes.of_str("typed").view_of())
+        h.close_input()
+        assert h.finish()? == .StdinEof
+        h.close_daemon()
+    }
+}
+
+test "client_writes_session_output_to_stdout" {
+    provide { std.sys.Host, std.os.Libc, amber.tty.Sys } {
+        let h = start_client()?
+        h.attach_and_initial_resize()?
+        h.output_from_daemon("OUTPUT")?
+        h.reply(amber.proto.ControlMsg.Exit { name: "s", code: 0i32 })?
+        assert h.finish()? == .SessionExit(0i32)
+        let expected = ESC_RESET.concat("OUTPUT")
+        assert h.client.out.captured.view_of() == std.bytes.of_str(expected).view_of()
+        h.close_daemon()
+        h.close_input()
+    }
+}
+
+test "client_attaches_as_raw_client" {
+    // `amber attach` identifies itself so that the daemon can keep an
+    // alternate-screen session's history back. The app attaches without it.
+    provide { std.sys.Host, std.os.Libc, amber.tty.Sys } {
+        let h = start_client()?
+        let frame = h.server_read_until({ f => f is .Control(.Attach { .. }) })?
+        assert frame is .Control(.Attach { .. })
+        if frame is .Control(message) {
+            if message is .Attach { name, raw_client, preview, resume } {
+                assert name == "s"
+                assert raw_client
+                assert !preview
+                assert resume is .None
+            }
+        }
+        h.close_daemon()
+        let _ = h.finish()?
+        h.close_input()
+    }
+}
+
+test "client_sends_focus_before_raw_attach" {
+    provide { std.sys.Host, std.os.Libc, amber.tty.Sys } {
+        let h = start_client()?
+        let first = h.server_read_until({ _f => true })?
+        assert std.json.encode(control_of(first)) == std.json.encode(amber.proto.ControlMsg.Focus { name: "s" })
+        let second = h.server_read_until({ _f => true })?
+        let attach = amber.proto.ControlMsg.Attach { name: "s", raw_client: true, preview: false, resume: .None }
+        assert std.json.encode(control_of(second)) == std.json.encode(attach)
+        h.close_daemon()
+        let _ = h.finish()?
+        h.close_input()
+    }
+}
+
+// A data frame answers a message no test expects, so a mismatch shows.
+fn control_of(move frame: amber.proto.Frame) -> amber.proto.ControlMsg {
+    match move frame {
+        .Control(message) => message,
+        _ => .SnapshotOk,
+    }
+}
+
+test "client_emits_terminal_reset_before_replayed_backlog" {
+    // The reset must come before any replayed byte: the local terminal may
+    // still be where an earlier attach left it.
+    provide { std.sys.Host, std.os.Libc, amber.tty.Sys } {
+        let h = start_client()?
+        h.attach_and_initial_resize()?
+        h.output_from_daemon("BACKLOG")?
+        h.reply(amber.proto.ControlMsg.Exit { name: "s", code: 0i32 })?
+        let _ = h.finish()?
+        let out = std.text.from_utf8_lossy(h.client.out.captured.view_of())
+        assert out.starts_with(ESC_RESET) // terminal reset must precede replayed bytes
+        assert out.ends_with("BACKLOG") // replayed bytes lost
+        h.close_daemon()
+        h.close_input()
+    }
+}
+
+// ---- detach prefix: pure helpers ------------------------------------------
+
+test "resolve_prefix_precedence" {
+    // --no-prefix wins over everything.
+    assert resolve_prefix(true, .Some("C-a")).prefix == .None
+    assert resolve_prefix(false, .Some("C-a")).prefix == .Some(1u8)
+    assert resolve_prefix(false, .Some("c-b")).prefix == .Some(2u8)
+    assert resolve_prefix(false, .Some("none")).prefix == .None
+    assert resolve_prefix(false, .Some("")).prefix == .None
+    let unset = resolve_prefix(false, .None)
+    assert unset.prefix == .Some(DEFAULT_PREFIX)
+    assert unset.warning is .None
+    let bad = resolve_prefix(false, .Some("banana"))
+    assert bad.prefix == .Some(DEFAULT_PREFIX)
+    assert bad.warning is .Some(_)
+}
+
+// Not a Rust test: the warning is word for word.
+test "resolve_prefix_warning_text" {
+    assert resolve_prefix(false, .Some("ban\"ana")).warning == .Some("ignoring invalid AMBER_PREFIX \"ban\\\"ana\"; using Ctrl-b")
+}
+
+test "prefix_key_name_is_human_readable" {
+    assert prefix_key_name(2u8) == "Ctrl-b"
+    assert prefix_key_name(1u8) == "Ctrl-a"
+    assert prefix_key_name(0x7fu8) == "0x7f"
+}
+
+fn info(name: str, alive: bool, updated: u64) -> amber.proto.SessionInfo {
+    slotted(name, alive, updated, 0u32)
+}
+
+fn slotted(name: str, alive: bool, updated: u64, slot: u32) -> amber.proto.SessionInfo {
+    amber.proto.SessionInfo {
+        branch: .None,
+        name: name.clone(),
+        cwd: "/tmp",
+        kind: "shell",
+        alive,
+        updated,
+        title: .None,
+        run_state: .None,
+        claude_id: .None,
+        cols: 80u16,
+        rows: 24u16,
+        slot,
+        protected: false,
+        memory_limit_kb: 0u64,
+        memory_limit_custom: false,
+        paused: .None,
+    }
+}
+
+test "pick_newest_selects_most_recent_live" {
+    assert pick_newest([]) is .None
+    // dead sessions are ignored even if newer.
+    let only_dead: Vec<amber.proto.SessionInfo> = [info("a", false, 99u64)]
+    assert pick_newest(only_dead.view_of()) is .None
+    // greatest `updated` among live wins.
+    let mixed: Vec<amber.proto.SessionInfo> = [info("a", true, 10u64), info("b", true, 30u64), info("c", false, 40u64)]
+    assert pick_newest(mixed.view_of()) == .Some(1u64)
+    // tie on `updated` breaks toward the greater name, deterministically.
+    let tie: Vec<amber.proto.SessionInfo> = [info("a", true, 5u64), info("z", true, 5u64)]
+    assert pick_newest(tie.view_of()) == .Some(1u64)
+}
+
+fn has(hay: [u8], needle: str) -> bool {
+    std.text.from_utf8_lossy(hay).contains(needle)
+}
+
+test "restore_bytes_resets_terminal_modes_on_teardown" {
+    // Non-tty (piped/tests): nothing to restore.
+    assert restore_bytes(StatusUi.none(), 24u16).is_empty()
+
+    // An agent's attach (title on, bar off): no scroll-region reset, but the
+    // mode restore (mouse off, leave the alternate screen) must run.
+    let claude = StatusUi { title: true, bar: false, hint: .None }
+    let out = restore_bytes(claude, 24u16)
+    assert !has(out.view_of(), SCROLL_RESET) // no bar => no scroll reset
+    assert has(out.view_of(), TITLE_POP)
+    assert has(out.view_of(), "\x1b[?1000l") // mouse tracking off
+    assert has(out.view_of(), "\x1b[?1006l") // SGR mouse encoding off
+    assert has(out.view_of(), "\x1b[?2004l") // bracketed paste off
+    assert has(out.view_of(), "\x1b[?1049l") // alternate screen left
+    assert has(out.view_of(), "\x1b[?25h") // cursor shown
+
+    // A shell's attach with the bar: scroll region and reserved row too.
+    let bar = StatusUi { title: true, bar: true, hint: .None }
+    let with_bar = restore_bytes(bar, 24u16)
+    assert has(with_bar.view_of(), SCROLL_RESET)
+    assert has(with_bar.view_of(), "\x1b[?1000l")
+    assert has(with_bar.view_of(), "\x1b[?1049l")
+}
+
+test "pick_by_slot_matches_the_sessions_own_number" {
+    // Slots are the session's own number, not its position: list order is
+    // irrelevant, and a gap stays a gap.
+    let s: Vec<amber.proto.SessionInfo> = [
+        slotted("amber-c", true, 1u64, 4u32),
+        slotted("amber-a", false, 9u64, 1u32),
+        slotted("amber-b", true, 5u64, 2u32),
+    ]
+    assert pick_by_slot(s.view_of(), 1u32) == .Some(1u64) // dead, still addressable
+    assert pick_by_slot(s.view_of(), 2u32) == .Some(2u64)
+    assert pick_by_slot(s.view_of(), 4u32) == .Some(0u64)
+    // A free number resolves to nothing: no positional fallback.
+    assert pick_by_slot(s.view_of(), 3u32) is .None
+    assert pick_by_slot(s.view_of(), 5u32) is .None
+    // 0 is "unassigned" on the wire (older daemon), never a match.
+    assert pick_by_slot(s.view_of(), 0u32) is .None
+    assert pick_by_slot([], 1u32) is .None
+}
+
+test "resolve_name_or_slot_accepts_a_live_name_and_a_slot" {
+    let s: Vec<amber.proto.SessionInfo> = [slotted("amber-c", true, 1u64, 2u32), slotted("work", true, 2u64, 1u32)]
+    assert resolve_name_or_slot("work", s.view_of()) == .Ok("work")
+    assert resolve_name_or_slot("2", s.view_of()) == .Ok("amber-c")
+    assert resolve_name_or_slot("1", s.view_of()) == .Ok("work")
+}
+
+test "resolve_name_or_slot_errors_on_a_missing_name_or_slot" {
+    let s: Vec<amber.proto.SessionInfo> = [slotted("work", true, 1u64, 1u32)]
+    assert resolve_name_or_slot("ghost", s.view_of()) == .Err("no such session: ghost")
+    assert resolve_name_or_slot("9", s.view_of()) == .Err("no session with slot 9 (see `amber ls`)")
+    assert resolve_name_or_slot("0", s.view_of()) == .Err("no session with slot 0 (see `amber ls`)")
+}
+
+fn scanned_is(r: ScanResult, forward: str, armed: bool, detach: bool) -> bool {
+    r.forward.view_of() == std.bytes.of_str(forward).view_of() && r.armed == armed && r.detach == detach
+}
+
+test "scan_prefix_bindings" {
+    let p = DEFAULT_PREFIX // 0x02
+    // plain bytes pass through, prefix disarmed.
+    assert scanned_is(scan_prefix(std.bytes.of_str("abc").view_of(), p, false), "abc", false, false)
+    // prefix + d = detach, forwarding the bytes seen before it.
+    let r = scan_prefix(std.bytes.of_str("ab\x02d").view_of(), p, false)
+    assert r.detach
+    assert r.forward.view_of() == std.bytes.of_str("ab").view_of()
+    // prefix + prefix = one literal prefix byte.
+    assert scanned_is(scan_prefix(std.bytes.of_str("\x02\x02").view_of(), p, false), "\x02", false, false)
+    // prefix + unbound key = drop both.
+    assert scanned_is(scan_prefix(std.bytes.of_str("\x02x").view_of(), p, false), "", false, false)
+    // trailing prefix leaves the scanner armed for the next chunk.
+    assert scanned_is(scan_prefix(std.bytes.of_str("x\x02").view_of(), p, false), "x", true, false)
+    // an armed scanner completes the command from the next chunk.
+    let armed = scan_prefix(std.bytes.of_str("d").view_of(), p, true)
+    assert armed.detach
+    assert armed.forward.is_empty()
+}
+
+// ---- detach prefix: through the client event loop -------------------------
+
+test "client_detaches_on_prefix_d" {
+    provide { std.sys.Host, std.os.Libc, amber.tty.Sys } {
+        let h = start_client()?
+        h.attach_and_initial_resize()?
+        h.type_in(std.bytes.of_str("\x02d").view_of())?
+        // The daemon side must see a Detach...
+        let frame = h.server_read_until({ f => f is .Control(.Detach { .. }) })?
+        assert std.json.encode(control_of(move frame)) == std.json.encode(amber.proto.ControlMsg.Detach { name: "s" })
+        // ...and the client ends with Detached.
+        assert h.finish()? == .Detached
+        h.close_daemon()
+        h.close_input()
+    }
+}
+
+test "client_detaches_when_prefix_split_across_reads" {
+    // The prefix and the `d` arrive in separate reads: the armed flag must
+    // survive between turns.
+    provide { std.sys.Host, std.os.Libc, amber.tty.Sys } {
+        let h = start_client()?
+        h.attach_and_initial_resize()?
+        h.type_in(std.bytes.of_str("\x02").view_of())?
+        // One turn consumes the lone prefix.
+        h.turn()?
+        assert h.end is .None
+        h.type_in(std.bytes.of_str("d").view_of())?
+        let frame = h.server_read_until({ f => f is .Control(.Detach { .. }) })?
+        assert std.json.encode(control_of(move frame)) == std.json.encode(amber.proto.ControlMsg.Detach { name: "s" })
+        assert h.finish()? == .Detached
+        h.close_daemon()
+        h.close_input()
+    }
+}
+
+test "client_sends_literal_prefix_on_double_prefix" {
+    provide { std.sys.Host, std.os.Libc, amber.tty.Sys } {
+        let h = start_client()?
+        h.attach_and_initial_resize()?
+        h.type_in(std.bytes.of_str("\x02\x02").view_of())?
+        let frame = h.server_read_until({ f => f is .Data { .. } })?
+        assert data_is(frame, std.bytes.of_str("\x02").view_of())
+        h.close_input()
+        assert h.finish()? == .StdinEof
+        h.close_daemon()
+    }
+}
+
+test "client_forwards_raw_prefix_when_interception_disabled" {
+    // With no prefix, a raw prefix byte is ordinary input.
+    provide { std.sys.Host, std.os.Libc, amber.tty.Sys } {
+        let h = start_client_with(.None)?
+        h.attach_and_initial_resize()?
+        h.type_in(std.bytes.of_str("\x02d").view_of())?
+        let frame = h.server_read_until({ f => f is .Data { .. } })?
+        assert data_is(frame, std.bytes.of_str("\x02d").view_of())
+        h.close_input()
+        assert h.finish()? == .StdinEof
+        h.close_daemon()
+    }
+}
+
+// ---- session indicator: pure helpers --------------------------------------
+
+fn char_count(text: str) -> u64 {
+    let n = 0u64
+    let at = 0u64
+    while at < text.len() {
+        at += std.text.decode_char(text, at).len
+        n += 1u64
+    }
+    n
+}
+
+test "render_status_line_pads_and_truncates" {
+    let line = render_status_line("work", 30u16, .Some("Ctrl-b"))
+    assert char_count(line) == 30u64
+    assert line.starts_with("amber: work · Ctrl-b d detach")
+    let plain = render_status_line("work", 20u16, .None)
+    assert char_count(plain) == 20u64
+    assert plain.starts_with("amber: work")
+    let narrow = render_status_line("a-very-long-session-name", 10u16, .Some("Ctrl-b"))
+    assert char_count(narrow) == 10u64
+    assert narrow == "amber: a-v"
+}
+
+fn fed(mut t: AltScreenTracker, text: str) -> bool {
+    t.feed(std.bytes.of_str(text).view_of())
+}
+
+test "alt_screen_tracker_toggles_on_relevant_modes" {
+    let t = AltScreenTracker.new()
+    assert !t.is_alt()
+    assert fed(mut t, "\x1b[?1049h") // enter
+    assert t.is_alt()
+    assert !fed(mut t, "\x1b[?1049l") // leave
+    assert !t.is_alt()
+    // Combined parameters still toggle.
+    assert fed(mut t, "\x1b[?1;1049h")
+    // Legacy 47 / 1047 too.
+    assert !fed(mut t, "\x1b[?1047l")
+    // Cursor visibility does not toggle.
+    let _ = fed(mut t, "\x1b[?25h")
+    assert !t.is_alt()
+}
+
+// Not a Rust test: the parameter is compared as text there, so a leading zero
+// or a longer number is another mode.
+test "alt_screen_tracker_compares_whole_parameters" {
+    let t = AltScreenTracker.new()
+    assert !fed(mut t, "\x1b[?047h\x1b[?01049h\x1b[?104900000000000000001049h\x1b[?10490h")
+    assert fed(mut t, "\x1b[?47;h")
+}
+
+test "alt_screen_tracker_handles_split_sequences" {
+    let t = AltScreenTracker.new()
+    let _ = fed(mut t, "\x1b[?10")
+    let _ = fed(mut t, "49")
+    assert fed(mut t, "h")
+    assert t.is_alt()
+}
+
+test "nest_refusal_gates_on_env_and_force" {
+    assert nest_refusal(.None, false) is .None
+    assert nest_refusal(.Some("work"), false) is .Some(_)
+    // --force / AMBER_ALLOW_NEST overrides.
+    assert nest_refusal(.Some("work"), true) is .None
+}
+
+test "next_session_name_takes_the_lowest_free_number" {
+    assert next_session_name([]) == "s1"
+    let two: Vec<str> = ["s1", "s2"]
+    assert next_session_name(two.view_of()) == "s3"
+    // A hole left by a killed session is reused, and names outside the `s<n>`
+    // family never block one.
+    let taken: Vec<str> = ["s1", "s3", "amber-1-1-0-x"]
+    assert next_session_name(taken.view_of()) == "s2"
+}
+
+// ---- session indicator: through the client event loop ---------------------
+
+// Off a terminal the size is 80x24, as in the Rust build's test.
+test "bar_reserves_a_row_in_the_initial_resize" {
+    provide { std.sys.Host, std.os.Libc, amber.tty.Sys } {
+        let ui = StatusUi { title: true, bar: true, hint: .Some("Ctrl-b") }
+        let h = start_client_full(.Some(DEFAULT_PREFIX), move ui)?
+        let resize = h.server_read_until({ f => f is .Control(.Resize { .. }) })?
+        assert resize is .Control(.Resize { .. })
+        if resize is .Control(message) {
+            if message is .Resize { rows: sent, .. } {
+                assert sent == 23u16
+            }
+        }
+        h.close_daemon()
+        let _ = h.finish()?
+        h.close_input()
+    }
+}
+
+test "no_bar_uses_full_height_and_emits_no_scroll_region" {
+    provide { std.sys.Host, std.os.Libc, amber.tty.Sys } {
+        let h = start_client_full(.Some(DEFAULT_PREFIX), StatusUi.none())?
+        let resize = h.server_read_until({ f => f is .Control(.Resize { .. }) })?
+        assert resize is .Control(.Resize { .. })
+        if resize is .Control(message) {
+            if message is .Resize { rows: sent, .. } {
+                assert sent == 24u16
+            }
+        }
+        h.reply(amber.proto.ControlMsg.Exit { name: "s", code: 0i32 })?
+        assert h.finish()? == .SessionExit(0i32)
+        // no-bar attach must not emit a scroll-region reset
+        assert !has(h.client.out.captured.view_of(), SCROLL_RESET)
+        h.close_daemon()
+        h.close_input()
+    }
+}
+
+// Rust asks with `var_os`: a value that is not UTF-8 counts as set.
+test "allow_nest_is_set_by_any_value" {
+    let bytes = std.sys.EnvMap.empty().set_bytes(std.bytes.of_str("AMBER_ALLOW_NEST").view_of(), [255u8])?
+    provide { std.sys.Env.Fixed(move bytes) } {
+        assert nest_allowed()
+    }
+    let none = std.sys.EnvMap.empty()
+    provide { std.sys.Env.Fixed(move none) } {
+        assert !nest_allowed()
+    }
+}

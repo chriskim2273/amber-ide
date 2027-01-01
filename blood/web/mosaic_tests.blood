@@ -1,0 +1,527 @@
+namespace amber.mosaic
+
+priv const SIDECAR: str = r#"{
+      "version": 1,
+      "activeWorkspace": 1,
+      "fontSize": 14,
+      "workspaces": {
+        "1": {
+          "activeTab": 2,
+          "label": "main",
+          "tabOrder": [2, 1],
+          "tabs": {
+            "1": { "tree": { "kind": "leaf", "paneId": "amber-1-1-0-aa" } },
+            "2": {
+              "label": "api",
+              "tree": {
+                "kind": "split", "dir": "h", "ratio": 0.6,
+                "a": { "kind": "leaf", "paneId": "amber-1-2-0-bb" },
+                "b": {
+                  "kind": "split", "dir": "v", "ratio": 0.5,
+                  "a": { "kind": "leaf", "paneId": "amber-1-2-1-cc" },
+                  "b": { "kind": "leaf", "paneId": "editor-1-2-2-dd" }
+                }
+              }
+            }
+          }
+        }
+      },
+      "frozen": { "amber-1-1-0-aa": { "note": "parked" } },
+      "editors": { "editor-1-2-2-dd": { "ws": 1, "tab": 2, "ord": 2, "path": null } },
+      "recentFiles": ["/home/me/secret.txt"]
+    }"#
+
+priv fn temp_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.test.TempDir.with_prefix("amber-mosaic")?
+    std.test.TempDir.keep(move dir)
+}
+
+priv fn sidecar_path(root: str) -> str {
+    std.path.join(root, amber.layout_file.LAYOUT_FILE)
+}
+
+priv fn write_str(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(text)
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn write(path: str, byte: u8, len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes: Vec<u8> = Vec.filled(len, byte)
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn parsed(text: str) -> LayoutFile {
+    match parse_layout(text) {
+        .Some(f) => f.clone(),
+        .None => {
+            assert false // "the sidecar does not parse"
+            LayoutFile.empty()
+        }
+    }
+}
+
+priv fn sess(name: str) -> amber.proto.SessionInfo {
+    amber.proto.SessionInfo {
+        name: name.clone(),
+        cwd: "/tmp",
+        kind: "shell",
+        alive: true,
+        title: .None,
+        branch: .None,
+        updated: 0,
+        run_state: .None,
+        claude_id: .None,
+        cols: 80,
+        rows: 24,
+        slot: 0,
+        protected: false,
+        memory_limit_kb: 0,
+        memory_limit_custom: false,
+        paused: .None,
+    }
+}
+
+priv fn sessions(names: [str]) -> Vec<amber.proto.SessionInfo> {
+    let out: Vec<amber.proto.SessionInfo> = []
+    for name in names {
+        out.push(sess(name))
+    }
+    out
+}
+
+priv fn rendered(f: LayoutFile, names: [str]) -> amber.json.Value {
+    let live = sessions(names)
+    render(f, live.view_of())
+}
+
+priv fn at(v: amber.json.Value, key: str) -> amber.json.Value {
+    match v.get(key) {
+        .Some(found) => found.clone(),
+        .None => {
+            assert false // "no such key"
+            amber.json.Value.Null
+        }
+    }
+}
+
+priv fn list(v: amber.json.Value) -> Vec<amber.json.Value> {
+    match v {
+        .List { items } => items.clone(),
+        _ => {
+            assert false // "not a list"
+            Vec.new<amber.json.Value>()
+        }
+    }
+}
+
+priv fn nth(v: amber.json.Value, i: u64) -> amber.json.Value {
+    let items = list(v)
+    assert i < items.len()
+    items[i].clone()
+}
+
+priv fn text(v: amber.json.Value) -> str {
+    match v.as_str() {
+        .Some(s) => s.clone(),
+        .None => {
+            assert false // "not a string"
+            ""
+        }
+    }
+}
+
+priv fn number(v: amber.json.Value) -> u64 {
+    match v.as_u64() {
+        .Some(n) => n,
+        .None => {
+            assert false // "not a number"
+            0
+        }
+    }
+}
+
+priv fn float(v: amber.json.Value) -> f64 {
+    match v {
+        .Number { text } => {
+            let found: Option<f64> = try std.num.parse_f64(text)
+            assert found.is_some()
+            found ?? 0.0
+        }
+        _ => {
+            assert false // "not a number"
+            0.0
+        }
+    }
+}
+
+priv fn near(a: f64, b: f64) -> bool {
+    a - b < 0.000001 && b - a < 0.000001
+}
+
+priv fn workspace(f: LayoutFile, key: str) -> WsLayout {
+    match f.workspaces.get_view(key) {
+        .Some(w) => w.to_owned(),
+        .None => {
+            assert false // "no such workspace"
+            WsLayout { active_tab: 0, tabs: Map.new<str, TabLayout>(), label: .None, tab_order: .None }
+        }
+    }
+}
+
+priv fn tab(w: WsLayout, key: str) -> TabLayout {
+    match w.tabs.get_view(key) {
+        .Some(t) => t.to_owned(),
+        .None => {
+            assert false // "no such tab"
+            TabLayout { tree: .None, label: .None }
+        }
+    }
+}
+
+test "parses_the_real_sidecar_shape_including_nested_boxed_splits" {
+    let f = parsed(SIDECAR)
+    assert f.active_workspace == 1
+    let ws = workspace(f, "1")
+    assert ws.active_tab == 2
+    assert ws.label == .Some("main")
+    let order: Vec<u32> = [2, 1]
+    assert ws.tab_order == .Some(order)
+
+    // Tab 1: a bare leaf.
+    let t1 = tab(ws, "1")
+    match t1.tree {
+        .Some(.Leaf { pane_id }) => assert pane_id == "amber-1-1-0-aa",
+        _ => assert false, // "expected leaf"
+    }
+
+    // Tab 2: nested recursion through an internally tagged enum.
+    let t2 = tab(ws, "2")
+    assert t2.label == .Some("api")
+    match t2.tree {
+        .Some(.Split { dir, ratio, a, b }) => {
+            assert dir == "h"
+            assert near(ratio.to_f64(), 0.6f32.to_f64())
+            assert a.view() is .Leaf { .. }
+            assert b.view() is .Split { .. }
+        }
+        _ => assert false, // "expected split"
+    }
+
+    assert f.frozen.contains_str("amber-1-1-0-aa")
+}
+
+priv fn assert_degraded(f: LayoutFile) {
+    assert f.workspaces.len() == 0
+    // A degraded layout has activeWorkspace == 1.
+    assert f.active_workspace == 1
+}
+
+test "a_missing_or_malformed_sidecar_degrades_to_empty_rather_than_erroring" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp_dir()?
+        // Missing entirely.
+        assert_degraded(load(dir))
+        // Present but not JSON.
+        write_str(sidecar_path(dir), "{ this is not json")?
+        assert_degraded(load(dir))
+        // Present, valid JSON, wrong shape.
+        write_str(sidecar_path(dir), "[1,2,3]")?
+        assert_degraded(load(dir))
+    }
+}
+
+test "load_reads_the_sidecar_from_the_state_root" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp_dir()?
+        write_str(sidecar_path(dir), SIDECAR)?
+        let f = load(dir)
+        assert f.workspaces.len() == 1
+        assert f.active_workspace == 1
+    }
+}
+
+/// No sidecar, or one that parses and has workspaces.
+priv fn real_sidecar_ok() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(home) = std.sys.Env.var("HOME") else {
+        return true
+    }
+    let path = std.path.join(home, ".local/state/amber-ide/ui-layout.json")
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = read else {
+        return true
+    }
+    match parse_layout(raw) {
+        .Some(f) => f.workspaces.len() > 0,
+        .None => false,
+    }
+}
+
+test "parses_this_machines_real_sidecar_if_present" {
+    provide { std.sys.Host, std.os.Libc } {
+        assert real_sidecar_ok()
+    }
+}
+
+test "defaults_active_tab_and_workspace_to_1_when_missing" {
+    let f = parsed(r#"{"version": 1, "workspaces": {"1": {"tabs": {}}}}"#)
+    assert f.active_workspace == 1
+    assert workspace(f, "1").active_tab == 1
+}
+
+test "accepts_version_2_sidecar_and_ignores_tab_browser_metadata" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp_dir()?
+        write_str(sidecar_path(dir), r#"{"version":2,"activeWorkspace":2,"browserRevision":7,"workspaces":{"2":{"activeTab":3,"tabs":{"3":{"label":"work","browser":{"id":"browser-0123456789abcdef0123456789abcdef","width":420,"collapsed":false},"tree":null}}}}}"#)?
+        let f = load(dir)
+        assert f.version == 2
+        assert f.active_workspace == 2
+        let ws = workspace(f, "2")
+        assert ws.active_tab == 3
+        assert tab(ws, "3").label == .Some("work")
+    }
+}
+
+test "rejects_sidecar_with_missing_version_key" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp_dir()?
+        // A valid shape with one workspace, but no version (0, invalid).
+        write_str(sidecar_path(dir), r#"{"activeWorkspace": 1, "workspaces": {"1": {"activeTab": 1, "tabs": {}}}}"#)?
+        assert_degraded(load(dir))
+    }
+}
+
+test "app_local_leaves_are_pruned_and_their_parent_collapses" {
+    // `editor-1-2-2-dd` is not a daemon session, so its split collapses to its
+    // sibling `amber-1-2-1-cc`.
+    let v = rendered(parsed(SIDECAR), ["amber-1-1-0-aa", "amber-1-2-0-bb", "amber-1-2-1-cc"])
+    let tab2 = nth(at(nth(at(v, "workspaces"), 0), "tabs"), 0)
+    assert number(at(tab2, "tab")) == 2
+    let tree = at(tab2, "tree")
+    assert text(at(tree, "kind")) == "split"
+    // The surviving split keeps the sidecar's own dir and ratio.
+    assert text(at(tree, "dir")) == "h"
+    assert near(float(at(tree, "ratio")), 0.6)
+    assert text(at(at(tree, "a"), "paneId")) == "amber-1-2-0-bb"
+    // The nested split is gone: b is now the surviving sibling leaf.
+    assert text(at(at(tree, "b"), "kind")) == "leaf"
+    assert text(at(at(tree, "b"), "paneId")) == "amber-1-2-1-cc"
+}
+
+test "a_tab_of_only_app_local_panes_is_omitted_not_emitted_empty" {
+    let f = parsed(r#"{ "activeWorkspace": 1, "workspaces": { "1": { "activeTab": 1, "tabs": {
+        "1": { "tree": { "kind": "leaf", "paneId": "amber-1-1-0-aa" } },
+        "2": { "tree": { "kind": "leaf", "paneId": "browser-1-2-0-zz" } } } } } }"#)
+    // The Rust sidecar of this test has no `version`; `render` then falls back
+    // to the empty layout and places the session by its name.
+    let v = rendered(f, ["amber-1-1-0-aa"])
+    let tabs = list(at(nth(at(v, "workspaces"), 0), "tabs"))
+    assert tabs.len() == 1
+    assert number(at(tabs[0], "tab")) == 1
+}
+
+test "a_workspace_whose_every_tab_prunes_away_is_omitted" {
+    let f = parsed(r#"{ "activeWorkspace": 1, "workspaces": {
+        "1": { "activeTab": 1, "tabs": { "1": { "tree": { "kind": "leaf", "paneId": "amber-1-1-0-aa" } } } },
+        "2": { "activeTab": 1, "tabs": { "1": { "tree": { "kind": "leaf", "paneId": "editor-2-1-0-zz" } } } } } }"#)
+    let v = rendered(f, ["amber-1-1-0-aa"])
+    let wss = list(at(v, "workspaces"))
+    assert wss.len() == 1
+    assert number(at(wss[0], "ws")) == 1
+}
+
+test "a_session_absent_from_the_sidecar_is_appended_to_its_name_encoded_tab" {
+    // The reboot-restored or just-created case: the daemon lists a pane the
+    // sidecar has never seen. It must still appear, split evenly.
+    let f = parsed(r#"{ "activeWorkspace": 1, "workspaces": { "1": { "activeTab": 1, "tabs": {
+        "1": { "tree": { "kind": "leaf", "paneId": "amber-1-1-0-aa" } } } } } }"#)
+    let v = rendered(f, ["amber-1-1-0-aa", "amber-1-1-1-new"])
+    let tree = at(nth(at(nth(at(v, "workspaces"), 0), "tabs"), 0), "tree")
+    assert text(at(tree, "kind")) == "split"
+    // `append_leaf`'s constants, asserted on the emitted JSON.
+    assert text(at(tree, "dir")) == "h"
+    assert near(float(at(tree, "ratio")), 0.66f32.to_f64())
+    assert text(at(at(tree, "a"), "paneId")) == "amber-1-1-0-aa"
+    assert text(at(at(tree, "b"), "paneId")) == "amber-1-1-1-new"
+}
+
+test "a_session_in_a_workspace_the_sidecar_never_recorded_still_appears" {
+    let v = rendered(LayoutFile.empty(), ["amber-3-2-0-xx"])
+    let ws = nth(at(v, "workspaces"), 0)
+    assert number(at(ws, "ws")) == 3
+    let first = nth(at(ws, "tabs"), 0)
+    assert number(at(first, "tab")) == 2
+    assert text(at(at(first, "tree"), "paneId")) == "amber-3-2-0-xx"
+}
+
+test "non_pane_session_names_are_not_shown_anywhere" {
+    // A bare-`amber` CLI session (`s2`) belongs to no workspace.
+    let v = rendered(LayoutFile.empty(), ["s2"])
+    assert list(at(v, "workspaces")).len() == 0
+}
+
+test "tabs_follow_taborder_and_carry_their_labels" {
+    let v = rendered(parsed(SIDECAR), ["amber-1-1-0-aa", "amber-1-2-0-bb", "amber-1-2-1-cc"])
+    let ws = nth(at(v, "workspaces"), 0)
+    let tabs = at(ws, "tabs")
+    // tabOrder is [2, 1].
+    assert number(at(nth(tabs, 0), "tab")) == 2
+    assert text(at(nth(tabs, 0), "label")) == "api"
+    assert number(at(nth(tabs, 1), "tab")) == 1
+    assert text(at(ws, "label")) == "main"
+    assert number(at(v, "activeWorkspace")) == 1
+    assert number(at(ws, "activeTab")) == 2
+}
+
+test "parses_pane_names_and_rejects_everything_else" {
+    assert parse_pane_name("amber-1-2-3-ab12") == .Some((1, 2, 3))
+    assert parse_pane_name("s2").is_none()
+    assert parse_pane_name("browser-1-2-3-ab").is_none()
+    assert parse_pane_name("amber-1-2-3").is_none()
+    assert parse_pane_name("amber-1-2-3-ab-cd").is_none()
+    assert parse_pane_name("amber-1-2-3-").is_none()
+    assert parse_pane_name("amber-x-2-3-ab").is_none()
+    // The JS grammar this mirrors takes no leading `+`.
+    assert parse_pane_name("amber-+1-2-3-ab").is_none()
+}
+
+test "frozen_names_are_emitted_but_notes_never_are" {
+    let v = rendered(parsed(SIDECAR), ["amber-1-1-0-aa"])
+    let frozen = list(at(v, "frozen"))
+    let found = false
+    for name in frozen {
+        found = found || text(name) == "amber-1-1-0-aa"
+    }
+    assert found
+    // The note text must not leak into the payload.
+    assert !v.to_compact().contains("parked")
+}
+
+priv fn repeated(byte: u8, len: u64) -> str {
+    let bytes: Vec<u8> = Vec.filled(len, byte)
+    let found: Option<str> = match (try std.text.from_utf8_slice(bytes.view_of())) {
+        .Ok(text) => .Some(text.clone()),
+        .Err(_) => .None,
+    }
+    assert found.is_some()
+    found ?? ""
+}
+
+priv fn joined(parts: Vec<str>, between: str) -> str {
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 {
+            out.push(between)
+        }
+        out.push(parts[i])
+    }
+    out
+}
+
+priv const LEAF: str = r#"{"kind":"leaf","paneId":"amber-1-1-0-x"}"#
+
+priv fn balanced(leaves: u64, mut next: u64, mut out: Vec<str>) {
+    if leaves == 1 {
+        let id = next
+        next += 1
+        out.push("{\"kind\":\"leaf\",\"paneId\":\"amber-1-1-$id-x\"}")
+        return
+    }
+    let left = leaves / 2
+    let right = leaves - left
+    out.push("{\"kind\":\"split\",\"dir\":\"v\",\"ratio\":0.5,\"a\":")
+    balanced(left, mut next, mut out)
+    out.push(",\"b\":")
+    balanced(right, mut next, mut out)
+    out.push("}")
+}
+
+priv fn one_tree(tree: str) -> str {
+    "{\"version\":1,\"workspaces\":{\"1\":{\"tabs\":{\"1\":{\"tree\":$tree}}}}}"
+}
+
+test "rejects_wide_maps_deep_trees_and_large_tree_counts_before_rendering" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp_dir()?
+        let wide: Vec<str> = []
+        for i in 0..257 {
+            wide.push("\"$i\":{\"tabs\":{}}")
+        }
+        let all = joined(wide, ",")
+        write_str(sidecar_path(dir), "{\"version\":1,\"workspaces\":{$all}}")?
+        assert load(dir).workspaces.len() == 0
+
+        let deep: str = LEAF
+        for _ in 0..64 {
+            deep = "{\"kind\":\"split\",\"dir\":\"h\",\"ratio\":0.5,\"a\":$deep,\"b\":$LEAF}"
+        }
+        write_str(sidecar_path(dir), one_tree(deep))?
+        assert load(dir).workspaces.len() == 0
+
+        let parts: Vec<str> = []
+        let next: u64 = 0
+        balanced(amber.layout_file.LAYOUT_MAX_TREE_NODES / 2 + 1, mut next, mut parts)
+        write_str(sidecar_path(dir), one_tree(joined(parts, "")))?
+        assert load(dir).workspaces.len() == 0
+    }
+}
+
+test "rejects_oversized_maps_and_relevant_strings" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp_dir()?
+        let frozen: Vec<str> = []
+        for i in 0..amber.layout_file.LAYOUT_MAX_MAP_ENTRIES + 1 {
+            frozen.push("\"amber-1-1-0-$i\":{}")
+        }
+        let entries = joined(frozen, ",")
+        write_str(sidecar_path(dir), "{\"version\":1,\"frozen\":{$entries}}")?
+        assert load(dir).frozen.len() == 0
+
+        let long = repeated('x', amber.layout_file.LAYOUT_MAX_STRING_BYTES + 1)
+        write_str(sidecar_path(dir), "{\"version\":1,\"workspaces\":{\"1\":{\"label\":\"$long\",\"tabs\":{}}}}")?
+        assert load(dir).workspaces.len() == 0
+    }
+}
+
+test "cached_fallback_refreshes_when_a_sidecar_is_replaced" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp_dir()?
+        let cache = LayoutCache.new()
+        assert cache.load(dir).workspaces.len() == 0
+        write_str(sidecar_path(dir), r#"{"version":1,"workspaces":{"1":{"tabs":{"1":{"label":"cached"}}}}}"#)?
+        let fresh = cache.load(dir)
+        assert tab(workspace(fresh, "1"), "1").label == .Some("cached")
+        write(sidecar_path(dir), 'x', amber.layout_file.LAYOUT_FILE_MAX_BYTES + 1)?
+        assert cache.load(dir).workspaces.len() == 0
+    }
+}
+
+test "malformed_or_oversized_sidecars_degrade_to_the_default_layout" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp_dir()?
+        write(sidecar_path(dir), '{', amber.layout_file.LAYOUT_FILE_MAX_BYTES + 1)?
+        assert_degraded(load(dir))
+        write_str(sidecar_path(dir), "{not-json")?
+        assert_degraded(load(dir))
+    }
+}
+
+priv fn load_error(path: str) -> Option<amber.layout_file.ReadError> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let found: Result<Option<str>, amber.layout_file.ReadError> = try amber.layout_file.read_bounded_regular_file(path)
+    match move found {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e.clone()),
+    }
+}
+
+test "sidecar_symlink_and_grown_replacement_are_rejected_by_the_shared_loader" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp_dir()?
+        let target = std.path.join(dir, "target")
+        write_str(target, "{}\n")?
+        std.os.symlink(target, sidecar_path(dir))?
+        assert load_error(sidecar_path(dir)) == .Some(amber.layout_file.ReadError.Symlink)
+        std.sys.Fs.remove(sidecar_path(dir))?
+        write(sidecar_path(dir), 'x', amber.layout_file.LAYOUT_FILE_MAX_BYTES + 6)?
+        assert load_error(sidecar_path(dir)) == .Some(amber.layout_file.ReadError.TooLarge)
+    }
+}

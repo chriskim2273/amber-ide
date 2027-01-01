@@ -1,0 +1,81 @@
+namespace amber.webctl
+
+priv fn exec_lines(unit: str) -> u64 {
+    let n: u64 = 0
+    for line in unit.lines() {
+        if line.starts_with("ExecStart=") {
+            n += 1u64
+        }
+    }
+    n
+}
+
+test "systemd_unit_carries_bin_and_port" {
+    let bin = "/home/u/.local/bin/amber"
+    let u = render_systemd_unit(bin, 7717u16)
+    assert u.contains("ExecStart=$bin web --port 7717")
+    assert u.contains("WantedBy=default.target")
+    assert u.contains("Wants=amber.service")
+    // %h expansion must be GONE: we write an absolute path, because the
+    // packaged app may install the binary somewhere else entirely.
+    assert !u.contains("%h/.local/bin/amber")
+}
+
+test "systemd_rewrite_survives_a_reformatted_template" {
+    let u = render_systemd_unit("/x/amber", 9999u16)
+    assert exec_lines(u) == 1u64
+    assert u.contains("--port 9999")
+}
+
+test "launchd_plist_carries_bin_and_port" {
+    provide { std.sys.Host } {
+        let p = render_launchd_plist("/opt/amber", 9001u16)
+        assert p.contains("<string>/opt/amber</string>")
+        assert p.contains("<string>9001</string>")
+        assert p.contains("<string>com.amber-ide.web</string>")
+        assert !p.contains("__AMBER_BIN__")
+    }
+}
+
+test "plist_log_path_is_absolute_under_the_home" {
+    let p = render_launchd_plist_with_home("/x/amber", 7717u16, "/Users/u")
+    assert p.contains("<string>/Users/u/Library/Logs/amber-web.log</string>")
+    assert !p.contains("__HOME__")
+}
+
+test "plist_port_is_rewritten_positionally_after_the_flag" {
+    provide { std.sys.Host } {
+        let p = render_launchd_plist("/x/amber", 9999u16)
+        assert p.contains("<string>--port</string>")
+        assert p.contains("<string>9999</string>")
+        assert !p.contains("<string>7717</string>")
+    }
+}
+
+test "unit_path_is_under_the_users_home" {
+    let home = "/home/u"
+    let p = unit_path(home)
+    assert p.starts_with(home)
+    assert p.ends_with("/.config/systemd/user/amber-web.service")
+}
+
+test "lifecycle_argv_names_the_web_unit_only" {
+    let all: Vec<Argv> = [start_argv(), stop_argv(), restart_argv(), is_active_argv()]
+    for a in all {
+        let args = std.text.join(a.args, " ")
+        let joined = "${a.cmd} $args"
+        assert joined.contains("amber-web") || joined.contains("com.amber-ide.web")
+        // `amber-web.service` contains `amber.service` as a substring, so the
+        // daemon-unit check has to be word-accurate.
+        for word in joined.split(" ") {
+            assert word != "amber.service"
+        }
+    }
+}
+
+test "embedded unit templates are the files the Rust build embeds" {
+    provide { std.sys.Host } {
+        assert std.sys.Fs.read_text("../infra/daemon/amber-web.service")? == SYSTEMD_TEMPLATE
+        assert std.sys.Fs.read_text("../infra/daemon/com.amber-ide.web.plist.in")? == LAUNCHD_TEMPLATE
+    }
+}

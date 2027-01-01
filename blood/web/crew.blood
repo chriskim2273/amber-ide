@@ -1,0 +1,185 @@
+/// The threads of `amber web`. Each is announced to the main thread, which
+/// reaps it. A trapped thread runs no cleanup of its own, so `OnTrap` says what
+/// main does instead: it costs one browser connection or one viewer.
+namespace amber.web
+
+pub const RESTARTS: u32 = 3
+
+/// So many passes of main without a thread that came or went, and it sleeps
+/// longer: a browser that only watches costs no wake-ups.
+const BUSY_PASSES: u32 = 100
+
+@derive(Copy)
+pub enum OnTrap {
+    /// The daemon link: restarted, then the program ends.
+    Link
+    /// The poll thread: restarted, then left off.
+    Ticker
+    /// A connection thread; drops the browser it registered.
+    Conn { conn: u64 }
+    /// A browser's writer. `fd` is main's own hold of the socket.
+    Writer { client: u64, fd: i32 }
+    /// A daemon link's writer. `fd` is main's own hold of that socket.
+    Upstream { generation: u64, fd: i32 }
+    Viewer { client: u64, generation: u64 }
+}
+
+pub enum Note {
+    Started { worker: amber.host.Worker, on_trap: OnTrap }
+    /// The connection thread `conn` now stands for this client.
+    Registered { conn: u64, client: u64 }
+}
+
+/// Starts a thread and tells main about it. `fds` are closed with it.
+pub fn launch(
+    name: str,
+    move work: amber.host.Work,
+    move fds: Vec<i32>,
+    on_trap: OnTrap,
+    notes: std.sync.Sink<Note>,
+) needs { std.sys.Threads, std.os.Libc, std.sys.Fs, amber.host.Native } fails { amber.Error } {
+    let worker: amber.host.Worker = amber.host.spawn(name, move work, move fds)?
+    // Refused only when main has stopped listening, which is at exit.
+    let _ = notes.send(Note.Started { worker, on_trap })
+}
+
+struct Member {
+    worker: amber.host.Worker
+    on_trap: OnTrap
+}
+
+/// What main knows of the running threads.
+pub struct Crew {
+    priv members: Vec<Member>
+    /// The client each connection thread registered.
+    priv clients: std.BTreeMap<u64, u64>
+    priv link_restarts: u32
+    priv ticker_restarts: u32
+    /// Passes of main since a thread came or went.
+    priv quiet: u32
+}
+
+pub fn Crew.new() -> Crew {
+    Crew { members: [], clients: std.BTreeMap.new<u64, u64>(), link_restarts: 0u32, ticker_restarts: 0u32, quiet: BUSY_PASSES }
+}
+
+pub fn Crew.running(c: Crew) -> u64 {
+    c.members.len()
+}
+
+/// How long main may sleep before it looks for finished threads again. An
+/// ended thread keeps its stack until it is joined, and a browser that opens
+/// panes in a loop ends hundreds of them in a second.
+pub fn Crew.wait_ms(c: Crew) -> i32 {
+    if c.quiet < BUSY_PASSES { 10i32 } else { 200i32 }
+}
+
+/// Takes in what has arrived. Never blocks.
+pub fn Crew.take_in(mut c: Crew, rx: std.sync.Channel<Note>) {
+    c.quiet = std.num.min(c.quiet + 1u32, BUSY_PASSES)
+    loop {
+        match rx.try_recv() {
+            .Ok(note) => {
+                c.quiet = 0u32
+                match move note {
+                    .Started { worker, on_trap } => c.members.push(Member { worker, on_trap }),
+                    .Registered { conn, client } => c.clients.insert(conn, client),
+                }
+            }
+            .Err(_) => break,
+        }
+    }
+}
+
+/// Joins every finished thread, cleans up after the trapped ones and restarts
+/// what has to run. Never blocks.
+pub fn Crew.reap(mut c: Crew, hub: std.sync.Shared<Hub>, notes: std.sync.Sink<Note>) needs {
+    std.sys.Threads, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio, amber.host.Native,
+} {
+    let running: Vec<Member> = []
+    loop {
+        let member: Member = c.members.pop() catch { NotFound {} => break }
+        if !amber.host.finished(member.worker) {
+            running.push(move member)
+            continue
+        }
+        c.quiet = 0u32
+        let Member { worker, on_trap } = move member
+        let trapped: bool = match amber.host.join(move worker) {
+            .Trapped { code: _ } => true,
+            .Done { status: _ } => false,
+        }
+        c.cleanup(hub, notes, on_trap, trapped)
+    }
+    loop {
+        let member: Member = running.pop() catch { NotFound {} => break }
+        c.members.push(move member)
+    }
+}
+
+priv fn Crew.cleanup(mut c: Crew, hub: std.sync.Shared<Hub>, notes: std.sync.Sink<Note>, on_trap: OnTrap, trapped: bool) needs {
+    std.sys.Threads, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio, amber.host.Native,
+} {
+    // A trap inside the hub lock poisons it: there is nothing left to serve.
+    if hub_poisoned(hub) {
+        amber.host.die("amber web: a thread trapped while holding the hub lock")
+    }
+    match on_trap {
+        .Link => {
+            if trapped {
+                c.link_restarts += 1u32
+                if c.link_restarts > RESTARTS {
+                    amber.host.die("amber web: the daemon link keeps trapping")
+                }
+                hub.with { h => h.drop_upstream() }
+                let again: Result<(), amber.Error> = try start_link(hub, notes)
+                if again is .Err(_) {
+                    amber.host.die("amber web: cannot restart the daemon link")
+                }
+            }
+        }
+        .Ticker => {
+            if trapped && c.ticker_restarts < RESTARTS {
+                c.ticker_restarts += 1u32
+                let again: Result<(), amber.Error> = try start_ticker(hub, notes)
+                if again is .Err(e) {
+                    std.sys.Stdio.eprintln("amber web: ${e.message}")
+                }
+            }
+        }
+        .Conn { conn } => {
+            let client: Option<u64> = match c.clients.remove(conn) {
+                .Some(id) => .Some(id),
+                .None => .None,
+            }
+            if trapped {
+                if client is .Some(id) {
+                    hub.with { h => h.remove_client(id) }
+                }
+            }
+        }
+        .Writer { client, fd } => {
+            if trapped {
+                hub.with { h => h.remove_client(client) }
+                amber.daemon.shut_socket(fd)
+            }
+            amber.host.Native.close(fd)
+        }
+        .Upstream { generation, fd } => {
+            if trapped {
+                hub.with { h => h.drop_generation(generation) }
+                amber.daemon.shut_socket(fd)
+            }
+            amber.host.Native.close(fd)
+        }
+        .Viewer { client, generation } => {
+            if trapped {
+                hub.with { h => h.viewer_trapped(client, generation) }
+            }
+        }
+    }
+}
+
+pub fn hub_poisoned(hub: std.sync.Shared<Hub>) -> bool {
+    hub.with { h => h.inner.is_poisoned() }
+}

@@ -1,0 +1,78 @@
+namespace amber.loopback
+
+priv fn write_said(path: str) -> str needs { std.sys.Fs } {
+    let written: Result<(), amber.Error> = try write_with_parent(path, "x")
+    match move written {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+priv fn secret_said(root: str) -> str needs { std.sys.Fs, std.sys.Random, std.os.Libc } {
+    let made: Result<str, amber.Error> = try amber.web.load_or_create_token(root, true)
+    match move made {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+priv fn recording_said(root: str) -> str needs { std.sys.Fs } {
+    let store = amber.state.StateStore.new(root)
+    let read: Result<Option<amber.state.ClaudeMeta>, amber.Error> = try store.read_claude("sh")
+    store.close()
+    match move read {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+priv fn errors_in(root: str) needs { std.sys.Fs, std.sys.Random, std.os.Libc } fails { std.sys.IoError } {
+    let dir = std.path.join(root, "web-token")
+    std.sys.Fs.make_dir_all(dir)?
+    assert write_said(dir) == "Is a directory (os error 21)"
+    assert secret_said(root) == "Is a directory (os error 21)"
+    let file = std.path.join(root, "file")
+    std.sys.write_text(file, "x")?
+    assert write_said(std.path.join(file, "unit")) == "File exists (os error 17)"
+    let recording = std.path.join(std.path.join(root, "claude"), "sh.json")
+    std.sys.Fs.make_dir_all(std.path.join(root, "claude"))?
+    std.sys.write_text(recording, "junk")?
+    assert recording_said(root) == "expected value at line 1 column 1"
+    std.sys.Fs.remove(recording)?
+    std.sys.Fs.make_dir_all(recording)?
+    assert recording_said(root) == "Is a directory (os error 21)"
+}
+
+test "file_errors_are_worded_as_rust_words_them" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("amber-io")?
+        let root: str = dir.path().clone()
+        defer { let _ = try std.test.TempDir.close(move dir) }
+        errors_in(root)?
+    }
+}
+
+priv fn extension_said(dir: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let installed: Result<str, amber.Error> = try amber.pi.install_extension_in(dir)
+    match move installed {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+priv fn extension_errors_in(root: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let file = std.path.join(root, "file")
+    std.sys.write_text(file, "x")?
+    assert extension_said(file) == "File exists (os error 17)"
+    std.sys.Fs.make_dir_all(std.path.join(root, "amber-hook.ts"))?
+    assert extension_said(root) == "Is a directory (os error 21)"
+}
+
+test "pi_extension_file_errors_are_worded_as_rust_words_them" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("amber-io")?
+        let root: str = dir.path().clone()
+        defer { let _ = try std.test.TempDir.close(move dir) }
+        extension_errors_in(root)?
+    }
+}

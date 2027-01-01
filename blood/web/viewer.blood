@@ -1,0 +1,403 @@
+/// Per-viewer daemon data attachments (W1).
+///
+/// The hub's shared connection is control only: session lists, lifecycle
+/// gestures, input, telemetry and polls. Terminal bytes ride one private
+/// daemon connection per active (browser client, session) pair, made here. That
+/// is the whole isolation property: viewer B's `Attach` can't replay into
+/// viewer A's socket.
+///
+/// # Browser protocol
+///
+/// - `{"t":"open","name":".."}`: the server attaches with an epoch-0 resume
+///   (so the daemon always answers, even for an empty history) and forwards the
+///   announcement as the marker `{"t":"backlog","name":".."}` followed by
+///   exactly one binary frame.
+/// - With `"cursor":{"epoch":"<decimal>","offset":<u64>}`: the cursor goes to
+///   the daemon on the first attach only (see `resume_for_attempt`). The marker
+///   gains `epoch`, `endOffset` and `full`. A malformed cursor falls back to a
+///   full replay.
+///
+/// One thread per viewer owns its connection and reconnects it with backoff.
+/// Teardown sets the cancel flag, shuts the socket down and removes the
+/// registry entry under the hub lock; forwarded frames check the generation
+/// under that lock, so late bytes of a replaced viewer are refused.
+namespace amber.web.viewer
+
+/// Hard cap on simultaneous per-viewer attachments. A browser tab opens one
+/// WebSocket per visible pane, so this covers a 100-pane workspace.
+pub const MAX_ACTIVE_VIEWERS: u64 = 128
+/// Cap on viewers still waiting for their first replay frame, so that one join
+/// burst can't use up the global queue budget.
+pub const MAX_CONCURRENT_REPLAYS: u64 = 16
+/// A legacy daemon sends neither announcement nor frame for an idle empty pane,
+/// so without an age bound its viewer would hold a replay slot for ever.
+/// Expiry is accounting only: nothing is queued to the browser.
+pub const REPLAY_INIT_TIMEOUT_MS: u64 = 10000
+
+const RECONNECT_MIN_MS: u64 = 250
+const RECONNECT_MAX_MS: u64 = 5000
+
+@derive(Copy, Eq)
+pub struct Cursor {
+    pub epoch: u64
+    pub offset: u64
+}
+
+/// What the daemon announced for one attach.
+@derive(Copy, Eq)
+pub struct Announce {
+    pub epoch: u64
+    pub end_offset: u64
+    pub full: bool
+}
+
+/// The `Attach.resume` of one connection attempt.
+///
+/// Only the first attach actually sent may present the browser's cursor. Later
+/// ones force a full replay: the bytes of the first were already forwarded,
+/// but the server never learns how much the parser kept, so presenting the
+/// cursor again would duplicate history.
+pub fn resume_for_attempt(negotiated: Option<Cursor>, attach_sent: bool) -> amber.proto.AttachResume {
+    let none: amber.proto.AttachResume = amber.proto.AttachResume { epoch: amber.proto.Epoch { value: 0u64 }, offset: 0u64 }
+    if attach_sent {
+        return none
+    }
+    if negotiated is .Some(c) {
+        amber.proto.AttachResume { epoch: amber.proto.Epoch { value: c.epoch }, offset: c.offset }
+    } else {
+        none
+    }
+}
+
+/// The backlog marker for one viewer. Without a negotiated cursor, or without
+/// an announcement, it is the bare historical shape.
+pub fn backlog_marker(name: str, announce: Option<Announce>, negotiated: bool) -> amber.web.Out {
+    let value: std.BTreeMap<str, amber.json.Value> = std.BTreeMap.new<str, amber.json.Value>()
+    value.insert("t", amber.json.string("backlog"))
+    value.insert("name", amber.json.string(name))
+    if negotiated {
+        if announce is .Some(a) {
+            value.insert("epoch", amber.json.string("${a.epoch}"))
+            value.insert("endOffset", amber.json.Value.Number { text: "${a.end_offset}" })
+            value.insert("full", amber.json.Value.Bool { v: a.full })
+        }
+    }
+    .Text { text: amber.json.Value.Object { members: move value }.to_compact() }
+}
+
+/// The replay state of one connection attempt: an announcement, then exactly
+/// one `Data` frame (the replay, maybe empty), then live frames. A legacy
+/// daemon sends no announcement; its first `Data` gets the bare marker.
+@derive(Copy, Eq)
+pub enum ReplayGate {
+    AwaitingAnnounce
+    AwaitingData { announce: Announce }
+    Live
+}
+
+pub fn ReplayGate.is_live(g: ReplayGate) -> bool {
+    g == ReplayGate.Live
+}
+
+/// The marker to queue, or `.None` when this attempt is past the announcement.
+pub fn ReplayGate.on_announce(mut g: ReplayGate, name: str, announce: Announce, negotiated: bool) -> Option<amber.web.Out> {
+    if g != ReplayGate.AwaitingAnnounce {
+        return .None
+    }
+    g = ReplayGate.AwaitingData { announce }
+    .Some(backlog_marker(name, .Some(announce), negotiated))
+}
+
+/// A marker only for the legacy fallback: data with no announcement.
+pub fn ReplayGate.on_data(mut g: ReplayGate, name: str) -> Option<amber.web.Out> {
+    let first: bool = g == ReplayGate.AwaitingAnnounce
+    g = ReplayGate.Live
+    if first {
+        .Some(backlog_marker(name, .None, false))
+    } else {
+        .None
+    }
+}
+
+/// The registry entry of one active viewer, kept in the hub under the client id.
+pub struct Handle {
+    pub name: str
+    pub generation: u64
+    priv cancel: std.sync.Shared<std.sync.Atomic<bool>>
+    priv wire: std.sync.Shared<amber.web.wire.Wire>
+    /// True until the first replay frame has been forwarded.
+    pub initializing: bool
+    /// When it started waiting, on the hub's clock, in ns.
+    pub init_started_ns: i64
+}
+
+/// The thread's half of a registration.
+pub struct Spec {
+    pub client: u64
+    pub name: str
+    pub generation: u64
+    priv negotiated: Option<Cursor>
+    priv cancel: std.sync.Shared<std.sync.Atomic<bool>>
+    priv wire: std.sync.Shared<amber.web.wire.Wire>
+}
+
+priv fn release_flag(move flag: std.sync.Shared<std.sync.Atomic<bool>>) {
+    flag.release_with { move v => let _ = std.sync.Atomic.into_inner(move v) }
+}
+
+pub fn Handle.release(move h: Handle) {
+    let Handle { name: _, generation: _, cancel, wire, initializing: _, init_started_ns: _ } = move h
+    release_flag(move cancel)
+    amber.web.wire.Wire.release(move wire)
+}
+
+pub fn Spec.release(move s: Spec) {
+    let Spec { client: _, name: _, generation: _, negotiated: _, cancel, wire } = move s
+    release_flag(move cancel)
+    amber.web.wire.Wire.release(move wire)
+}
+
+/// A second hold on the socket, for main in case the thread traps.
+pub fn Spec.wire(s: Spec) -> std.sync.Shared<amber.web.wire.Wire> {
+    s.wire.share()
+}
+
+/// Whether the registration this thread runs for was cancelled.
+pub fn Spec.is_cancelled(s: Spec) -> bool {
+    s.cancel.with { c => c.load(.SeqCst) }
+}
+
+/// Refuses further forwarding and wakes the thread. Idempotent.
+pub fn Handle.cancel_and_shutdown(h: Handle) needs { std.os.Libc } {
+    h.cancel.with { c => c.store(true, .SeqCst) }
+    h.wire.with { w => w.shutdown() }
+}
+
+/// For main, when the thread trapped and so never closed it.
+pub fn Handle.close_socket(h: Handle) needs { std.os.Libc, amber.host.Native } {
+    h.wire.with { w => w.close() }
+}
+
+pub fn Handle.is_cancelled(h: Handle) -> bool {
+    h.cancel.with { c => c.load(.SeqCst) }
+}
+
+/// Whether this viewer still counts against `MAX_CONCURRENT_REPLAYS`. At
+/// exactly the timeout the slot has expired.
+pub fn Handle.pending_replay(h: Handle, now_ns: i64) -> bool {
+    h.initializing && now_ns.saturating_sub(h.init_started_ns) < REPLAY_INIT_TIMEOUT_MS.to_i64() * 1_000_000i64
+}
+
+/// The registry entry and what its thread gets.
+pub struct Made {
+    pub handle: Handle
+    pub spec: Spec
+}
+
+pub fn new_viewer(client: u64, name: str, generation: u64, negotiated: Option<Cursor>, now_ns: i64) -> Made {
+    let cancel: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new(std.sync.Atomic.new(false))
+    let wire: std.sync.Shared<amber.web.wire.Wire> = amber.web.wire.Wire.new(-1i32)
+    let handle: Handle = Handle {
+        name: name.clone(),
+        generation,
+        cancel: cancel.share(),
+        wire: wire.share(),
+        initializing: true,
+        init_started_ns: now_ns,
+    }
+    Made { handle: move handle, spec: Spec { client, name: name.clone(), generation, negotiated, cancel: move cancel, wire: move wire } }
+}
+
+priv fn cancelled(s: Spec) -> bool {
+    s.is_cancelled()
+}
+
+priv fn sleep_unless_cancelled(s: Spec, ms: u64) needs { std.sys.Clock } {
+    let left: u64 = ms
+    while left > 0u64 && !cancelled(s) {
+        let nap: u64 = std.num.min(left, 25u64)
+        std.time.sleep(std.time.millis(nap.to_i64()))
+        left = left.saturating_sub(nap)
+    }
+}
+
+/// What the thread is handed.
+pub struct ViewerArgs {
+    pub spec: Spec
+    pub hub: std.sync.Shared<amber.web.Hub>
+}
+
+pub fn viewer_discard(move args: ViewerArgs) {
+    let ViewerArgs { spec, hub } = move args
+    Spec.release(move spec)
+    amber.web.Hub.release(move hub)
+}
+
+pub fn viewer_main(move args: ViewerArgs) -> u32 needs {
+    std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.os.Libc, amber.host.Native,
+} {
+    let ViewerArgs { spec, hub } = move args
+    hub.with { h => run(h, spec) }
+    Spec.release(move spec)
+    amber.web.Hub.release(move hub)
+    0u32
+}
+
+priv fn send_to_client(h: amber.web.Hub, s: Spec, move out: amber.web.Out) -> bool needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    h.queue_viewer_out(s.client, s.generation, s.name, move out)
+}
+
+/// A connected socket as a plain number, non-blocking.
+priv fn connect(socket: str) -> Option<i32> needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
+    let opened: Result<std.os.Fd, std.sys.IoError> = try amber.transport.connect(socket)
+    match move opened {
+        .Ok(fd) => {
+            let _blocking = try std.sys.Net.set_nonblocking(fd, true)
+            .Some(std.os.into_raw(move fd))
+        }
+        .Err(_) => .None,
+    }
+}
+
+/// Attaches, forwards, and reconnects after a drop until cancelled.
+priv fn run(h: amber.web.Hub, spec: Spec) needs {
+    std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.os.Libc, amber.host.Native,
+} {
+    let backoff: u64 = RECONNECT_MIN_MS
+    let outage_notified: bool = false
+    let attach_sent: bool = false
+    while !cancelled(spec) {
+        let .Some(fd) = connect(h.socket) else {
+            if !outage_notified {
+                // Once per outage: the browser keeps its pane and this says
+                // why it stands still, without filling its queue.
+                outage_notified = true
+                let _queued = send_to_client(h, spec, amber.web.error_msg("daemon unreachable"))
+            }
+            sleep_unless_cancelled(spec, backoff)
+            backoff = std.num.min(backoff * 2u64, RECONNECT_MAX_MS)
+            continue
+        }
+        outage_notified = false
+        let installed: bool = spec.wire.with { w => spec.cancel.with { c => w.replace(fd, c) } }
+        if !installed {
+            break
+        }
+        // Always opt in: the announcement and the one Data frame make an empty
+        // history unambiguous.
+        let attach: amber.proto.Frame = .Control(amber.proto.ControlMsg.Attach {
+            name: spec.name.clone(),
+            raw_client: false,
+            preview: false,
+            resume: .Some(resume_for_attempt(spec.negotiated, attach_sent)),
+        })
+        let bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(amber.proto.encode(attach))
+        let wrote: Result<(), amber.Error> = try amber.daemon.write_bounded(fd, bytes, 1000u64)
+        if wrote is .Err(_) {
+            spec.wire.with { w => w.close() }
+            if cancelled(spec) {
+                break
+            }
+            sleep_unless_cancelled(spec, backoff)
+            backoff = std.num.min(backoff * 2u64, RECONNECT_MAX_MS)
+            continue
+        }
+        // The attach is on the wire: never present the first cursor again.
+        attach_sent = true
+        backoff = RECONNECT_MIN_MS
+        let ended: bool = read_attempt(h, spec, fd)
+        spec.wire.with { w => w.close() }
+        if !ended {
+            break
+        }
+        // An attach that ends at once (daemon flapping) must not spin.
+        sleep_unless_cancelled(spec, RECONNECT_MIN_MS)
+    }
+    h.viewer_finished(spec.client, spec.generation)
+}
+
+/// True when the connection ended and another attempt is due; false when this
+/// viewer is cancelled or gone.
+priv fn read_attempt(h: amber.web.Hub, spec: Spec, fd: i32) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let gate: ReplayGate = .AwaitingAnnounce
+    let decoder: amber.proto.Decoder = amber.proto.Decoder.new()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
+    loop {
+        if cancelled(spec) {
+            return false
+        }
+        buf.clear()
+        match amber.daemon.read_wait(fd, mut buf, 65536u64) {
+            .Got { n: _ } => {}
+            .Ended => return true,
+            .Failed { message: _ } => return !cancelled(spec),
+        }
+        decoder.feed(buf.view_of())
+        loop {
+            let next: Result<Option<amber.proto.Decoded>, amber.Error> = try decoder.next_decoded()
+            let found: Option<amber.proto.Decoded> = match move next {
+                .Ok(o) => move o,
+                .Err(_) => return true,
+            }
+            let .Some(decoded) = move found else { break }
+            match move decoded {
+                .UndecodableControl(_) => {}
+                .Frame(frame) => {
+                    if !forward(h, spec, mut gate, move frame) {
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// False when a forward was refused: the viewer is cancelled or evicted.
+priv fn forward(h: amber.web.Hub, spec: Spec, mut gate: ReplayGate, move frame: amber.proto.Frame) -> bool needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let negotiated: bool = spec.negotiated.is_some()
+    match move frame {
+        .Data { session, bytes } => {
+            if session != spec.name {
+                return true
+            }
+            let was_live: bool = gate.is_live()
+            if gate.on_data(spec.name) is .Some(marker) {
+                if !send_to_client(h, spec, marker.clone()) {
+                    return false
+                }
+            }
+            if !send_to_client(h, spec, amber.web.Out.Binary { bytes: move bytes }) {
+                return false
+            }
+            // The replay slot frees only once the first Data has actually been
+            // forwarded, never on the announcement alone.
+            if !was_live && gate.is_live() {
+                h.viewer_replay_done(spec.client, spec.generation)
+            }
+        }
+        .Backlog { session: _, bytes: _ } => {}
+        .Control(msg) => {
+            match msg {
+                .AttachBacklog { name, epoch, end_offset, full } => {
+                    if name == spec.name {
+                        let announce: Announce = Announce { epoch: epoch.value, end_offset, full }
+                        if gate.on_announce(spec.name, announce, negotiated) is .Some(marker) {
+                            return send_to_client(h, spec, marker.clone())
+                        }
+                    }
+                }
+                .Exit { name, code } => {
+                    if name == spec.name {
+                        return send_to_client(h, spec, amber.web.exit_msg(name, code))
+                    }
+                }
+                // An attach failure arrives only on this viewer's connection:
+                // report it to this client alone.
+                .Error { msg: text } => return send_to_client(h, spec, amber.web.error_msg(text)),
+                _ => {}
+            }
+        }
+    }
+    true
+}

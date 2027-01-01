@@ -1,0 +1,533 @@
+//! Tokens and secrets, the gateway binding, cookie sessions and the throttle.
+//!
+//! Only Unix is ported; the Windows private-file branches are deferred.
+namespace amber.web
+
+/// Token file name inside the state dir, mode 0600.
+pub const TOKEN_FILE: str = "web-token"
+/// Cookie carrying the browser's post-exchange session id.
+pub const COOKIE_NAME: str = "amber_web"
+/// Failed `/api/auth` attempts per IP before the endpoint stops answering.
+pub const AUTH_MAX_FAILS: u32 = 8
+priv const AUTH_WINDOW_MS: u64 = 60000
+priv const AUTH_FAIL_DELAY_MS: i64 = 300
+priv const ENOENT: i32 = 2
+priv const GATEWAY_FILE: str = "web-gateway.json"
+
+/// 32 bytes from the platform CSPRNG, encoded for URLs and cookies.
+priv fn random_token() -> str needs { std.sys.Random } fails { amber.Error } {
+    let buf: Vec<u8> = Vec.filled(32, 0)
+    amber.platform.random_bytes(mut buf.items.slice_mut(0, 32))?
+    base64url(buf.view_of())
+}
+
+/// `read_to_string` then `trim`: `.None` for a file that cannot be read, is not
+/// UTF-8 or holds nothing.
+priv fn trimmed_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    match move read {
+        .Ok(bytes) => match (try std.text.from_utf8_slice(bytes.view_of())) {
+            .Ok(text) => {
+                let trimmed = amber.trim_white_space(text)
+                if trimmed.is_empty() { .None } else { .Some(trimmed) }
+            }
+            .Err(_) => .None,
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// Mint or read a 0600 random token under a state-root file name. The web token
+/// is one caller; the router has its own file with the same discipline.
+pub fn load_or_create_secret(root: str, file: str, regenerate: bool) -> str needs { std.sys.Fs, std.sys.Random, std.os.Libc } fails { amber.Error } {
+    let path = std.path.join(root, file)
+    if !regenerate {
+        if trimmed_text(path) is .Some(existing) {
+            if !amber.platform.is_user_private(path)? {
+                fail amber.Error { message: "refusing to use $path: it is not private to the current user" }
+            }
+            return existing.clone()
+        }
+    }
+    let made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(root)
+    match move made {
+        .Ok(_) => {}
+        .Err(e) => fail amber.Error { message: amber.os_error_text(e) },
+    }
+    let token = random_token()?
+    let bytes = std.bytes.of_str(token)
+    amber.platform.write_user_private(path, bytes.view_of())?
+    token
+}
+
+/// Load the web token from `<root>/web-token`, creating it (mode 0600) if it is
+/// missing or empty, or when `regenerate` is set (`amber web --new-token`).
+pub fn load_or_create_token(root: str, regenerate: bool) -> str needs { std.sys.Fs, std.sys.Random, std.os.Libc } fails { amber.Error } {
+    load_or_create_secret(root, TOKEN_FILE, regenerate)?
+}
+
+/// Read a 0600 state-root secret without ever creating one.
+pub fn read_secret(root: str, file: str) -> Option<str> needs { std.sys.Fs } {
+    trimmed_text(std.path.join(root, file))
+}
+
+/// Read the token WITHOUT creating one: `amber ctl web status` must be able to
+/// say "no token yet" rather than make one.
+pub fn load_token(root: str) -> Option<str> needs { std.sys.Fs } {
+    read_secret(root, TOKEN_FILE)
+}
+
+/// Replace a 0600 state-root secret file.
+pub fn write_secret(root: str, file: str, bytes: [u8]) needs { std.sys.Fs, std.os.Libc } fails { amber.Error } {
+    amber.platform.write_user_private(std.path.join(root, file), bytes)?
+}
+
+/// Optional one-to-one binding between an authenticated gateway identity and
+/// this daemon's entire workspace. Never infer access from an email domain or
+/// from a forwarded user name alone.
+pub struct Gateway {
+    priv host: str
+    priv user: str
+    priv key: str
+}
+
+priv fn invalid_gateway() -> amber.Error {
+    amber.Error { message: "invalid web-gateway.json" }
+}
+
+/// The three strings of `{"host":..,"user":..,"key":..}`, which serde also
+/// takes as an array in that order. Nothing else, and no field twice.
+priv fn gateway_fields(b: [u8]) -> Option<(str, str, str)> {
+    let value = match (try amber.json.parse(b)) {
+        .Ok(found) => found,
+        .Err(_) => return .None,
+    }
+    match value {
+        .List { items } => {
+            if items.len() != 3 {
+                return .None
+            }
+            let .Some(host) = items[0].as_str() else {
+                return .None
+            }
+            let .Some(user) = items[1].as_str() else {
+                return .None
+            }
+            let .Some(key) = items[2].as_str() else {
+                return .None
+            }
+            .Some((host.clone(), user.clone(), key.clone()))
+        }
+        .Object { members } => {
+            if members.len() != 3 || member_count(b) != 3 {
+                return .None
+            }
+            let .Some(host) = text_member(members, "host") else {
+                return .None
+            }
+            let .Some(user) = text_member(members, "user") else {
+                return .None
+            }
+            let .Some(key) = text_member(members, "key") else {
+                return .None
+            }
+            .Some((host.clone(), user.clone(), key.clone()))
+        }
+        _ => .None,
+    }
+}
+
+priv fn text_member(members: std.BTreeMap<str, amber.json.Value>, key: str) -> Option<str> {
+    match members.get_cloned(key.clone()) {
+        .Some(found) => found.as_str(),
+        .None => .None,
+    }
+}
+
+/// The members written in a JSON object of strings, repeats included: the
+/// parsed map keeps only the last of a repeated key. `b` is already known to be
+/// an object whose values are strings or it is refused later.
+priv fn member_count(b: [u8]) -> u64 {
+    let colons: u64 = 0
+    let quoted = false
+    let escaped = false
+    for i in 0..b.len() {
+        let c = b[i]
+        if quoted {
+            if escaped {
+                escaped = false
+            } else if c == '\\' {
+                escaped = true
+            } else if c == '"' {
+                quoted = false
+            }
+        } else if c == '"' {
+            quoted = true
+        } else if c == ':' {
+            colons += 1
+        }
+    }
+    colons
+}
+
+priv fn valid_host(host: str) -> bool {
+    if host.is_empty() {
+        return false
+    }
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == ':') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_key(key: str) -> bool {
+    if key.len() != 64 {
+        return false
+    }
+    for i in 0..64 {
+        let c = key.byte(i)
+        if !((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || (c >= '0' && c <= '9')) {
+            return false
+        }
+    }
+    true
+}
+
+/// `.None` when there is no gateway file.
+pub fn Gateway.load(root: str) -> Option<Gateway> needs { std.sys.Fs, std.os.Libc } fails { amber.Error } {
+    let path = std.path.join(root, GATEWAY_FILE)
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_os(std.path.OsPath.from_str(path), .ReadNonBlockNoFollow)
+    let fd = match move opened {
+        .Ok(found) => found,
+        .Err(e) => {
+            if e.kind is .NotFound {
+                return .None
+            }
+            fail amber.Error { message: amber.cgroup.fs_error(e).message.clone() }
+        }
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let found: Result<std.sys.CStat, std.os.Errno> = try fd.fstat()
+    let raw = match move found {
+        .Ok(st) => st,
+        .Err(e) => fail amber.Error { message: "cannot stat $path: errno ${e.code}" },
+    }
+    let meta: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_fd(fd)
+    let st = match move meta {
+        .Ok(found_stat) => found_stat,
+        .Err(e) => fail amber.Error { message: "${e}" },
+    }
+    let ours = match std.os.current_euid() {
+        .Some(uid) => std.sys.stat_uid(raw) == uid,
+        .None => false,
+    }
+    if !(st.kind is .File) || !ours || (st.mode & 511) != 384 {
+        fail amber.Error { message: "web-gateway.json must be a private regular file" }
+    }
+    let bytes = std.bytes.Bytes.new()
+    let chunk: Vec<u8> = Vec.filled(4096, 0)
+    loop {
+        let read: Result<u64, std.os.Errno> = try fd.read(mut chunk.items.slice_mut(0, 4096))
+        let count = match read {
+            .Ok(n) => n,
+            .Err(e) => fail amber.Error { message: "cannot read $path: errno ${e.code}" },
+        }
+        if count == 0 {
+            break
+        }
+        for i in 0..std.num.min(count, 4096) {
+            bytes.push_byte(chunk[i])
+        }
+    }
+    let .Some((host, user, key)) = gateway_fields(bytes.view_of()) else {
+        fail invalid_gateway()
+    }
+    if !valid_host(host) || amber.trim_white_space(user).is_empty() || amber.trim_white_space(user) != user || !valid_key(key) {
+        fail amber.Error { message: "invalid gateway host, user or key" }
+    }
+    .Some(Gateway { host: host.clone(), user: user.clone(), key: key.clone() })
+}
+
+/// The value of a header that appears exactly once.
+priv fn unique_header(req: Request, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for i in 0..req.headers.len() {
+        if req.headers[i].name == name {
+            if found.is_some() {
+                return .None
+            }
+            found = .Some(req.headers[i].value.clone())
+        }
+    }
+    found
+}
+
+priv fn header_is(req: Request, name: str, expected: str) -> bool {
+    match unique_header(req, name) {
+        .Some(value) => value == expected,
+        .None => false,
+    }
+}
+
+/// `IpAddr::is_loopback` of an address as the socket layer writes it.
+priv fn is_loopback(peer: str) -> bool {
+    peer == "::1" || (peer.starts_with("127.") && !peer.contains(":"))
+}
+
+priv fn accepts(gateway: Gateway, peer: str, req: Request) -> bool {
+    if !is_loopback(peer) || !header_is(req, "host", gateway.host) || !header_is(req, "x-forwarded-host", gateway.host) {
+        return false
+    }
+    if !header_is(req, "x-forwarded-proto", "https") || !header_is(req, "remote-user", gateway.user) {
+        return false
+    }
+    let .Some(key) = unique_header(req, "x-amber-gateway-key") else {
+        return false
+    }
+    let presented = std.bytes.of_str(key)
+    let expected = std.bytes.of_str(gateway.key)
+    ct_eq(presented.view_of(), expected.view_of())
+}
+
+@derive(Copy)
+priv struct Failures {
+    count: u32
+    since_ms: u64
+}
+
+/// Who may use the data routes. Share it as `std.sync.Shared<Auth>` and give it
+/// back with `Auth.release`.
+pub struct Auth {
+    priv gateway: Option<Gateway>
+    pub token: str
+    /// Live cookie session ids, in memory only: restarting `amber web` ends
+    /// every browser session, which is the wanted blast radius.
+    priv sessions: std.sync.Mutex<Vec<str>>
+    priv fails: std.sync.Mutex<Map<str, Failures>>
+}
+
+pub fn Auth.new(token: str, move gateway: Option<Gateway>) -> Auth {
+    Auth { gateway: gateway, token: token.clone(), sessions: std.sync.Mutex.new(Vec.new<str>()), fails: std.sync.Mutex.new(Map.new<str, Failures>()) }
+}
+
+priv fn drop_auth(move a: Auth) {
+    let Auth { gateway: _, token: _, sessions, fails } = move a
+    let _ = sessions.into_inner()
+    let _ = fails.into_inner()
+}
+
+pub fn Auth.release(move a: std.sync.Shared<Auth>) {
+    a.release_with { move inner => drop_auth(move inner) }
+}
+
+/// Give back an `Auth` that was never shared.
+pub fn Auth.close(move a: Auth) {
+    drop_auth(move a)
+}
+
+/// Whether this peer has used up its failure budget (spec section 3.6).
+pub fn Auth.throttled(a: Auth, peer: str) -> bool needs { std.sys.Clock } {
+    let now = amber.pty.monotonic_ms()
+    a.fails.with { mut fails =>
+        let spent = match fails.get_view(peer) {
+            .Some(entry) => if entry.count >= AUTH_MAX_FAILS { Option<u64>.Some(entry.since_ms) } else { Option<u64>.None },
+            .None => Option<u64>.None,
+        }
+        match spent {
+            .Some(since) => {
+                if std.num.max(now, since) - since < AUTH_WINDOW_MS {
+                    true
+                } else {
+                    let _ = fails.remove(peer)
+                    false
+                }
+            }
+            .None => false,
+        }
+    }
+}
+
+priv fn count_failure(a: Auth, peer: str) needs { std.sys.Clock } {
+    let now = amber.pty.monotonic_ms()
+    a.fails.with { mut fails =>
+        let entry = fails.remove(peer) ?? Failures { count: 0, since_ms: now }
+        let count = entry.count
+        let since = entry.since_ms
+        if std.num.max(now, since) - since >= AUTH_WINDOW_MS {
+            count = 0
+            since = now
+        }
+        if count < 4294967295 {
+            count += 1
+        }
+        fails.insert(peer.clone(), Failures { count, since_ms: since })
+    }
+}
+
+/// Exchange a presented token for a cookie session id. Constant-time
+/// comparison; a failure costs a fixed delay and a counter tick.
+pub fn Auth.authenticate(a: Auth, peer: str, body: [u8]) -> Option<str> needs { std.sys.Clock, std.sys.Random } {
+    // A body that is not UTF-8 counts as an empty one.
+    let presented = match (try std.text.from_utf8_slice(body)) {
+        .Ok(text) => amber.trim_white_space(text),
+        .Err(_) => "",
+    }
+    let given = std.bytes.of_str(presented)
+    let expected = std.bytes.of_str(a.token)
+    if ct_eq(given.view_of(), expected.view_of()) {
+        let made: Result<str, amber.Error> = try random_token()
+        let id = match move made {
+            .Ok(found) => found,
+            .Err(_) => return .None,
+        }
+        a.sessions.with { mut sessions => sessions.push(id.clone()) }
+        a.fails.with { mut fails =>
+            let _ = fails.remove(peer)
+        }
+        return .Some(id)
+    }
+    count_failure(a, peer)
+    std.time.sleep(std.time.millis(AUTH_FAIL_DELAY_MS))
+    .None
+}
+
+/// Constant-time cookie check, required by every data route and the WebSocket
+/// upgrade.
+pub fn Auth.valid_cookie(a: Auth, req: Request) -> bool {
+    let .Some(header) = req.header("cookie") else {
+        return false
+    }
+    let .Some(value) = cookie_value(header, COOKIE_NAME) else {
+        return false
+    }
+    let presented = std.bytes.of_str(value)
+    a.sessions.with { mut sessions =>
+        let ok = false
+        for i in 0..sessions.len() {
+            let id = std.bytes.of_str(sessions[i])
+            ok = ct_eq(id.view_of(), presented.view_of()) || ok
+        }
+        ok
+    }
+}
+
+/// A gateway request must stand on its own, even if an old browser cookie is
+/// still present. `.None` for a request that is not one.
+pub fn Auth.gateway_access(a: Auth, peer: str, req: Request) -> Option<bool> {
+    match a.gateway {
+        .Some(gateway) => {
+            let named = match req.header("host") {
+                .Some(h) => h == gateway.host,
+                .None => false,
+            }
+            let forwarded = match req.header("x-forwarded-host") {
+                .Some(h) => h == gateway.host,
+                .None => false,
+            }
+            if req.header("x-amber-gateway-key").is_some() || named || forwarded {
+                .Some(accepts(gateway, peer, req))
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+pub fn Auth.authorized(a: Auth, peer: str, req: Request) -> bool {
+    match a.gateway_access(peer, req) {
+        .Some(allowed) => allowed,
+        .None => a.valid_cookie(req) || serve_identity_ok(peer, req),
+    }
+}
+
+/// True when this request was proxied by Tailscale Serve from a user-owned
+/// tailnet device.
+///
+/// Serve strips any client `Tailscale-User-*` and adds its own. Funnel and
+/// tagged devices get no login header: those still use the fragment token. The
+/// peer must be loopback because only Serve talks to us on 127.0.0.1.
+pub fn serve_identity_ok(peer: str, req: Request) -> bool {
+    if !is_loopback(peer) {
+        return false
+    }
+    let login = req.header("tailscale-user-login") ?? ""
+    if amber.trim_white_space(login).is_empty() {
+        return false
+    }
+    match req.header("x-forwarded-proto") {
+        .Some(proto) => {
+            if proto != "https" {
+                return false
+            }
+        }
+        .None => return false,
+    }
+    match req.header("x-forwarded-host") {
+        .Some(host) => ts_net_host(host),
+        .None => match req.header("host") {
+            .Some(host) => ts_net_host(host),
+            .None => false,
+        },
+    }
+}
+
+priv fn all_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// The first of a comma list, without IPv6 brackets.
+priv fn first_host(raw: str) -> str {
+    let whole = amber.trim_white_space(raw)
+    let parts = whole.split(",")
+    let part = if parts.len() > 0 { parts[0].clone() } else { "" }
+    let first = amber.trim_white_space(part)
+    if first.starts_with("[") {
+        let inner = first[1..first.len()].clone()
+        let close: Result<u64, std.NotFound> = try inner.find("]")
+        if close is .Ok(at) {
+            return inner[0..at].clone()
+        }
+    }
+    first
+}
+
+/// `rsplit_once(':')` with a port of digits only, which is dropped.
+priv fn without_port(host: str) -> str {
+    let i = host.len()
+    while i > 0 {
+        i -= 1
+        if host.byte(i) == ':' {
+            let port = host[i + 1..host.len()].clone()
+            if all_digits(port) {
+                return host[0..i].clone()
+            }
+            return host.clone()
+        }
+    }
+    host.clone()
+}
+
+/// MagicDNS Serve host: `device.tailnet.ts.net`, optional `:port`.
+priv fn ts_net_host(raw: str) -> bool {
+    let host = without_port(first_host(raw))
+    let end = host.len()
+    while end > 0 && host.byte(end - 1) == '.' {
+        end -= 1
+    }
+    let bare = host[0..end].clone()
+    let name = std.text.ascii_lower_str(bare)
+    if name.len() <= 7 || name.contains("/") || name.contains("\\") || name.contains(" ") {
+        return false
+    }
+    name.ends_with(".ts.net") && !name.starts_with(".")
+}

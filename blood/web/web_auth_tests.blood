@@ -1,0 +1,108 @@
+namespace amber.web
+
+priv fn auth_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.test.TempDir.with_prefix("amber-web-auth")?
+    std.test.TempDir.keep(move dir)
+}
+
+priv fn auth_write_private(path: str, text: str) needs { std.sys.Fs, std.os.Libc } fails { amber.Error } {
+    let bytes = std.bytes.of_str(text)
+    amber.platform.write_user_private(path, bytes.view_of())?
+}
+
+/// 0: no gateway file, 1: a gateway, 2: refused.
+priv fn auth_gateway_state(root: str) -> u32 needs { std.sys.Fs, std.os.Libc } {
+    let loaded: Result<Option<Gateway>, amber.Error> = try Gateway.load(root)
+    match move loaded {
+        .Ok(.None) => 0,
+        .Ok(.Some(_)) => 1,
+        .Err(_) => 2,
+    }
+}
+
+priv fn auth_gateway_config(user: str, key: str) -> str {
+    "{\"host\":\"amber.example.test\",\"user\":\"$user\",\"key\":\"$key\"}"
+}
+
+priv fn auth_key() -> str {
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+}
+
+test "gateway_requires_private_and_valid_configuration" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = auth_dir()?
+        let path = std.path.join(root, "web-gateway.json")
+        assert auth_gateway_state(root) == 0
+        auth_write_private(path, auth_gateway_config("", auth_key()))?
+        assert auth_gateway_state(root) == 2
+        auth_write_private(path, auth_gateway_config("owner", ""))?
+        assert auth_gateway_state(root) == 2
+        auth_write_private(path, auth_gateway_config("owner", auth_key()))?
+        assert auth_gateway_state(root) == 1
+        let command = std.sys.command("chmod")
+        command.args.push("644")
+        command.args.push(path.clone())
+        let _ = std.sys.Process.run(command)?
+        assert auth_gateway_state(root) == 2
+    }
+}
+
+priv fn auth_serve_req(extra: str) -> Request {
+    let bytes = std.bytes.of_str("GET /api/sessions HTTP/1.1\r\nHost: 127.0.0.1:7717\r\n$extra\r\n")
+    let parsed: Result<Option<Request>, amber.Error> = try parse_request(bytes.view_of())
+    match move parsed {
+        .Ok(.Some(found)) => found.clone(),
+        _ => {
+            assert false // "the request did not parse"
+            Request { method: "", path: "", headers: Vec.new<Header>(), body: Vec.new<u8>() }
+        }
+    }
+}
+
+priv const AUTH_REAL_HOP: str = "X-Forwarded-Proto: https\r\nX-Forwarded-Host: teapot-dev.tail3d57b4.ts.net\r\nTailscale-User-Login: alice@github\r\n"
+
+test "serve_identity_ok_accepts_a_real_serve_hop" {
+    let req = auth_serve_req(AUTH_REAL_HOP)
+    assert serve_identity_ok("127.0.0.1", req)
+    assert serve_identity_ok("::1", req)
+}
+
+test "serve_identity_ok_rejects_funnel_lan_and_spoofs" {
+    let loopback = "127.0.0.1"
+    let real = auth_serve_req(AUTH_REAL_HOP)
+    assert !serve_identity_ok("8.8.8.8", real)
+
+    let funnel = auth_serve_req("X-Forwarded-Proto: https\r\nX-Forwarded-Host: teapot-dev.tail3d57b4.ts.net\r\n")
+    assert !serve_identity_ok(loopback, funnel)
+
+    let http = auth_serve_req("X-Forwarded-Proto: http\r\nX-Forwarded-Host: teapot-dev.tail3d57b4.ts.net\r\nTailscale-User-Login: alice@github\r\n")
+    assert !serve_identity_ok(loopback, http)
+
+    let evil = auth_serve_req("X-Forwarded-Proto: https\r\nX-Forwarded-Host: evil.example\r\nTailscale-User-Login: alice@github\r\n")
+    assert !serve_identity_ok(loopback, evil)
+
+    let empty = auth_serve_req("X-Forwarded-Proto: https\r\nX-Forwarded-Host: teapot-dev.tail3d57b4.ts.net\r\nTailscale-User-Login:   \r\n")
+    assert !serve_identity_ok(loopback, empty)
+}
+
+test "load_token_reads_but_never_creates" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = auth_dir()?
+        assert load_token(dir).is_none()
+        // The read must not have minted one: that is the whole point.
+        assert !(try std.sys.Fs.lstat(std.path.join(dir, TOKEN_FILE))).is_ok()
+
+        let made = load_or_create_token(dir, false)?
+        assert load_token(dir) == .Some(made)
+    }
+}
+
+test "token_creation_uses_platform_private_file" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = auth_dir()?
+        let token = load_or_create_token(root, false)?
+
+        assert token.len() == 43
+        assert amber.platform.is_user_private(std.path.join(root, TOKEN_FILE))?
+    }
+}

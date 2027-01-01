@@ -1,0 +1,264 @@
+namespace amber.web
+
+priv fn enc_chosen(accept: Option<str>, has_br: bool, has_gzip: bool) -> Negotiated {
+    negotiate_encoding(accept, has_br, has_gzip)
+}
+
+priv fn enc_both(header: str) -> Negotiated {
+    enc_chosen(.Some(header.clone()), true, true)
+}
+
+priv fn enc_br() -> Negotiated {
+    .Encoding { e: .Brotli }
+}
+
+priv fn enc_gz() -> Negotiated {
+    .Encoding { e: .Gzip }
+}
+
+test "encoding_negotiation_prefers_quality_then_brotli" {
+    assert enc_chosen(.None, true, true) == .Identity
+    assert enc_both("") == .Identity
+    assert enc_both("gzip") == enc_gz()
+    assert enc_both("br") == enc_br()
+    // Equal weights: server preference (Brotli), listed in any order.
+    assert enc_both("gzip, br") == enc_br()
+    assert enc_both("br, gzip") == enc_br()
+    assert enc_both("*") == enc_br()
+    // Quality wins over preference; q=0 refuses that encoding only.
+    assert enc_both("br;q=0.2, gzip;q=0.9") == enc_gz()
+    assert enc_both("br;q=0, gzip") == enc_gz()
+    assert enc_both("BR;q=1.0, GZip;q=0.5") == enc_br()
+    assert enc_both("gzip;q=0, br;q=0") == .Identity
+    assert enc_both("zstd") == .Identity
+    // Wildcard quality applies to unlisted encodings; explicit wins.
+    assert enc_both("*;q=0.4, gzip;q=0.9") == enc_gz()
+    assert enc_both("*;q=0.4, br;q=0") == enc_gz()
+}
+
+test "encoding_negotiation_identity_exclusion_and_missing_variants" {
+    // Identity explicitly or implicitly refused, nothing acceptable left.
+    assert enc_both("identity;q=0") == .NotAcceptable
+    assert enc_both("gzip;q=0, br;q=0, identity;q=0") == .NotAcceptable
+    assert enc_both("*;q=0") == .NotAcceptable
+    // But an acceptable variant still serves.
+    assert enc_both("identity;q=0, gzip") == enc_gz()
+    assert enc_both("*;q=0, br") == enc_br()
+    // Missing variant: the wanted encoding is absent on disk, the other is
+    // unlisted, so identity serves instead of 406, unless identity was
+    // refused too.
+    assert enc_chosen(.Some("br"), false, true) == .Identity
+    assert enc_chosen(.Some("br, gzip"), false, true) == enc_gz()
+    assert enc_chosen(.Some("br"), false, false) == .Identity
+    assert enc_chosen(.Some("identity;q=0, br"), false, true) == .NotAcceptable
+    assert enc_chosen(.Some("*;q=0"), false, false) == .NotAcceptable
+}
+
+test "encoding_negotiation_malformed_quality_never_selects_the_token" {
+    for bad in ["gzip;q=banana", "gzip;q=2", "gzip;q=1.5", "gzip;q=", "gzip;q=-0.5", "gzip;q=0.1234"] {
+        // None of these may select gzip.
+        assert enc_both(bad) == .Identity
+    }
+    // A malformed token does not poison the rest of the header.
+    assert enc_both("gzip;q=banana, br") == enc_br()
+    assert enc_both(" gzip ; q=0.5 ") == enc_gz()
+    // Qualities are in thousandths here.
+    assert parse_qvalue("1.000") == .Some(1000)
+    assert parse_qvalue("0.") == .Some(0)
+    assert parse_qvalue(".5").is_none()
+}
+
+test "hashed_asset_detection_matches_vite_names" {
+    assert is_hashed_asset("/assets/index-387GNbBU.js")
+    // A dash inside the hash.
+    assert is_hashed_asset("assets/main-Cf-fR41v.js")
+    assert is_hashed_asset("/assets/Editor-BfMUHmOH.css")
+    assert is_hashed_asset("/assets/index-Bl9UDbUr.css")
+    assert !is_hashed_asset("/assets/plain.js")
+    assert !is_hashed_asset("/assets/some-long-name.js")
+    // Not under assets/.
+    assert !is_hashed_asset("/index-387GNbBU.js")
+    // A variant, not an asset.
+    assert !is_hashed_asset("/assets/index-387GNbBU.js.gz")
+    // A short and a long hash.
+    assert !is_hashed_asset("/assets/index-387GNb.js")
+    assert !is_hashed_asset("/assets/index-387GNbBUX.js")
+    assert !is_hashed_asset("/assets/index-387GNbBU.png")
+}
+
+priv fn assets_page(id: u32) -> str needs { amber.assets.Embedded } {
+    amber.assets.text(id)
+}
+
+test "embedded_mobile_client_handles_title_ack_and_bounded_timeout" {
+    provide { amber.assets.Embedded } {
+        let source = assets_page(amber.assets.APP_JS)
+        assert source.contains("msg.t === 'titleSet'")
+        assert source.contains("daemon does not support session titles; restart/update amber")
+        assert source.contains("pendingTitle")
+        assert source.contains("titleKey(name, normalized)")
+        assert source.contains("TITLE_ACK_TIMEOUT_MS")
+    }
+}
+
+test "embedded_mobile_client_keeps_a_live_apps_mouse_protocol" {
+    provide { amber.assets.Embedded } {
+        // A replayed window can re-execute a dead program's mouse-tracking enable,
+        // which a shell must not keep, but a full-screen app owns its protocol:
+        // clearing it turns the wheel into up/down arrows.
+        assert assets_page(amber.assets.APP_JS).contains("if (!altScreen()) term.write(MOUSE_RESET);")
+    }
+}
+
+test "embedded_mobile_client_pastes_text_and_agent_images" {
+    provide { amber.assets.Embedded } {
+        let js = assets_page(amber.assets.APP_JS)
+        let html = assets_page(amber.assets.INDEX_HTML)
+        // Key bar entry wired before the generic keyBytes path.
+        assert html.contains(r#"data-key="paste""#)
+        assert js.contains("if (key === 'paste')")
+        // Text goes through xterm so bracketed-paste negotiation is honored, with
+        // an explicit frame for a Pi pane that lost its mode on a cold attach.
+        assert js.contains("function pasteText(text)")
+        assert js.contains("term.paste(text)")
+        assert js.contains("bracketWrap(text)")
+        // Images ride the existing host-path bridge.
+        assert js.contains("/api/clipboard-image?name=")
+        assert js.contains(".readText()")
+        // Prompt fallback keeps paste usable where the async clipboard API is
+        // unavailable or denied.
+        assert js.contains("Paste text to send:")
+    }
+}
+
+test "embedded_mobile_client_has_sticky_shift" {
+    provide { amber.assets.Embedded } {
+        assert assets_page(amber.assets.INDEX_HTML).contains(r#"data-key="shift""#)
+        assert assets_page(amber.assets.APP_JS).contains("if (key === 'shift')")
+        assert assets_page(amber.assets.APP_JS).contains("function keyBytes(key, appMode, ctrl, shift)")
+    }
+}
+
+test "mobile_flat_list_uses_the_actual_session_kind_for_every_agent" {
+    provide { amber.assets.Embedded } {
+        assert assets_page(amber.assets.APP_JS).contains("function sessionKindLabel")
+        assert assets_page(amber.assets.APP_JS).contains("sessionKindLabel(s.kind)")
+        assert !assets_page(amber.assets.APP_JS).contains("s.kind === 'claude' ? 'claude' : 'shell'")
+    }
+}
+
+test "embedded_mobile_client_says_paused_and_can_continue" {
+    provide { amber.assets.Embedded } {
+        let js = assets_page(amber.assets.APP_JS)
+        let html = assets_page(amber.assets.INDEX_HTML)
+        assert html.contains("Paused: low memory")
+        assert html.contains(r#"id="pause-continue""#)
+        assert js.contains("if (s.paused) return 'Paused: low memory';")
+        assert js.contains("{ t: 'resolve-pause', name: open, action: 'continue', since: ")
+        // Nothing can be typed into a paused program.
+        assert js.contains("|| !!row.paused")
+    }
+}
+
+priv fn page_occurrences(text: str, needle: str) -> u64 {
+    text.split(needle).len() - 1
+}
+
+test "embedded_mobile_client_lists_tasks_and_acts_on_them" {
+    provide { amber.assets.Embedded } {
+        let js = assets_page(amber.assets.APP_JS)
+        let html = assets_page(amber.assets.INDEX_HTML)
+        for id in ["tasks-open", "view-tasks", "task-list", "task-sheet", "task-tree-on"] {
+            assert html.contains("id=\"$id\"")
+        }
+        assert page_occurrences(js, "t: 'tasks'") == 1
+        assert page_occurrences(js, "t: 'task-action'") == 1
+        for field in ["startTime: ", "wholeTree: ", "action: "] {
+            assert js.contains(field)
+        }
+        for pair in [("interrupt", "Interrupt"), ("pause", "Pause"), ("continue", "Continue"), ("end", "End"), ("force-end", "Force end")] {
+            let action = pair.0
+            let label = pair.1
+            assert js.contains("'$action', '$label'")
+        }
+        // Nobody sees the list then.
+        assert js.contains("document.hidden")
+        // Programs choose their own names.
+        for unsafe_way in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"] {
+            assert !js.contains(unsafe_way)
+        }
+    }
+}
+
+// Added: each path serves the repository's file of that name.
+test "embedded_assets_are_the_files_the_rust_build_embeds" {
+    provide { std.sys.Host, amber.assets.Embedded } {
+        let pairs = [
+            ("/", "index.html"),
+            ("/index.html", "index.html"),
+            ("/app.js", "app.js"),
+            ("/style.css", "style.css"),
+            ("/xterm.js", "xterm.js"),
+            ("/xterm-unicode-graphemes.js", "xterm-unicode-graphemes.js"),
+            ("/xterm.css", "xterm.css"),
+        ]
+        for pair in pairs {
+            let path = pair.0
+            let file = pair.1
+            let want = std.sys.Fs.read_text("../crates/amber/assets/$file")?
+            let served = asset(path)
+            assert served is .Some((body, _)) && body == want
+        }
+        assert asset("/nope").is_none()
+    }
+}
+
+priv fn assets_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.test.TempDir.with_prefix("amber-web-assets")?
+    std.test.TempDir.keep(move dir)
+}
+
+priv fn assets_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(text)
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn assets_served(root: str, rel: str, accept: Option<str>) -> str needs { std.sys.Fs } {
+    let found: Result<StaticAsset, StaticAssetError> = try web_asset_negotiated(root, rel, accept)
+    match move found {
+        .Ok(a) => {
+            let text = match (try std.text.from_utf8_slice(a.body.view_of())) {
+                .Ok(t) => t.clone(),
+                .Err(_) => "?",
+            }
+            let encoding = match a.encoding {
+                .Some(e) => e.token(),
+                .None => "-",
+            }
+            let immutable = a.immutable
+            let ctype = a.ctype
+            "$text $encoding $immutable $ctype"
+        }
+        .Err(.NotFound) => "404",
+        .Err(.NotAcceptable) => "406",
+    }
+}
+
+// Added: the file names of URLs stay inside the bundle, as in Rust.
+test "bundle_paths_never_leave_the_web_folder" {
+    provide { std.sys.Host } {
+        let root = assets_dir()?
+        let assets = std.path.join(root, "web/assets")
+        std.sys.Fs.make_dir_all(assets)?
+        assets_write(std.path.join(root, "secret"), "secret")?
+        assets_write(std.path.join(assets, "index-387GNbBU.js"), "plain")?
+        assets_write(std.path.join(assets, "index-387GNbBU.js.br"), "small")?
+        assert assets_served(root, "/assets/index-387GNbBU.js", .Some("br")) == "small br true text/javascript; charset=utf-8"
+        assert assets_served(root, "///assets/index-387GNbBU.js", .None) == "plain - true text/javascript; charset=utf-8"
+        for rel in ["../secret", "assets/../../secret", "assets/..", "assets/index-387GNbBU.js.br", "assets/index-387GNbBU.js\0", "%2e%2e/secret", "assets", ""] {
+            assert assets_served(root, rel, .Some("br")) == "404"
+        }
+        assert web_asset(root, "../secret").is_none()
+        assert web_asset(root, "assets/index-387GNbBU.js\0.png").is_none()
+    }
+}

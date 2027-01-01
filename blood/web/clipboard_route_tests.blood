@@ -1,0 +1,214 @@
+/// `web.rs`'s tests that drive the upload route of `handle_conn` over loopback.
+namespace amber.web
+
+priv fn png_bytes(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = [0x89u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    while out.len() < n {
+        out.push(0xABu8)
+    }
+    out
+}
+
+priv fn post_mode(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lstat(path)?.mode & 511
+}
+
+priv fn post_auth() -> std.sync.Shared<Auth> {
+    std.sync.Shared.new(Auth.new("test-token", .None))
+}
+
+priv fn authed(auth: std.sync.Shared<Auth>) -> str needs { std.sys.Clock, std.sys.Random } {
+    let id: Option<str> = auth.with { a => a.authenticate("127.0.0.1", std.bytes.of_str("test-token").view_of()) }
+    assert id.is_some()
+    let found: str = id ?? ""
+    "$COOKIE_NAME=$found"
+}
+
+struct Upload {
+    fd: i32
+    parts: Vec<std.bytes.Bytes>
+}
+
+priv fn run_upload(move job: Upload) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let Upload { fd, parts } = move job
+    for i in 0..parts.len() {
+        if i > 0u64 {
+            // A breath between head and body exercises the server's
+            // prefix-plus-read loop instead of one packet.
+            std.time.sleep(std.time.millis(20))
+        }
+        let sent: Result<(), amber.Error> = try send_all(fd, parts[i], 5000u64)
+        assert sent.is_ok()
+    }
+}
+
+/// Drives `handle_conn` with a raw POST and answers the whole response. The
+/// client writes on its own thread.
+priv fn clipboard_post(hub: std.sync.Shared<Hub>, auth: std.sync.Shared<Auth>, head: str, body: [u8], split: u64) -> str needs {
+    amber.assets.Embedded, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Threads, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.os.Libc, amber.host.Native,
+} {
+    let bound: Result<std.os.Fd, std.sys.IoError> = try bind(0u16)
+    let listener: i32 = match move bound {
+        .Ok(found) => std.os.into_raw(move found),
+        .Err(_) => {
+            assert false // "cannot listen"
+            -1i32
+        }
+    }
+    let lent: std.os.Fd = std.os.from_raw(listener)
+    let port: Result<u16, std.sys.IoError> = try std.sys.Net.local_port(lent)
+    let number: u16 = match move port {
+        .Ok(p) => p,
+        .Err(_) => 0u16,
+    }
+    let connected: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(std.sys.SocketAddr.localhost(number), .None)
+    let client: i32 = match move connected {
+        .Ok(found) => std.os.into_raw(move found),
+        .Err(_) => {
+            assert false // "cannot connect"
+            -1i32
+        }
+    }
+    let accepted: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(lent)
+    let _ = std.os.into_raw(move lent)
+    let server: i32 = match move accepted {
+        .Ok(found) => std.os.into_raw(move found),
+        .Err(_) => {
+            assert false // "cannot accept"
+            -1i32
+        }
+    }
+    let _nonblocking = try std.os.fcntl_nonblocking(server, true)
+    let parts: Vec<std.bytes.Bytes> = []
+    let first: std.bytes.Bytes = std.bytes.Bytes.new()
+    first.push_str(head)
+    parts.push(move first)
+    if body.len() > 0u64 {
+        let cut: u64 = std.num.min(split, body.len())
+        let a: std.bytes.Bytes = std.bytes.Bytes.new()
+        a.push_bytes(body[0u64..cut])
+        parts.push(move a)
+        if cut < body.len() {
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            b.push_bytes(body[cut..body.len()])
+            parts.push(move b)
+        }
+    }
+    let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    let job: Upload = Upload { fd: client, parts: move parts }
+    match std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, { move j => run_upload(move j) }) {
+        .Ok(thread) => threads.push_linear(move thread),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg: _, error: _ } = move e
+            assert false // "could not start the client"
+        }
+    }
+    let served: Served = Served { root: "/nonexistent", port: 0u16 }
+    let handled: Result<bool, amber.Error> = try handle_conn(server, hub, auth, served, "127.0.0.1")
+    assert handled.is_ok()
+    threads.drain_with { move t => t.join() }
+    amber.daemon.shut_socket(server)
+    amber.host.Native.close(server)
+    let response: std.bytes.Bytes = std.bytes.Bytes.new()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        chunk.clear()
+        let got: Result<u64, amber.Error> = try recv_some(client, mut chunk, 4096u64, 10000u64)
+        match move got {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break
+                }
+                response.push_bytes(chunk.view_of())
+            }
+            .Err(_) => break,
+        }
+    }
+    amber.host.Native.close(client)
+    amber.host.Native.close(listener)
+    let text: Result<str, std.Malformed> = try std.bytes.Bytes.into_str(move response)
+    match move text {
+        .Ok(t) => move t,
+        .Err(_) => "",
+    }
+}
+
+priv fn upload_head(name: str, cookie: str, length: u64) -> str {
+    let session: str = if cookie.is_empty() { "" } else { "Cookie: $cookie\r\n" }
+    "POST /api/clipboard-image?name=$name HTTP/1.1\r\nHost: x\r\n${session}Content-Length: $length\r\nConnection: close\r\n\r\n"
+}
+
+test "clipboard_image_round_trip_writes_a_private_host_file" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys, amber.assets.Embedded } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let hub = hub_borrowing(hub_one("amber-1-1-0-aa", "shell"))
+            let auth = post_auth()
+            let cookie = authed(auth)
+            let body = png_bytes(300u64)
+            // Split across two writes to cover the read loop, not just the
+            // prefix that already arrived.
+            let text = clipboard_post(hub, auth, upload_head("amber-1-1-0-aa", cookie, body.len()), body.view_of(), 100u64)
+            assert text.starts_with("HTTP/1.1 200 OK")
+            let parts = text.split("\r\n\r\n")
+            assert parts.len() == 2u64
+            let json: amber.json.Value = json_of(parts[parts.len() - 1u64])
+            assert (json.get("ok") ?? amber.json.Value.Null) is .Bool { v: true }
+            let path: str = (json.get("path") ?? amber.json.Value.Null).as_str() ?? ""
+            assert path.ends_with(".png")
+            assert path.starts_with("/")
+            assert path.starts_with(clipboard_image_dir())
+            assert !path.contains(" ")
+            let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+            assert read is .Ok(_)
+            if read is .Ok(stored) {
+                assert stored == body
+            }
+            let mode: Result<u16, std.sys.IoError> = try post_mode(path)
+            assert mode is .Ok(_)
+            if mode is .Ok(bits) {
+                assert (bits & 511) == 384 // 0600
+            }
+            let removed: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path)
+            assert removed.is_ok()
+            Auth.release(move auth)
+            Hub.release(move hub)
+        }
+    }
+}
+
+test "clipboard_image_rejects_before_reading_the_body" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys, amber.assets.Embedded } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let sessions: Vec<amber.proto.SessionInfo> = hub_one("amber-1-1-0-aa", "pi")
+            sessions.push(hub_session("amber-1-1-1-bb", "shell"))
+            let hub = hub_borrowing(sessions)
+            let auth = post_auth()
+            let cookie = authed(auth)
+            let none: Vec<u8> = []
+
+            // No cookie: 401 without the body ever being sent.
+            let res = clipboard_post(hub, auth, upload_head("amber-1-1-0-aa", "", 64u64), none.view_of(), 0u64)
+            assert res.starts_with("HTTP/1.1 401")
+
+            // Unknown session: 404, body unsent.
+            let unknown: [str; 2] = ["amber-9-9-9-ghost", ""]
+            for i in 0..unknown.len() {
+                let res = clipboard_post(hub, auth, upload_head(unknown[i], cookie, 64u64), none.view_of(), 0u64)
+                assert res.starts_with("HTTP/1.1 404")
+            }
+
+            // Oversize declared length: 413 from the head alone.
+            let res = clipboard_post(hub, auth, upload_head("amber-1-1-0-aa", cookie, MAX_CLIPBOARD_IMAGE_BYTES + 1u64), none.view_of(), 0u64)
+            assert res.starts_with("HTTP/1.1 413")
+
+            // Bytes that are no image, with an honest length: 400 after them.
+            let words = std.bytes.of_str("just some pasted text, not an image")
+            let view = words.view_of()
+            let res = clipboard_post(hub, auth, upload_head("amber-1-1-0-aa", cookie, view.len()), view, view.len())
+            assert res.starts_with("HTTP/1.1 400")
+            assert res.contains("PNG")
+            Auth.release(move auth)
+            Hub.release(move hub)
+        }
+    }
+}

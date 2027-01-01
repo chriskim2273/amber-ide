@@ -1,0 +1,220 @@
+namespace amber.ctl
+
+priv fn component(metadata: u64, history: u64, move error: Option<str>) -> amber.state.SessionComponentHealth {
+    amber.state.SessionComponentHealth { metadata, history, recording: 0, error: move error }
+}
+
+priv fn health_of(updated: u64) -> amber.state.SnapshotHealth {
+    let health = amber.state.SnapshotHealth.empty()
+    health.updated = updated
+    health
+}
+
+priv fn snapshot_text(
+    dir: str,
+    move health: Option<amber.state.SnapshotHealth>,
+    now: u64,
+    move live: Option<Vec<str>>,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { amber.Error } {
+    let store = amber.state.StateStore.new(dir)
+    let failed = ""
+    if move health is .Some(found) {
+        let written: Result<(), amber.Error> = try store.write_snapshot_health(found)
+        if move written is .Err(e) {
+            failed = e.message.clone()
+        }
+    }
+    let lines = snapshot_health_lines(store, dir, move live, now, .None, StateTmpStats.empty())
+    store.close()
+    if !failed.is_empty() {
+        fail amber.Error { message: move failed }
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn first_line(text: str) -> str {
+    let out = ""
+    for line in text.lines() {
+        out = line.clone()
+        break
+    }
+    out
+}
+
+priv fn current_failure_in(root: str) needs { std.sys.Fs, std.sys.Process } fails { amber.Error } {
+    let now: u64 = 1000000
+    let health = health_of(now - 5u64)
+    health.failures = 5
+    health.sessions.insert("bad", now - 3600u64)
+    health.sessions.insert("good", now - 5u64)
+    health.components.insert("bad", component(now - 10u64, now - 7200u64, .Some("history: write failed for $root/scrollback/bad.bin: No space left on device")))
+    health.health_write_failures = 2
+    health.last_pass_failed_sessions = ["bad"]
+    let text = snapshot_text(root, .Some(move health), now, .Some(["bad", "good"]))?
+    assert text.contains("currently failing to persist: bad")
+    assert text.contains("history: 5 session write failure(s), 2 health-write")
+    assert text.contains("bad: last full capture 1h ago; metadata 10s ago, history 2h ago, recording never")
+    assert text.contains("(failing: history)")
+    assert !text.contains(root)
+    assert text.contains("<state>/scrollback/bad.bin")
+    assert text.contains("amber ctl snapshot-now")
+    assert !text.contains("all 2 session record(s) fresh")
+}
+
+priv fn historic_in(root: str) needs { std.sys.Fs, std.sys.Process } fails { amber.Error } {
+    let now: u64 = 1000000
+    let health = health_of(now - 5u64)
+    health.failures = 3
+    health.sessions.insert("good", now - 5u64)
+    health.components.insert("good", component(now - 6u64, now - 7u64, .None))
+    health.health_write_failures = 1
+    let text = snapshot_text(root, .Some(move health), now, .Some(["good"]))?
+    let headline = first_line(text)
+    assert headline.contains("all 1 session record(s) fresh")
+    assert !headline.contains("⚠")
+    assert text.contains("past failures only")
+    assert !text.contains("snapshot-now")
+}
+
+priv fn legacy_in(root: str) needs { std.sys.Fs, std.sys.Process } fails { amber.Error, std.sys.IoError } {
+    // The shape before components: only updated, failures and sessions.
+    std.sys.write_text(std.path.join(root, "snapshot-health.json"), r#"{"updated":990000,"failures":1,"sessions":{"old":990000}}"#)?
+    let text = snapshot_text(root, .None, 1000000u64, .Some(["old", "ghost"]))?
+    assert text.contains("on-disk snapshot health is stale")
+    assert text.contains("last-known state, not live proof")
+    assert text.contains("old: last full capture")
+    assert text.contains("components unknown (no component record)")
+    assert text.contains("ghost: last full capture never")
+}
+
+priv fn offline_in(root: str) needs { std.sys.Fs, std.sys.Process } fails { amber.Error } {
+    let now: u64 = 1000000
+    let health = health_of(now - 5u64)
+    health.sessions.insert("stored1", now - 5u64)
+    // No stored session files: the shown set falls back to the health keys.
+    let text = snapshot_text(root, .Some(move health), now, .None)?
+    assert text.contains("on-disk advisory only — may not reflect a running daemon")
+    assert text.contains("all 1 session record(s) fresh")
+}
+
+test "snapshot_current_failure_separates_history_and_masks_paths" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("amber-ctl")?
+        let root: str = dir.path().clone()
+        defer { let _ = try std.test.TempDir.close(move dir) }
+        current_failure_in(root)?
+    }
+}
+
+test "snapshot_historic_failures_only_read_as_recovered" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("amber-ctl")?
+        let root: str = dir.path().clone()
+        defer { let _ = try std.test.TempDir.close(move dir) }
+        historic_in(root)?
+    }
+}
+
+test "snapshot_legacy_health_is_stale_with_unknown_components" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("amber-ctl")?
+        let root: str = dir.path().clone()
+        defer { let _ = try std.test.TempDir.close(move dir) }
+        legacy_in(root)?
+    }
+}
+
+test "snapshot_offline_flavour_is_labelled_advisory" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("amber-ctl")?
+        let root: str = dir.path().clone()
+        defer { let _ = try std.test.TempDir.close(move dir) }
+        offline_in(root)?
+    }
+}
+
+test "snapshot_no_health_file_still_reports_volume_and_tmp" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("amber-ctl")?
+        let root: str = dir.path().clone()
+        defer { let _ = try std.test.TempDir.close(move dir) }
+        let text = snapshot_text(root, .None, 1000000u64, .None)?
+        assert text.contains("no snapshot has completed yet")
+        assert text.contains("free space unavailable")
+    }
+}
+
+priv fn bytes_of(c: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n {
+        out.push(c)
+    }
+    out
+}
+
+priv fn run_tool(program: str, args: [str]) -> bool needs { std.sys.Process } {
+    match amber.loopback.output(program, args) {
+        .Ok(ran) => ran.success,
+        .Err(_) => false,
+    }
+}
+
+priv fn scan_in(root: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(root, "sessions"))?
+    let tmp = std.path.join(root, "a.json.111.1.tmp")
+    std.sys.write_text(tmp, "0123456789")?
+    let old_tmp = std.path.join(root, "sessions/b.bin.222.2.tmp")
+    std.sys.write_text(old_tmp, bytes_of("x", 2048u64))?
+    std.sys.write_text(std.path.join(root, "sessions/keep.json"), bytes_of("y", 100u64))?
+    std.sys.write_text(std.path.join(root, "notes.txt"), "1234567")?
+    let link: Vec<str> = ["-s", std.path.join(root, "sessions/keep.json"), std.path.join(root, "link.tmp")]
+    assert run_tool("ln", link.view_of())
+    let age: Vec<str> = ["-d", "90000 seconds ago", old_tmp.clone()]
+    assert run_tool("touch", age.view_of())
+    let ns = std.time.wall_ns()
+    let now: u64 = std.i64.cast_unsigned(ns / 1_000_000_000)
+    let stats = scan_state_temps(root, now)
+    assert stats.count == 2u64
+    assert stats.bytes == 2058u64
+    assert stats.state_bytes == 2165u64
+    assert stats.young + stats.day + stats.old == 2u64
+    assert stats.old == 1u64
+    assert std.sys.Fs.exists(tmp)? && std.sys.Fs.exists(old_tmp)?
+}
+
+test "scan_state_temps_aggregates_without_touching_files" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("amber-ctl")?
+        let root: str = dir.path().clone()
+        defer { let _ = try std.test.TempDir.close(move dir) }
+        scan_in(root)?
+    }
+}
+
+test "volume_space_reads_the_state_volume" {
+    provide { std.sys.Host, Volume } {
+        let dir = std.test.TempDir.with_prefix("amber-ctl")?
+        let root: str = dir.path().clone()
+        defer { let _ = try std.test.TempDir.close(move dir) }
+        let found = volume_space(root)
+        assert found is .Some(_)
+        if found is .Some((avail, inodes)) {
+            assert avail > 0u64
+            assert (inodes ?? 0u64) > 0u64
+        }
+        assert volume_space(std.path.join(root, "missing")) is .None
+    }
+}
+
+priv fn tight_stats() -> StateTmpStats {
+    let stats = StateTmpStats.empty()
+    stats.state_bytes = 10000
+    stats
+}
+
+test "low_space_guidance_only_fires_when_space_is_tight" {
+    let tight = tight_stats()
+    assert low_space_guidance(.Some((1024u64, .None)), tight).is_some()
+    assert low_space_guidance(.Some((1073741824u64, .None)), tight).is_none()
+    assert low_space_guidance(.None, tight).is_none()
+}

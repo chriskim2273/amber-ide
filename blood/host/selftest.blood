@@ -248,7 +248,7 @@ fn word(args: Vec<std.bytes.Bytes>, i: u64) -> str {
     }
 }
 
-fn selftest(args: Vec<std.bytes.Bytes>) -> u8 needs { std.os.Libc, std.sys.Threads, std.sys.Stdio, std.sys.Fs, std.sys.Clock, Native } {
+fn selftest(args: Vec<std.bytes.Bytes>) -> u8 needs { std.os.Libc, std.sys.Threads, std.sys.Stdio, std.sys.Fs, std.sys.Clock, Native, amber.tty.Sys } {
     let what: str = word(args, 0u64)
     if what == "args" {
         // Each remaining argument as hex, one per line.
@@ -394,6 +394,15 @@ fn selftest(args: Vec<std.bytes.Bytes>) -> u8 needs { std.os.Libc, std.sys.Threa
         std.sys.Stdio.eprintln("NOT ABORTED")
         std.sync.Shared.release_mutex(move lock)
         0u8
+    } else if what == "tty-trap" {
+        // As `amber attach`: raw mode, with the bytes armed that undo what was
+        // drawn. Then a trap: host/main.c has to put both back.
+        let raw = amber.tty.Sys.raw()
+        std.sys.Stdio.eprintln("raw=$raw")
+        amber.tty.Sys.arm(std.bytes.of_str("<undone>").view_of())
+        let n: u64 = trap_now(2u64, number(args, 1u64) + 1u64)
+        std.sys.Stdio.eprintln("did not trap: $n")
+        0u8
     } else if what == "main-trap" {
         let n: u64 = trap_now(2u64, number(args, 1u64) + 1u64)
         std.sys.Stdio.eprintln("did not trap: $n")
@@ -407,7 +416,7 @@ fn selftest(args: Vec<std.bytes.Bytes>) -> u8 needs { std.os.Libc, std.sys.Threa
 @export("amber_selftest")
 pub fn amber_selftest(args: [u8]) -> i32 {
     provide { std.sys.Host, std.os.Libc } {
-        provide { std.sys.Threads.Live, Native } {
+        provide { std.sys.Threads.Live, Native, amber.tty.Sys } {
             1i32 + selftest(split_args(args)).to_i32()
         }
     }

@@ -25,7 +25,16 @@ fn text_member(value: amber.json.Value, key: str) -> Option<str> fails { amber.E
     }
 }
 
+/// serde refuses a known field that is given twice.
+fn repeated_field(input: str) -> Option<str> {
+    let names: Vec<str> = ["event", "agent_kind", "session_id", "session_file", "cwd"]
+    amber.serde_text.duplicate(input, names.view_of())
+}
+
 pub fn parse_hook_input(input: str) -> HookInput fails { amber.Error } {
+    if repeated_field(input) is .Some(why) {
+        fail amber.Error { message: why.clone() }
+    }
     let value = amber.json.parse_str(input)?
     if !value.is_object() {
         fail amber.Error { message: "invalid type, expected struct HookInput" }
@@ -37,6 +46,11 @@ pub fn parse_hook_input(input: str) -> HookInput fails { amber.Error } {
         session_file: text_member(value, "session_file")?,
         cwd: text_member(value, "cwd")?,
     }
+}
+
+/// A syntax error is worded as serde words it, with its line and column.
+pub fn hook_refusal(input: str, error: amber.Error) -> str {
+    repeated_field(input) ?? amber.serde_text.refusal(input) ?? "$error"
 }
 
 /// Worth another try: the daemon has not entered the new pane in its table yet,
@@ -105,7 +119,7 @@ pub fn hook(name: str, input: str, parent: u32) needs { std.sys.Fs, std.sys.Env,
     let parsed = match move read {
         .Ok(parsed) => move parsed,
         .Err(error) => {
-            std.sys.Stdio.eprintln("amber hook: invalid hook JSON: $error")
+            std.sys.Stdio.eprintln("amber hook: invalid hook JSON: ${hook_refusal(input, error)}")
             return
         }
     }

@@ -1,0 +1,260 @@
+//! The ONLY mapping from a browser message to daemon control messages.
+//!
+//! Every arm BUILDS its message from checked parts; nothing of the browser's is
+//! passed through unchecked. No input leads to `Snapshot` or `ReportRunState`.
+//! `Resize` is reachable, but only for a listed session and inside the bounds.
+namespace amber.web
+
+/// Bounds on a browser-requested pty resize. The floor: a crushed or hidden
+/// browser window must not shrink the pty to something degenerate that would
+/// SIGWINCH every full-screen program into repainting garbage. The ceiling only
+/// rejects a broken or hostile client.
+priv const RESIZE_MIN_COLS: u16 = 10
+priv const RESIZE_MAX_COLS: u16 = 1000
+priv const RESIZE_MIN_ROWS: u16 = 4
+priv const RESIZE_MAX_ROWS: u16 = 300
+
+/// The memory limits a browser may ask for, in MiB. The daemon has the final
+/// say, as it knows how much memory there is and what the pane uses.
+priv const MEMORY_LIMIT_MIN_MB: u64 = 512
+priv const MEMORY_LIMIT_MAX_MB: u64 = 1048576
+
+/// Valid `Create` kinds. A pty runs a shell or `amber run <name> [--kind ..]`
+/// and nothing else: `Create` carries no argv, so this is the entire surface.
+priv fn is_create_kind(kind: str) -> bool {
+    match kind {
+        "shell" | "claude" | "grok" | "codex" | "opencode" | "hermes" | "pi" | "muse" => true,
+        _ => false,
+    }
+}
+
+priv fn is_thinking_level(level: str) -> bool {
+    match level {
+        "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => true,
+        _ => false,
+    }
+}
+
+priv fn live(sessions: [amber.proto.SessionInfo], name: str) -> bool {
+    for i in 0..sessions.len() {
+        if sessions[i].name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_pi(sessions: [amber.proto.SessionInfo], name: str) -> bool {
+    for i in 0..sessions.len() {
+        if sessions[i].name == name && sessions[i].kind == "pi" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_agent(sessions: [amber.proto.SessionInfo], name: str) -> bool {
+    for i in 0..sessions.len() {
+        let kind = sessions[i].kind.clone()
+        if sessions[i].name == name && kind != "shell" && is_create_kind(kind) {
+            return true
+        }
+    }
+    false
+}
+
+/// Archive ids are 16 random bytes as 32 lowercase hex characters. Anything
+/// else, including a path, is not a closed-session id.
+priv fn closed_id_ok(id: str) -> bool {
+    if id.len() != 32 {
+        return false
+    }
+    for i in 0..32 {
+        let c = id.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+            return false
+        }
+    }
+    true
+}
+
+/// `Path::is_dir`: follows links, false on any failure.
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    // A NUL would cut the path short for the kernel.
+    for i in 0..path.len() {
+        if path.byte(i) == 0 {
+            return false
+        }
+    }
+    if path.is_empty() {
+        return false
+    }
+    let found: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    match move found {
+        .Ok(st) => st.kind is .Dir,
+        .Err(_) => false,
+    }
+}
+
+priv fn one(move msg: amber.proto.ControlMsg) -> Vec<amber.proto.ControlMsg> {
+    let out: Vec<amber.proto.ControlMsg> = []
+    out.push(move msg)
+    out
+}
+
+priv fn none() -> Vec<amber.proto.ControlMsg> {
+    Vec.new<amber.proto.ControlMsg>()
+}
+
+priv fn attach(name: str) -> amber.proto.ControlMsg {
+    .Attach { name: name.clone(), raw_client: false, preview: false, resume: .None }
+}
+
+/// A Pi command, when the session is a Pi pane and the command passes the
+/// checks the daemon and the extension share.
+priv fn pi_command(sessions: [amber.proto.SessionInfo], name: str, move command: amber.proto.PiCommand) -> Vec<amber.proto.ControlMsg> {
+    if !is_pi(sessions, name) {
+        return none()
+    }
+    let checked: Result<(), amber.Error> = try amber.proto.validate_pi_command(command)
+    match move checked {
+        .Ok(_) => one(.PiBridgeCommand { name: name.clone(), command: command.clone() }),
+        .Err(_) => none(),
+    }
+}
+
+/// `open` is this connection's currently open session; `sessions` is the
+/// daemon's current session set.
+pub fn map_browser_msg(msg: BrowserMsg, open: Option<str>, sessions: [amber.proto.SessionInfo]) -> Vec<amber.proto.ControlMsg> needs { std.sys.Fs } {
+    // Exhaustive: adding a browser message forces a decision here, so a
+    // forbidden control can never become reachable by accident.
+    match msg {
+        // The hub turns the Attach/Detach of this into starting and stopping
+        // the client's PRIVATE viewer attachment; they never go on the shared
+        // control link.
+        .Open { name, .. } => {
+            if !live(sessions, name) {
+                return none()
+            }
+            let out = none()
+            if open is .Some(previous) {
+                if previous != name {
+                    out.push(.Detach { name: previous.clone() })
+                }
+            }
+            out.push(attach(name))
+            out
+        }
+        .Close { name } => if live(sessions, name) { one(.Detach { name: name.clone() }) } else { none() },
+        .Focus { name } => if live(sessions, name) { one(.Focus { name: name.clone() }) } else { none() },
+        .Create { name, cwd, kind, title } => {
+            // Grammar first: a name outside it belongs to no workspace, and
+            // `s<n>` would shadow the bare-`amber` CLI namespace.
+            if amber.mosaic.parse_pane_name(name).is_none() || live(sessions, name) || !is_create_kind(kind) || !is_dir(cwd) {
+                return none()
+            }
+            one(.Create { name: name.clone(), cwd: cwd.clone(), kind: kind.clone(), title: title.clone() })
+        }
+        .SetTitle { name, title } => if live(sessions, name) { one(.SetTitle { name: name.clone(), title: title.clone() }) } else { none() },
+        .Kill { name } => if live(sessions, name) { one(.Kill { name: name.clone() }) } else { none() },
+        .Move { from: source, to: target } => {
+            if !live(sessions, source) || amber.mosaic.parse_pane_name(target).is_none() || live(sessions, target) {
+                return none()
+            }
+            one(.Rename { from: source.clone(), to: target.clone() })
+        }
+        .Suspend { name } => if is_agent(sessions, name) { one(.Suspend { name: name.clone() }) } else { none() },
+        .Resume { name } => if is_agent(sessions, name) { one(.Resume { name: name.clone() }) } else { none() },
+        .SetProtected { name, protected } => if live(sessions, name) { one(.SetProtected { name: name.clone(), protected }) } else { none() },
+        .ResolvePause { name, action, since } => if live(sessions, name) { one(.ResolvePause { name: name.clone(), action, since }) } else { none() },
+        .SetMemoryLimit { name, mb } => {
+            if !live(sessions, name) {
+                return none()
+            }
+            if mb is .Some(size) {
+                if size < MEMORY_LIMIT_MIN_MB || size > MEMORY_LIMIT_MAX_MB {
+                    return none()
+                }
+            }
+            one(.SetPaneMemoryLimit { name: name.clone(), mb })
+        }
+        .DumpBacklog { name } => if live(sessions, name) { one(.DumpBacklog { name: name.clone() }) } else { none() },
+        // A browser-driven pty resize, on purpose. This arm makes it safe: the
+        // session must be listed, and the dimensions are bounded.
+        .Resize { name, cols, rows } => {
+            if !live(sessions, name) || cols < RESIZE_MIN_COLS || cols > RESIZE_MAX_COLS || rows < RESIZE_MIN_ROWS || rows > RESIZE_MAX_ROWS {
+                return none()
+            }
+            one(.Resize { name: name.clone(), cols, rows })
+        }
+        .PiOpen { name } => {
+            if !is_pi(sessions, name) {
+                return none()
+            }
+            let out = none()
+            // Semantic and terminal modes exclude each other on one pane
+            // WebSocket: release the terminal subscription first, without ever
+            // attaching the PTY.
+            if open is .Some(previous) {
+                out.push(.Detach { name: previous.clone() })
+            }
+            out.push(.WatchPiEvents { version: 1 })
+            out.push(.PiBridgeCommand { name: name.clone(), command: .Snapshot })
+            out
+        }
+        .PiClose { .. } => none(),
+        .PiPrompt { name, message, delivery } => {
+            if !is_pi(sessions, name) || amber.trim_white_space(message).is_empty() || message.len() > amber.proto.PI_PROMPT_MAX_BYTES {
+                return none()
+            }
+            one(.PiBridgeCommand { name: name.clone(), command: .Prompt { message: message.clone(), delivery } })
+        }
+        .PiPromptWithAttachments { name, request_id, message, delivery, attachments } => pi_command(sessions, name, .PromptWithAttachments { request_id: request_id.clone(), message: message.clone(), delivery, attachments: attachments.clone() }),
+        .PiUploadBegin { name, request_id, filename, mime_type, size } => pi_command(sessions, name, .UploadBegin { request_id: request_id.clone(), filename: filename.clone(), mime_type: mime_type.clone(), size }),
+        .PiUploadChunk { name, request_id, attachment_id, offset, data } => pi_command(sessions, name, .UploadChunk { request_id: request_id.clone(), attachment_id: attachment_id.clone(), offset, data: data.clone() }),
+        .PiUploadFinish { name, request_id, attachment_id } => pi_command(sessions, name, .UploadFinish { request_id: request_id.clone(), attachment_id: attachment_id.clone() }),
+        .PiUploadCancel { name, request_id, attachment_id } => pi_command(sessions, name, .UploadCancel { request_id: request_id.clone(), attachment_id: attachment_id.clone() }),
+        .PiSubagentStatus { name, request_id } => pi_command(sessions, name, .SubagentStatus { request_id: request_id.clone() }),
+        .PiSubagentTranscript { name, request_id, run_id, index } => pi_command(sessions, name, .SubagentTranscript { request_id: request_id.clone(), run_id: run_id.clone(), index }),
+        .PiSubagentControl { name, request_id, action, run_id, child_id, index, message } => pi_command(sessions, name, .SubagentControl { request_id: request_id.clone(), action, run_id: run_id.clone(), child_id: child_id.clone(), index, message: message.clone() }),
+        .PiAbort { name } => if is_pi(sessions, name) { one(.PiBridgeCommand { name: name.clone(), command: .Abort }) } else { none() },
+        .PiThinking { name, level } => {
+            if !is_pi(sessions, name) || !is_thinking_level(level) {
+                return none()
+            }
+            one(.PiBridgeCommand { name: name.clone(), command: .SetThinkingLevel { level: level.clone() } })
+        }
+        // No authority of its own: the hub turns it into a restoring `Resize`
+        // built by this same function, so a browser can never name a geometry
+        // through it.
+        .Release => none(),
+        .ListClosed => one(.ListClosed),
+        .ReopenClosed { id, name } => {
+            if !closed_id_ok(id) || amber.mosaic.parse_pane_name(name).is_none() || live(sessions, name) {
+                return none()
+            }
+            one(.ReopenClosed { id: id.clone(), name: name.clone() })
+        }
+        .ForgetClosed { id } => if closed_id_ok(id) { one(.ForgetClosed { id: id.clone() }) } else { none() },
+        // The hub puts its own number in: all browsers share one connection.
+        .Tasks { id, open: wanted, history } => {
+            let asked = Set.new<str>()
+            for name in wanted {
+                let _ = asked.insert(name.clone())
+            }
+            let listed: Vec<str> = []
+            for i in 0..sessions.len() {
+                if asked.contains(sessions[i].name) {
+                    listed.push(sessions[i].name.clone())
+                }
+            }
+            one(.GetTasks { request_id: id, open: listed, history })
+        }
+        .TaskAction { id, name, pid, start_time, whole_tree, action } => {
+            if !live(sessions, name) {
+                return none()
+            }
+            one(.TaskAction { request_id: id, pane: name.clone(), pid, start_time, whole_tree, action })
+        }
+    }
+}

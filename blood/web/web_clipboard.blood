@@ -1,0 +1,154 @@
+//! Remote clipboard image paste.
+//!
+//! A browser on another machine holds the image its user just copied, but the
+//! agents read the HOST clipboard when they see `^V`, which has no image. So
+//! the browser POSTs the bytes, the server writes them to a 0600 host temp file
+//! after checking magic, size and session, and the renderer pastes the path as
+//! bracketed text. No X server, PATH shim or global clipboard write is involved.
+//!
+//! Windows paths of web.rs are deferred.
+namespace amber.web
+
+/// Largest accepted clipboard image upload (matches Pi's per-attachment cap).
+pub const MAX_CLIPBOARD_IMAGE_BYTES: u64 = 16777216
+/// Temp-file prefix for clipboard image uploads (`amber-clip-<random>.<ext>`).
+pub const CLIPBOARD_IMAGE_PREFIX: str = "amber-clip-"
+/// Best-effort age sweep on every upload (Pi's 24 h attachment expiry).
+priv const CLIPBOARD_IMAGE_MAX_AGE_NS: i64 = 86400000000000
+/// Pending-upload cap (after the sweep): an authed client spamming uploads must
+/// not fill the tmp filesystem. 429 past this.
+pub const CLIPBOARD_IMAGE_MAX_FILES: u64 = 128
+
+priv fn starts(bytes: [u8], at: u64, magic: str) -> bool {
+    if at + magic.len() > bytes.len() {
+        return false
+    }
+    for i in 0..magic.len() {
+        if bytes[at + i] != magic.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// File extension for validated image bytes, from magic, never from the
+/// client's `Content-Type`. `.None` for anything else (including BMP: Claude
+/// reads it but Pi/Muse attachment of `.bmp` paths is unverified).
+pub fn image_ext_for_magic(bytes: [u8]) -> Option<str> {
+    if bytes.len() >= 8 && bytes[0] == 137 && starts(bytes, 1, "PNG\r\n") && bytes[6] == 26 && bytes[7] == 10 {
+        return .Some("png")
+    }
+    if bytes.len() >= 3 && bytes[0] == 255 && bytes[1] == 216 && bytes[2] == 255 {
+        return .Some("jpg")
+    }
+    if starts(bytes, 0, "GIF87a") || starts(bytes, 0, "GIF89a") {
+        return .Some("gif")
+    }
+    if bytes.len() >= 12 && starts(bytes, 0, "RIFF") && starts(bytes, 8, "WEBP") {
+        return .Some("webp")
+    }
+    .None
+}
+
+/// The tmpdir half takes the tmpdir, so that tests need not change `TMPDIR`.
+/// Agent path parsing breaks on spaces: a `$TMPDIR` with spaces would paste an
+/// unusable path.
+priv fn clipboard_image_dir_in(tmp: str) -> str {
+    if tmp.contains(" ") {
+        return "/tmp"
+    }
+    tmp.clone()
+}
+
+pub fn clipboard_image_dir() -> str needs { std.sys.Env } {
+    clipboard_image_dir_in(std.sys.Env.var("TMPDIR") ?? "/tmp")
+}
+
+/// `Path::join` of a directory and a plain file name.
+priv fn join_name(dir: str, name: str) -> str {
+    if dir.is_empty() {
+        name.clone()
+    } else if dir.ends_with("/") {
+        "$dir$name"
+    } else {
+        "$dir/$name"
+    }
+}
+
+priv fn listing(dir: str) -> Vec<std.sys.DirEntry> needs { std.os.Libc } {
+    match (try std.os.list_dir(dir)) {
+        .Ok(entries) => entries,
+        .Err(_) => Vec.new<std.sys.DirEntry>(),
+    }
+}
+
+/// Best-effort sweep of our own expired temp files. Bounded and silent: this
+/// runs on every upload and must never fail it.
+pub fn sweep_clipboard_images(dir: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let entries = listing(dir)
+    let now = std.time.wall_ns()
+    for i in 0..std.num.min(entries.len(), 1024) {
+        let name = entries[i].name.clone()
+        if !name.starts_with(CLIPBOARD_IMAGE_PREFIX) {
+            continue
+        }
+        let path = join_name(dir, name)
+        let found: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(path)
+        match move found {
+            .Ok(st) => {
+                if st.modified.ns <= now && now - CLIPBOARD_IMAGE_MAX_AGE_NS >= st.modified.ns {
+                    // `unlink` refuses a directory, as `remove_file` does.
+                    std.os.unlink_quiet(path)
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+}
+
+/// Count of our own pending temp files, stopping past the cap. Bounded: the
+/// tmpdir can hold any number of unrelated entries.
+pub fn count_clipboard_images(dir: str) -> u64 needs { std.os.Libc } {
+    let entries = listing(dir)
+    let n: u64 = 0
+    for i in 0..std.num.min(entries.len(), 2048) {
+        if n > CLIPBOARD_IMAGE_MAX_FILES {
+            break
+        }
+        if entries[i].name.starts_with(CLIPBOARD_IMAGE_PREFIX) {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Write validated image bytes to a 0600 temp file with a random name; its path.
+/// The name carries no client input (the extension comes from magic). Exclusive
+/// creation plus a retry makes a random collision harmless. The error is the
+/// text after "could not store the image: ".
+pub fn write_clipboard_image_in(dir: str, ext: str, bytes: [u8]) -> str needs { std.sys.Fs, std.sys.Random } fails { amber.Error } {
+    for _ in 0..3 {
+        let rand: Vec<u8> = Vec.filled(12, 0)
+        amber.platform.random_bytes(mut rand.items.slice_mut(0, 12))?
+        let name = base64url(rand.view_of())
+        let path = join_name(dir, "$CLIPBOARD_IMAGE_PREFIX$name.$ext")
+        let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)
+        match move opened {
+            .Ok(fd) => {
+                defer { std.sys.Fs.close_quiet(move fd) }
+                let written: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, bytes)
+                match move written {
+                    .Ok(_) => {}
+                    .Err(e) => fail amber.Error { message: "${e}" },
+                }
+                return path
+            }
+            .Err(e) => {
+                if !(e.kind is .Exists) {
+                    fail amber.Error { message: "${e}" }
+                }
+            }
+        }
+    }
+    fail amber.Error { message: "could not mint a clipboard image name" }
+}

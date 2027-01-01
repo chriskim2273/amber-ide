@@ -291,3 +291,60 @@ After the settings fix of Rust (commit 58b2c92, its own branch) is merged,
 `claude.blood` and `codex.blood` must follow it.
 
 Next: Phase 4, the commands and `amber web`.
+
+## Phase 4 — the commands and `amber web` (2027-01-01)
+
+Every command of `amber`, and `amber web`, work in Blood (`blood/cli/`, `blood/web/`; design of the server's
+threads in `docs/blood-web-design.md`). The router binary stays Rust. No Rust code changed, nothing is
+installed. `cli/PORTED.md` and `web/PORTED.md` list the tests and known differences. No Rust test waits for a
+later phase any more.
+
+Results of the dynamic and of the static musl build:
+
+| Check | Result |
+|---|---|
+| `blood test --all-reaching`, `check`, `lint` | 1303 passed, 2 skipped, advice only |
+| `fixtures/cli/run.sh --compare` | no differences |
+| `session.py`, `web_session.py`, `tty_session.py` against Rust | 0 differences |
+| `rust-tests.sh`, the Blood program alone | 134 of 134 |
+| `limits.sh`, `stress.sh`, `daemon/check.sh`, `cgroup_check.sh` | 15 of 15, no problems, passed, passed |
+| `faults.py`, `web_faults.py`, planted faults | all noticed |
+| `host/check.sh`, `blood-parity/run.sh` | passed |
+
+**In a browser.** Headless Chrome with the real web bundle, in the sandbox, once per program: the desktop
+page logs in, opens panes and types, also outside ASCII; an emulated phone (390×844, touch) opens a pane at
+44×40; the simple page lists the sessions; the page shows that the daemon is away and comes back; history
+appears once after a restart of the daemon and of the web server. Rust and Blood gave the same results.
+
+**Review.** Four reviewers compared the code with Rust after the checks had passed. Fixed:
+
+- a viewer thread that trapped after its browser had left kept its socket to the daemon open;
+- ended viewer threads kept their stacks for up to 200 ms: a browser that opens panes in a loop now peaks at
+  about 1,600 memory maps and 20 MB (23,500 and 241 MB before), and an idle browser costs no more than before;
+- commands ended with 0 when their output could not be written;
+- a failed start of the desktop app was reported as a success, and the app ignored Ctrl-C;
+- `amber hook` and the launcher file accepted a field given twice;
+- escape sequences in a command-line word reached the terminal in error messages;
+- a byte order mark in `router.toml` hid the slots from Pi;
+- variables that are not UTF-8 counted as unset, and several error texts and usage lines differed.
+
+The reviewers also found a weakness in the login of `amber web` that the Rust program has as well. It is
+unchanged here: the owner decides, and both programs get the same fix.
+
+**The comparison scripts.** On a busy machine `web_session.py` found differences that were only timing: Rust
+compared with itself differed in 3 of 10 runs. Eight places now wait for what they judge, or leave out what
+is timing; the README names the latter. With seven of them done, 30 runs with new seeds (10 of them Rust
+against itself) gave one difference, and that was the eighth. `limits.sh` builds in a folder of its own (after `rust-tests.sh` in the same target folder it ran
+0 tests and failed), `blood-parity/run.sh` copies `cli/`, `web/` and the web assets and no longer depends on
+the folder it is started from, and `host/check.sh` expects the command line's answers where it expected "not
+ported yet".
+
+**Rules added for the next phases**
+
+1. `core/` builds alone; `blood-parity/run.sh` is the check that notices when it doesn't.
+2. Before a difference between the programs is taken for a fault, run Rust against itself with the same seed.
+
+**Not proven:** a real phone, macOS, Windows, arm64, `ctl install` without `--dry-run`, and real systemd,
+tailscale or curl behind the commands (stubs only).
+
+Next: Phase 5, the decision about the router.

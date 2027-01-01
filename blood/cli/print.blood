@@ -1,0 +1,38 @@
+/// Rust's `println!` for the command line's output: a command whose output can't
+/// be written says so and ends with 101, where Rust panics.
+namespace amber.platform
+
+pub fn print_out(text: str) needs { std.sys.Stdio } {
+    let wrote: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(text)
+    if wrote is .Err(e) {
+        if stdout_failure(e) is .Some(message) {
+            std.sys.Stdio.eprintln(message)
+            stdout_failed()
+        }
+    }
+}
+
+/// What to say about a failed write; nothing for a descriptor that is not open
+/// for writing, which Rust's standard output ignores.
+fn stdout_failure(e: std.sys.IoError) -> Option<str> {
+    let why = match e.kind {
+        .BrokenPipe => "Broken pipe (os error 32)",
+        .WouldBlock => "Resource temporarily unavailable (os error 11)",
+        .Other(code) if code == 9i32 => return .None,
+        .Other(code) => "${e.kind} (os error $code)",
+        _ => "${e.kind}",
+    }
+    .Some("failed printing to stdout: $why")
+}
+
+/// Ends the command with 101. host/main.c knows the trap by this name and adds
+/// no report of its own.
+fn stdout_failed() {
+    assert false
+}
+
+test "a_failed_write_is_worded_as_rusts_println_words_it" {
+    assert stdout_failure(std.sys.io_of(28i32, "")) == .Some("failed printing to stdout: No space left on device (os error 28)")
+    assert stdout_failure(std.sys.io_of(32i32, "")) == .Some("failed printing to stdout: Broken pipe (os error 32)")
+    assert stdout_failure(std.sys.io_of(9i32, "")) == .None
+}

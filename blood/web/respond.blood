@@ -1,0 +1,43 @@
+/// Amber's own HTTP answers, byte for byte. No keep-alive: every request is
+/// one shot, and the WebSocket is the long-lived path.
+namespace amber.web
+
+pub fn response_head(status: str, ctype: str, extra: [str], body_len: u64, cache_control: str) -> str {
+    let head: str = "HTTP/1.1 $status\r\nContent-Length: $body_len\r\nConnection: close\r\nCache-Control: $cache_control\r\nX-Content-Type-Options: nosniff\r\n"
+    if !ctype.is_empty() {
+        head = "${head}Content-Type: $ctype\r\n"
+    }
+    for i in 0..extra.len() {
+        head = "${head}${extra[i]}\r\n"
+    }
+    "${head}\r\n"
+}
+
+/// With an explicit cache policy and HEAD semantics: the headers carry the
+/// representation's length and no body is written.
+pub fn respond_inner(fd: i32, status: str, ctype: str, extra: [str], body: [u8], cache_control: str, head_only: bool) needs { std.sys.Net, std.os.Libc } fails { amber.Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(response_head(status, ctype, extra, body.len(), cache_control))
+    send_all(fd, out, 0u64)?
+    if !head_only {
+        let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len())
+        payload.push_bytes(body)
+        send_all(fd, payload, 0u64)?
+    }
+}
+
+pub fn respond(fd: i32, status: str, ctype: str, extra: [str], body: [u8]) needs { std.sys.Net, std.os.Libc } fails { amber.Error } {
+    respond_inner(fd, status, ctype, extra, body, CACHE_NO_STORE, false)?
+}
+
+pub fn respond_text(fd: i32, status: str, ctype: str, body: str) needs { std.sys.Net, std.os.Libc } fails { amber.Error } {
+    respond(fd, status, ctype, [], std.bytes.of_str(body).view_of())?
+}
+
+pub fn respond_empty(fd: i32, status: str) needs { std.sys.Net, std.os.Libc } fails { amber.Error } {
+    respond_text(fd, status, "", "")?
+}
+
+pub fn respond_json(fd: i32, status: str, body: str) needs { std.sys.Net, std.os.Libc } fails { amber.Error } {
+    respond_text(fd, status, CT_JSON, body)?
+}

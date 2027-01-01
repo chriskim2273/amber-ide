@@ -1,0 +1,407 @@
+/// Snapshot health and the crash report, for `ctl status` and `ctl doctor`.
+namespace amber.ctl
+
+/// Report snapshot health from `snapshot-health.json`: current failures
+/// (outstanding errors, last-pass failures, stale records/health) separate
+/// from history (counters since daemon start). Advisory only. `live` names
+/// come from the daemon (status); without them the stored/on-disk flavour is
+/// labelled as such: it never proves a running daemon is healthy.
+pub fn print_snapshot_health(root: str, move live: Option<Vec<str>>) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Stdio, Volume } {
+    let now: u64 = now_secs()
+    let tmp = scan_state_temps(root, now)
+    let volume = volume_space(root)
+    let store = amber.state.StateStore.new(root)
+    let lines = snapshot_health_lines(store, root, move live, now, volume, tmp)
+    store.close()
+    for line in lines {
+        say(line)
+    }
+}
+
+priv fn now_secs() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns > 0 { std.i64.cast_unsigned(ns / 1_000_000_000) } else { 0u64 }
+}
+
+priv fn names_in(names: [str], wanted: str) -> bool {
+    for i in 0..names.len() {
+        if names[i] == wanted {
+            return true
+        }
+    }
+    false
+}
+
+priv fn copy_of(names: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..names.len() {
+        out.push(names[i].clone())
+    }
+    out
+}
+
+priv fn component_error(health: amber.state.SnapshotHealth, name: str) -> bool {
+    match health.components.get_view(name) {
+        .Some(c) => c.error.is_some(),
+        .None => false,
+    }
+}
+
+priv fn stored_names(store: amber.state.StateStore) -> Vec<str> needs { std.sys.Fs } {
+    let listed: Result<Vec<amber.state.SessionMeta>, amber.Error> = try store.list_sessions()
+    let out: Vec<str> = []
+    if move listed is .Ok(metas) {
+        for meta in metas {
+            out.push(meta.name.clone())
+        }
+    }
+    out
+}
+
+/// Offline with no stored list: the last-known names in health, sorted.
+priv fn known_names(health: amber.state.SnapshotHealth) -> Vec<str> {
+    let seen = std.BTreeMap.new<str, bool>()
+    for name in health.sessions.keys() {
+        seen.insert(name.clone(), true)
+    }
+    for name in health.components.keys() {
+        seen.insert(name.clone(), true)
+    }
+    let out: Vec<str> = []
+    seen.for_each { name, _ => out.push(name.clone()) }
+    out
+}
+
+pub fn snapshot_health_lines(
+    store: amber.state.StateStore,
+    root: str,
+    move live: Option<Vec<str>>,
+    now: u64,
+    volume: Option<(u64, Option<u64>)>,
+    tmp: StateTmpStats,
+) -> Vec<str> needs { std.sys.Fs } {
+    let lines: Vec<str> = []
+    let has_live = live.is_some()
+    let advisory: str = if has_live {
+        "live session names from the daemon; counters from the on-disk advisory file"
+    } else {
+        "stored session records; on-disk advisory only — may not reflect a running daemon"
+    }
+    let .Some(health) = store.read_snapshot_health() else {
+        lines.push("snapshot: no snapshot has completed yet (no readable snapshot-health.json)")
+        lines.push("snapshot: ($advisory)")
+        push_volume_tmp_lines(mut lines, volume, tmp)
+        if low_space_guidance(volume, tmp) is .Some(line) {
+            lines.push(line.clone())
+        }
+        lines.push("snapshot: next: once the daemon is running, `amber ctl snapshot-now` records the first health file")
+        return lines
+    }
+    let loaded: Result<amber.state.Config, amber.Error> = try store.load_config()
+    let interval: u64 = match loaded {
+        .Ok(cfg) => cfg.snapshot_interval_secs,
+        .Err(_) => 10u64,
+    }
+    let threshold: u64 = std.u64.saturating_add(std.u64.saturating_mul(interval, 3u64), 5u64)
+    let names: Vec<str> = match move live {
+        .Some(found) => move found,
+        .None => stored_names(store),
+    }
+    let shown: Vec<str> = if names.is_empty() { known_names(health) } else { move names }
+    let stale = health.stale_sessions(shown.view_of(), now, threshold)
+    let health_age: Option<u64> = if health.updated > 0u64 { .Some(std.u64.saturating_sub(now, health.updated)) } else { .None }
+    let health_stale: bool = match health_age {
+        .Some(age) => age > threshold,
+        .None => true,
+    }
+    let failing: Vec<str> = []
+    let last_failed: Vec<str> = []
+    let last_capture: u64 = 0
+    for name in shown {
+        if component_error(health, name) {
+            failing.push(name.clone())
+        }
+        if names_in(health.last_pass_failed_sessions.view_of(), name) {
+            last_failed.push(name.clone())
+        }
+        if health.sessions.get_cloned(name) is .Some(at) {
+            last_capture = std.num.max(last_capture, at)
+        }
+    }
+    let current_problem = !failing.is_empty() || !last_failed.is_empty() || !stale.is_empty() || health_stale
+    if current_problem {
+        let headline: str = if health_stale {
+            let age: str = match health_age {
+                .Some(a) => fmt_age(a),
+                .None => "unknown",
+            }
+            "snapshot: ⚠ on-disk snapshot health is stale (updated $age ago) — last-known state, not live proof"
+        } else if !failing.is_empty() {
+            "snapshot: ⚠ currently failing to persist: ${std.text.join(copy_of(failing.view_of()), ", ")}"
+        } else if !stale.is_empty() {
+            "snapshot: ⚠ stale record(s) for: ${std.text.join(copy_of(stale.view_of()), ", ")}"
+        } else {
+            "snapshot: ⚠ last snapshot pass failed for: ${std.text.join(copy_of(last_failed.view_of()), ", ")}"
+        }
+        lines.push(headline)
+    } else if shown.is_empty() {
+        lines.push("snapshot: no sessions to check")
+    } else {
+        lines.push("snapshot: all ${shown.len()} session record(s) fresh (last successful capture ${clock_age(now, last_capture)})")
+    }
+    lines.push("snapshot: ($advisory)")
+    if health.failures > 0u64 || health.health_write_failures > 0u64 {
+        let pass: str = if health.last_pass_failed_sessions.is_empty() {
+            "last pass clean — past failures only, no action needed unless they recur"
+        } else {
+            "last pass still failing (see current failures above)"
+        }
+        lines.push("snapshot: history: ${health.failures} session write failure(s), ${health.health_write_failures} health-write failure(s) since daemon start (on-disk counters; $pass)")
+    }
+    let flagged: Vec<str> = []
+    for name in shown {
+        if names_in(stale.view_of(), name) || names_in(failing.view_of(), name) || names_in(last_failed.view_of(), name) {
+            flagged.push(name.clone())
+        }
+    }
+    flagged.sort()
+    for name in flagged {
+        lines.push(component_line(health, name, now, root))
+    }
+    push_volume_tmp_lines(mut lines, volume, tmp)
+    if current_problem {
+        if !failing.is_empty() || !stale.is_empty() || !last_failed.is_empty() {
+            if low_space_guidance(volume, tmp) is .Some(line) {
+                lines.push(line.clone())
+            }
+            lines.push("snapshot: next: run `amber ctl snapshot-now`, then re-run `amber ctl doctor`; if it still fails, note the failing component above and check the daemon logs")
+        }
+        if health_stale && has_live {
+            lines.push("snapshot: next: the daemon is up but its health file is not updating — check state-volume permissions/space and recent daemon logs")
+        } else if health_stale {
+            lines.push("snapshot: next: start the daemon (snapshots resume automatically) so fresh health is recorded")
+        }
+    }
+    lines
+}
+
+/// Per-session detail for a flagged session. Component clocks stamp their last
+/// *write*, so a verified-unchanged component reads "never" yet may be
+/// durable; a missing entry reads "unknown".
+priv fn component_line(health: amber.state.SnapshotHealth, name: str, now: u64, root: str) -> str {
+    let session = clock_age(now, health.sessions.get_cloned(name) ?? 0u64)
+    let .Some(comp) = health.components.get_cloned(name) else {
+        return "snapshot:   $name: last full capture $session; components unknown (no component record)"
+    }
+    let line = "snapshot:   $name: last full capture $session; metadata ${clock_age(now, comp.metadata)}, history ${clock_age(now, comp.history)}, recording ${clock_age(now, comp.recording)}"
+    if comp.error is .Some(error) {
+        let failing = failing_components(error)
+        let label: str = if failing.is_empty() { "unknown" } else { std.text.join(failing, ", ") }
+        line.push(" — error: ${sanitize_error(error, root)} (failing: $label)")
+    }
+    line
+}
+
+priv fn failing_components(error: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in error.split(";") {
+        let pieces = amber.trim_white_space(part).split(": ")
+        let first: str = pieces.get_cloned(0u64) ?? ""
+        let label = amber.trim_white_space(first)
+        if label == "metadata" || label == "recording" || label == "history" {
+            out.push(label.clone())
+        }
+    }
+    out
+}
+
+/// Error text as shown to the user: one line, state-root paths masked,
+/// length-capped. Contents and other paths in daemon errors must not leak.
+priv fn sanitize_error(error: str, root: str) -> str {
+    let first: str = ""
+    for line in error.lines() {
+        first = line.clone()
+        break
+    }
+    let cleaned: str = if root.is_empty() { move first } else { first.replace(root, "<state>") }
+    let seen: u64 = 0
+    for i in 0..cleaned.len() {
+        if (cleaned.byte(i) & 0xC0u8) != 0x80u8 {
+            if seen == 160u64 {
+                return "${cleaned[0u64..i]}…"
+            }
+            seen += 1u64
+        }
+    }
+    cleaned
+}
+
+priv fn push_volume_tmp_lines(mut lines: Vec<str>, volume: Option<(u64, Option<u64>)>, tmp: StateTmpStats) {
+    match volume {
+        .Some((avail, inodes)) => {
+            let inode_text: str = match inodes {
+                .Some(free) => " ($free inodes free)",
+                .None => "",
+            }
+            lines.push("snapshot: volume: ${fmt_bytes(avail)} available$inode_text")
+        }
+        .None => lines.push("snapshot: volume: free space unavailable on this platform"),
+    }
+    if tmp.count > 0u64 {
+        let capped: str = if tmp.truncated { " (scan capped)" } else { "" }
+        lines.push("snapshot: leftover temp files: ${tmp.count} (${fmt_bytes(tmp.bytes)}; <1h: ${tmp.young}, 1-24h: ${tmp.day}, >24h: ${tmp.old}) — never deleted here$capped")
+    }
+}
+
+pub fn low_space_guidance(volume: Option<(u64, Option<u64>)>, tmp: StateTmpStats) -> Option<str> {
+    let .Some((avail, _)) = volume else { return .None }
+    if avail < tmp.state_bytes || avail < 16u64 * 1024u64 * 1024u64 {
+        .Some("snapshot: next: free space on the state volume first (only ${fmt_bytes(avail)} available vs ~${fmt_bytes(tmp.state_bytes)} of existing state files) — writes cannot succeed until then")
+    } else {
+        .None
+    }
+}
+
+@derive(Copy)
+pub struct StateTmpStats {
+    pub count: u64
+    pub bytes: u64
+    pub young: u64
+    pub day: u64
+    pub old: u64
+    /// Total bytes of regular files under the state root (depth-bounded): a
+    /// rough proxy for what the next full snapshot needs to rewrite.
+    pub state_bytes: u64
+    pub truncated: bool
+}
+
+pub fn StateTmpStats.empty() -> StateTmpStats {
+    StateTmpStats { count: 0, bytes: 0, young: 0, day: 0, old: 0, state_bytes: 0, truncated: false }
+}
+
+/// Aggregate leftover `*.tmp` files by count, bytes and age band, plus total
+/// state bytes. Read-only; symlinks are never followed.
+pub fn scan_state_temps(root: str, now: u64) -> StateTmpStats needs { std.sys.Fs, std.os.Libc } {
+    let stats = StateTmpStats.empty()
+    let dirs: Vec<str> = [root.clone()]
+    let depths: Vec<u32> = [0u32]
+    let visited: u64 = 0
+    while !dirs.is_empty() {
+        let last = dirs.len() - 1u64
+        let dir: str = dirs[last].clone()
+        let depth: u32 = depths[last]
+        dirs.truncate(last)
+        depths.truncate(last)
+        let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir)
+        let .Ok(entries) = move listed else { continue }
+        for entry in entries {
+            visited += 1u64
+            if visited > 50000u64 {
+                stats.truncated = true
+                return stats
+            }
+            let path = std.path.join(dir, entry.name)
+            let .Ok(st) = amber.loopback.stat_raw(path, false) else { continue }
+            let kind: u32 = std.sys.stat_mode(st).to_u32() & 0o170000u32
+            if kind == 0o040000u32 {
+                if depth < 4u32 {
+                    dirs.push(path.clone())
+                    depths.push(depth + 1u32)
+                }
+                continue
+            }
+            if kind != 0o100000u32 {
+                continue
+            }
+            let raw: i64 = std.sys.stat_size(st)
+            let size: u64 = if raw > 0i64 { raw.to_u64() } else { 0u64 }
+            stats.state_bytes = std.u64.saturating_add(stats.state_bytes, size)
+            if entry.name.ends_with(".tmp") {
+                stats.count += 1u64
+                stats.bytes = std.u64.saturating_add(stats.bytes, size)
+                let seconds: i64 = std.sys.stat_mtime(st).sec
+                let age: u64 = if seconds >= 0i64 { std.u64.saturating_sub(now, seconds.to_u64()) } else { 0u64 }
+                if age <= 3599u64 {
+                    stats.young += 1u64
+                } else if age <= 86399u64 {
+                    stats.day += 1u64
+                } else {
+                    stats.old += 1u64
+                }
+            }
+        }
+    }
+    stats
+}
+
+pub fn fmt_age(secs: u64) -> str {
+    if secs < 60u64 {
+        "${secs}s"
+    } else if secs < 3600u64 {
+        "${secs / 60u64}m"
+    } else if secs < 86400u64 {
+        "${secs / 3600u64}h"
+    } else {
+        "${secs / 86400u64}d"
+    }
+}
+
+pub fn clock_age(now: u64, clock: u64) -> str {
+    if clock == 0u64 {
+        "never"
+    } else {
+        "${fmt_age(std.u64.saturating_sub(now, clock))} ago"
+    }
+}
+
+/// `{:.1}` of `bytes / unit`, halves to even, in whole numbers.
+priv fn tenths(bytes: u64, unit: u64) -> str {
+    let whole = bytes / unit
+    let scaled = (bytes % unit) * 10u64
+    let digit = scaled / unit
+    let rest = (scaled % unit) * 2u64
+    let total = whole * 10u64 + digit
+    if rest > unit || (rest == unit && total % 2u64 == 1u64) {
+        total += 1u64
+    }
+    "${total / 10u64}.${total % 10u64}"
+}
+
+pub fn fmt_bytes(bytes: u64) -> str {
+    let kib: u64 = 1024
+    let mib: u64 = 1048576
+    let gib: u64 = 1073741824
+    if bytes >= gib {
+        "${tenths(bytes, gib)} GiB"
+    } else if bytes >= mib {
+        "${tenths(bytes, mib)} MiB"
+    } else if bytes >= kib {
+        "${bytes / kib} KiB"
+    } else {
+        "$bytes B"
+    }
+}
+
+/// Print (and consume) `last-crash-report.json` if the last boot found the
+/// previous shutdown unclean and lost sessions restoring. A missing or corrupt
+/// report is silently skipped, never fatal to `status`.
+pub fn print_crash_report() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let path = std.path.join(amber.platform.state_root(), "last-crash-report.json")
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(body) = move read else { return }
+    let _removed = try std.sys.Fs.remove(path)
+    let parsed: Result<amber.json.Value, amber.Error> = try amber.json.parse_str(body)
+    let .Ok(v) = move parsed else { return }
+    let .Some(lost) = v.get("lost_sessions") else { return }
+    if lost is .List { items } {
+        if items.is_empty() {
+            return
+        }
+        say("⚠ last daemon start followed an unclean shutdown — ${items.len()} session(s) lost:")
+        for item in items {
+            if item.as_str() is .Some(s) {
+                say("    $s")
+            }
+        }
+    }
+}

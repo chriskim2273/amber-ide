@@ -1,0 +1,248 @@
+namespace amber.web.viewer
+
+priv fn viewer_marker(move out: amber.web.Out) -> str {
+    match move out {
+        .Text { text } => move text,
+        .Binary { bytes: _ } => "a binary frame",
+    }
+}
+
+priv fn some_marker(move out: Option<amber.web.Out>) -> str {
+    match move out {
+        .Some(found) => viewer_marker(move found),
+        .None => "no marker",
+    }
+}
+
+priv const BARE: str = r#"{"name":"s","t":"backlog"}"#
+
+test "legacy_marker_is_the_bare_historical_shape" {
+    assert viewer_marker(backlog_marker("s1", .None, false)) == r#"{"name":"s1","t":"backlog"}"#
+    // Even with an announcement, an unnegotiated viewer gets no new fields.
+    let announce = Announce { epoch: 7u64, end_offset: 42u64, full: true }
+    assert viewer_marker(backlog_marker("s1", .Some(announce), false)) == r#"{"name":"s1","t":"backlog"}"#
+}
+
+test "negotiated_marker_carries_cursor_fields_with_a_string_epoch" {
+    let announce = Announce { epoch: 1712345678901234567u64, end_offset: 42u64, full: false }
+    assert viewer_marker(backlog_marker("s1", .Some(announce), true)) == r#"{"endOffset":42,"epoch":"1712345678901234567","full":false,"name":"s1","t":"backlog"}"#
+}
+
+test "gate_announces_once_then_treats_every_frame_as_live" {
+    let gate: ReplayGate = .AwaitingAnnounce
+    assert !gate.is_live()
+    let announce = Announce { epoch: 3u64, end_offset: 10u64, full: true }
+    assert gate.on_announce("s", announce, true).is_some()
+    // A second announcement before the replay must not mark again.
+    assert gate.on_announce("s", announce, true).is_none()
+    assert gate.on_data("s").is_none() // "announced replay needs no legacy marker"
+    assert gate.is_live()
+    assert gate.on_data("s").is_none() // "live frames never carry a marker"
+    assert gate.on_announce("s", announce, true).is_none()
+}
+
+test "gate_falls_back_to_a_bare_marker_on_unannounced_first_data" {
+    // A daemon too old to know `resume` sends no announcement.
+    let gate: ReplayGate = .AwaitingAnnounce
+    assert some_marker(gate.on_data("s")) == BARE
+    assert gate.is_live()
+    assert gate.on_data("s").is_none()
+}
+
+priv fn resumed(epoch: u64, offset: u64) -> amber.proto.AttachResume {
+    amber.proto.AttachResume { epoch: amber.proto.Epoch { value: epoch }, offset }
+}
+
+test "first_attempt_presents_the_negotiated_cursor" {
+    let negotiated: Option<Cursor> = .Some(Cursor { epoch: 7u64, offset: 1234u64 })
+    assert resume_for_attempt(negotiated, false) == resumed(7u64, 1234u64)
+}
+
+test "reconnect_after_attach_sent_forces_a_full_replay" {
+    // Sending the same cursor again replayed the delta on top of bytes the
+    // browser had already appended.
+    let negotiated: Option<Cursor> = .Some(Cursor { epoch: 7u64, offset: 1234u64 })
+    assert resume_for_attempt(negotiated, true) == resumed(0u64, 0u64)
+}
+
+test "legacy_viewer_always_gets_epoch_zero" {
+    assert resume_for_attempt(.None, false) == resumed(0u64, 0u64)
+    assert resume_for_attempt(.None, true) == resumed(0u64, 0u64)
+}
+
+/// A hub whose registry holds one synthetic viewer per client, each waiting
+/// `age_ms` already. Backdating exercises the boundary exactly, with no sleep.
+priv fn hub_with_viewers(count: u64, age_ms: u64) -> std.sync.Shared<amber.web.Hub> needs { std.sys.Clock } {
+    let hub: std.sync.Shared<amber.web.Hub> = amber.web.Hub.new("/synthetic.sock", "/synthetic")
+    hub.with { h =>
+        let started: i64 = h.now_ns() - age_ms.to_i64() * 1_000_000i64
+        h.inner.with { mut inner =>
+            for i in 0..count {
+                add_viewer(mut inner, i + 1u64, i + 1001u64, started)
+            }
+        }
+    }
+    hub
+}
+
+priv fn add_viewer(mut inner: amber.web.HubInner, client: u64, generation: u64, started_ns: i64) {
+    let made: Made = new_viewer(client, "s", generation, .None, started_ns)
+    let Made { handle, spec } = move made
+    Spec.release(move spec)
+    inner.viewers.push_linear(amber.web.Viewer { client, handle: move handle })
+}
+
+priv fn may_start(hub: std.sync.Shared<amber.web.Hub>, client: u64) -> bool needs { std.sys.Clock } {
+    hub.with { h =>
+        let now: i64 = h.now_ns()
+        h.inner.with { inner => amber.web.can_start_viewer(inner, client, now) }
+    }
+}
+
+test "pending_replay_expires_at_the_timeout_without_mutating_the_handle" {
+    let made: Made = new_viewer(1u64, "s", 1u64, .None, 0i64)
+    let Made { handle, spec } = move made
+    let bound: i64 = REPLAY_INIT_TIMEOUT_MS.to_i64() * 1_000_000i64
+    assert handle.pending_replay(0i64)
+    assert handle.pending_replay(bound - 1_000_000i64)
+    // At exactly the bound the slot has expired.
+    assert !handle.pending_replay(bound)
+    assert !handle.pending_replay(bound + 1_000_000_000i64)
+    // Expiry is accounting only.
+    assert handle.initializing
+    Handle.release(move handle)
+    Spec.release(move spec)
+}
+
+test "idle_legacy_viewers_expire_out_of_the_replay_limit" {
+    provide { std.sys.Host } {
+        // 16 viewers on a legacy daemon before empty panes: no announcement,
+        // no frame, ever. Their slots must free by age.
+        let hub = hub_with_viewers(16u64, REPLAY_INIT_TIMEOUT_MS + 1000u64)
+        let waiting: bool = hub.with { h =>
+            h.inner.with { inner =>
+                let all: bool = inner.viewers.len() == 16u64
+                for i in 0..inner.viewers.len() {
+                    if !inner.viewers[i].handle.initializing {
+                        all = false
+                    }
+                }
+                all
+            }
+        }
+        assert waiting // "expiry faked no delivery"
+        assert may_start(hub, 999u64) // "aged-out pendings must free launches"
+        amber.web.Hub.release(move hub)
+    }
+}
+
+test "fresh_genuine_pending_still_counts_against_the_replay_cap" {
+    provide { std.sys.Host } {
+        let hub = hub_with_viewers(16u64, 0u64)
+        assert !may_start(hub, 999u64) // "16 fresh pendings fill the cap"
+        assert may_start(hub, 1u64) // "replacing one's own viewer stays free"
+        amber.web.Hub.release(move hub)
+
+        let hub = hub_with_viewers(15u64, 0u64)
+        assert may_start(hub, 999u64) // "15 fresh pendings leave the 16th slot"
+        amber.web.Hub.release(move hub)
+    }
+}
+
+test "expired_viewers_still_count_toward_the_total_viewer_cap" {
+    provide { std.sys.Host } {
+        // Age expiry does not raise the socket and queue ceiling.
+        let hub = hub_with_viewers(128u64, REPLAY_INIT_TIMEOUT_MS + 1000u64)
+        assert !may_start(hub, 999u64)
+        assert may_start(hub, 1u64)
+        amber.web.Hub.release(move hub)
+    }
+}
+
+test "removing_a_viewer_frees_its_slots_and_cancels_once" {
+    provide { std.sys.Host, std.os.Libc } {
+        let hub = hub_with_viewers(16u64, 0u64)
+        assert !may_start(hub, 999u64)
+        let removed: Vec<amber.web.Viewer> = Vec.new_linear<amber.web.Viewer>()
+        hub.with { h =>
+            h.inner.with { mut inner =>
+                let taken: Result<amber.web.Viewer, std.NotFound> = try inner.viewers.remove(2u64)
+                match move taken {
+                    .Ok(viewer) => removed.push_linear(move viewer),
+                    .Err(_) => {}
+                }
+            }
+        }
+        assert removed.len_linear() == 1u64 // "registered viewer"
+        removed.drain_with { move viewer =>
+            viewer.handle.cancel_and_shutdown()
+            viewer.handle.cancel_and_shutdown()
+            assert viewer.handle.is_cancelled()
+            let amber.web.Viewer { client: _, handle } = move viewer
+            Handle.release(move handle)
+        }
+        assert may_start(hub, 999u64) // "cleanup must free the replay slot"
+        amber.web.Hub.release(move hub)
+    }
+}
+
+priv fn initializing(hub: std.sync.Shared<amber.web.Hub>) -> bool {
+    hub.with { h => h.inner.with({ inner => inner.viewers[0u64].handle.initializing }) }
+}
+
+test "replay_done_from_a_replaced_generation_clears_nothing" {
+    provide { std.sys.Host } {
+        // Late frames of a replaced viewer must not release the new one's slot.
+        let hub: std.sync.Shared<amber.web.Hub> = amber.web.Hub.new("/synthetic.sock", "/synthetic")
+        hub.with { h => h.inner.with({ mut inner => add_viewer(mut inner, 5u64, 7u64, 0i64) }) }
+        hub.with { h => h.viewer_replay_done(5u64, 6u64) }
+        assert initializing(hub) // "stale generation ignored"
+        hub.with { h => h.viewer_replay_done(5u64, 7u64) }
+        assert !initializing(hub) // "own generation releases"
+        amber.web.Hub.release(move hub)
+    }
+}
+
+test "capable_daemon_empty_replay_is_signalled_by_announce_not_by_expiry" {
+    // The announcement marker is the signal, before the empty Data frame.
+    let gate: ReplayGate = .AwaitingAnnounce
+    let announce = Announce { epoch: 3u64, end_offset: 10u64, full: false }
+    assert some_marker(gate.on_announce("s", announce, true)) == r#"{"endOffset":10,"epoch":"3","full":false,"name":"s","t":"backlog"}"#
+    assert !gate.is_live() // "announce alone commits nothing"
+    assert gate.on_data("s").is_none()
+    assert gate.is_live()
+}
+
+test "legacy_expiry_fabricates_no_cursor_marker_on_the_first_real_frame" {
+    let gate: ReplayGate = .AwaitingAnnounce
+    let made: Made = new_viewer(1u64, "s", 1u64, .Some(Cursor { epoch: 7u64, offset: 10u64 }), 0i64)
+    let Made { handle, spec } = move made
+    let now: i64 = (REPLAY_INIT_TIMEOUT_MS.to_i64() + 1000i64) * 1_000_000i64
+    assert !handle.pending_replay(now) // "slot expired by age"
+    // The bare legacy shape: no epoch, endOffset or full to commit from.
+    assert some_marker(gate.on_data("s")) == BARE
+    assert gate.is_live()
+    assert gate.on_data("s").is_none() // "later frames are plain live"
+    Handle.release(move handle)
+    Spec.release(move spec)
+}
+
+test "reconnect_starts_a_fresh_gate_and_forces_a_full_replay" {
+    let negotiated: Option<Cursor> = .Some(Cursor { epoch: 7u64, offset: 1234u64 })
+    assert resume_for_attempt(negotiated, true) == resumed(0u64, 0u64)
+
+    let first_gate: ReplayGate = .AwaitingAnnounce
+    assert !first_gate.is_live() // "idle first attempt never went live"
+
+    let gate: ReplayGate = .AwaitingAnnounce
+    let announce = Announce { epoch: 9u64, end_offset: 99u64, full: true }
+    assert some_marker(gate.on_announce("s", announce, true)) == r#"{"endOffset":99,"epoch":"9","full":true,"name":"s","t":"backlog"}"#
+    assert !gate.is_live()
+    assert gate.on_data("s").is_none()
+    assert gate.is_live()
+
+    // A legacy daemon's reconnect still gets the bare marker.
+    let legacy_gate: ReplayGate = .AwaitingAnnounce
+    assert legacy_gate.on_data("s").is_some()
+    assert legacy_gate.is_live()
+}

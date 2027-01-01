@@ -1,0 +1,419 @@
+namespace amber.browser_host_ctl
+
+priv fn tool(program: str, args: [str]) needs { std.sys.Process } {
+    let done = amber.loopback.output(program, args)
+    assert done is .Ok(_)
+    if done is .Ok(ran) {
+        assert ran.success
+    }
+}
+
+priv fn set_mode(path: str, mode: str) needs { std.sys.Process } {
+    let args: Vec<str> = [mode.clone(), path.clone()]
+    tool("chmod", args.view_of())
+}
+
+priv fn write(path: str, text: str) needs { std.sys.Fs } fails { amber.Error } {
+    amber.loopback.write_with_parent(path, text)?
+}
+
+priv fn executable(path: str) needs { std.sys.Fs, std.sys.Process } fails { amber.Error } {
+    write(path, "#!/bin/sh\n")?
+    set_mode(path, "700")
+}
+
+priv fn private_write(path: str, text: str) needs { std.sys.Fs, std.sys.Process } fails { amber.Error } {
+    write(path, text)?
+    set_mode(path, "600")
+}
+
+priv fn resolved(path: str) -> str needs { std.sys.Fs, std.os.Libc } {
+    match canonicalize(path) {
+        .Ok(found) => found.clone(),
+        .Err(_) => path.clone(),
+    }
+}
+
+priv fn uid_text() -> str {
+    "${current_uid() ?? 0u32}"
+}
+
+priv fn record_json(executable: str) -> str {
+    "{\"version\":1,\"executable\":${amber.loopback.json_str(executable)},\"args\":[\"--browser-host\"],\"installGeneration\":\"1.2.3\",\"platform\":\"${platform_name()}\",\"ownerUid\":${uid_text()}}"
+}
+
+priv fn write_record(root: str, program: str) needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { amber.Error } {
+    private_write(std.path.join(root, LAUNCHER_FILE), record_json(resolved(program)))?
+}
+
+priv fn load_error(root: str) -> str needs { std.sys.Fs, std.os.Libc } {
+    let loaded: Result<LauncherRecord, LaunchError> = try load_launcher(root)
+    match move loaded {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+priv fn pid_of(path: str) -> Option<str> needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = move read else { return .None }
+    let pid: str = amber.trim_white_space(text).clone()
+    if pid.is_empty() { .None } else { .Some(pid) }
+}
+
+priv fn exiting_in(root: str) needs { std.sys.Fs, std.os.Libc, std.sys.Clock, amber.host.Native } fails { LaunchError } {
+    let pid_file = std.path.join(root, "pid")
+    let args: Vec<str> = ["-c", "echo $$$$ > '$pid_file'"]
+    let record = LauncherRecord {
+        version: 1,
+        executable: "/bin/sh",
+        args: move args,
+        install_generation: "1.2.3",
+        platform: platform_name(),
+        owner_uid: current_uid(),
+    }
+    spawn_registered(record)?
+    let timer: std.time.Timer = std.time.Timer.start()
+    // A dead child that nobody waited for still has its entry in /proc.
+    loop {
+        if pid_of(pid_file) is .Some(pid) {
+            if !amber.loopback.exists("/proc/$pid") {
+                break
+            }
+        }
+        assert timer.elapsed_ms() < 10000u64
+        std.time.sleep(std.time.millis(20i64))
+    }
+}
+
+test "a_started_app_that_exits_is_not_left_behind" {
+    provide { std.sys.Host, std.os.Libc, amber.host.Native } {
+        let dir = std.test.TempDir.with_prefix("amber-bh")?
+        let root: str = dir.path().clone()
+        defer { let _ = try std.test.TempDir.close(move dir) }
+        let ran: Result<(), LaunchError> = try exiting_in(root)
+        assert ran.is_ok()
+    }
+}
+
+priv fn token_in(root: str) needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { amber.Error, std.sys.IoError } {
+    let path = std.path.join(root, "browser-host-token")
+    private_write(path, "$FAKE_TOKEN\n")?
+    assert read_token(path) == .Some(FAKE_TOKEN.clone())
+
+    let big = ""
+    for _ in 0..(TOKEN_MAX_BYTES + 1u64) {
+        big.push("x")
+    }
+    write(path, big)?
+    assert read_token(path) is .None
+    let broken: Vec<u8> = [195u8, 40u8]
+    amber.platform.write_file(path, broken.view_of())?
+    assert read_token(path) is .None
+
+    let target = std.path.join(root, "target")
+    private_write(target, "$FAKE_TOKEN\n")?
+    std.sys.Fs.remove(path)?
+    let link: Vec<str> = ["-s", target.clone(), path.clone()]
+    tool("ln", link.view_of())
+    assert read_token(path) is .None
+    std.sys.Fs.remove(path)?
+
+    let fifo: Vec<str> = ["-m", "600", path.clone()]
+    tool("mkfifo", fifo.view_of())
+    assert read_token(path) is .None
+}
+
+test "browser_host_token_reader_is_bounded_fatal_and_no_follow" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("amber-bh")?
+        let root: str = dir.path().clone()
+        defer { let _ = try std.test.TempDir.close(move dir) }
+        set_mode(root, "700")
+        token_in(root)?
+    }
+}
+
+priv fn registration_in(root: str) needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { amber.Error } {
+    let exe = std.path.join(root, "Amber IDE")
+    executable(exe)?
+    write_record(root, exe)?
+    let loaded: Result<LauncherRecord, LaunchError> = try load_launcher(root)
+    assert loaded.is_ok()
+    if move loaded is .Ok(record) {
+        assert record.executable == resolved(exe)
+        assert record.args.len() == 1u64
+        assert record.args[0u64] == "--browser-host"
+    }
+}
+
+test "validates_private_owned_registration_and_separate_argv" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("amber-bh")?
+        let root: str = dir.path().clone()
+        defer { let _ = try std.test.TempDir.close(move dir) }
+        set_mode(root, "700")
+        registration_in(root)?
+    }
+}
+
+priv fn writable_in(root: str) needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { amber.Error } {
+    let program = std.path.join(root, "amber")
+    executable(program)?
+    write_record(root, program)?
+    set_mode(program, "722")
+    assert load_error(root).contains("group/world-writable")
+
+    let parent = std.path.join(root, "unsafe")
+    amber.loopback.make_dirs(parent)?
+    set_mode(parent, "777")
+    let nested = std.path.join(parent, "amber")
+    executable(nested)?
+    write_record(root, nested)?
+    assert load_error(root).contains("writable parent")
+}
+
+test "rejects_writable_executable_and_parent_paths" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("amber-bh")?
+        let root: str = dir.path().clone()
+        defer { let _ = try std.test.TempDir.close(move dir) }
+        set_mode(root, "700")
+        writable_in(root)?
+    }
+}
+
+priv fn oversized_in(root: str) needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { amber.Error } {
+    let big = ""
+    for _ in 0..16385 {
+        big.push("x")
+    }
+    private_write(std.path.join(root, LAUNCHER_FILE), big)?
+    assert load_error(root).contains("oversized")
+}
+
+test "rejects_oversized_launcher_before_reading_the_body" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("amber-bh")?
+        let root: str = dir.path().clone()
+        defer { let _ = try std.test.TempDir.close(move dir) }
+        set_mode(root, "700")
+        oversized_in(root)?
+    }
+}
+
+priv fn repeated_in(root: str) needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { amber.Error } {
+    let record = std.path.join(root, LAUNCHER_FILE)
+    private_write(record, record_json("/usr/bin/true").replace("{", "{\"version\":1,"))?
+    assert load_error(root) == "browser host launcher registration is invalid"
+}
+
+test "a_registration_with_a_field_given_twice_is_refused_as_serde_refuses_it" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("amber-bh")?
+        let root: str = dir.path().clone()
+        defer { let _ = try std.test.TempDir.close(move dir) }
+        set_mode(root, "700")
+        repeated_in(root)?
+    }
+}
+
+priv fn stale_in(root: str) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc,
+} fails { amber.Error, std.sys.IoError } {
+    write(std.path.join(root, INHIBIT_FILE), "stopped")?
+    let found = status(root, "missing.sock")
+    assert found.state == HostState.Inhibited
+    std.sys.Fs.remove(std.path.join(root, INHIBIT_FILE))?
+    let launcher = std.path.join(root, LAUNCHER_FILE)
+    write(launcher, "{\"version\":1,\"executable\":\"/missing\",\"args\":[\"--browser-host\"],\"installGeneration\":\"x\",\"platform\":\"${platform_name()}\",\"ownerUid\":${uid_text()}}")?
+    set_mode(launcher, "644")
+    assert load_error(root).contains("unsafe ownership or permissions")
+    set_mode(launcher, "600")
+    assert load_error(root).contains("registered app")
+}
+
+test "rejects_inhibit_stale_paths_and_unsafe_registration_permissions" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("amber-bh")?
+        let root: str = dir.path().clone()
+        defer { let _ = try std.test.TempDir.close(move dir) }
+        set_mode(root, "700")
+        stale_in(root)?
+    }
+}
+
+priv fn enable_in(root: str, platform: str) needs { std.sys.Fs, std.os.Libc } fails { amber.Error } {
+    write(std.path.join(root, INHIBIT_FILE), "stopped")?
+    let done: Result<(), amber.Error> = try enable_for_platform(root, platform)
+    if platform == "linux" {
+        assert done.is_ok()
+        assert !amber.loopback.exists(std.path.join(root, INHIBIT_FILE))
+    } else {
+        assert done.is_err()
+        if move done is .Err(e) {
+            assert e.message.contains("BROWSER_HOST_UNSUPPORTED")
+        }
+        assert amber.loopback.exists(std.path.join(root, INHIBIT_FILE))
+    }
+}
+
+test "enable_only_clears_the_explicit_stop_inhibit" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("amber-bh")?
+        let root: str = dir.path().clone()
+        defer { let _ = try std.test.TempDir.close(move dir) }
+        set_mode(root, "700")
+        enable_in(root, "linux")?
+    }
+}
+
+test "unsupported_enable_fails_before_mutating_the_inhibit" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("amber-bh")?
+        let root: str = dir.path().clone()
+        defer { let _ = try std.test.TempDir.close(move dir) }
+        set_mode(root, "700")
+        enable_in(root, "unsupported")?
+    }
+}
+
+test "runtime_directory_rejects_symlinks_and_non_private_modes" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("amber-bh")?
+        let root: str = dir.path().clone()
+        defer { let _ = try std.test.TempDir.close(move dir) }
+        set_mode(root, "700")
+        assert private_directory(root)
+        set_mode(root, "770")
+        assert !private_directory(root)
+        set_mode(root, "700")
+        let link = "$root.link"
+        let args: Vec<str> = ["-s", root.clone(), link.clone()]
+        tool("ln", args.view_of())
+        let followed = private_directory(link)
+        let _removed = try std.sys.Fs.remove(link)
+        assert !followed
+    }
+}
+
+/// A launcher that only says it was asked; the fake host does the rest.
+priv fn pretend(record: LauncherRecord, marker: str) -> Result<(), LaunchError> needs { std.sys.Fs } {
+    let written: Result<(), amber.Error> = try amber.loopback.write_with_parent(marker, std.text.join(record.args, " "))
+    assert written.is_ok()
+    .Ok(())
+}
+
+priv fn ensure_in(root: str) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc, std.sys.Threads,
+} fails { amber.Error, std.sys.IoError } {
+    let socket = std.path.join(root, "ready.sock")
+    let marker = std.path.join(root, "launched")
+    let exe = std.path.join(root, "fake app")
+    executable(exe)?
+    write_record(root, exe)?
+    private_write(std.path.join(root, "browser-host-token"), "$FAKE_TOKEN\n")?
+    let listener = fake_listen("$socket.pending")?
+    let replies: Vec<str> = [r#"{"ok":true}"#]
+    let host = FakeHost { listener: move listener, replies: move replies, wait_for: .Some(marker.clone()), path: socket.clone() }
+    match std.sys.Thread.spawn(move host, std.sys.Thread.Options {}, { move h => fake_host_serve(move h) }) {
+        .Ok(thread) => {
+            let ensured: Result<(), LaunchError> = try ensure_with(root, socket, 2000u64, { record => pretend(record, marker) })
+            let seen: str = thread.join()
+            assert ensured.is_ok()
+            assert seen.contains(FAKE_TOKEN)
+        }
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move e
+            let FakeHost { listener: held, replies: _, wait_for: _, path: _ } = move arg
+            std.sys.Net.close_quiet(move held)
+            assert false
+        }
+    }
+    let read: Option<str> = try std.sys.Fs.read_text(marker)
+    assert read == .Some("--browser-host")
+}
+
+test "ensure_launches_fake_executable_and_waits_for_readiness" {
+    provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live, amber.host.Native } {
+        let dir = std.test.TempDir.with_prefix("amber-bh")?
+        let root: str = dir.path().clone()
+        defer { let _ = try std.test.TempDir.close(move dir) }
+        set_mode(root, "700")
+        ensure_in(root)?
+    }
+}
+
+priv fn launch_record(program: str, move args: Vec<str>) -> LauncherRecord {
+    LauncherRecord {
+        version: 1,
+        executable: program.clone(),
+        args: move args,
+        install_generation: "1.2.3",
+        platform: platform_name(),
+        owner_uid: current_uid(),
+    }
+}
+
+priv fn spawn_cause(record: LauncherRecord) -> str needs { std.os.Libc, amber.host.Native } {
+    let spawned: Result<(), LaunchError> = try spawn_registered(record)
+    match move spawned {
+        .Ok(_) => "",
+        .Err(e) => e.report(),
+    }
+}
+
+priv fn unrunnable_in(root: str) needs { std.sys.Fs, std.sys.Process, std.os.Libc, amber.host.Native } fails { amber.Error } {
+    let exe = std.path.join(root, "amber")
+    let failed = "could not launch the registered Amber desktop app\n\nCaused by:\n    "
+    write(exe, "#!/nonexistent/interp\n")?
+    set_mode(exe, "700")
+    assert spawn_cause(launch_record(exe, [])) == "${failed}No such file or directory (os error 2)"
+    // No interpreter line: Rust does not hand such a file to a shell.
+    write(exe, "exit 0\n")?
+    assert spawn_cause(launch_record(exe, [])) == "${failed}Exec format error (os error 8)"
+}
+
+test "an_app_that_cannot_be_executed_is_reported_at_once" {
+    provide { std.sys.Host, std.os.Libc, amber.host.Native } {
+        let dir = std.test.TempDir.with_prefix("amber-bh")?
+        let root: str = dir.path().clone()
+        defer { let _ = try std.test.TempDir.close(move dir) }
+        unrunnable_in(root)?
+    }
+}
+
+priv fn signals_in(root: str) needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Clock, amber.host.Native } fails { LaunchError } {
+    let seen = std.path.join(root, "seen")
+    // The launched program compares its own ignored signals with ours.
+    let args: Vec<str> = ["-c", "grep SigIgn /proc/$$$$/status > '$seen.part' && mv '$seen.part' '$seen'"]
+    spawn_registered(launch_record("/bin/sh", move args))?
+    let timer: std.time.Timer = std.time.Timer.start()
+    loop {
+        if pid_of(seen) is .Some(line) {
+            assert line == ignored_here()
+            break
+        }
+        assert timer.elapsed_ms() < 10000u64
+        std.time.sleep(std.time.millis(20i64))
+    }
+}
+
+/// The `SigIgn` line a program started directly by this one would show.
+priv fn ignored_here() -> str needs { std.sys.Process } {
+    let args: Vec<str> = ["SigIgn", "/proc/self/status"]
+    match amber.loopback.output("grep", args.view_of()) {
+        .Ok(ran) => amber.trim_white_space(ran.stdout).clone(),
+        .Err(_) => "",
+    }
+}
+
+test "a_started_app_ignores_no_signal_that_we_do_not" {
+    provide { std.sys.Host, std.os.Libc, amber.host.Native } {
+        let dir = std.test.TempDir.with_prefix("amber-bh")?
+        let root: str = dir.path().clone()
+        defer { let _ = try std.test.TempDir.close(move dir) }
+        let ran: Result<(), LaunchError> = try signals_in(root)
+        assert ran.is_ok()
+    }
+}

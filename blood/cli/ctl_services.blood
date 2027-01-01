@@ -1,0 +1,537 @@
+/// `amber ctl browser-host`, `web` and `router`: the controller surface of the
+/// desktop app.
+namespace amber.ctl
+
+priv fn browser_host(action: amber.args.BrowserHostAction, root: str, socket: str, json: bool) -> u8 needs {
+    std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc, std.sys.Stdio, amber.host.Native,
+} {
+    match action {
+        .Ensure => {
+            let ensured: Result<(), amber.browser_host_ctl.LaunchError> = try amber.browser_host_ctl.ensure(root, socket, 10000u64)
+            if move ensured is .Err(e) {
+                return fail_line(e.report())
+            }
+            if json {
+                say(amber.browser_host_ctl.status(root, socket).to_json())
+            } else {
+                say("browser host ready")
+            }
+        }
+        .Status => {
+            let found = amber.browser_host_ctl.status(root, socket)
+            if json {
+                say(found.to_json())
+            } else {
+                say("browser host: ${found.state.name()}")
+                if found.detail is .Some(detail) {
+                    say(detail)
+                }
+            }
+        }
+        .Enable => {
+            let enabled: Result<(), amber.Error> = try amber.browser_host_ctl.enable(root)
+            if move enabled is .Err(e) {
+                return fail_line(e.message)
+            }
+            if json {
+                say("{\"enabled\":true}")
+            } else {
+                say("browser host auto-start enabled")
+            }
+        }
+    }
+    0u8
+}
+
+pub fn run_ctl_browser_host(action: amber.args.BrowserHostAction, move root: Option<str>, move socket: Option<str>, json: bool) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc, std.sys.Stdio, amber.host.Native,
+} {
+    let state = amber.platform.resolve_state_root(move root)
+    let path = amber.browser_host_ctl.socket_path(move socket)
+    browser_host(action, state, path, json)
+}
+
+priv fn object_text(move members: std.BTreeMap<str, amber.json.Value>) -> str {
+    let value: amber.json.Value = .Object { members: move members }
+    value.to_compact()
+}
+
+/// `{"ok":…}`.
+priv fn ok_text(ok: bool) -> str {
+    let out = std.BTreeMap.new<str, amber.json.Value>()
+    out.insert("ok", .Bool { v: ok })
+    object_text(move out)
+}
+
+/// The address a client should use, WITHOUT the token.
+///
+/// The tailnet host is claimed only when `tailscale serve` proxies THIS port:
+/// otherwise the address reaches some other service, or nothing.
+priv fn public_url(tail: amber.tailscale.TailState, port: u16) -> str {
+    match tail {
+        .Serving { host } => "https://$host/app",
+        _ => "http://127.0.0.1:$port/app",
+    }
+}
+
+/// The token rides in the FRAGMENT, never in a query string, which the server
+/// receives and logs.
+priv fn login_url(tail: amber.tailscale.TailState, port: u16, token: str) -> str {
+    "${public_url(tail, port)}#t=$token"
+}
+
+/// One request on its own connection, read to the end.
+priv fn fetch(port: u16, request: str) -> Option<str> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let opened: Result<amber.loopback.Conn, amber.Error> = try amber.loopback.Conn.open(port, 3000u64)
+    let .Ok(conn) = move opened else { return .None }
+    let sent: Result<(), amber.Error> = try conn.send(request)
+    let reply: Result<str, amber.Error> = match move sent {
+        .Ok(_) => try conn.read_all(),
+        .Err(e) => .Err(move e),
+    }
+    conn.close()
+    match move reply {
+        .Ok(text) => .Some(text.clone()),
+        .Err(_) => .None,
+    }
+}
+
+/// Token, then cookie, then `/api/status`, over plain TCP to 127.0.0.1.
+///
+/// ONE auth attempt, ever: the server throttles by peer address, and behind
+/// `tailscale serve` every peer is 127.0.0.1, so a retry loop would lock the
+/// phone out. Every failure is `None`.
+priv fn fetch_web_status(port: u16, token: str) -> Option<amber.json.Value> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let auth = "POST /api/auth HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ${token.len()}\r\nConnection: close\r\n\r\n$token"
+    let .Some(head) = fetch(port, auth) else { return .None }
+    let cookie: Option<str> = .None
+    for line in head.lines() {
+        let rest: Result<str, std.NotFound> = try line.strip_prefix("Set-Cookie: ")
+        if move rest is .Ok(found) {
+            let parts = found.split(";")
+            cookie = parts.get_cloned(0u64)
+            break
+        }
+    }
+    let .Some(value) = move cookie else { return .None }
+    let request = "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: $value\r\nConnection: close\r\n\r\n"
+    let .Some(reply) = fetch(port, request) else { return .None }
+    let .Some(body) = amber.loopback.body_of(reply) else { return .None }
+    let parsed: Result<amber.json.Value, amber.Error> = try amber.json.parse_str(body)
+    match move parsed {
+        .Ok(v) => .Some(move v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn count_at(value: amber.json.Value, key: str) -> u64 {
+    match value.get(key) {
+        .Some(v) => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+}
+
+priv fn length_at(value: amber.json.Value, key: str) -> u64 {
+    let .Some(found) = value.get(key) else { return 0u64 }
+    if found is .List { items } {
+        return items.len()
+    }
+    0u64
+}
+
+priv fn word_of(action: amber.args.WebAction) -> str {
+    match action {
+        .Start => "start",
+        .Stop => "stop",
+        _ => "restart",
+    }
+}
+
+/// Start, stop or restart: the program's own words when it refuses.
+priv fn lifecycle(a: amber.webctl.Argv, unit: str, json: bool) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let ran: amber.loopback.Ran = match amber.webctl.run_argv(a, unit) {
+        .Ok(r) => move r,
+        .Err(e) => return fail_line(e.message()),
+    }
+    if json {
+        say(ok_text(ran.success))
+    } else if !ran.success {
+        say(amber.trim_white_space(ran.stderr).clone())
+    }
+    if ran.success { 0u8 } else { fail_line("${a.cmd} failed") }
+}
+
+/// Run each step of enabling. Only a program that cannot be started stops it.
+priv fn run_steps(steps: Vec<amber.webctl.Argv>, unit: str) needs { std.sys.Process } fails { amber.Error } {
+    for a in steps {
+        match amber.webctl.run_argv(a, unit) {
+            .Ok(_) => {}
+            .Err(e) => fail amber.Error { message: e.message() },
+        }
+    }
+}
+
+priv fn quietly(steps: Vec<amber.webctl.Argv>, unit: str) needs { std.sys.Process } {
+    for a in steps {
+        let _ = amber.webctl.run_argv(a, unit)
+    }
+}
+
+priv fn enable_web(port: u16, json: bool, unit: str) needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Stdio,
+} fails { amber.Error } {
+    let bin = amber.loopback.current_exe()?
+    let body: str = if std.os.target() is .MacOs {
+        amber.webctl.render_launchd_plist(bin, port)
+    } else {
+        amber.webctl.render_systemd_unit(bin, port)
+    }
+    amber.loopback.write_with_parent(unit, body)?
+    run_steps(amber.webctl.enable_argv(), unit)?
+    // Best effort: the unit is up either way, and `status` names the state of
+    // tailscale.
+    let refused: Option<str> = match amber.tailscale.enable_serve(port) {
+        .Ok(_) => .None,
+        .Err(why) => .Some(why.clone()),
+    }
+    if json {
+        let out = std.BTreeMap.new<str, amber.json.Value>()
+        out.insert("ok", .Bool { v: true })
+        out.insert("unit", amber.json.string(unit))
+        let error: amber.json.Value = match refused {
+            .Some(why) => amber.json.string(why),
+            .None => .Null,
+        }
+        out.insert("tailscale_error", move error)
+        say(object_text(move out))
+    } else {
+        say("amber web enabled at boot ($unit)")
+        if refused is .Some(why) {
+            say("tailscale serve failed: $why")
+        }
+    }
+}
+
+priv fn web_status(port: u16, json: bool, root: str, unit: str) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.os.Libc, std.sys.Stdio,
+} {
+    let unit_state = amber.webctl.unit_state(amber.webctl.is_active_argv(), unit)
+    let tail = amber.tailscale.detect(port)
+    // Read only: minting a token here would be a side effect of a question.
+    let token = amber.web.load_token(root)
+    let host = tail.host()
+    // No token in this address: `status` is polled, and the payload lands in
+    // traces.
+    let url = public_url(tail, port)
+    let has_token = token.is_some()
+    let live: Option<amber.json.Value> = match token {
+        .Some(t) => fetch_web_status(port, t),
+        .None => .None,
+    }
+    let label = tail.label()
+    if json {
+        let out = std.BTreeMap.new<str, amber.json.Value>()
+        out.insert("unit", amber.json.string(unit_state))
+        out.insert("port", .Number { text: "$port" })
+        out.insert("url", amber.json.string(url))
+        out.insert("has_token", .Bool { v: has_token })
+        out.insert("tailscale", amber.json.string(label))
+        out.insert("host", amber.json.string(host))
+        out.insert("error", .Null)
+        match move live {
+            .Some(v) => for key in ["clients", "sessions", "uptime_secs"] {
+                let found: amber.json.Value = v.get(key) ?? .Null
+                out.insert(key.clone(), move found)
+            },
+            .None => out.insert("error", amber.json.string("server unreachable")),
+        }
+        say(object_text(move out))
+    } else {
+        say("unit:      $unit_state")
+        say("port:      $port")
+        say("tailscale: $label $host")
+        say("url:       $url  (login url: `amber ctl web url`)")
+        match move live {
+            .Some(v) => say("server:    up ${count_at(v, "uptime_secs")}s, ${count_at(v, "sessions")} sessions, ${length_at(v, "clients")} clients"),
+            .None => say("server:    unreachable"),
+        }
+    }
+}
+
+priv fn web(action: amber.args.WebAction, port: u16, json: bool, move explicit: Option<str>) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Clock, std.os.Libc, std.sys.Stdio,
+} fails { amber.Error } {
+    let root = amber.platform.resolve_state_root(move explicit)
+    amber.loopback.make_dirs(root)?
+    let home = amber.platform.user_home() ?? "."
+    let unit = amber.webctl.unit_path(home)
+    match action {
+        .Url => {
+            let token = amber.web.load_or_create_token(root, false)?
+            say(login_url(amber.tailscale.detect(port), port, token))
+        }
+        .RotateToken => {
+            let _token = amber.web.load_or_create_token(root, true)?
+            // Rotation only bites once the server reads the file again, and
+            // live cookie sessions are in its memory: the restart IS the
+            // invalidation.
+            let _ = amber.webctl.run_argv(amber.webctl.restart_argv(), unit)
+            if json {
+                say(ok_text(true))
+            } else {
+                say("token rotated; every existing link and device is logged out")
+            }
+        }
+        .Enable => enable_web(port, json, unit)?,
+        .Disable => {
+            quietly(amber.webctl.disable_argv(), unit)
+            if json {
+                say(ok_text(true))
+            } else {
+                say("amber web disabled")
+            }
+        }
+        .Start => return lifecycle(amber.webctl.start_argv(), unit, json),
+        .Stop => return lifecycle(amber.webctl.stop_argv(), unit, json),
+        .Restart => return lifecycle(amber.webctl.restart_argv(), unit, json),
+        .Status => web_status(port, json, root, unit),
+    }
+    0u8
+}
+
+pub fn run_ctl_web(action: amber.args.WebAction, port: u16, json: bool, move root: Option<str>) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Clock, std.os.Libc, std.sys.Stdio,
+} {
+    let done: Result<u8, amber.Error> = try web(action, port, json, move root)
+    match done {
+        .Ok(code) => code,
+        .Err(e) => fail_line(e.message),
+    }
+}
+
+priv fn from_ops(e: amber.router_ops.OpsError) -> amber.Error {
+    amber.Error { message: e.message.clone() }
+}
+
+priv fn router_token(root: str) -> str needs { std.sys.Fs } fails { amber.Error } {
+    match amber.web.read_secret(root, amber.router_pi.TOKEN_FILE) {
+        .Some(token) => token.clone(),
+        .None => fail amber.Error { message: "no router token yet — start the router once (`amber ctl router start`)" },
+    }
+}
+
+priv fn request(port: u16, token: str, method: str, path: str, move body: Option<str>) -> (u16, str) needs {
+    std.sys.Net, std.sys.Clock, std.os.Libc,
+} fails { amber.Error } {
+    let reply: Result<(u16, str), amber.router_ops.OpsError> = try amber.router_ops.router_request(port, token, method, path, move body)
+    match move reply {
+        .Ok(found) => move found,
+        .Err(e) => fail from_ops(e),
+    }
+}
+
+/// `read_to_string` of standard input.
+priv fn read_input() -> str needs { std.sys.Stdio } fails { amber.Error } {
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let got: Result<u64, std.sys.IoError> = try std.sys.Stdio.read_in(mut bytes)
+        match got {
+            .Ok(n) => if n == 0u64 {
+                break
+            },
+            .Err(e) => fail amber.Error { message: amber.loopback.os_message(e) },
+        }
+        if bytes.len() > 33554432u64 {
+            fail amber.Error { message: "standard input is too large" }
+        }
+    }
+    bytes.to_str() catch {
+        std.Malformed { .. } => fail amber.Error { message: "stream did not contain valid UTF-8" }
+    }
+}
+
+priv fn parse_prompt(doc: str) -> str fails { amber.Error } {
+    let parsed: Result<str, amber.router_ops.OpsError> = try amber.router_ops.parse_enhance_prompt(doc)
+    match move parsed {
+        .Ok(prompt) => prompt.clone(),
+        .Err(e) => fail from_ops(e),
+    }
+}
+
+priv fn completion(root: str, port: u16, prompt: str) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.os.Libc } fails { amber.Error } {
+    let done: Result<str, amber.router_ops.OpsError> = try amber.router_ops.complete_prompt(root, port, prompt)
+    match move done {
+        .Ok(text) => text.clone(),
+        .Err(e) => fail from_ops(e),
+    }
+}
+
+priv fn router_status(port: u16, json: bool, root: str, unit: str) needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.os.Libc, std.sys.Stdio,
+} {
+    let unit_state = amber.webctl.unit_state(amber.routerctl.is_active_argv(), unit)
+    let value = amber.router_ops.status_value(root, port, unit_state)
+    if json {
+        say(value.to_compact())
+        return
+    }
+    let pi: str = match value.get("pi") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    say("unit:   $unit_state")
+    say("url:    ${amber.router_pi.base_url(port)}")
+    say("pi:     $pi")
+    let reached: bool = match value.get("error") {
+        .Some(v) => v is .Null,
+        .None => false,
+    }
+    if !reached {
+        say("router: unreachable")
+        return
+    }
+    let alias: str = match value.get("alias") {
+        .Some(v) => v.as_str() ?? "auto",
+        .None => "auto",
+    }
+    say("router: up ${count_at(value, "uptime_secs")}s, ${length_at(value, "slots")} slot(s), alias `$alias`")
+}
+
+priv fn enable_router(port: u16, json: bool, unit: str) needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Stdio,
+} fails { amber.Error } {
+    let bin = amber.routerctl.sibling_binary(amber.loopback.current_exe()?)
+    if !amber.loopback.exists(bin) {
+        fail amber.Error { message: "no amber-router binary beside this one at $bin; reinstall amber" }
+    }
+    let body: str = if std.os.target() is .MacOs {
+        amber.routerctl.render_launchd_plist(bin, port)
+    } else {
+        amber.routerctl.render_systemd_unit(bin, port)
+    }
+    amber.loopback.write_with_parent(unit, body)?
+    run_steps(amber.routerctl.enable_argv(), unit)?
+    if json {
+        let out = std.BTreeMap.new<str, amber.json.Value>()
+        out.insert("ok", .Bool { v: true })
+        out.insert("unit", amber.json.string(unit))
+        say(object_text(move out))
+    } else {
+        say("amber-router enabled at boot ($unit)")
+    }
+}
+
+priv fn install_provider(port: u16, json: bool, root: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { amber.Error } {
+    let outcome = amber.router_pi.install(root, port)?
+    let count = outcome.models.len()
+    if json {
+        let models: Vec<amber.json.Value> = []
+        for id in outcome.models {
+            models.push(amber.json.string(id))
+        }
+        let out = std.BTreeMap.new<str, amber.json.Value>()
+        out.insert("ok", .Bool { v: true })
+        out.insert("path", amber.json.string(outcome.path))
+        out.insert("changed", .Bool { v: outcome.changed })
+        out.insert("models", .List { items: move models })
+        say(object_text(move out))
+    } else {
+        let verb: str = if outcome.changed { "wrote" } else { "already current in" }
+        say("$verb ${outcome.path} ($count model(s))")
+    }
+}
+
+priv fn router(move action: amber.args.RouterAction, port: u16, json: bool, move explicit: Option<str>) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Clock, std.os.Libc, std.sys.Stdio,
+} fails { amber.Error } {
+    let root = amber.platform.resolve_state_root(move explicit)
+    amber.loopback.make_dirs(root)?
+    let home = amber.platform.user_home() ?? "."
+    let unit = amber.routerctl.unit_path(home)
+    match move action {
+        .Url => say(amber.router_pi.base_url(port)),
+        .Slots => {
+            let token = router_token(root)?
+            let (status, body) = request(port, token, "GET", "/admin/slots", .None)?
+            if status != 200u16 {
+                fail amber.Error { message: "router returned $status: $body" }
+            }
+            say(body)
+        }
+        .SetSlots => {
+            let doc = read_input()?
+            // Fail on malformed input here, before the router is asked.
+            let checked: Result<amber.json.Value, amber.Error> = try amber.json.parse_str(doc)
+            if move checked is .Err(e) {
+                fail amber.Error { message: "stdin is not valid JSON: ${amber.serde_text.refusal(doc) ?? e.message.clone()}" }
+            }
+            let token = router_token(root)?
+            let (status, body) = request(port, token, "PUT", "/admin/slots", .Some(doc.clone()))?
+            if status != 200u16 {
+                fail amber.Error { message: amber.router_ops.extract_error(body) ?? body.clone() }
+            }
+            // Slot names are the model ids Pi advertises, so a slot change
+            // makes a registered entry stale unless it is refreshed.
+            amber.router_ops.refresh_pi(root, port)
+            say(body)
+        }
+        .Key { name } => {
+            let token = router_token(root)?
+            let (status, body) = request(port, token, "GET", "/admin/slots/$name/key", .None)?
+            if status != 200u16 {
+                fail amber.Error { message: amber.router_ops.extract_error(body) ?? body.clone() }
+            }
+            say(amber.router_ops.key_of(body))
+        }
+        .Complete => {
+            let doc = read_input()?
+            let prompt = parse_prompt(doc)?
+            let text = completion(root, port, prompt)?
+            let out = std.BTreeMap.new<str, amber.json.Value>()
+            out.insert("text", amber.json.string(text))
+            say(object_text(move out))
+        }
+        .RotateToken => {
+            let _token = amber.web.load_or_create_secret(root, amber.router_pi.TOKEN_FILE, true)?
+            // The running service holds the OLD token in memory, so the restart
+            // IS the invalidation. If it did not happen, say so: otherwise the
+            // router keeps the old token while Pi reads the new one.
+            let restarted = amber.router_ops.restarted(unit)
+            if json {
+                let out = std.BTreeMap.new<str, amber.json.Value>()
+                out.insert("ok", .Bool { v: true })
+                out.insert("restarted", .Bool { v: restarted })
+                say(object_text(move out))
+            } else if restarted {
+                say("router token rotated; the service was restarted")
+            } else {
+                say("router token rotated, but the service could not be restarted — a running router still accepts the OLD token; restart it yourself")
+            }
+        }
+        .InstallPiProvider => install_provider(port, json, root)?,
+        .Enable => enable_router(port, json, unit)?,
+        .Disable => {
+            quietly(amber.routerctl.disable_argv(), unit)
+            if json {
+                say(ok_text(true))
+            } else {
+                say("amber-router disabled")
+            }
+        }
+        .Start => return lifecycle(amber.routerctl.start_argv(), unit, json),
+        .Stop => return lifecycle(amber.routerctl.stop_argv(), unit, json),
+        .Restart => return lifecycle(amber.routerctl.restart_argv(), unit, json),
+        .Status => router_status(port, json, root, unit),
+    }
+    0u8
+}
+
+pub fn run_ctl_router(move action: amber.args.RouterAction, port: u16, json: bool, move root: Option<str>) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Net, std.sys.Clock, std.os.Libc, std.sys.Stdio,
+} {
+    let done: Result<u8, amber.Error> = try router(move action, port, json, move root)
+    match done {
+        .Ok(code) => code,
+        .Err(e) => fail_line(e.message),
+    }
+}

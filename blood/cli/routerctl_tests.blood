@@ -1,0 +1,62 @@
+namespace amber.routerctl
+
+test "systemd_unit_carries_bin_and_port" {
+    let u = render_systemd_unit("/home/u/.local/bin/amber-router", 7719u16)
+    assert u.contains("ExecStart=/home/u/.local/bin/amber-router serve --port 7719")
+    assert u.contains("WantedBy=default.target")
+    assert !u.contains("%h/.local/bin/amber-router")
+}
+
+test "systemd_rewrite_survives_a_reformatted_template" {
+    let u = render_systemd_unit("/x/amber-router", 9999u16)
+    let n: u64 = 0
+    for line in u.lines() {
+        if line.starts_with("ExecStart=") {
+            n += 1u64
+        }
+    }
+    assert n == 1u64
+    assert u.contains("--port 9999")
+}
+
+test "plist_port_is_rewritten_positionally_after_the_flag" {
+    provide { std.sys.Host } {
+        let p = render_launchd_plist("/x/amber-router", 9999u16)
+        assert p.contains("<string>--port</string>")
+        assert p.contains("<string>9999</string>")
+        assert !p.contains("<string>7719</string>")
+        assert !p.contains("__AMBER_ROUTER_BIN__")
+    }
+}
+
+test "plist_log_path_is_absolute_under_the_home" {
+    let p = render_launchd_plist_with_home("/x/amber-router", 7719u16, "/Users/u")
+    assert p.contains("<string>/Users/u/Library/Logs/amber-router.log</string>")
+    assert !p.contains("__HOME__")
+}
+
+test "the_router_binary_is_looked_for_beside_amber" {
+    let sib = sibling_binary("/opt/amber-ide/amber")
+    assert sib.starts_with("/opt/amber-ide/")
+    assert sib == "/opt/amber-ide/amber-router"
+}
+
+test "lifecycle_argv_never_targets_the_daemon_or_the_web_unit" {
+    let all: Vec<amber.webctl.Argv> = [start_argv(), stop_argv(), restart_argv(), is_active_argv()]
+    for a in all {
+        let args = std.text.join(a.args, " ")
+        let joined = "${a.cmd} $args"
+        assert joined.contains("amber-router") || joined.contains("com.amber-ide.router")
+        assert !joined.contains("amber-web")
+        for word in joined.split(" ") {
+            assert word != "amber.service"
+        }
+    }
+}
+
+test "embedded router unit templates are the files the Rust build embeds" {
+    provide { std.sys.Host } {
+        assert std.sys.Fs.read_text("../infra/daemon/amber-router.service")? == SYSTEMD_TEMPLATE
+        assert std.sys.Fs.read_text("../infra/daemon/com.amber-ide.router.plist.in")? == LAUNCHD_TEMPLATE
+    }
+}

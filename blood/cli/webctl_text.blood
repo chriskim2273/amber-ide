@@ -1,0 +1,53 @@
+// GENERATED from infra/daemon by gen_units.py. Do not edit; a test compares with the files.
+namespace amber.webctl
+
+pub const SYSTEMD_TEMPLATE: str = r##"[Unit]
+Description=amber web (mobile browser access to live amber sessions)
+Documentation=https://github.com/chriskim2273/amber-ide
+# A daemon CLIENT, not a second daemon: it self-heals if amber.service is not
+# up yet (reconnect with backoff), so this is a soft ordering hint only.
+Wants=amber.service
+After=amber.service
+
+[Service]
+Type=simple
+# Binds 127.0.0.1 ONLY. Reach it from a phone via `tailscale serve --bg 7717`.
+ExecStart=%h/.local/bin/amber web --port 7717
+Restart=on-failure
+RestartSec=1
+
+[Install]
+WantedBy=default.target
+"##
+
+pub const LAUNCHD_TEMPLATE: str = r##"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Template: install.sh substitutes __AMBER_BIN__ with the installed path. -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.amber-ide.web</string>
+    <!-- Binds 127.0.0.1 ONLY; reach it from a phone via `tailscale serve`. -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>__AMBER_BIN__</string>
+        <string>web</string>
+        <string>--port</string>
+        <string>7717</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <!-- launchd has no journal, so the desktop app's "log" panel reads this
+         file (spec 2026-08-22 §12.2 records the Linux/macOS asymmetry:
+         `journalctl --user -u amber-web.service` has no macOS equivalent). -->
+    <key>StandardErrorPath</key>
+    <string>__HOME__/Library/Logs/amber-web.log</string>
+    <key>StandardOutPath</key>
+    <string>__HOME__/Library/Logs/amber-web.log</string>
+</dict>
+</plist>
+"##

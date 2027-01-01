@@ -1,0 +1,283 @@
+/// Register the router with Pi.
+///
+/// Pi does NOT honour `OPENAI_BASE_URL`: it always passes `model.baseUrl`
+/// explicitly, and the only base-URL environment variables it reads are the
+/// Azure trio. So pointing Pi at a local proxy means a provider entry in
+/// `~/.pi/agent/models.json`, and nothing else will do.
+///
+/// Two rules govern the write, because this is somebody's real config:
+///
+/// 1. **We own exactly one key.** Every other provider in the file, and every
+///    unrelated top-level field, is preserved through a generic JSON
+///    round-trip.
+/// 2. **The token is never copied.** `apiKey` is written as Pi's documented
+///    `!<command>` escape, so Pi reads the 0600 token file at call time.
+///    Rotating the token therefore needs no re-registration.
+namespace amber.router_pi
+
+/// The provider key amber owns in `models.json`.
+pub const PROVIDER: str = "amber-router"
+/// Where the inbound token lives, relative to the amber state root.
+pub const TOKEN_FILE: str = "router-token"
+/// Conservative shared window advertised to Pi: the smallest advertised
+/// context among current auto-chain slots (Workbuddy `hy3` at 192k).
+pub const CONTEXT_WINDOW: u64 = 192000
+/// Conservative completion cap advertised to Pi: the smallest advertised max
+/// output among current auto-chain slots (`big-pickle` at 32k).
+pub const MAX_TOKENS: u64 = 32000
+/// The router's failover alias. Mirrors `amber_router::slots::DEFAULT_ALIAS`;
+/// duplicated rather than depending on the router crate.
+pub const DEFAULT_ALIAS: str = "auto"
+
+@derive(Copy, Eq)
+pub enum PiState {
+    /// No `models.json`: Pi is probably not installed.
+    NoConfig
+    /// Our entry is absent.
+    Missing
+    /// Present, but pointing somewhere else (usually an old port).
+    Stale
+    Installed
+}
+
+pub fn PiState.label(s: PiState) -> str {
+    match s {
+        .NoConfig => "no-config",
+        .Missing => "missing",
+        .Stale => "stale",
+        .Installed => "installed",
+    }
+}
+
+pub struct Installed {
+    pub path: str
+    pub changed: bool
+    pub models: Vec<str>
+}
+
+pub fn models_path() -> Option<str> needs { std.sys.Env } {
+    match amber.pi.pi_agent_dir() {
+        .Some(dir) => .Some(std.path.join(dir, "models.json")),
+        .None => .None,
+    }
+}
+
+/// The base URL Pi must call. Loopback, and the router's own `/v1` prefix.
+pub fn base_url(port: u16) -> str {
+    "http://127.0.0.1:$port/v1"
+}
+
+/// Pi's `!<command>` escape, so the token is read at call time and never
+/// duplicated into a second file.
+pub fn api_key_command(root: str) -> str {
+    let path = std.path.join(root, TOKEN_FILE)
+    "!sh -c 'cat \"$path\"'"
+}
+
+priv fn number(n: u64) -> amber.json.Value {
+    .Number { text: "$n" }
+}
+
+priv fn object_of(move members: std.BTreeMap<str, amber.json.Value>) -> amber.json.Value {
+    .Object { members: move members }
+}
+
+/// The members of `v`, or none when it is not an object.
+priv fn members_of(v: Option<amber.json.Value>) -> std.BTreeMap<str, amber.json.Value> {
+    let out = std.BTreeMap.new<str, amber.json.Value>()
+    if v is .Some(found) {
+        if found is .Object { members } {
+            members.for_each { key, value => out.insert(key.clone(), value.clone()) }
+        }
+    }
+    out
+}
+
+/// The provider entry amber writes. Pure so the shape is testable.
+///
+/// `models` entries are OBJECTS, not id strings: Pi's `ModelDefinitionSchema`
+/// rejects a bare string and then discards the whole file with a warning.
+pub fn provider_entry(root: str, port: u16, models: [str]) -> amber.json.Value {
+    let list: Vec<amber.json.Value> = []
+    for i in 0..models.len() {
+        let id: str = models[i].clone()
+        let name: str = if id == DEFAULT_ALIAS { "amber router · failover chain" } else { "amber router · $id" }
+        let inputs: Vec<amber.json.Value> = [amber.json.string("text")]
+        let model = std.BTreeMap.new<str, amber.json.Value>()
+        model.insert("id", amber.json.string(id))
+        model.insert("name", amber.json.string(name))
+        model.insert("input", .List { items: move inputs })
+        model.insert("contextWindow", number(CONTEXT_WINDOW))
+        model.insert("maxTokens", number(MAX_TOKENS))
+        list.push(object_of(move model))
+    }
+    let entry = std.BTreeMap.new<str, amber.json.Value>()
+    entry.insert("baseUrl", amber.json.string(base_url(port)))
+    entry.insert("api", amber.json.string("openai-completions"))
+    entry.insert("authHeader", .Bool { v: true })
+    entry.insert("apiKey", amber.json.string(api_key_command(root)))
+    entry.insert("models", .List { items: move list })
+    object_of(move entry)
+}
+
+/// Merge our entry into an existing `models.json` document, preserving
+/// everything else. Returns the new document and whether anything changed.
+pub fn merge(doc: amber.json.Value, move entry: amber.json.Value) -> (amber.json.Value, bool) {
+    let root = members_of(.Some(doc.clone()))
+    let providers = members_of(root.get_cloned("providers"))
+    let changed: bool = match providers.get_cloned(PROVIDER) {
+        .Some(old) => old.to_compact() != entry.to_compact(),
+        .None => true,
+    }
+    providers.insert(PROVIDER.clone(), move entry)
+    root.insert("providers", object_of(move providers))
+    (object_of(move root), changed)
+}
+
+/// Remove our entry, leaving every other provider alone.
+pub fn remove(doc: amber.json.Value) -> (amber.json.Value, bool) {
+    let root = members_of(.Some(doc.clone()))
+    let has: bool = match root.get_cloned("providers") {
+        .Some(p) => p.is_object(),
+        .None => false,
+    }
+    if !has {
+        return (object_of(move root), false)
+    }
+    let providers = members_of(root.get_cloned("providers"))
+    let changed = providers.remove(PROVIDER).is_some()
+    root.insert("providers", object_of(move providers))
+    (object_of(move root), changed)
+}
+
+/// Model ids to advertise: the failover alias plus each slot by name, which is
+/// exactly the alias set the router itself serves on `/v1/models`.
+pub fn model_ids(alias: str, slots: [str]) -> Vec<str> {
+    let out: Vec<str> = [alias.clone()]
+    for i in 0..slots.len() {
+        out.push(slots[i].clone())
+    }
+    out
+}
+
+priv fn read_doc(path: str) -> amber.json.Value needs { std.sys.Fs } fails { amber.Error } {
+    let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    match move read {
+        .Ok(bytes) => {
+            std.bytes.validate_utf8(bytes.view_of()) catch {
+                std.Malformed { .. } => fail amber.Error { message: "stream did not contain valid UTF-8" }
+            }
+            let text = std.text.from_utf8_lossy(bytes.view_of())
+            if amber.trim_white_space(text).is_empty() {
+                return amber.json.object()
+            }
+            let parsed: Result<amber.json.Value, amber.Error> = try amber.json.parse(bytes.view_of())
+            match move parsed {
+                .Ok(v) => v,
+                .Err(e) => {
+                    fail amber.Error { message: amber.serde_text.refusal(text) ?? e.message.clone() }
+                }
+            }
+        }
+        .Err(e) => {
+            if e.kind is .NotFound {
+                return amber.json.object()
+            }
+            fail amber.Error { message: amber.loopback.os_message(e) }
+        }
+    }
+}
+
+/// Is our entry present and current?
+pub fn state(root: str, port: u16) -> PiState needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = models_path() else { return .NoConfig }
+    if !amber.loopback.exists(path) {
+        return .NoConfig
+    }
+    let read: Result<amber.json.Value, amber.Error> = try read_doc(path)
+    let .Ok(doc) = move read else { return .Missing }
+    let found: Option<amber.json.Value> = match doc.get("providers") {
+        .Some(p) => p.get(PROVIDER),
+        .None => .None,
+    }
+    let .Some(entry) = move found else { return .Missing }
+    let current = has_string(entry, "baseUrl", base_url(port)) && has_string(entry, "apiKey", api_key_command(root))
+    if current { .Installed } else { .Stale }
+}
+
+priv fn has_string(entry: amber.json.Value, key: str, want: str) -> bool {
+    let found: Option<str> = match entry.get(key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+    match found {
+        .Some(s) => s == want,
+        .None => false,
+    }
+}
+
+/// Write (or refresh) the entry, advertising the router's current slots.
+pub fn install(root: str, port: u16) -> Installed needs { std.sys.Env, std.sys.Fs } fails { amber.Error } {
+    let .Some(path) = models_path() else {
+        fail amber.Error { message: "Pi registration requires HOME or PI_CODING_AGENT_DIR" }
+    }
+    let slots = router_slot_names(root)
+    let models = model_ids(DEFAULT_ALIAS, slots.view_of())
+    install_at(path, root, port, models.view_of())?
+}
+
+/// The IO half, with the destination injected so tests never touch a real
+/// `~/.pi`.
+pub fn install_at(path: str, root: str, port: u16, models: [str]) -> Installed needs { std.sys.Fs } fails { amber.Error } {
+    let doc = read_doc(path)?
+    let (next, changed) = merge(doc, provider_entry(root, port, models))
+    if changed {
+        let text = next.to_pretty()
+        amber.loopback.write_with_parent(path, "$text\n")?
+    }
+    let advertised: Vec<str> = []
+    for i in 0..models.len() {
+        advertised.push(models[i].clone())
+    }
+    Installed { path: path.clone(), changed, models: move advertised }
+}
+
+/// Slot names as stored in `router.toml`, without parsing the router's crate.
+///
+/// The file is TOML we wrote: every `[[provider]]` has a `name`.
+priv fn router_slot_names(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let none: Vec<str> = []
+    let .Some(text) = amber.web.read_secret(root, "router.toml") else { return none }
+    // The Rust parser skips a byte order mark.
+    let body: str = if text.starts_with("\u{feff}") { text[3..text.len()].clone() } else { text.clone() }
+    let parsed: Option<toml.Value> = try toml.parse_with(body, .V1_0)
+    let .Some(doc) = move parsed else { return none }
+    let names: Vec<str> = []
+    if doc is .Table { entries } {
+        for entry in entries {
+            if entry.key == "provider" {
+                if entry.value is .Array { items } {
+                    for item in items {
+                        if table_name(item) is .Some(name) {
+                            names.push(name.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
+priv fn table_name(item: toml.Value) -> Option<str> {
+    if item is .Table { entries } {
+        for entry in entries {
+            if entry.key == "name" {
+                if entry.value is .Str { v } {
+                    return .Some(v.clone())
+                }
+            }
+        }
+    }
+    .None
+}

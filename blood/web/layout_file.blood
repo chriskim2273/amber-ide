@@ -1,0 +1,224 @@
+//! Bounded, race-aware reads for the Electron-owned layout sidecar.
+//!
+//! The desktop and web processes both ingest `ui-layout.json`. This is the
+//! shared file boundary: no caller may turn a path into an unbounded string,
+//! follow a symlink, block on a swapped-in special file, or accept a file that
+//! changes while it is being read.
+//!
+//! Only Unix is ported. The Windows branches of layout_file.rs are deferred.
+namespace amber.layout_file
+
+/// Sidecar file name inside the state root, written by the Electron app.
+pub const LAYOUT_FILE: str = "ui-layout.json"
+/// Maximum encoded sidecar size. This is also the TypeScript contract.
+pub const LAYOUT_FILE_MAX_BYTES: u64 = 8388608
+/// Maximum number of workspaces in a sidecar.
+pub const LAYOUT_MAX_WORKSPACES: u64 = 256
+/// Maximum number of tabs in one workspace.
+pub const LAYOUT_MAX_TABS_PER_WORKSPACE: u64 = 1024
+/// Maximum entries in maps that are not otherwise narrower.
+pub const LAYOUT_MAX_MAP_ENTRIES: u64 = 4096
+/// Maximum split nesting depth.
+pub const LAYOUT_MAX_TREE_DEPTH: u64 = 64
+/// Maximum split-tree nodes per sidecar.
+pub const LAYOUT_MAX_TREE_NODES: u64 = 4096
+/// Maximum encoded length of one user-controlled layout string.
+pub const LAYOUT_MAX_STRING_BYTES: u64 = 16384
+priv const LAYOUT_READ_TIMEOUT_MS: u64 = 1000
+priv const ELOOP: i32 = 40
+priv const EAGAIN: i32 = 11
+
+/// Stable classes for a sidecar read failure. Callers intentionally degrade to
+/// their documented fallback rather than exposing filesystem diagnostics.
+@derive(Eq)
+pub enum ReadError {
+    Symlink,
+    NotRegular,
+    TooLarge,
+    Changed,
+    InvalidUtf8,
+    TimedOut,
+    Io { message: str },
+}
+
+/// Stable API error used by layout CAS. Mosaic does not expose it, but keeping
+/// the mapping here prevents Node/Rust callers from inventing different limit
+/// names for the same boundary.
+pub fn ReadError.code(e: ReadError) -> str {
+    match e {
+        .Symlink => "LAYOUT_SYMLINK",
+        .NotRegular => "LAYOUT_NOT_REGULAR",
+        .TooLarge => "LAYOUT_FILE_LIMIT",
+        .Changed => "LAYOUT_FILE_CHANGED",
+        .InvalidUtf8 => "LAYOUT_INVALID_UTF8",
+        .TimedOut => "LAYOUT_READ_TIMEOUT",
+        .Io { .. } => "LAYOUT_READ_FAILED",
+    }
+}
+
+priv fn io_error(e: std.sys.IoError) -> ReadError {
+    if e.kind is .NotFound {
+        .Io { message: "not found" }
+    } else {
+        .Io { message: "${e}" }
+    }
+}
+
+priv fn open_error(e: std.sys.IoError) -> ReadError {
+    match e.kind {
+        .Other { code } => if code == ELOOP { .Symlink } else { io_error(e) },
+        _ => io_error(e),
+    }
+}
+
+/// `symlink_metadata`: `.None` when nothing is there.
+priv fn link_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { ReadError } {
+    let found: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(path)
+    match move found {
+        .Ok(st) => .Some(st),
+        .Err(e) => {
+            if e.kind is .NotFound {
+                return .None
+            }
+            fail io_error(e)
+        }
+    }
+}
+
+priv fn fd_stat(fd: std.os.Fd) -> std.sys.Stat needs { std.sys.Fs } fails { ReadError } {
+    std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { kind, path } => fail io_error(std.sys.IoError { kind, path })
+    }
+}
+
+priv fn same_metadata(left: std.sys.Stat, right: std.sys.Stat) -> bool {
+    left.dev == right.dev && left.inode == right.inode && left.inode_hi == right.inode_hi && left.len == right.len && left.modified.ns == right.modified.ns && left.changed.ns == right.changed.ns
+}
+
+priv fn initial_metadata(path: str) -> bool needs { std.sys.Fs } fails { ReadError } {
+    match link_stat(path)? {
+        .Some(st) => {
+            if st.kind is .Symlink {
+                fail .Symlink
+            }
+            if !(st.kind is .File) {
+                fail .NotRegular
+            }
+            if st.len > LAYOUT_FILE_MAX_BYTES {
+                fail .TooLarge
+            }
+            true
+        }
+        .None => false,
+    }
+}
+
+/// The checks of an opened descriptor. A path replacement after the first check
+/// must not turn an accepted symlink into an accepted regular descriptor.
+priv fn check_opened(fd: std.os.Fd, path: str) needs { std.sys.Fs } fails { ReadError } {
+    let again: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(path)
+    match move again {
+        .Ok(st) => {
+            if st.kind is .Symlink {
+                fail .Symlink
+            }
+        }
+        .Err(_) => {}
+    }
+    let st = fd_stat(fd)?
+    if !(st.kind is .File) {
+        fail .NotRegular
+    }
+    if st.len > LAYOUT_FILE_MAX_BYTES {
+        fail .TooLarge
+    }
+}
+
+priv fn read_bounded_bytes(fd: std.os.Fd, expected_len: u64) -> std.bytes.Bytes needs { std.sys.Clock, std.os.Libc } fails { ReadError } {
+    let clock = std.time.Timer.start()
+    let capacity = std.num.min(expected_len, LAYOUT_FILE_MAX_BYTES) + 1
+    let bytes = std.bytes.Bytes.with_capacity(capacity)
+    let chunk: Vec<u8> = Vec.filled(16384, 0)
+    loop {
+        if clock.elapsed_ms() >= LAYOUT_READ_TIMEOUT_MS {
+            fail .TimedOut
+        }
+        let count = fd.read(mut chunk.items.slice_mut(0, 16384)) catch {
+            std.os.Errno { code } => {
+                if code == EAGAIN {
+                    fail .TimedOut
+                }
+                fail .Io { message: "read failed: errno $code" }
+            }
+        }
+        if count == 0 {
+            break
+        }
+        for i in 0..std.num.min(count, 16384) {
+            bytes.push_byte(chunk[i])
+        }
+        if bytes.len() > LAYOUT_FILE_MAX_BYTES {
+            fail .TooLarge
+        }
+    }
+    bytes
+}
+
+/// Read one regular sidecar file with a hard encoded-byte bound.
+///
+/// `.None` means the file is absent. The descriptor is read in deadline-checked
+/// chunks, and its final metadata is compared with both the initial descriptor
+/// metadata and the path. A writer that truncates, grows, or replaces the file
+/// during the read therefore cannot make us return a partial layout as valid
+/// text.
+pub fn read_bounded_regular_file(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { ReadError } {
+    read_bounded_inner(path) { _p => () }?
+}
+
+priv fn read_bounded_inner(path: str, before_read: str -> ()) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { ReadError } {
+    if !initial_metadata(path)? {
+        return .None
+    }
+    // The first lstat handles ordinary cases and O_NOFOLLOW closes the check ->
+    // open swap. O_NONBLOCK is essential too: if the path is replaced with a
+    // FIFO, opening it for read must not wait for a writer.
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_os(std.path.OsPath.from_str(path), .ReadNonBlockNoFollow)
+    let fd = match move opened {
+        .Ok(found) => found,
+        .Err(e) => {
+            if e.kind is .NotFound {
+                return .None
+            }
+            fail open_error(e)
+        }
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    check_opened(fd, path)?
+    let before = fd_stat(fd)?
+    before_read(path)
+    let bytes = read_bounded_bytes(fd, before.len)?
+    let after = fd_stat(fd)?
+    if after.len > LAYOUT_FILE_MAX_BYTES || bytes.len() > LAYOUT_FILE_MAX_BYTES {
+        fail .TooLarge
+    }
+    // Exact equality matters even when a truncate/regrow ends at the original
+    // final length: returning fewer bytes from the descriptor would otherwise
+    // produce a valid-looking prefix that never represented the sidecar.
+    if bytes.len() != before.len || !same_metadata(after, before) {
+        fail .Changed
+    }
+    let path_after = match link_stat(path)? {
+        .Some(st) => st,
+        .None => fail .Changed,
+    }
+    if path_after.kind is .Symlink {
+        fail .Symlink
+    }
+    if !(path_after.kind is .File) || !same_metadata(path_after, after) {
+        fail .Changed
+    }
+    let text = std.text.from_utf8_slice(bytes.view_of()) catch {
+        std.Malformed { .. } => fail .InvalidUtf8
+    }
+    .Some(text)
+}

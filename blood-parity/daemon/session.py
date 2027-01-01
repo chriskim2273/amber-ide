@@ -1038,7 +1038,7 @@ def main():
         if keep:
             shutil.rmtree(keep, ignore_errors=True)
             shutil.copytree(work, keep, symlinks=True, ignore=lambda d, names: [
-                n for n in names if (Path(d) / n).is_socket()])
+                n for n in names if (Path(d) / n).is_socket() or (Path(d) / n).is_fifo()])
         return 0 if verdict == 'same' else 1
     finally:
         shutil.rmtree(work, ignore_errors=True)

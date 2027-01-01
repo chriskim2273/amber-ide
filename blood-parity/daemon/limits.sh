@@ -13,7 +13,9 @@ repo="${AMBER_REPO:-$(cd "$here/../.." && pwd)}"
 binary="$(realpath "$1")"
 cli="$(realpath "${2:-$1}")"
 # Not under /tmp: another user could prepare a folder of a known name there.
-target="${CARGO_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/amber-daemon-tests-target}"
+# A folder of its own: rust-tests.sh builds the same test programs without the
+# `limits` tests, and cargo would take those for up to date (0 tests run).
+target="${CARGO_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/amber-daemon-tests-target}/limits"
 work="$(mktemp -d "${TMPDIR:-/tmp}/amber-limits.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/home" "$work/tree" "$work/tmp"

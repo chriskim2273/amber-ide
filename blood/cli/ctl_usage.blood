@@ -1,0 +1,147 @@
+/// `amber ctl usage`.
+namespace amber.ctl
+
+/// "in 4h 12m", "in 6d", or nothing when unknown.
+pub fn until(resets_at: Option<i64>, now: i64) -> str {
+    let .Some(at) = resets_at else { return "" }
+    let secs: i64 = std.i64.saturating_sub(at, now)
+    if secs <= 0i64 {
+        return ""
+    }
+    if secs >= 86400i64 {
+        "in ${secs / 86400i64}d"
+    } else {
+        "in ${secs / 3600i64}h ${(secs % 3600i64) / 60i64}m"
+    }
+}
+
+/// `{:.0}` of a number in 0..=100: to the nearest, halves to even.
+priv fn whole(x: f64) -> str {
+    let n: u64 = 0
+    let left: f64 = x
+    // At most 100 steps, and no conversion between floats and integers.
+    while left >= 1.0 && n < 100u64 {
+        left = left - 1.0
+        n += 1u64
+    }
+    if left > 0.5 || (left == 0.5 && n % 2u64 == 1u64) {
+        n += 1u64
+    }
+    "$n"
+}
+
+priv fn pad_label(text: str, width: u64) -> str {
+    let out: str = text.clone()
+    for _ in std.num.min(chars_in(text), width)..width {
+        out.push(" ")
+    }
+    out
+}
+
+pub fn chars_in(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        if (s.byte(i) & 0xC0u8) != 0x80u8 {
+            n += 1u64
+        }
+    }
+    n
+}
+
+/// Human table. Remaining is the headline: it is the number the user asked
+/// for. A non-`ok` provider prints its reason; it never prints a number, and
+/// neither does a stale window (the one it measured no longer exists).
+pub fn format_usage(rows: [amber.proto.ProviderUsage], now: i64) -> str {
+    let out = ""
+    for row in rows {
+        let plan: str = match row.plan {
+            .Some(p) => " · $p",
+            .None => "",
+        }
+        if row.state != "ok" {
+            let why: str = match row.detail {
+                .Some(d) => d.clone(),
+                .None => row.state.clone(),
+            }
+            out.push("${row.provider}$plan: $why\n")
+            continue
+        }
+        out.push("${row.provider}$plan\n")
+        for g in row.gauges {
+            if g.stale {
+                out.push("  ${pad_label(g.label, 12u64)} window rolled — reopen ${row.provider}\n")
+                continue
+            }
+            let left: f64 = 100.0 - g.percent
+            if left < 0.0 {
+                left = 0.0
+            }
+            if left > 100.0 {
+                left = 100.0
+            }
+            out.push("  ${pad_label(g.label, 12u64)} ${whole(left)}% left   ${until(g.resets_at, now)}\n")
+        }
+    }
+    out
+}
+
+priv fn fetch_usage(conn: amber.loopback.Conn) -> Vec<amber.proto.ProviderUsage> needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { amber.Error } {
+    send_msg(conn, amber.proto.ControlMsg.GetUsage)?
+    let decoder = amber.proto.Decoder.new()
+    let timer: std.time.Timer = std.time.Timer.start()
+    loop {
+        if decoder.next_frame()? is .Some(frame) {
+            if move frame is .Control(message) {
+                match move message {
+                    .Usage { providers } => return providers,
+                    // An older daemon does not know GetUsage and replies Error.
+                    .Error { msg } => fail amber.Error { message: msg.clone() },
+                    _ => {}
+                }
+            }
+            continue
+        }
+        // A daemon that predates `GetUsage` does not reply at all: its decoder
+        // rejects the unknown variant and skips it. So SILENCE, not an `Error`,
+        // is the old-daemon signal, and the timeout has to say so.
+        let buf = std.bytes.Bytes.new()
+        let read: Result<u64, amber.Error> = try read_daemon_reply_chunk(conn, mut buf, timer, DAEMON_REPLY_TIMEOUT_MS)
+        let n: u64 = match read {
+            .Ok(count) => count,
+            .Err(e) => fail amber.Error {
+                message: "${e.message}\nthis daemon predates usage reporting — restart it (`systemctl --user restart amber`, or the app's \"Restart amber daemon\")",
+            },
+        }
+        if n == 0u64 {
+            fail amber.Error { message: "daemon closed the connection before replying (restart it to pick up usage support)" }
+        }
+        decoder.feed(buf.view_of())
+    }
+}
+
+priv fn usage_rows(socket: str) -> Vec<amber.proto.ProviderUsage> needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc } fails { amber.Error } {
+    let conn = dial(socket)?
+    let rows: Result<Vec<amber.proto.ProviderUsage>, amber.Error> = try fetch_usage(conn)
+    conn.close()
+    match move rows {
+        .Ok(found) => move found,
+        .Err(e) => fail move e,
+    }
+}
+
+/// Ask the daemon for its cached quota snapshot and print it.
+pub fn run_usage(json: bool, socket: str) -> u8 needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
+    let rows: Result<Vec<amber.proto.ProviderUsage>, amber.Error> = try usage_rows(socket)
+    match move rows {
+        .Ok(found) => {
+            if json {
+                say(std.json.encode_pretty(found))
+            } else {
+                let now: i64 = std.time.wall_ns() / 1_000_000_000i64
+                emit(format_usage(found.view_of(), now))
+            }
+            0u8
+        }
+        .Err(e) => fail_line(e.message),
+    }
+}

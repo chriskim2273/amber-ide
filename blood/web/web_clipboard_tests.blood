@@ -1,0 +1,63 @@
+namespace amber.web
+
+priv fn clip_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.test.TempDir.with_prefix("amber-clip-test")?
+    std.test.TempDir.keep(move dir)
+}
+
+priv fn clip_magic(text: str) -> Option<str> {
+    let bytes = std.bytes.of_str(text)
+    image_ext_for_magic(bytes.view_of())
+}
+
+test "image_magic_maps_to_an_extension_and_rejects_the_rest" {
+    let png: [u8; 12] = [137, 'P', 'N', 'G', 13, 10, 26, 10, 0, 0, 0, 0]
+    assert image_ext_for_magic(png) == .Some("png")
+    let jpg: [u8; 4] = [255, 216, 255, 224]
+    assert image_ext_for_magic(jpg) == .Some("jpg")
+    assert clip_magic("GIF89a....") == .Some("gif")
+    assert clip_magic("GIF87a....") == .Some("gif")
+    assert clip_magic("RIFF\0\0\0\0WEBP") == .Some("webp")
+    assert clip_magic("").is_none()
+    assert clip_magic("hello world, this is text").is_none()
+    // Truncated magic is not an image.
+    let short: [u8; 3] = [137, 'P', 'N']
+    assert image_ext_for_magic(short).is_none()
+    assert clip_magic("RIFF\0\0").is_none()
+    // BMP is deliberately unsupported (unverified agent attach).
+    assert clip_magic("BM\0\0\0\0\0\0").is_none()
+}
+
+test "clipboard_image_dir_falls_back_when_tmp_has_spaces" {
+    assert clipboard_image_dir_in("/tmp") == "/tmp"
+    assert clipboard_image_dir_in("/odd dir/tmp") == "/tmp"
+}
+
+test "clipboard_image_write_sweep_and_count_are_bounded" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = clip_dir()?
+        let bytes: Vec<u8> = [137, 'P', 'N', 'G', 13, 10, 26, 10, 1, 2, 3]
+        let first = write_clipboard_image_in(dir, "png", bytes.view_of())?
+        let second = write_clipboard_image_in(dir, "png", bytes.view_of())?
+        // Random names must not collide.
+        assert first != second
+        for path in [first.clone(), second.clone()] {
+            assert std.sys.Fs.read(path)? == bytes
+            let name = path[dir.len() + 1..path.len()].clone()
+            assert name.starts_with(CLIPBOARD_IMAGE_PREFIX)
+            assert name.ends_with(".png")
+            assert !name.contains(" ")
+        }
+        assert (std.sys.Fs.lstat(first)?.mode & 511) == 384
+        assert count_clipboard_images(dir) == 2
+        // Unrelated tmp files are neither counted nor swept.
+        let other = std.path.join(dir, "other.txt")
+        let x: Vec<u8> = ['x']
+        std.sys.Fs.write(other, x)?
+        assert count_clipboard_images(dir) == 2
+        sweep_clipboard_images(dir)
+        // Fresh files survive the sweep.
+        assert (try std.sys.Fs.lstat(first)).is_ok()
+        assert (try std.sys.Fs.lstat(other)).is_ok()
+    }
+}

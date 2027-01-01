@@ -1,0 +1,362 @@
+//! One description per command: what main.rs declares to clap. Help, usage,
+//! errors and the parser all read these.
+namespace amber.args
+
+@derive(Eq, Copy)
+pub enum ValueKind {
+    Flag
+    HelpFlag
+    /// `String`.
+    Text
+    /// `PathBuf` and `OsString`.
+    Path
+    /// `u16`.
+    Port
+    /// `parse_slot`.
+    Slot
+    /// `CgroupRoleArg`.
+    Role
+    /// The trailing words of `__cgroup-exec`.
+    Trailing
+}
+
+pub struct ArgSpec {
+    /// The long name without dashes, empty for a positional.
+    pub long: str
+    /// The placeholder, empty for a flag. Names a positional.
+    pub value: str
+    pub kind: ValueKind
+    pub help: str
+    pub default: str
+    pub required: bool
+    pub hidden: bool
+    pub global: bool
+    /// The long name of an argument that may not be given with this one.
+    pub conflicts: str
+}
+
+pub struct CmdSpec {
+    pub name: str
+    pub alias: str
+    pub about: str
+    /// Empty unless the doc comment has more than one paragraph.
+    pub long_about: str
+    pub hidden: bool
+    /// clap's own `help` subcommand.
+    pub is_help: bool
+    pub args: Vec<ArgSpec>
+    pub subs: Vec<CmdSpec>
+}
+
+fn arg(long: str, value: str, kind: ValueKind, help: str) -> ArgSpec {
+    ArgSpec { long: long.clone(), value: value.clone(), kind, help: help.clone(), default: "", required: false, hidden: false, global: false, conflicts: "" }
+}
+
+fn flag(long: str, help: str) -> ArgSpec {
+    arg(long, "", .Flag, help)
+}
+
+fn socket() -> ArgSpec {
+    arg("socket", "SOCKET", .Path, "")
+}
+
+fn root_dir() -> ArgSpec {
+    arg("root", "ROOT", .Path, "")
+}
+
+fn positional(value: str, help: str, required: bool) -> ArgSpec {
+    let a = arg("", value, .Text, help)
+    a.required = required
+    a
+}
+
+/// A command whose `--help` says more than its line in the list.
+fn documented(name: str, about: str, more: str, move args: Vec<ArgSpec>) -> CmdSpec {
+    let built = command(name, about, move args)
+    built.long_about = about.concat(more)
+    built
+}
+
+fn command(name: str, about: str, move args: Vec<ArgSpec>) -> CmdSpec {
+    CmdSpec { name: name.clone(), alias: "", about: about.clone(), long_about: "", hidden: false, is_help: false, args: move args, subs: [] }
+}
+
+/// A command with subcommands gets clap's `help` one, and hands its global
+/// options down.
+fn group(name: str, about: str, move args: Vec<ArgSpec>, move subs: Vec<CmdSpec>) -> CmdSpec {
+    let c = command(name, about, move args)
+    c.subs = move subs
+    for i in 0..c.subs.len() {
+        for j in 0..c.args.len() {
+            if c.args[j].global {
+                let copy = copy_arg(c.args[j])
+                c.subs[i].args.push(move copy)
+            }
+        }
+    }
+    let help = command("help", "Print this message or the help of the given subcommand(s)", [])
+    help.is_help = true
+    let names = arg("", "COMMAND", .Trailing, "Print help for the subcommand(s)")
+    help.args.push(move names)
+    c.subs.push(move help)
+    c
+}
+
+fn copy_arg(a: ArgSpec) -> ArgSpec {
+    ArgSpec {
+        long: a.long.clone(), value: a.value.clone(), kind: a.kind, help: a.help.clone(), default: a.default.clone(),
+        required: a.required, hidden: a.hidden, global: a.global, conflicts: a.conflicts.clone(),
+    }
+}
+
+/// The `--help` clap adds, after the global options of the parent.
+fn add_help(c: CmdSpec) -> CmdSpec {
+    let done = CmdSpec {
+        name: c.name.clone(), alias: c.alias.clone(), about: c.about.clone(), long_about: c.long_about.clone(),
+        hidden: c.hidden, is_help: c.is_help, args: [], subs: [],
+    }
+    for i in 0..c.args.len() {
+        done.args.push(copy_arg(c.args[i]))
+    }
+    if !c.is_help {
+        done.args.push(arg("help", "", .HelpFlag, "Print help"))
+    }
+    for i in 0..c.subs.len() {
+        done.subs.push(add_help(copy_cmd(c.subs[i])))
+    }
+    done
+}
+
+fn copy_cmd(c: CmdSpec) -> CmdSpec {
+    let done = CmdSpec {
+        name: c.name.clone(), alias: c.alias.clone(), about: c.about.clone(), long_about: c.long_about.clone(),
+        hidden: c.hidden, is_help: c.is_help, args: [], subs: [],
+    }
+    for i in 0..c.args.len() {
+        done.args.push(copy_arg(c.args[i]))
+    }
+    for i in 0..c.subs.len() {
+        done.subs.push(copy_cmd(c.subs[i]))
+    }
+    done
+}
+
+/// `amber <name|slot>`-style commands: one required name and `--socket`.
+fn named(name: str, about: str, help: str) -> CmdSpec {
+    command(name, about, [positional("NAME", help, true), socket()])
+}
+
+pub fn root_spec() -> CmdSpec {
+    add_help(group("amber", "amber session daemon + CLI", [], commands()))
+}
+
+fn commands() -> Vec<CmdSpec> {
+    let list: Vec<CmdSpec> = []
+
+    let meminfo = arg("meminfo", "MEMINFO", .Path, "Read the machine's free memory from here instead (for tests)")
+    meminfo.hidden = true
+    meminfo.default = "/proc/meminfo"
+    list.push(command("daemon", "Run the daemon (the boot unit runs this)", [root_dir(), socket(), move meminfo]))
+
+    list.push(command("attach", "Raw-mode terminal client — the `tmux attach` replacement. Detach with the prefix key then `d` (default `Ctrl-b`; remap via `AMBER_PREFIX=C-a`, or disable interception with `--no-prefix`). With no <name>, attaches the most-recently-updated live session", [
+        positional("NAME", "Session to attach: a name, or the slot number `amber ls` prints (stable — it does not change when another session dies). Omit to attach the newest live session", false),
+        flag("no-prefix", "Disable detach-prefix interception; forward stdin fully raw"),
+        flag("no-status", "Disable the bottom status bar (the terminal title still shows)"),
+        flag("force", "Attach even when already inside an amber session (allow nesting)"),
+        socket(),
+    ]))
+
+    list.push(command("ls", "List live sessions", [socket()]))
+
+    let cwd = arg("cwd", "CWD", .Path, "")
+    cwd.required = true
+    let kind = arg("kind", "KIND", .Text, "")
+    kind.default = "shell"
+    list.push(command("create", "Create a new session", [
+        positional("NAME", "", true),
+        move cwd,
+        move kind,
+        arg("title", "TITLE", .Text, "Optional friendly title shown by `amber ls` and the app"),
+        socket(),
+    ]))
+
+    list.push(named("kill", "Kill (destroy) a session", "Session to kill: a name, or the slot number `amber ls` prints"))
+    list.push(named("freeze", "Freeze an agent session (kill the child to free RAM; the pane stays)", "Session to freeze: a name, or the slot number `amber ls` prints"))
+    list.push(named("unfreeze", "Unfreeze a previously frozen agent session (resume the same conversation)", "Session to unfreeze: a name, or the slot number `amber ls` prints"))
+    list.push(named("protect", "Protect a session from automatic suspension and from being paused when memory runs low. A manual freeze and the pane's memory limit still apply", "Session to protect: a name, or the slot number `amber ls` prints"))
+    list.push(command("limit", "Show or change a pane's hard memory limit. A pane that reaches it loses its biggest job instead of slowing down the whole machine", [
+        positional("NAME", "Pane: a name, or the slot number `amber ls` prints", true),
+        positional("SIZE", "`12G`, `1536M`, or `default`. Leave out to show the current limit", false),
+        socket(),
+    ]))
+
+    let once = flag("once", "Print one table and exit")
+    once.conflicts = "json"
+    list.push(command("top", "Show what every pane uses, and end single processes", [
+        move once,
+        flag("json", "Print one report with all processes and exit"),
+        socket(),
+    ]))
+
+    list.push(named("unprotect", "Clear a session's automatic-suspend protection", "Session to unprotect: a name, or the slot number `amber ls` prints"))
+    list.push(command("rename", "Rename a session (spec §2). Because a pane's workspace/tab is encoded in its session name, this is also how a pane moves between tabs. A shell is renamed in place (same child); a claude session is respawned under the new name and resumes the same conversation", [
+        positional("FROM", "", true),
+        positional("TO", "", true),
+        socket(),
+    ]))
+
+    let title = command("title", "Set or clear a session's friendly title without renaming its identity", [
+        positional("NAME", "Session name or stable slot number from `amber ls`", true),
+        positional("TITLE", "New title. Omit with --clear to remove the title", false),
+        flag("clear", "Clear the current friendly title"),
+        socket(),
+    ])
+    title.alias = "set-title"
+    list.push(move title)
+
+    let port = arg("port", "PORT", .Port, "Port on 127.0.0.1")
+    port.default = "7717"
+    list.push(command("web", "Serve the mobile web UI for live sessions on 127.0.0.1 (spec `2026-07-19-amber-web-mobile-design.md`). A long-lived daemon CLIENT — it never binds another interface; reach it from a phone by fronting it with `tailscale serve`", [
+        move port,
+        flag("new-token", "Rotate the web token, invalidating existing QR links"),
+        flag("print-url", "Print the tokenised URL and exit (does not serve)"),
+        root_dir(),
+        socket(),
+    ]))
+
+    let run_kind = arg("kind", "KIND", .Text, "Which agent to supervise: `claude` (default), `grok`, `codex`, `opencode`, `hermes`, `pi`, or `muse`. Passed by the daemon rather than read from the store, which the spawn races")
+    run_kind.default = "claude"
+    let run_slot = arg("slot", "SLOT", .Slot, "")
+    run_slot.hidden = true
+    list.push(command("run", "Supervise an agent session inside its pty (spawned by the daemon as the agent session's child process; not meant to be run directly by users)", [
+        positional("NAME", "", true),
+        move run_kind,
+        move run_slot,
+    ]))
+
+    let slot = arg("slot", "SLOT", .Slot, "")
+    slot.required = true
+    let role = arg("role", "ROLE", .Role, "")
+    role.required = true
+    let words = arg("", "COMMAND", .Trailing, "")
+    words.required = true
+    let launcher = command("__cgroup-exec", "", [move slot, move role, move words])
+    launcher.hidden = true
+    list.push(move launcher)
+
+    list.push(command("hook", "Session hook target invoked by claude/codex/opencode/hermes/pi; records the session id from stdin (`AMBER_SESSION`/`AMBER_STATE_DIR` env, spec §6.2)", []))
+    list.push(command("handoff", "Print a read-only Claude-session handoff for the current Codex session", [
+        positional("SESSION_ID", "Claude Code session UUID", true),
+    ]))
+    list.push(group("ctl", "Diagnostics + lifecycle helpers", [], ctl_commands()))
+    list
+}
+
+const BUDGET_ABOUT: str = "View or change amber's aggregate memory budget — the soft ceiling the guardian enforces by parking agent panes under real pressure. Changes persist to config and take effect immediately (no restart). A single pane's own limit is `amber limit`"
+
+const BUDGET_MORE: str = ".\n\nThe budget cannot exceed systemd's limit on `amber.service` (`MemoryMax`, 85% of RAM as shipped); pass --systemd to raise that too."
+
+fn ctl_commands() -> Vec<CmdSpec> {
+    let list: Vec<CmdSpec> = []
+    list.push(command("doctor", "Resolve agent binaries (claude, grok, codex, opencode, hermes, pi, muse) via your login shell and record them in config (the distribution-safe path — never the daemon's own PATH; spec §8)", [root_dir()]))
+    list.push(command("usage", "Report each agent provider's plan quota (5h window and weekly)", [flag("json", ""), socket()]))
+    list.push(command("status", "Report whether the daemon is reachable and how many sessions it holds", [socket()]))
+
+    let budget = command("budget", BUDGET_ABOUT, [
+        positional("SET", "New budget: `20G`, `1536M`, a bare MiB count like `20480`, or `auto` (half of physical RAM, capped by the service). Omit to view the current state", false),
+        flag("systemd", "ALSO raise `amber.service`'s `MemoryMax` when it is below the budget, and remove a `MemoryHigh` set by an older version, live + persistently (`systemctl --user set-property`). Without it, a budget above the existing cap is silently clamped to the cap"),
+        socket(),
+    ])
+    budget.long_about = BUDGET_ABOUT.concat(BUDGET_MORE)
+    list.push(move budget)
+
+    let summary = flag("summary", "")
+    summary.conflicts = "details"
+    list.push(command("memory", "Report detailed per-session memory (explicit, read-only, cached 10 s by the daemon). Requires a B1-capable daemon; an older daemon is reported as unsupported instead of silently returning nothing. `--summary` (default) prints totals; `--details` also prints one row per session; `--json` prints the wire report", [
+        move summary,
+        flag("details", ""),
+        flag("json", ""),
+        socket(),
+    ]))
+    list.push(command("thaw-all", "Resume every pane that was paused for lack of memory. Works without the daemon, so it helps when that is what went wrong", []))
+    list.push(command("snapshot-now", "Ask the running daemon to flush a snapshot to the state store now", [socket()]))
+    list.push(browser_host_command())
+    list.push(web_command())
+    list.push(router_command())
+    list.push(command("install", "Build + install the amber binary and boot unit (systemd user unit on Linux, launchd agent on macOS) by running the repo's install script", [
+        flag("dry-run", "Resolve and print what would run, without running it"),
+        flag("web", "Also install the `amber web` boot unit (mobile web UI on 127.0.0.1:7717). Opt-in: it opens a local port"),
+    ]))
+    list.push(command("uninstall", "Symmetric to `install`: stop + disable + remove the boot unit (systemd user unit on Linux, launchd agent on macOS). Keeps the installed binary and the state store by default; opt into removing them with the flags. Idempotent — running it twice is not an error", [
+        flag("dry-run", "Resolve and print what would run, without running it"),
+        flag("purge-binary", "Also remove the installed binary copy (`~/.local/bin/amber`)"),
+        flag("purge-state", "Also remove the state store (sessions snapshot); destroys history"),
+        flag("web", "Also remove the `amber web` boot unit"),
+    ]))
+    let install_skill = command("install-codex-skill", "", [])
+    install_skill.hidden = true
+    list.push(move install_skill)
+    let purge_skill = command("purge-codex-skill", "", [])
+    purge_skill.hidden = true
+    list.push(move purge_skill)
+    list.push(command("install-pi-extension", "Install or repair Amber's global Pi session-id extension", []))
+    list
+}
+
+fn global(move a: ArgSpec) -> ArgSpec {
+    a.global = true
+    a
+}
+
+fn browser_host_command() -> CmdSpec {
+    let options: Vec<ArgSpec> = [
+        global(arg("root", "ROOT", .Path, "Override the state root (primarily for isolated validation)")),
+        global(arg("socket", "SOCKET", .Path, "Override the readiness socket (primarily for isolated validation)")),
+        global(flag("json", "Emit machine-readable JSON for status")),
+    ]
+    let subs: Vec<CmdSpec> = [
+        command("ensure", "Start the registered host if necessary and wait for readiness", []),
+        command("status", "Report registration, inhibit and readiness state", []),
+        command("enable", "Clear the durable explicit-stop inhibit. Does not start the app", []),
+    ]
+    group("browser-host", "Ensure or inspect the resident Electron browser host used by Pi tools", move options, move subs)
+}
+
+fn service_options(port_default: str) -> Vec<ArgSpec> {
+    let port = arg("port", "PORT", .Port, "Port the service listens on (must match the installed unit)")
+    port.default = port_default.clone()
+    [global(move port), global(flag("json", "Emit machine-readable JSON")), global(root_dir())]
+}
+
+fn web_command() -> CmdSpec {
+    let subs: Vec<CmdSpec> = [
+        command("status", "Report unit state, tailscale state, URL and connected clients", []),
+        command("start", "", []),
+        command("stop", "", []),
+        command("restart", "", []),
+        command("enable", "Install + enable the boot unit (opt-in: it opens a local port), then map it with `tailscale serve`", []),
+        command("disable", "Stop + disable the boot unit. Leaves the tailscale mapping alone", []),
+        command("url", "Print the tokenised phone URL", []),
+        command("rotate-token", "Regenerate the token, invalidating every existing link and cookie", []),
+    ]
+    group("web", "Control the `amber web` browser/mobile server: service lifecycle, the phone URL, tailscale mapping, and live status. `--json` is the contract the desktop app consumes; the human output is for people only", service_options("7717"), move subs)
+}
+
+fn router_command() -> CmdSpec {
+    let subs: Vec<CmdSpec> = [
+        command("status", "Report unit state, port, slots (keys masked) and live key health", []),
+        command("start", "", []),
+        command("stop", "", []),
+        command("restart", "", []),
+        command("enable", "Install + enable the boot unit", []),
+        command("disable", "Stop + disable the boot unit", []),
+        command("url", "Print the loopback base URL agents should point at", []),
+        command("rotate-token", "Regenerate the inbound token. Restarts the service to invalidate it", []),
+        command("install-pi-provider", "Write amber's own provider entry into Pi's models.json", []),
+        command("slots", "Print the slot list as JSON, keys masked", []),
+        documented("set-slots", "Replace the slot list from a JSON document on stdin", ".\n\nThe app calls this instead of talking to the admin API itself, so the router's bearer token never enters the desktop process or an IPC trace.", []),
+        command("key", "Print one slot's plaintext API key. Deliberate user gesture only", [positional("NAME", "", true)]),
+        documented("complete", "Rewrite a prompt via the router's `auto` alias. Reads `{\"prompt\": \"...\"}` on stdin, prints `{\"text\": \"...\"}`", ".\n\nThe app calls this instead of talking to `/v1/chat/completions` itself, so the router's Bearer token never enters the desktop process or an IPC trace.", []),
+    ]
+    group("router", "Control the `amber-router` local OpenAI-compatible proxy: service lifecycle, slot listing, and live status. `--json` is the contract the desktop app consumes", service_options("7719"), move subs)
+}

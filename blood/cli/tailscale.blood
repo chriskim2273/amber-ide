@@ -1,0 +1,137 @@
+/// `tailscale` integration for `amber web`.
+///
+/// Shelling out, not linking. Every failure is CLASSIFIED, never collapsed into
+/// "it didn't work": the UI shows the user which of the four things to fix.
+namespace amber.tailscale
+
+@derive(Eq)
+pub enum TailState {
+    NotInstalled
+    NotRunning
+    NotLoggedIn
+    ServeNotMapped { host: str }
+    Serving { host: str }
+}
+
+/// Stable label for the `--json` contract the app consumes.
+pub fn TailState.label(s: TailState) -> str {
+    match s {
+        .NotInstalled => "not-installed",
+        .NotRunning => "not-running",
+        .NotLoggedIn => "not-logged-in",
+        .ServeNotMapped { .. } => "serve-not-mapped",
+        .Serving { .. } => "serving",
+    }
+}
+
+/// The tailnet host, when we know one.
+pub fn TailState.host(s: TailState) -> str {
+    match s {
+        .ServeNotMapped { host } => host.clone(),
+        .Serving { host } => host.clone(),
+        _ => "",
+    }
+}
+
+/// `(dns name without trailing dot, logged in)`.
+pub fn parse_status(text: str) -> (str, bool) fails { amber.Error } {
+    let v = amber.json.parse_str(text)?
+    let backend: Option<str> = match v.get("BackendState") {
+        .Some(b) => b.as_str(),
+        .None => .None,
+    }
+    let .Some(state) = move backend else { fail amber.Error { message: "no BackendState" } }
+    let named: Option<str> = match v.get("Self") {
+        .Some(me) => match me.get("DNSName") {
+            .Some(d) => d.as_str(),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let host: str = named ?? ""
+    let end = host.len()
+    while end > 0u64 && host.byte(end - 1u64) == '.' {
+        end -= 1u64
+    }
+    (host[0u64..end].clone(), state == "Running")
+}
+
+/// Whether `tailscale serve` proxies anything to `127.0.0.1:<port>`.
+///
+/// A recursive value walk rather than a fixed path: the serve-status shape has
+/// changed across tailscale releases, and the only thing we need to know is
+/// whether OUR backend appears anywhere in it.
+pub fn parse_serve(text: str, port: u16) -> bool {
+    let read: Result<amber.json.Value, amber.Error> = try amber.json.parse_str(text)
+    let .Ok(v) = move read else { return false }
+    walk(v, "127.0.0.1:$port")
+}
+
+// The parser bounds the nesting, so the recursion is bounded too.
+priv fn walk(v: amber.json.Value, needle: str) -> bool {
+    match v {
+        .Str { v: s } => s.ends_with(needle),
+        .List { items } => {
+            for item in items {
+                if walk(item, needle) {
+                    return true
+                }
+            }
+            false
+        }
+        .Object { members } => {
+            let found = false
+            members.for_each { _, value =>
+                if walk(value, needle) {
+                    found = true
+                }
+            }
+            found
+        }
+        _ => false,
+    }
+}
+
+/// The phone URL. Token rides the FRAGMENT, never a query string, which the
+/// server would receive and log.
+pub fn https_url(host: str, token: str) -> str {
+    "https://$host/app#t=$token"
+}
+
+priv fn run(args: [str]) -> Result<str, amber.loopback.RunError> needs { std.sys.Process } {
+    match amber.loopback.output("tailscale", args) {
+        .Ok(ran) => .Ok(ran.stdout.clone()),
+        .Err(e) => .Err(e.clone()),
+    }
+}
+
+pub fn detect(port: u16) -> TailState needs { std.sys.Process } {
+    let status: str = match run(["status", "--json"]) {
+        .Ok(s) => s.clone(),
+        .Err(e) => return match e {
+            .NotFound => .NotInstalled,
+            _ => .NotRunning,
+        },
+    }
+    let parsed: Result<(str, bool), amber.Error> = try parse_status(status)
+    let .Ok((host, logged_in)) = move parsed else { return .NotRunning }
+    if !logged_in || host.is_empty() {
+        return .NotLoggedIn
+    }
+    let mapped: bool = match run(["serve", "status", "--json"]) {
+        .Ok(s) => parse_serve(s, port),
+        .Err(_) => false,
+    }
+    if mapped { .Serving { host: host.clone() } } else { .ServeNotMapped { host: host.clone() } }
+}
+
+pub fn enable_serve(port: u16) -> Result<(), str> needs { std.sys.Process } {
+    match amber.loopback.output("tailscale", ["serve", "--bg", "$port"]) {
+        .Ok(ran) => if ran.success {
+            .Ok(())
+        } else {
+            .Err(amber.trim_white_space(ran.stderr).clone())
+        },
+        .Err(e) => .Err(e.message()),
+    }
+}

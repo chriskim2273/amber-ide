@@ -1,0 +1,75 @@
+namespace amber.web
+
+/// A result's socket as a bare number, which `?` can't lose.
+priv fn bare_fd(move made: Result<std.os.Fd, std.sys.IoError>) -> i32 {
+    match move made {
+        .Ok(fd) => std.os.into_raw(move fd),
+        .Err(_) => -1i32,
+    }
+}
+
+// Not one of Rust's tests: dropping the stream closes it there. Here the
+// socket also sits in the worker's scope, which main empties only when it reaps
+// the thread, up to one poll interval later.
+test "a_finished_connection_is_closed_before_the_thread_is_joined" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys, amber.assets.Embedded } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let listener: i32 = bare_fd(move (try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})))
+            assert listener >= 0i32
+            let lent: std.os.Fd = std.os.from_raw(listener)
+            let local: Result<u16, std.sys.IoError> = try std.sys.Net.local_port(lent)
+            let _ = std.os.into_raw(move lent)
+            assert local is .Ok(_)
+            let .Ok(port) = move local else { return }
+            let raw: i32 = bare_fd(move (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)))
+            assert raw >= 0i32
+            let lent: std.os.Fd = std.os.from_raw(listener)
+            let fd: i32 = bare_fd(move (try std.sys.Net.accept(lent)))
+            let _ = std.os.into_raw(move lent)
+            assert fd >= 0i32
+            let client: std.os.Fd = std.os.from_raw(raw)
+            let sent: Result<(), std.sys.IoError> = try std.sys.Net.send(client, std.bytes.of_str("GET /nope HTTP/1.1\r\n\r\n").view_of())
+            let _ = std.os.into_raw(move client)
+            assert sent.is_ok()
+            let hub: std.sync.Shared<Hub> = Hub.new("/nonexistent/amberd.sock", "/nonexistent")
+            let notes: std.sync.Channel<Note> = std.sync.Channel.unbounded<Note>()
+            let args: ConnArgs = ConnArgs {
+                hub: hub.share(),
+                auth: std.sync.Shared.new(Auth.new("test-token", .None)),
+                notes: notes.sink(),
+                served: Served { root: "/nonexistent", port },
+                fd,
+                conn: 1u64,
+            }
+            let started: Result<amber.host.Worker, amber.Error> = try amber.host.spawn("web-conn", amber.host.Work.WebConn { args: move args }, [fd])
+            let got: std.bytes.Bytes = std.bytes.Bytes.new()
+            let ended: bool = false
+            loop {
+                let read: Result<u64, amber.Error> = try recv_some(raw, mut got, 4096u64, 5000u64)
+                match move read {
+                    .Ok(n) => {
+                        if n == 0u64 {
+                            ended = true
+                            break
+                        }
+                    }
+                    .Err(_) => break,
+                }
+            }
+            let joined: bool = match move started {
+                .Ok(worker) => {
+                    let _outcome = amber.host.join(move worker)
+                    true
+                }
+                .Err(_) => false,
+            }
+            amber.host.Native.close(raw)
+            amber.host.Native.close(listener)
+            assert joined
+            assert ended
+            assert std.bytes.Bytes.into_str_lossy(move got).starts_with("HTTP/1.1 404")
+            notes.close_drain { move _note => {} }
+            Hub.release(move hub)
+        }
+    }
+}

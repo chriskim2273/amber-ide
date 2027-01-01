@@ -1,0 +1,607 @@
+//! The browser's control messages and how one frame of JSON becomes one.
+//!
+//! Unknown `t`, malformed JSON and a missing or wrongly typed field give
+//! `.None`, which the caller ignores.
+namespace amber.web
+
+/// A browser-presented delta-replay watermark: the ring `epoch` (a decimal
+/// string on the wire) and the byte `offset` already consumed. The server never
+/// makes one up for a client.
+@derive(Copy, Eq)
+pub struct BrowserCursor {
+    pub epoch: u64
+    pub offset: u64
+}
+
+/// The complete set of browser-originated control messages (spec section 5,
+/// widened by the pane-parity pass).
+@derive(Eq)
+pub enum BrowserMsg {
+    /// `cursor` is present only when the browser opted in to a delta replay.
+    Open { name: str, cursor: Option<BrowserCursor> },
+    Close { name: str },
+    Focus { name: str },
+    Create { name: str, cwd: str, kind: str, title: Option<str> },
+    /// Set or clear the friendly title; never changes the session name.
+    SetTitle { name: str, title: Option<str> },
+    Kill { name: str },
+    Move { from: str, to: str },
+    Suspend { name: str },
+    Resume { name: str },
+    SetProtected { name: str, protected: bool },
+    /// What to do with a pane paused for lack of memory. `since` says which
+    /// pause the user was looking at.
+    ResolvePause { name: str, action: amber.proto.PauseAction, since: u64 },
+    /// A pane's memory limit in MiB, `.None` for the default. Untrusted:
+    /// `map_browser_msg` checks the size.
+    SetMemoryLimit { name: str, mb: Option<u64> },
+    /// One-shot scrollback dump request.
+    DumpBacklog { name: str },
+    /// The browser resizing its own pty. Untrusted; `map_browser_msg` checks it.
+    Resize { name: str, cols: u16, rows: u16 },
+    /// Open or close an event-only Pi view. Never attaches or resizes a PTY.
+    PiOpen { name: str },
+    PiClose { name: str },
+    PiPrompt { name: str, message: str, delivery: amber.proto.PiDelivery },
+    PiPromptWithAttachments {
+        name: str,
+        request_id: str,
+        message: str,
+        delivery: amber.proto.PiDelivery,
+        attachments: Vec<str>,
+    },
+    PiUploadBegin { name: str, request_id: str, filename: str, mime_type: str, size: u64 },
+    PiUploadChunk { name: str, request_id: str, attachment_id: str, offset: u64, data: str },
+    PiUploadFinish { name: str, request_id: str, attachment_id: str },
+    PiUploadCancel { name: str, request_id: str, attachment_id: str },
+    PiSubagentStatus { name: str, request_id: str },
+    PiSubagentTranscript { name: str, request_id: str, run_id: str, index: Option<u32> },
+    PiSubagentControl {
+        name: str,
+        request_id: str,
+        action: amber.proto.PiSubagentAction,
+        run_id: str,
+        child_id: Option<str>,
+        index: Option<u32>,
+        message: Option<str>,
+    },
+    PiAbort { name: str },
+    PiThinking { name: str, level: str },
+    /// The browser is done looking at its open session. Maps to no daemon
+    /// message: it tells the hub to give a borrowed pty grid back.
+    Release,
+    /// List panes closed on this machine.
+    ListClosed,
+    ReopenClosed { id: str, name: str },
+    ForgetClosed { id: str },
+    /// Panes and their processes. `id` is the browser's own number.
+    Tasks { id: u64, open: Vec<str>, history: bool },
+    TaskAction {
+        id: u64,
+        name: str,
+        pid: u32,
+        start_time: u64,
+        whole_tree: bool,
+        action: amber.tasks.TaskSignal,
+    },
+}
+
+priv fn text_of(v: amber.json.Value, key: str) -> Option<str> {
+    match v.get(key) {
+        .Some(found) => found.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn number_of(v: amber.json.Value, key: str) -> Option<u64> {
+    match v.get(key) {
+        .Some(found) => found.as_u64(),
+        .None => .None,
+    }
+}
+
+priv fn bool_of(v: amber.json.Value, key: str) -> Option<bool> {
+    match v.get(key) {
+        .Some(found) => found.as_bool(),
+        .None => .None,
+    }
+}
+
+priv fn is_null(v: amber.json.Value) -> bool {
+    match v {
+        .Null => true,
+        _ => false,
+    }
+}
+
+/// Absent or `null` is "no text"; anything else must be a string.
+priv fn optional_text(v: amber.json.Value, key: str) -> Option<Option<str>> {
+    match v.get(key) {
+        .None => .Some(.None),
+        .Some(found) => {
+            if is_null(found) {
+                return .Some(.None)
+            }
+            match found.as_str() {
+                .Some(s) => .Some(.Some(s.clone())),
+                .None => .None,
+            }
+        }
+    }
+}
+
+priv fn text_array(v: amber.json.Value, key: str) -> Option<Vec<str>> {
+    let .Some(found) = v.get(key) else {
+        return .None
+    }
+    match found {
+        .List { items } => {
+            let out: Vec<str> = []
+            for item in items {
+                let .Some(s) = item.as_str() else {
+                    return .None
+                }
+                out.push(s.clone())
+            }
+            .Some(out)
+        }
+        _ => .None,
+    }
+}
+
+priv fn u32_from(n: Option<u64>) -> Option<u32> {
+    match n {
+        .Some(v) => if v <= 4294967295 { .Some((v & 4294967295).to_u32()) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn u16_from(n: Option<u64>) -> Option<u16> {
+    match n {
+        .Some(v) => if v <= 65535 { .Some((v & 65535).to_u16()) } else { .None },
+        .None => .None,
+    }
+}
+
+/// An optional `cursor` object of an `open` frame. Anything malformed degrades
+/// to `.None`, a full replay, rather than failing the open: a bad cursor can at
+/// worst spend bytes, never lose them.
+priv fn parse_browser_cursor(move value: Option<amber.json.Value>) -> Option<BrowserCursor> {
+    let .Some(cursor) = move value else {
+        return .None
+    }
+    let .Some(epoch_value) = cursor.get("epoch") else {
+        return .None
+    }
+    let epoch: u64 = match epoch_value {
+        .Str { v } => {
+            let parsed: Option<u64> = try std.num.parse_u64(v)
+            let .Some(n) = parsed else {
+                return .None
+            }
+            n
+        }
+        .Number { .. } => {
+            let .Some(n) = epoch_value.as_u64() else {
+                return .None
+            }
+            n
+        }
+        _ => return .None,
+    }
+    let .Some(offset) = number_of(cursor, "offset") else {
+        return .None
+    }
+    .Some(BrowserCursor { epoch, offset })
+}
+
+/// serde's unit variant from a `Value`: its name, or `{"name":null}`.
+priv fn variant_name(value: amber.json.Value) -> Option<str> {
+    match value {
+        .Str { v } => .Some(v.clone()),
+        .Object { members } => {
+            if members.len() != 1 {
+                return .None
+            }
+            let found: Option<str> = .None
+            members.for_each { key, inner =>
+                if is_null(inner) {
+                    found = .Some(key.clone())
+                }
+            }
+            found
+        }
+        _ => .None,
+    }
+}
+
+priv fn pause_action(value: amber.json.Value) -> Option<amber.proto.PauseAction> {
+    let .Some(name) = variant_name(value) else {
+        return .None
+    }
+    match name {
+        "continue" => .Some(.Continue),
+        "stop-biggest-job" => .Some(.StopBiggestJob),
+        "freeze" => .Some(.Freeze),
+        _ => .None,
+    }
+}
+
+priv fn task_signal(value: amber.json.Value) -> Option<amber.tasks.TaskSignal> {
+    let .Some(name) = variant_name(value) else {
+        return .None
+    }
+    match name {
+        "interrupt" => .Some(.Interrupt),
+        "pause" => .Some(.Pause),
+        "continue" => .Some(.Continue),
+        "end" => .Some(.End),
+        "force-end" => .Some(.ForceEnd),
+        _ => .None,
+    }
+}
+
+priv fn delivery_of(v: amber.json.Value) -> Option<amber.proto.PiDelivery> {
+    let .Some(name) = text_of(v, "delivery") else {
+        return .None
+    }
+    match name {
+        "now" => .Some(.Now),
+        "steer" => .Some(.Steer),
+        "follow_up" => .Some(.FollowUp),
+        _ => .None,
+    }
+}
+
+priv fn only_name(v: amber.json.Value, make: str -> BrowserMsg) -> Option<BrowserMsg> {
+    let .Some(name) = text_of(v, "name") else {
+        return .None
+    }
+    .Some(make(name))
+}
+
+priv fn create_msg(v: amber.json.Value) -> Option<BrowserMsg> {
+    let .Some(name) = text_of(v, "name") else {
+        return .None
+    }
+    let .Some(cwd) = text_of(v, "cwd") else {
+        return .None
+    }
+    let .Some(kind) = text_of(v, "kind") else {
+        return .None
+    }
+    let .Some(title) = optional_text(v, "title") else {
+        return .None
+    }
+    .Some(.Create { name: name.clone(), cwd: cwd.clone(), kind: kind.clone(), title: title.clone() })
+}
+
+priv fn pause_msg(v: amber.json.Value) -> Option<BrowserMsg> {
+    let .Some(name) = text_of(v, "name") else {
+        return .None
+    }
+    let .Some(raw) = v.get("action") else {
+        return .None
+    }
+    let .Some(action) = pause_action(raw) else {
+        return .None
+    }
+    let .Some(since) = number_of(v, "since") else {
+        return .None
+    }
+    .Some(.ResolvePause { name: name.clone(), action, since })
+}
+
+priv fn limit_msg(v: amber.json.Value) -> Option<BrowserMsg> {
+    let .Some(name) = text_of(v, "name") else {
+        return .None
+    }
+    // Leaving the size out must not mean "back to the default".
+    let .Some(raw) = v.get("mb") else {
+        return .None
+    }
+    let mb: Option<u64> = .None
+    if !is_null(raw) {
+        let .Some(size) = raw.as_u64() else {
+            return .None
+        }
+        mb = .Some(size)
+    }
+    .Some(.SetMemoryLimit { name: name.clone(), mb })
+}
+
+priv fn prompt_msg(v: amber.json.Value) -> Option<BrowserMsg> {
+    let .Some(name) = text_of(v, "name") else {
+        return .None
+    }
+    let .Some(message) = text_of(v, "message") else {
+        return .None
+    }
+    let .Some(delivery) = delivery_of(v) else {
+        return .None
+    }
+    .Some(.PiPrompt { name: name.clone(), message: message.clone(), delivery })
+}
+
+priv fn attachments_msg(v: amber.json.Value) -> Option<BrowserMsg> {
+    let .Some(name) = text_of(v, "name") else {
+        return .None
+    }
+    let .Some(request_id) = text_of(v, "requestId") else {
+        return .None
+    }
+    let .Some(message) = text_of(v, "message") else {
+        return .None
+    }
+    let .Some(delivery) = delivery_of(v) else {
+        return .None
+    }
+    let .Some(attachments) = text_array(v, "attachments") else {
+        return .None
+    }
+    .Some(.PiPromptWithAttachments { name: name.clone(), request_id: request_id.clone(), message: message.clone(), delivery, attachments: attachments.clone() })
+}
+
+/// The `name` and `requestId` every Pi request carries.
+priv fn pi_ids(v: amber.json.Value) -> Option<(str, str)> {
+    let .Some(name) = text_of(v, "name") else {
+        return .None
+    }
+    let .Some(request_id) = text_of(v, "requestId") else {
+        return .None
+    }
+    .Some((name.clone(), request_id.clone()))
+}
+
+priv fn upload_begin_msg(v: amber.json.Value) -> Option<BrowserMsg> {
+    let .Some((name, request_id)) = pi_ids(v) else {
+        return .None
+    }
+    let .Some(filename) = text_of(v, "filename") else {
+        return .None
+    }
+    let .Some(mime_type) = text_of(v, "mimeType") else {
+        return .None
+    }
+    let .Some(size) = number_of(v, "size") else {
+        return .None
+    }
+    .Some(.PiUploadBegin { name: name.clone(), request_id: request_id.clone(), filename: filename.clone(), mime_type: mime_type.clone(), size })
+}
+
+priv fn upload_chunk_msg(v: amber.json.Value) -> Option<BrowserMsg> {
+    let .Some((name, request_id)) = pi_ids(v) else {
+        return .None
+    }
+    let .Some(attachment_id) = text_of(v, "attachmentId") else {
+        return .None
+    }
+    let .Some(offset) = number_of(v, "offset") else {
+        return .None
+    }
+    let .Some(data) = text_of(v, "data") else {
+        return .None
+    }
+    .Some(.PiUploadChunk { name: name.clone(), request_id: request_id.clone(), attachment_id: attachment_id.clone(), offset, data: data.clone() })
+}
+
+priv fn upload_end_msg(v: amber.json.Value, cancel: bool) -> Option<BrowserMsg> {
+    let .Some((name, request_id)) = pi_ids(v) else {
+        return .None
+    }
+    let .Some(attachment_id) = text_of(v, "attachmentId") else {
+        return .None
+    }
+    if cancel {
+        .Some(.PiUploadCancel { name: name.clone(), request_id: request_id.clone(), attachment_id: attachment_id.clone() })
+    } else {
+        .Some(.PiUploadFinish { name: name.clone(), request_id: request_id.clone(), attachment_id: attachment_id.clone() })
+    }
+}
+
+priv fn transcript_msg(v: amber.json.Value) -> Option<BrowserMsg> {
+    let .Some((name, request_id)) = pi_ids(v) else {
+        return .None
+    }
+    let .Some(run_id) = text_of(v, "runId") else {
+        return .None
+    }
+    let index: Option<u32> = .None
+    if v.get("index") is .Some(raw) {
+        let .Some(n) = u32_from(raw.as_u64()) else {
+            return .None
+        }
+        index = .Some(n)
+    }
+    .Some(.PiSubagentTranscript { name: name.clone(), request_id: request_id.clone(), run_id: run_id.clone(), index })
+}
+
+priv fn control_msg(v: amber.json.Value) -> Option<BrowserMsg> {
+    // Snapshot children are display-only until the plugin's canonical child
+    // identity resolver is wired through this boundary.
+    if v.get("childId") is .Some(child) {
+        if !is_null(child) {
+            return .None
+        }
+    }
+    if v.get("index").is_some() {
+        return .None
+    }
+    let .Some((name, request_id)) = pi_ids(v) else {
+        return .None
+    }
+    let .Some(verb) = text_of(v, "action") else {
+        return .None
+    }
+    let action: amber.proto.PiSubagentAction = match verb {
+        "stop" => .Stop,
+        "steer" => .Steer,
+        "interrupt" => .Interrupt,
+        "resume" => .Resume,
+        _ => return .None,
+    }
+    let .Some(run_id) = text_of(v, "runId") else {
+        return .None
+    }
+    let .Some(message) = optional_text(v, "message") else {
+        return .None
+    }
+    .Some(.PiSubagentControl { name: name.clone(), request_id: request_id.clone(), action, run_id: run_id.clone(), child_id: .None, index: .None, message: message.clone() })
+}
+
+priv fn tasks_msg(v: amber.json.Value) -> Option<BrowserMsg> {
+    let .Some(id) = number_of(v, "id") else {
+        return .None
+    }
+    let .Some(open) = text_array(v, "open") else {
+        return .None
+    }
+    let .Some(history) = bool_of(v, "history") else {
+        return .None
+    }
+    .Some(.Tasks { id, open: open.clone(), history })
+}
+
+priv fn task_action_msg(v: amber.json.Value) -> Option<BrowserMsg> {
+    let .Some(id) = number_of(v, "id") else {
+        return .None
+    }
+    let .Some(name) = text_of(v, "name") else {
+        return .None
+    }
+    let .Some(pid) = u32_from(number_of(v, "pid")) else {
+        return .None
+    }
+    let .Some(start_time) = number_of(v, "startTime") else {
+        return .None
+    }
+    let .Some(whole_tree) = bool_of(v, "wholeTree") else {
+        return .None
+    }
+    let .Some(raw) = v.get("action") else {
+        return .None
+    }
+    let .Some(action) = task_signal(raw) else {
+        return .None
+    }
+    .Some(.TaskAction { id, name: name.clone(), pid, start_time, whole_tree, action })
+}
+
+priv fn resize_msg(v: amber.json.Value) -> Option<BrowserMsg> {
+    let .Some(name) = text_of(v, "name") else {
+        return .None
+    }
+    let .Some(cols) = u16_from(number_of(v, "cols")) else {
+        return .None
+    }
+    let .Some(rows) = u16_from(number_of(v, "rows")) else {
+        return .None
+    }
+    .Some(.Resize { name: name.clone(), cols, rows })
+}
+
+/// Parse a browser control (JSON text) frame.
+pub fn parse_browser_msg(text: str) -> Option<BrowserMsg> {
+    let parsed: Result<amber.json.Value, amber.Error> = try amber.json.parse_str(text)
+    let v = match move parsed {
+        .Ok(found) => found,
+        .Err(_) => return .None,
+    }
+    let .Some(kind) = text_of(v, "t") else {
+        return .None
+    }
+    match kind {
+        "open" => {
+            let .Some(name) = text_of(v, "name") else {
+                return .None
+            }
+            let cursor = v.get("cursor")
+            .Some(.Open { name: name.clone(), cursor: parse_browser_cursor(move cursor) })
+        }
+        "close" => only_name(v) { n => .Close { name: n.clone() } },
+        "focus" => only_name(v) { n => .Focus { name: n.clone() } },
+        "create" => create_msg(v),
+        "set-title" => {
+            let .Some(name) = text_of(v, "name") else {
+                return .None
+            }
+            let .Some(title) = optional_text(v, "title") else {
+                return .None
+            }
+            .Some(.SetTitle { name: name.clone(), title: title.clone() })
+        }
+        "kill" => only_name(v) { n => .Kill { name: n.clone() } },
+        "move" => {
+            let .Some(source) = text_of(v, "from") else {
+                return .None
+            }
+            let .Some(target) = text_of(v, "to") else {
+                return .None
+            }
+            .Some(.Move { from: source.clone(), to: target.clone() })
+        }
+        "suspend" => only_name(v) { n => .Suspend { name: n.clone() } },
+        "resume" => only_name(v) { n => .Resume { name: n.clone() } },
+        "set-protected" => {
+            let .Some(name) = text_of(v, "name") else {
+                return .None
+            }
+            let .Some(protected) = bool_of(v, "protected") else {
+                return .None
+            }
+            .Some(.SetProtected { name: name.clone(), protected })
+        }
+        "resolve-pause" => pause_msg(v),
+        "set-memory-limit" => limit_msg(v),
+        "dumpBacklog" => only_name(v) { n => .DumpBacklog { name: n.clone() } },
+        "piOpen" => only_name(v) { n => .PiOpen { name: n.clone() } },
+        "piClose" => only_name(v) { n => .PiClose { name: n.clone() } },
+        "piPrompt" => prompt_msg(v),
+        "piPromptWithAttachments" => attachments_msg(v),
+        "piUploadBegin" => upload_begin_msg(v),
+        "piUploadChunk" => upload_chunk_msg(v),
+        "piUploadFinish" => upload_end_msg(v, false),
+        "piUploadCancel" => upload_end_msg(v, true),
+        "piSubagentStatus" => {
+            let .Some((name, request_id)) = pi_ids(v) else {
+                return .None
+            }
+            .Some(.PiSubagentStatus { name: name.clone(), request_id: request_id.clone() })
+        }
+        "piSubagentTranscript" => transcript_msg(v),
+        "piSubagentControl" => control_msg(v),
+        "piAbort" => only_name(v) { n => .PiAbort { name: n.clone() } },
+        "piThinking" => {
+            let .Some(name) = text_of(v, "name") else {
+                return .None
+            }
+            let .Some(level) = text_of(v, "level") else {
+                return .None
+            }
+            .Some(.PiThinking { name: name.clone(), level: level.clone() })
+        }
+        "release" => .Some(.Release),
+        "listClosed" => .Some(.ListClosed),
+        "reopenClosed" => {
+            let .Some(id) = text_of(v, "id") else {
+                return .None
+            }
+            let .Some(name) = text_of(v, "name") else {
+                return .None
+            }
+            .Some(.ReopenClosed { id: id.clone(), name: name.clone() })
+        }
+        "forgetClosed" => {
+            let .Some(id) = text_of(v, "id") else {
+                return .None
+            }
+            .Some(.ForgetClosed { id: id.clone() })
+        }
+        "tasks" => tasks_msg(v),
+        "task-action" => task_action_msg(v),
+        "resize" => resize_msg(v),
+        // Anything else, including a hand-made `snapshot` or `reportrunstate`,
+        // has no form here, so it can never reach the daemon.
+        _ => .None,
+    }
+}

@@ -1,0 +1,787 @@
+/// The hub: the one shared CONTROL connection to the daemon, multiplexed over
+/// every browser client, and the registry of the private per-viewer data
+/// connections (`amber.web.viewer`). Nothing blocks while `inner` is held: no
+/// socket write, no file read and no thread start.
+namespace amber.web
+
+/// Per-browser outbound queue depth. A client this far behind is wedged, not
+/// merely slow: it is evicted and reconnects.
+pub const CLIENT_QUEUE_DEPTH: u64 = 512
+/// Per-client queued bytes, payload plus `OUT_OVERHEAD` a frame, the frame
+/// being sent included. 8 MiB fits every legitimate single frame.
+pub const CLIENT_QUEUE_MAX_BYTES: u64 = 8388608
+/// Queued bytes of all browsers together.
+pub const GLOBAL_QUEUE_MAX_BYTES: u64 = 67108864
+/// Charged on top of the payload so floods of tiny frames cost budget too.
+pub const OUT_OVERHEAD: u64 = 64
+pub const DAEMON_WRITE_TIMEOUT_MS: u64 = 1000
+pub const TITLE_ACK_TIMEOUT_MS: u64 = 5000
+/// How many task requests a browser may have open.
+pub const TASK_REQUESTS_PER_BROWSER: u64 = 4
+/// Longer than any client waits. The daemon leaves out answers when it has too
+/// much to do.
+pub const TASK_ANSWER_WITHIN_MS: u64 = 15000
+
+/// One queued frame for a browser.
+pub enum Out {
+    Text { text: str }
+    Binary { bytes: Vec<u8> }
+}
+
+/// Bytes charged against the queue budgets.
+pub fn Out.charge(o: Out) -> u64 {
+    let payload: u64 = match o {
+        .Text { text } => text.len(),
+        .Binary { bytes } => bytes.len(),
+    }
+    payload + OUT_OVERHEAD
+}
+
+pub fn Out.duplicate(o: Out) -> Out {
+    match o {
+        .Text { text } => .Text { text: text.clone() },
+        .Binary { bytes } => .Binary { bytes: bytes.clone() },
+    }
+}
+
+/// A JSON object being put together. Keys come out sorted, as serde_json's do.
+pub struct Obj {
+    priv members: std.BTreeMap<str, amber.json.Value>
+}
+
+pub fn Obj.new() -> Obj {
+    Obj { members: std.BTreeMap.new<str, amber.json.Value>() }
+}
+
+pub fn Obj.put(mut o: Obj, key: str, move value: amber.json.Value) {
+    o.members.insert(key.clone(), move value)
+}
+
+pub fn Obj.text(mut o: Obj, key: str, value: str) {
+    o.put(key, amber.json.string(value))
+}
+
+pub fn Obj.maybe_text(mut o: Obj, key: str, value: Option<str>) {
+    if value is .Some(v) {
+        o.put(key, amber.json.string(v))
+    } else {
+        o.put(key, amber.json.Value.Null)
+    }
+}
+
+pub fn Obj.num(mut o: Obj, key: str, value: u64) {
+    o.put(key, amber.json.Value.Number { text: "$value" })
+}
+
+pub fn Obj.flag(mut o: Obj, key: str, value: bool) {
+    o.put(key, amber.json.Value.Bool { v: value })
+}
+
+pub fn Obj.value(move o: Obj) -> amber.json.Value {
+    let Obj { members } = move o
+    amber.json.Value.Object { members: move members }
+}
+
+pub fn Obj.json(move o: Obj) -> str {
+    (move o).value().to_compact()
+}
+
+pub fn Obj.out(move o: Obj) -> Out {
+    .Text { text: (move o).json() }
+}
+
+/// What the wire encoding of a value says, as a JSON value.
+pub fn json_of(text: str) -> amber.json.Value {
+    let parsed: Result<amber.json.Value, amber.Error> = try amber.json.parse_str(text)
+    match move parsed {
+        .Ok(v) => move v,
+        .Err(_) => amber.json.Value.Null,
+    }
+}
+
+pub fn error_msg(msg: str) -> Out {
+    let o: Obj = Obj.new()
+    o.text("t", "error")
+    o.text("msg", msg)
+    (move o).out()
+}
+
+pub fn exit_msg(name: str, code: i32) -> Out {
+    let o: Obj = Obj.new()
+    o.text("t", "exit")
+    o.text("name", name)
+    o.put("code", amber.json.Value.Number { text: "$code" })
+    (move o).out()
+}
+
+// ---- one client's queue -------------------------------------------------------
+
+struct OutboxInner {
+    queue: Vec<Out>
+    /// The latest unanswered ping. It goes out before the queued frames.
+    pong: Option<Vec<u8>>
+    closed: bool
+}
+
+/// What a browser's writer thread drains. Its budget is counted in the hub.
+pub struct Outbox {
+    priv inner: std.sync.Mutex<OutboxInner>
+    priv ready: std.sync.Channel<u8>
+}
+
+priv fn dispose_outbox(move o: Outbox) {
+    let Outbox { inner, ready } = move o
+    let _ = inner.into_inner()
+    ready.close_drain { move _token => {} }
+}
+
+pub fn Outbox.new() -> std.sync.Shared<Outbox> {
+    std.sync.Shared.new(Outbox {
+        inner: std.sync.Mutex.new(OutboxInner { queue: [], pong: .None, closed: false }),
+        ready: std.sync.Channel.new(1u64),
+    })
+}
+
+pub fn Outbox.release(move o: std.sync.Shared<Outbox>) {
+    o.release_with { move v => dispose_outbox(move v) }
+}
+
+priv fn Outbox.wake(o: Outbox) {
+    // Full means a token is already there.
+    let _ = o.ready.try_send(1u8)
+}
+
+pub fn Outbox.push(o: Outbox, move out: Out) {
+    if !o.inner.is_poisoned() {
+        o.inner.with { mut inner =>
+            if !inner.closed {
+                inner.queue.push(out.duplicate())
+            }
+        }
+    }
+    o.wake()
+}
+
+pub fn Outbox.pong(o: Outbox, data: [u8]) {
+    let copy: Vec<u8> = []
+    for i in 0..data.len() {
+            copy.push(data[i])
+        }
+    if !o.inner.is_poisoned() {
+        o.inner.with { mut inner => inner.pong = .Some(copy.clone()) }
+    }
+    o.wake()
+}
+
+/// No more will be queued. The writer sends what is there and then ends.
+pub fn Outbox.close(o: Outbox) {
+    if !o.inner.is_poisoned() {
+        o.inner.with { mut inner => inner.closed = true }
+    }
+    o.wake()
+}
+
+pub enum Taken {
+    Pong { data: Vec<u8> }
+    Frame { out: Out }
+    Nothing
+    End
+}
+
+pub fn Outbox.take(o: Outbox) -> Taken {
+    if o.inner.is_poisoned() {
+        return .End
+    }
+    o.inner.with { mut inner =>
+        let pong: Option<Vec<u8>> = std.mem.replace(mut inner.pong, .None)
+        if pong is .Some(data) {
+            Taken.Pong { data: data.clone() }
+        } else {
+            let first: Result<Out, std.NotFound> = try inner.queue.remove(0u64)
+            match move first {
+                .Ok(out) => Taken.Frame { out: move out },
+                .Err(_) => if inner.closed { Taken.End } else { Taken.Nothing },
+            }
+        }
+    }
+}
+
+/// Waits until there is something to take, at most `ms`.
+pub fn Outbox.wait(o: Outbox, ms: u64) {
+    let _token: Result<u8, std.sync.RecvTimeoutError> = o.ready.recv_timeout(ms.saturating_mul(1_000_000u64))
+}
+
+// ---- the hub ------------------------------------------------------------------
+
+pub struct PendingTitle {
+    pub client: u64
+    /// A `Create{title}` is confirmed only after both Created and TitleSet.
+    pub created: bool
+    pub since_ns: i64
+}
+
+/// The requests waiting for one `(name, title)` acknowledgement.
+pub struct TitleWait {
+    pub name: str
+    pub title: Option<str>
+    pub requests: Vec<PendingTitle>
+}
+
+/// A request for the task manager that the daemon hasn't answered.
+@derive(Copy)
+pub struct TaskRequest {
+    pub client: u64
+    /// The number the browser gave it.
+    pub id: u64
+    pub is_action: bool
+    pub since_ns: i64
+}
+
+pub struct Client {
+    pub id: u64
+    /// The one terminal session this socket has open, if any.
+    pub open: Option<str>
+    /// The one semantic Pi session this socket observes, if any.
+    pub pi: Option<str>
+    pub outbox: std.sync.Shared<Outbox>
+    /// Bytes reserved against this client's queue budget: everything queued
+    /// plus the frame its writer is sending.
+    pub queued_bytes: u64
+    pub queued_msgs: u64
+    /// When the oldest reserved frame was queued; `.None` iff drained.
+    pub queued_since_ns: Option<i64>
+}
+
+/// Leaving the hub closes the queue: the writer sends what is there and ends.
+priv fn dispose_client(move c: Client) {
+    let Client { id: _, open: _, pi: _, outbox, queued_bytes: _, queued_msgs: _, queued_since_ns: _ } = move c
+    outbox.with { o => o.close() }
+    Outbox.release(move outbox)
+}
+
+pub struct Viewer {
+    pub client: u64
+    pub handle: amber.web.viewer.Handle
+}
+
+/// One borrowed pty grid.
+@derive(Copy)
+pub struct Borrow {
+    /// Only this client's release restores.
+    pub client: u64
+    /// The grid to restore: captured when the client OPENED the session,
+    /// before it could resize anything (see `note_open`).
+    pub cols: u16
+    pub rows: u16
+    /// The last grid this client applied. A restore is suppressed unless the
+    /// session still matches it: a desktop re-fit is the newer writer.
+    pub set: Option<amber.web.Grid>
+}
+
+@derive(Copy, Eq)
+pub struct Grid {
+    pub cols: u16
+    pub rows: u16
+}
+
+pub struct HubInner {
+    /// The writer of the shared daemon connection; `.None` while unreachable
+    /// or after that link's writer failed.
+    pub daemon: Option<amber.web.upstream.Handle>
+    /// Only a complete Sessions frame on THIS daemon link validates the cache.
+    pub snapshot_received: bool
+    pub sessions: Vec<amber.proto.SessionInfo>
+    pub file: amber.mosaic.LayoutFile
+    pub layout: str
+    pub layout_dirty: bool
+    pub clients: Vec<Client>
+    /// Sum of every client's `queued_bytes`.
+    pub total_queued_bytes: u64
+    /// Private per-viewer daemon connections, keyed by client id: a client
+    /// opens at most one session at a time.
+    pub viewers: Vec<Viewer>
+    /// Stopped viewers whose thread has not ended. A thread that traps never
+    /// closes its daemon socket, so `viewer_trapped` has to find it here.
+    pub retired: Vec<Viewer>
+    /// Client ids awaiting a `DumpBacklog` reply, by session name.
+    pub dump_pending: std.BTreeMap<str, Vec<u64>>
+    pub title_pending: Vec<TitleWait>
+    /// Open task requests by the number the daemon got.
+    pub task_requests: std.BTreeMap<u64, TaskRequest>
+    pub last_task_request: u64
+    /// Whether the daemon on this link has a task manager.
+    pub task_manager: bool
+    /// The last `Usage` reply, serialized for `GET /api/usage`.
+    pub usage: str
+    /// Pty grids a browser took over, by session name.
+    pub borrows: std.BTreeMap<str, Borrow>
+}
+
+pub struct Hub {
+    pub socket: str
+    pub root: str
+    pub inner: std.sync.Mutex<HubInner>
+    /// A forwarding viewer must match the generation registered under its
+    /// client id, or its bytes are late data of a replaced viewer.
+    pub next_viewer_generation: std.sync.Atomic<u64>
+    /// A writer's failure may invalidate only its own generation.
+    pub next_upstream_generation: std.sync.Atomic<u64>
+    pub next_id: std.sync.Atomic<u64>
+    /// Runs since the server came up; every time in the hub is read off it.
+    pub clock: std.time.Timer
+    /// Ends the link and poll threads. Only tests set it.
+    pub stop: std.sync.Atomic<bool>
+}
+
+pub fn Hub.new(socket: str, root: str) -> std.sync.Shared<Hub> needs { std.sys.Clock } {
+    let inner: HubInner = HubInner {
+        daemon: .None,
+        snapshot_received: false,
+        sessions: [],
+        file: amber.mosaic.LayoutFile.empty(),
+        layout: "",
+        layout_dirty: false,
+        clients: Vec.new_linear<Client>(),
+        total_queued_bytes: 0u64,
+        viewers: Vec.new_linear<Viewer>(),
+        retired: Vec.new_linear<Viewer>(),
+        dump_pending: std.BTreeMap.new<str, Vec<u64>>(),
+        title_pending: [],
+        task_requests: std.BTreeMap.new<u64, TaskRequest>(),
+        last_task_request: 0u64,
+        task_manager: false,
+        usage: "",
+        borrows: std.BTreeMap.new<str, Borrow>(),
+    }
+    std.sync.Shared.new(Hub {
+        socket: socket.clone(),
+        root: root.clone(),
+        inner: std.sync.Mutex.new(move inner),
+        next_viewer_generation: std.sync.Atomic.new(0u64),
+        next_upstream_generation: std.sync.Atomic.new(0u64),
+        next_id: std.sync.Atomic.new(0u64),
+        clock: std.time.Timer.start(),
+        stop: std.sync.Atomic.new(false),
+    })
+}
+
+priv fn dispose_viewer(move v: Viewer) {
+    let Viewer { client: _, handle } = move v
+    amber.web.viewer.Handle.release(move handle)
+}
+
+priv fn dispose_inner(move i: HubInner) {
+    let HubInner {
+        daemon, snapshot_received: _, sessions: _, file: _, layout: _, layout_dirty: _, clients,
+        total_queued_bytes: _, viewers, retired, dump_pending: _, title_pending: _, task_requests: _,
+        last_task_request: _, task_manager: _, usage: _, borrows: _,
+    } = move i
+    if move daemon is .Some(handle) {
+        handle.disconnect()
+        amber.web.upstream.Handle.release(move handle)
+    }
+    clients.drain_with { move c => dispose_client(move c) }
+    viewers.drain_with { move v => dispose_viewer(move v) }
+    retired.drain_with { move v => dispose_viewer(move v) }
+}
+
+priv fn dispose_hub(move h: Hub) {
+    let Hub { socket: _, root: _, inner, next_viewer_generation: _, next_upstream_generation: _, next_id: _, clock: _, stop: _ } = move h
+    dispose_inner(inner.into_inner())
+}
+
+pub fn Hub.release(move h: std.sync.Shared<Hub>) {
+    h.release_with { move v => dispose_hub(move v) }
+}
+
+pub fn Hub.now_ns(h: Hub) -> i64 needs { std.sys.Clock } {
+    std.num.min(h.clock.elapsed_ns(), 9223372036854775807u64).to_i64()
+}
+
+pub fn client_index(inner: HubInner, id: u64) -> Option<u64> {
+    for i in 0..inner.clients.len() {
+        if inner.clients[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn viewer_index(inner: HubInner, client: u64) -> Option<u64> {
+    for i in 0..inner.viewers.len() {
+        if inner.viewers[i].client == client {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Whether the shared link has a live writer. A writer that failed but has not
+/// taken the hub lock yet already reads as disconnected.
+pub fn daemon_connected(inner: HubInner) -> bool {
+    match inner.daemon {
+        .Some(handle) => !handle.is_closed(),
+        .None => false,
+    }
+}
+
+// ---- what browsers are told ---------------------------------------------------
+
+priv fn session_snapshot(inner: HubInner) -> Obj {
+    let sessions: Vec<amber.json.Value> = []
+    for i in 0..inner.sessions.len() {
+        sessions.push(amber.web.session_json(inner.sessions[i]))
+    }
+    let o: Obj = Obj.new()
+    o.put("sessions", amber.json.Value.List { items: move sessions })
+    o.put("layout", json_of(inner.layout))
+    o.flag("upstreamFresh", daemon_connected(inner) && inner.snapshot_received)
+    move o
+}
+
+pub fn sessions_msg(inner: HubInner) -> Out {
+    let o: Obj = session_snapshot(inner)
+    o.text("t", "sessions")
+    (move o).out()
+}
+
+pub fn render_layout(file: amber.mosaic.LayoutFile, sessions: [amber.proto.SessionInfo]) -> str {
+    amber.mosaic.render(file, sessions).to_compact()
+}
+
+/// The HTTP list and the first WebSocket push share one freshness bit.
+pub fn Hub.sessions_json(h: Hub) -> str {
+    h.inner.with { inner => session_snapshot(inner).json() }
+}
+
+/// `GET /api/usage`: the daemon's cached plan quota. An empty list until it
+/// answered once, never a made-up zero.
+pub fn Hub.usage_json(h: Hub) -> str {
+    h.inner.with { inner =>
+        if inner.usage.is_empty() { "{\"providers\":[]}" } else { inner.usage.clone() }
+    }
+}
+
+/// `GET /api/status`, behind `amber ctl web status`. Holds NO secret: it is
+/// polled, piped, logged and pasted.
+pub fn Hub.status_json(h: Hub, port: u16) -> str needs { std.sys.Clock } {
+    let now: i64 = h.now_ns()
+    let uptime: u64 = h.clock.elapsed_ns() / 1_000_000_000u64
+    h.inner.with { inner =>
+        let clients: Vec<amber.json.Value> = []
+        for i in 0..inner.clients.len() {
+            let c = Obj.new()
+            c.num("id", inner.clients[i].id)
+            c.maybe_text("open", inner.clients[i].open)
+            c.maybe_text("pi", inner.clients[i].pi)
+            c.put("borrow", amber.json.Value.Null)
+            c.num("queuedMessages", inner.clients[i].queued_msgs)
+            c.num("queuedBytes", inner.clients[i].queued_bytes)
+            if inner.clients[i].queued_since_ns is .Some(since) {
+                c.num("queuedAgeMs", age_ms(now, since))
+            } else {
+                c.put("queuedAgeMs", amber.json.Value.Null)
+            }
+            clients.push((move c).value())
+        }
+        let upstream: Option<amber.web.upstream.Stats> = match inner.daemon {
+            .Some(handle) => .Some(handle.stats()),
+            .None => .None,
+        }
+        let o = Obj.new()
+        o.num("port", port.to_u64())
+        o.num("uptime_secs", uptime)
+        o.num("sessions", inner.sessions.len())
+        o.num("viewers", inner.viewers.len())
+        o.num("queuedBytes", inner.total_queued_bytes)
+        let msgs: u64 = if upstream is .Some(s) { s.msgs } else { 0u64 }
+        let bytes: u64 = if upstream is .Some(s) { s.bytes } else { 0u64 }
+        let age: Option<u64> = if upstream is .Some(s) { s.oldest_age_ms } else { .None }
+        o.num("upstreamQueuedMessages", msgs)
+        o.num("upstreamQueuedBytes", bytes)
+        if age is .Some(ms) {
+            o.num("upstreamQueuedAgeMs", ms)
+        } else {
+            o.put("upstreamQueuedAgeMs", amber.json.Value.Null)
+        }
+        o.put("clients", amber.json.Value.List { items: move clients })
+        (move o).json()
+    }
+}
+
+priv fn age_ms(now_ns: i64, since_ns: i64) -> u64 {
+    let age: i64 = now_ns.saturating_sub(since_ns)
+    if age < 0i64 { 0u64 } else { age.to_u64() / 1_000_000u64 }
+}
+
+/// Whether `name` is a live daemon terminal that can receive a file path.
+pub fn Hub.image_paste_target(h: Hub, name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    h.inner.with { inner =>
+        let found: bool = false
+        for i in 0..inner.sessions.len() {
+            if inner.sessions[i].name == name && inner.sessions[i].alive {
+                found = true
+            }
+        }
+        found
+    }
+}
+
+// ---- clients and their queues -------------------------------------------------
+
+/// A browser's registration: its id and the queue its writer drains.
+pub struct Added {
+    pub id: u64
+    pub outbox: std.sync.Shared<Outbox>
+}
+
+pub fn Hub.add_client(h: Hub) -> Added needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let id: u64 = h.next_id.fetch_add(1u64, .Relaxed)
+    let outbox: std.sync.Shared<Outbox> = Outbox.new()
+    let mine: std.sync.Shared<Outbox> = outbox.share()
+    let now: i64 = h.now_ns()
+    h.inner.with { mut inner =>
+        inner.clients.push_linear(Client {
+            id,
+            open: .None,
+            pi: .None,
+            outbox: outbox.share(),
+            queued_bytes: 0u64,
+            queued_msgs: 0u64,
+            queued_since_ns: .None,
+        })
+        let initial: Out = sessions_msg(inner)
+        let _sent = try_queue_one(mut inner, id, move initial, now)
+        if !daemon_connected(inner) {
+            let _told = try_queue_one(mut inner, id, error_msg("daemon unreachable"), now)
+        }
+    }
+    Outbox.release(move outbox)
+    Added { id, outbox: move mine }
+}
+
+pub fn Hub.remove_client(h: Hub, id: u64) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let now: i64 = h.now_ns()
+    h.inner.with { mut inner =>
+        if client_index(inner, id) is .Some(pos) {
+            evict_client(mut inner, pos, now)
+        }
+    }
+}
+
+/// Removes a client and releases all it held: its byte reservation, its grid
+/// borrows (the entry is taken, so exactly once), its pending acks and its
+/// viewer. Socket close and queue overflow share this path.
+pub fn evict_client(mut inner: HubInner, pos: u64, now_ns: i64) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let taken: Result<Client, std.NotFound> = try inner.clients.remove(pos)
+    match move taken {
+        .Err(_) => {}
+        .Ok(client) => {
+            let id: u64 = client.id
+            inner.total_queued_bytes = inner.total_queued_bytes.saturating_sub(client.queued_bytes)
+            dispose_client(move client)
+            // A phone that leaves Wi-Fi never sends `release`: the socket
+            // dying IS the release.
+            release_all(mut inner, id, now_ns)
+            forget_title_client(mut inner, id)
+            let gone: Vec<u64> = []
+            for (number, request) in inner.task_requests.entries_cloned() {
+                if request.client == id {
+                    gone.push(number)
+                }
+            }
+            for i in 0..gone.len() {
+                let _ = inner.task_requests.remove(gone[i])
+            }
+            stop_viewer(mut inner, id, .None)
+        }
+    }
+}
+
+/// Stops `client`'s viewer, optionally only when attached to `name`. The
+/// generation is cancelled (late frames are refused under the lock) and its
+/// reader is woken by shutting the socket down.
+pub fn stop_viewer(mut inner: HubInner, client: u64, name: Option<str>) needs { std.os.Libc } {
+    let .Some(pos) = viewer_index(inner, client) else { return }
+    if name is .Some(wanted) {
+        if inner.viewers[pos].handle.name != wanted {
+            return
+        }
+    }
+    let taken: Result<Viewer, std.NotFound> = try inner.viewers.remove(pos)
+    match move taken {
+        .Ok(viewer) => {
+            viewer.handle.cancel_and_shutdown()
+            inner.retired.push_linear(move viewer)
+        }
+        .Err(_) => {}
+    }
+}
+
+pub fn indexes_for(inner: HubInner, want: |Client| -> bool) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for i in 0..inner.clients.len() {
+        if want(inner.clients[i]) {
+            ids.push(inner.clients[i].id)
+        }
+    }
+    ids
+}
+
+/// Queues `out` for one client, evicting it when its queue is full.
+pub fn queue_to(mut inner: HubInner, id: u64, out: Out, now_ns: i64) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let _sent = try_queue_one(mut inner, id, out.duplicate(), now_ns)
+}
+
+pub fn queue_all(mut inner: HubInner, out: Out, now_ns: i64) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let ids: Vec<u64> = []
+    for i in 0..inner.clients.len() {
+        ids.push(inner.clients[i].id)
+    }
+    for i in 0..ids.len() {
+        queue_to(mut inner, ids[i], out, now_ns)
+    }
+}
+
+/// Reserves budget for `out` and queues it, or evicts the client when a bound
+/// is passed. A single frame larger than the per-client cap is still admitted
+/// onto an EMPTY queue, the only way it can make progress. The global cap has
+/// no such allowance.
+pub fn try_queue_one(mut inner: HubInner, id: u64, move out: Out, now_ns: i64) -> bool needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let .Some(pos) = client_index(inner, id) else { return false }
+    let charge: u64 = out.charge()
+    let msgs: u64 = inner.clients[pos].queued_msgs
+    let bytes: u64 = inner.clients[pos].queued_bytes
+    let reason: str = if msgs >= CLIENT_QUEUE_DEPTH {
+        "queue full (messages)"
+    } else if inner.total_queued_bytes.saturating_add(charge) > GLOBAL_QUEUE_MAX_BYTES {
+        "queue full (global bytes)"
+    } else if msgs > 0u64 && bytes.saturating_add(charge) > CLIENT_QUEUE_MAX_BYTES {
+        "queue full (client bytes)"
+    } else {
+        ""
+    }
+    if !reason.is_empty() {
+        std.sys.Stdio.eprintln("amber web: evicting slow client $id: $reason ($msgs messages, $bytes bytes queued)")
+        evict_client(mut inner, pos, now_ns)
+        return false
+    }
+    inner.clients[pos].outbox.with { o => o.push(out.duplicate()) }
+    if msgs == 0u64 {
+        inner.clients[pos].queued_since_ns = .Some(now_ns)
+    }
+    inner.clients[pos].queued_msgs = msgs + 1u64
+    inner.clients[pos].queued_bytes = bytes + charge
+    inner.total_queued_bytes += charge
+    true
+}
+
+/// Releases one frame's reservation once its writer has sent it (or failed).
+/// Nothing when the client is gone: eviction already took its whole share.
+pub fn Hub.note_out_sent(h: Hub, id: u64, charge: u64) {
+    h.inner.with { mut inner =>
+        if client_index(inner, id) is .Some(pos) {
+            inner.clients[pos].queued_bytes = inner.clients[pos].queued_bytes.saturating_sub(charge)
+            inner.clients[pos].queued_msgs = inner.clients[pos].queued_msgs.saturating_sub(1u64)
+            if inner.clients[pos].queued_msgs == 0u64 {
+                inner.clients[pos].queued_since_ns = .None
+            }
+            inner.total_queued_bytes = inner.total_queued_bytes.saturating_sub(charge)
+        }
+    }
+}
+
+// ---- viewers ------------------------------------------------------------------
+
+/// Room for one more viewer: this client's own one doesn't count, it would be
+/// replaced.
+pub fn can_start_viewer(inner: HubInner, client: u64, now_ns: i64) -> bool {
+    let active: u64 = 0u64
+    let pending: u64 = 0u64
+    for i in 0..inner.viewers.len() {
+        if inner.viewers[i].client != client {
+            active += 1u64
+            if inner.viewers[i].handle.pending_replay(now_ns) {
+                pending += 1u64
+            }
+        }
+    }
+    active < amber.web.viewer.MAX_ACTIVE_VIEWERS && pending < amber.web.viewer.MAX_CONCURRENT_REPLAYS
+}
+
+/// Registers (or replaces) `client`'s viewer for `name`. The caller starts the
+/// thread after it has let go of the lock.
+pub fn Hub.register_viewer(h: Hub, mut inner: HubInner, client: u64, name: str, cursor: Option<amber.web.viewer.Cursor>) -> amber.web.viewer.Spec needs { std.sys.Clock, std.os.Libc } {
+    stop_viewer(mut inner, client, .None)
+    let generation: u64 = h.next_viewer_generation.fetch_add(1u64, .Relaxed) + 1u64
+    let made: amber.web.viewer.Made = amber.web.viewer.new_viewer(client, name, generation, cursor, h.now_ns())
+    let amber.web.viewer.Made { handle, spec } = move made
+    inner.viewers.push_linear(Viewer { client, handle: move handle })
+    move spec
+}
+
+/// Forwards one frame of a viewer thread, only while that generation is still
+/// the client's viewer and the client still has the session open.
+pub fn Hub.queue_viewer_out(h: Hub, client: u64, generation: u64, name: str, move out: Out) -> bool needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let now: i64 = h.now_ns()
+    h.inner.with { mut inner =>
+        let current: bool = if viewer_index(inner, client) is .Some(v) {
+            inner.viewers[v].handle.generation == generation && !inner.viewers[v].handle.is_cancelled()
+        } else {
+            false
+        }
+        let open: bool = if client_index(inner, client) is .Some(c) {
+            match inner.clients[c].open {
+                .Some(n) => n == name,
+                .None => false,
+            }
+        } else {
+            false
+        }
+        if current && open {
+            try_queue_one(mut inner, client, out.duplicate(), now)
+        } else {
+            false
+        }
+    }
+}
+
+/// The viewer's replay is delivered: its initialization slot is free.
+pub fn Hub.viewer_replay_done(h: Hub, client: u64, generation: u64) {
+    h.inner.with { mut inner =>
+        if viewer_index(inner, client) is .Some(v) {
+            if inner.viewers[v].handle.generation == generation {
+                inner.viewers[v].handle.initializing = false
+            }
+        }
+    }
+}
+
+/// Drops the entry of a stopped viewer once its thread is over.
+pub fn forget_retired(mut inner: HubInner, generation: u64) {
+    for i in 0..inner.retired.len() {
+        if inner.retired[i].handle.generation == generation {
+            let taken: Result<Viewer, std.NotFound> = try inner.retired.remove(i)
+            match move taken {
+                .Ok(viewer) => dispose_viewer(move viewer),
+                .Err(_) => {}
+            }
+            return
+        }
+    }
+}
+
+/// A viewer thread that ends takes its own entry out, if still its generation.
+pub fn Hub.viewer_finished(h: Hub, client: u64, generation: u64) needs { std.os.Libc } {
+    h.inner.with { mut inner =>
+        if viewer_index(inner, client) is .Some(v) {
+            if inner.viewers[v].handle.generation == generation {
+                stop_viewer(mut inner, client, .None)
+            }
+        }
+        forget_retired(mut inner, generation)
+    }
+}

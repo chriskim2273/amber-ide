@@ -1,0 +1,71 @@
+/// `tty_shim.c`: the terminal of `amber attach` and `amber top`. One thread
+/// only.
+namespace amber.tty
+
+pub shareable extern service Sys {
+    fn isatty(fd: i32) -> i32 = "amber_tty_isatty"
+    fn raw() -> i32 = "amber_tty_raw"
+    fn cooked() = "amber_tty_cooked"
+    fn arm(bytes: [u8]) = "amber_tty_arm"
+    fn restore() = "amber_tty_restore"
+    fn size() -> u32 = "amber_tty_size"
+    fn signals(top: i32) -> i32 = "amber_tty_signals"
+    fn take_winch() -> i32 = "amber_tty_take_winch"
+    fn quit() -> i32 = "amber_tty_quit"
+    fn wait(a: i32, b: i32, timeout_ms: i32) -> i32 = "amber_tty_wait"
+    fn read(fd: i32, mut buf: [u8]) -> i64 = "amber_tty_read"
+    fn write(fd: i32, bytes: [u8]) -> i32 = "amber_tty_write"
+    fn connect(path: [u8]) -> i32 = "amber_tty_connect"
+    fn close(fd: i32) = "amber_tty_close"
+    fn error_text(code: i32, mut out: [u8]) -> u64 = "amber_tty_error_text"
+}
+
+pub const EINTR: i32 = 4
+const ENAMETOOLONG: i32 = 36
+
+/// A failed call's `-errno` the way Rust's `io::Error` is printed.
+pub fn error_of(result: i32) -> amber.Error needs { Sys } {
+    let code = result.checked_neg() ?? 0i32
+    let buf: Vec<u8> = Vec.filled<u8>(256, 0u8)
+    let len = std.num.min(Sys.error_text(code, mut buf), 256u64)
+    let text = std.text.from_utf8_lossy(buf.view_of()[0u64..len])
+    amber.Error { message: "$text (os error $code)" }
+}
+
+/// The terminal's size, 80x24 when it can't be told.
+pub fn current_size() -> (u16, u16) needs { Sys } {
+    let packed = Sys.size()
+    if packed == 0u32 {
+        return (80u16, 24u16)
+    }
+    ((packed >> 16u32).to_u16(), (packed & 0xffffu32).to_u16())
+}
+
+/// Connects to the daemon. The error is the operating system's, in Rust's words.
+pub fn connect(path: str) -> i32 needs { Sys } fails { amber.Error } {
+    let bytes = std.bytes.of_str(path)
+    let fd = Sys.connect(bytes.view_of())
+    if fd >= 0i32 {
+        return fd
+    }
+    if fd == 0i32 - ENAMETOOLONG && bytes.len() >= 108u64 {
+        fail amber.Error { message: "path must be shorter than SUN_LEN" }
+    }
+    fail error_of(fd)
+}
+
+pub fn write_all(fd: i32, bytes: [u8]) needs { Sys } fails { amber.Error } {
+    let result = Sys.write(fd, bytes)
+    if result != 0i32 {
+        fail error_of(result)
+    }
+}
+
+/// Reads once; 0 is the end.
+pub fn read_some(fd: i32, mut buf: [u8]) -> u64 needs { Sys } fails { amber.Error } {
+    let n = Sys.read(fd, mut buf)
+    if n < 0i64 {
+        fail error_of(std.num.max(n, -100000i64).to_i32())
+    }
+    std.num.min(n.to_u64(), buf.len())
+}

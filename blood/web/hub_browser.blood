@@ -1,0 +1,534 @@
+/// What one browser message does in the hub: borrows, title and task
+/// correlation, and the only path from browser input to daemon control.
+namespace amber.web
+
+/// Queues one frame on the daemon's ordered writer. Never writes the socket.
+/// On overload, or when the writer has died, the link is torn down now. With
+/// no link the frame is dropped: mutations are gated on freshness before this,
+/// and polls simply try again.
+pub fn write_daemon(mut inner: HubInner, frame: amber.proto.Frame, now_ns: i64) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let sent: Option<amber.web.upstream.SendError> = match inner.daemon {
+        .Some(handle) => handle.try_send(frame),
+        .None => .None,
+    }
+    let .Some(why) = sent else { return }
+    let generation: u64 = match inner.daemon {
+        .Some(handle) => handle.generation(),
+        .None => 0u64,
+    }
+    if why == .Overloaded {
+        std.sys.Stdio.eprintln("amber web: daemon upstream queue overloaded; disconnecting link without resending queued frames")
+    }
+    let _done = invalidate_upstream(mut inner, generation, now_ns)
+}
+
+pub fn write_control(mut inner: HubInner, move msg: amber.proto.ControlMsg, now_ns: i64) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let frame: amber.proto.Frame = .Control(move msg)
+    write_daemon(mut inner, frame, now_ns)
+}
+
+/// Tears down upstream generation `generation` if it is still the link.
+/// Idempotent across its three triggers (writer failure, overload, reader
+/// end): the first wins, and a stale writer can never take its successor
+/// down. Freshness is withdrawn before the writer is disconnected.
+pub fn invalidate_upstream(mut inner: HubInner, generation: u64, now_ns: i64) -> bool needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let current: bool = match inner.daemon {
+        .Some(handle) => handle.generation() == generation,
+        .None => false,
+    }
+    if !current {
+        return false
+    }
+    let taken: Option<amber.web.upstream.Handle> = std.mem.replace(mut inner.daemon, .None)
+    if inner.snapshot_received {
+        inner.snapshot_received = false
+        queue_all(mut inner, .Text { text: "{\"t\":\"upstream\",\"fresh\":false}" }, now_ns)
+    }
+    // Replies that rode the dead link never arrive. Nothing is retried.
+    inner.dump_pending.clear()
+    inner.title_pending.clear()
+    let actions: Vec<TaskRequest> = []
+    for (_, request) in inner.task_requests.entries_cloned() {
+        if request.is_action {
+            actions.push(request)
+        }
+    }
+    inner.task_requests.clear()
+    for i in 0..actions.len() {
+        answer_task_action(mut inner, actions[i].client, actions[i].id, 0u64, .Some("The connection to Amber was lost. Check whether it worked."), now_ns)
+    }
+    if move taken is .Some(handle) {
+        handle.disconnect()
+        amber.web.upstream.Handle.release(move handle)
+    }
+    true
+}
+
+pub fn answer_task_action(mut inner: HubInner, client: u64, id: u64, reached: u64, error: Option<str>, now_ns: i64) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let o: Obj = Obj.new()
+    o.text("t", "task-action-done")
+    o.num("id", id)
+    o.num("reached", reached)
+    o.maybe_text("error", error)
+    queue_to(mut inner, client, (move o).out(), now_ns)
+}
+
+/// Passes a task manager request on, or answers here when the daemon can't.
+priv fn forward_task_request(mut inner: HubInner, client: u64, control: Vec<amber.proto.ControlMsg>, id: u64, is_action: bool, now_ns: i64) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let error: Option<str> = if !daemon_connected(inner) || !inner.snapshot_received {
+        .Some("Amber isn't connected right now. Nothing was done.")
+    } else if !inner.task_manager {
+        if !is_action {
+            let o: Obj = Obj.new()
+            o.text("t", "tasks")
+            o.num("id", id)
+            o.flag("unavailable", true)
+            queue_to(mut inner, client, (move o).out(), now_ns)
+        }
+        .Some("This version of Amber has no task manager yet.")
+    } else if control.is_empty() {
+        .Some("That pane is closed.")
+    } else {
+        .None
+    }
+    if error.is_some() || control.is_empty() {
+        // A list is asked for again anyway.
+        if is_action {
+            answer_task_action(mut inner, client, id, 0u64, error, now_ns)
+        }
+        return
+    }
+    let stale: Vec<u64> = []
+    for (number, request) in inner.task_requests.entries_cloned() {
+        if now_ns.saturating_sub(request.since_ns) >= TASK_ANSWER_WITHIN_MS.to_i64() * 1_000_000i64 {
+            stale.push(number)
+        }
+    }
+    for i in 0..stale.len() {
+        let _ = inner.task_requests.remove(stale[i])
+    }
+    let open: u64 = 0u64
+    for (_, request) in inner.task_requests.entries_cloned() {
+        if request.client == client {
+            open += 1u64
+        }
+    }
+    if open >= TASK_REQUESTS_PER_BROWSER {
+        if is_action {
+            answer_task_action(mut inner, client, id, 0u64, .Some("Amber is busy right now. Nothing was done."), now_ns)
+        }
+        return
+    }
+    inner.last_task_request += 1u64
+    let number: u64 = inner.last_task_request
+    let forwarded: amber.proto.ControlMsg = match control[0u64] {
+        .GetTasks { request_id: _, open: panes, history } => .GetTasks { request_id: number, open: panes.clone(), history },
+        .TaskAction { request_id: _, pane, pid, start_time, whole_tree, action } => .TaskAction { request_id: number, pane: pane.clone(), pid, start_time, whole_tree, action },
+        _ => return,
+    }
+    inner.task_requests.insert(number, TaskRequest { client, id, is_action, since_ns: now_ns })
+    write_control(mut inner, move forwarded, now_ns)
+}
+
+pub fn prune_title_pending(mut inner: HubInner, now_ns: i64) {
+    let kept: Vec<TitleWait> = []
+    for i in 0..inner.title_pending.len() {
+        let requests: Vec<PendingTitle> = []
+        for j in 0..inner.title_pending[i].requests.len() {
+            if now_ns.saturating_sub(inner.title_pending[i].requests[j].since_ns) < TITLE_ACK_TIMEOUT_MS.to_i64() * 1_000_000i64 {
+                requests.push(inner.title_pending[i].requests[j].clone())
+            }
+        }
+        if !requests.is_empty() {
+            kept.push(TitleWait { name: inner.title_pending[i].name.clone(), title: inner.title_pending[i].title.clone(), requests: move requests })
+        }
+    }
+    inner.title_pending = move kept
+}
+
+pub fn title_wait_index(inner: HubInner, name: str, title: Option<str>) -> Option<u64> {
+    for i in 0..inner.title_pending.len() {
+        if inner.title_pending[i].name == name && inner.title_pending[i].title == title {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Remembers a browser operation that expects a title acknowledgement, keyed
+/// by the title as the daemon will normalize it.
+pub fn track_title_pending(mut inner: HubInner, client: u64, name: str, title: Option<str>, requires_created: bool, now_ns: i64) {
+    let checked: Result<Option<str>, amber.Error> = try amber.manager.SessionManager.validate_title(title)
+    let normalized: Option<str> = match move checked {
+        .Ok(t) => move t,
+        .Err(_) => return,
+    }
+    prune_title_pending(mut inner, now_ns)
+    let pending: PendingTitle = PendingTitle { client, created: !requires_created, since_ns: now_ns }
+    if title_wait_index(inner, name, normalized) is .Some(i) {
+        for j in 0..inner.title_pending[i].requests.len() {
+            if inner.title_pending[i].requests[j].client == client {
+                return
+            }
+        }
+        inner.title_pending[i].requests.push(move pending)
+    } else {
+        let requests: Vec<PendingTitle> = []
+        requests.push(move pending)
+        inner.title_pending.push(TitleWait { name: name.clone(), title: move normalized, requests: move requests })
+    }
+}
+
+pub fn forget_title_client(mut inner: HubInner, client: u64) {
+    let kept: Vec<TitleWait> = []
+    for i in 0..inner.title_pending.len() {
+        let requests: Vec<PendingTitle> = []
+        for j in 0..inner.title_pending[i].requests.len() {
+            if inner.title_pending[i].requests[j].client != client {
+                requests.push(inner.title_pending[i].requests[j].clone())
+            }
+        }
+        if !requests.is_empty() {
+            kept.push(TitleWait { name: inner.title_pending[i].name.clone(), title: inner.title_pending[i].title.clone(), requests: move requests })
+        }
+    }
+    inner.title_pending = move kept
+}
+
+priv fn add_once(mut list: Vec<u64>, id: u64) {
+    if !list.contains(id) {
+        list.push(id)
+    }
+}
+
+/// Forwards a Created ack only to title-bearing creates; the title request
+/// stays pending until its TitleSet.
+pub fn title_created_ack(mut inner: HubInner, name: str, now_ns: i64) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    prune_title_pending(mut inner, now_ns)
+    let clients: Vec<u64> = []
+    for i in 0..inner.title_pending.len() {
+        if inner.title_pending[i].name != name {
+            continue
+        }
+        for j in 0..inner.title_pending[i].requests.len() {
+            if !inner.title_pending[i].requests[j].created {
+                inner.title_pending[i].requests[j].created = true
+                add_once(mut clients, inner.title_pending[i].requests[j].client)
+            }
+        }
+    }
+    let o: Obj = Obj.new()
+    o.text("t", "created")
+    o.text("name", name)
+    let out: Out = (move o).out()
+    for i in 0..clients.len() {
+        queue_to(mut inner, clients[i], out, now_ns)
+    }
+}
+
+/// Forwards a TitleSet ack only to clients that asked for the same normalized
+/// `(name, title)`, and that already got Created when they needed it.
+pub fn title_set_ack(mut inner: HubInner, name: str, title: Option<str>, now_ns: i64) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    prune_title_pending(mut inner, now_ns)
+    let .Some(at) = title_wait_index(inner, name, title) else { return }
+    let clients: Vec<u64> = []
+    let remaining: Vec<PendingTitle> = []
+    for j in 0..inner.title_pending[at].requests.len() {
+        if inner.title_pending[at].requests[j].created {
+            add_once(mut clients, inner.title_pending[at].requests[j].client)
+        } else {
+            remaining.push(inner.title_pending[at].requests[j].clone())
+        }
+    }
+    if remaining.is_empty() {
+        let _gone: Result<TitleWait, std.NotFound> = try inner.title_pending.remove(at)
+    } else {
+        inner.title_pending[at].requests = move remaining
+    }
+    let o: Obj = Obj.new()
+    o.text("t", "titleSet")
+    o.text("name", name)
+    o.maybe_text("title", title)
+    let out: Out = (move o).out()
+    for i in 0..clients.len() {
+        queue_to(mut inner, clients[i], out, now_ns)
+    }
+}
+
+pub fn session_index(inner: HubInner, name: str) -> Option<u64> {
+    for i in 0..inner.sessions.len() {
+        if inner.sessions[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Records the grid a session had BEFORE a browser could touch it.
+///
+/// Called on `Open`, deliberately NOT on `Resize`: the session list refreshes
+/// on the 1 s poll while a browser debounces resizes at 300 ms, so the second
+/// resize could record the PHONE's grid as the one to restore. A client's
+/// `open` arrives before any resize on its socket, which removes the race.
+pub fn note_open(mut inner: HubInner, id: u64, name: str) {
+    if inner.borrows.contains(name) {
+        return
+    }
+    let .Some(at) = session_index(inner, name) else { return }
+    let cols: u16 = inner.sessions[at].cols
+    let rows: u16 = inner.sessions[at].rows
+    if cols == 0u16 || rows == 0u16 {
+        return
+    }
+    inner.borrows.insert(name.clone(), Borrow { client: id, cols, rows, set: .None })
+}
+
+/// Notes the grid a client just applied, so a restore can tell "still ours"
+/// from "the desktop re-fit since".
+pub fn note_resize(mut inner: HubInner, id: u64, name: str, cols: u16, rows: u16) {
+    let .Some(found) = inner.borrows.get_cloned(name) else { return }
+    let b: Borrow = found
+    if b.client == id {
+        inner.borrows.insert(name.clone(), Borrow { client: id, cols: b.cols, rows: b.rows, set: .Some(Grid { cols, rows }) })
+    }
+}
+
+/// Hands a borrowed grid back, only when the session's grid is still what this
+/// client set. Last writer wins; a restore never clobbers.
+pub fn release_borrow(mut inner: HubInner, id: u64, name: str, now_ns: i64) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let .Some(found) = inner.borrows.get_cloned(name) else { return }
+    let b: Borrow = found
+    if b.client != id {
+        return
+    }
+    let _ = inner.borrows.remove(name)
+    let .Some(set) = b.set else { return }
+    let .Some(at) = session_index(inner, name) else { return }
+    let now: Grid = Grid { cols: inner.sessions[at].cols, rows: inner.sessions[at].rows }
+    if now != set || now == (Grid { cols: b.cols, rows: b.rows }) {
+        return
+    }
+    write_control(mut inner, amber.proto.ControlMsg.Resize { name: name.clone(), cols: b.cols, rows: b.rows }, now_ns)
+}
+
+/// Releases every borrow of a client.
+pub fn release_all(mut inner: HubInner, id: u64, now_ns: i64) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let names: Vec<str> = []
+    for (name, b) in inner.borrows.entries_cloned() {
+        if b.client == id {
+            names.push(name.clone())
+        }
+    }
+    for i in 0..names.len() {
+        release_borrow(mut inner, id, names[i], now_ns)
+    }
+}
+
+/// The Pi session a semantic command is addressed to.
+priv fn pi_command_name(msg: BrowserMsg) -> Option<str> {
+    match msg {
+        .PiPrompt { name, message: _, delivery: _ } => .Some(name.clone()),
+        .PiPromptWithAttachments { name, request_id: _, message: _, delivery: _, attachments: _ } => .Some(name.clone()),
+        .PiUploadBegin { name, request_id: _, filename: _, mime_type: _, size: _ } => .Some(name.clone()),
+        .PiUploadChunk { name, request_id: _, attachment_id: _, offset: _, data: _ } => .Some(name.clone()),
+        .PiUploadFinish { name, request_id: _, attachment_id: _ } => .Some(name.clone()),
+        .PiUploadCancel { name, request_id: _, attachment_id: _ } => .Some(name.clone()),
+        .PiSubagentStatus { name, request_id: _ } => .Some(name.clone()),
+        .PiSubagentTranscript { name, request_id: _, run_id: _, index: _ } => .Some(name.clone()),
+        .PiSubagentControl { name, request_id: _, action: _, run_id: _, child_id: _, index: _, message: _ } => .Some(name.clone()),
+        .PiAbort { name } => .Some(name.clone()),
+        .PiThinking { name, level: _ } => .Some(name.clone()),
+        _ => .None,
+    }
+}
+
+/// What stays available while the link's session list is not verified yet.
+priv fn allowed_when_stale(msg: BrowserMsg) -> bool {
+    match msg {
+        .Open { name: _, cursor: _ } | .Close { name: _ } | .PiOpen { name: _ } | .PiClose { name: _ } | .Release => true,
+        _ => false,
+    }
+}
+
+/// One browser text frame. Answers the viewer the caller must now start, if
+/// the message opened one.
+pub fn Hub.handle_browser(h: Hub, id: u64, text: str) -> Option<amber.web.viewer.Spec> needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.os.Libc } {
+    // Unknown `t` or malformed JSON: ignored, never an error that closes.
+    let .Some(msg) = amber.web.parse_browser_msg(text) else { return .None }
+    let now: i64 = h.now_ns()
+    // `map_browser_msg` looks at the file system, so it runs on a copy of the
+    // list, outside the lock.
+    let previous: Option<str> = .None
+    let sessions: Vec<amber.proto.SessionInfo> = []
+    let known: bool = h.inner.with { inner =>
+        if client_index(inner, id) is .Some(pos) {
+            previous = inner.clients[pos].open.clone()
+            sessions = inner.sessions.clone()
+            true
+        } else {
+            false
+        }
+    }
+    if !known {
+        return .None
+    }
+    let task: Option<(u64, bool)> = match msg {
+        .Tasks { id: number, open: _, history: _ } => .Some((number, false)),
+        .TaskAction { id: number, name: _, pid: _, start_time: _, whole_tree: _, action: _ } => .Some((number, true)),
+        _ => .None,
+    }
+    if task is .Some((number, is_action)) {
+        let control: Vec<amber.proto.ControlMsg> = amber.web.map_browser_msg(msg, .None, sessions.view_of())
+        h.inner.with { mut inner =>
+            forward_task_request(mut inner, id, control.clone(), number, is_action, now)
+        }
+        return .None
+    }
+    let controls: Vec<amber.proto.ControlMsg> = amber.web.map_browser_msg(msg, previous, sessions.view_of())
+    h.inner.with { mut inner => h.apply_browser(mut inner, id, msg, controls.clone(), now) }
+}
+
+priv fn Hub.apply_browser(h: Hub, mut inner: HubInner, id: u64, msg: BrowserMsg, move controls: Vec<amber.proto.ControlMsg>, now_ns: i64) -> Option<amber.web.viewer.Spec> needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let .Some(pos) = client_index(inner, id) else { return .None }
+    let previous: Option<str> = inner.clients[pos].open.clone()
+    // A semantic command may target only the Pi session this socket opened.
+    if pi_command_name(msg) is .Some(name) {
+        let mine: bool = match inner.clients[pos].pi {
+            .Some(pi) => pi == name,
+            .None => false,
+        }
+        if !mine {
+            queue_to(mut inner, id, error_msg("Pi command does not match this semantic pane"), now_ns)
+            return .None
+        }
+    }
+    // Old clients may send a mutation based on cached rows during a reconnect.
+    // Never forward one to an unverified replacement link.
+    if daemon_connected(inner) && !inner.snapshot_received && !allowed_when_stale(msg) {
+        queue_to(mut inner, id, error_msg("daemon unreachable"), now_ns)
+        return .None
+    }
+    if controls.is_empty() {
+        // `Release` and `PiClose` act on hub state only.
+        let local: bool = match msg {
+            .Release | .PiClose { name: _ } => true,
+            _ => false,
+        }
+        if !local {
+            let refused_size: bool = match msg {
+                .SetMemoryLimit { name, mb: _ } => session_index(inner, name).is_some(),
+                _ => false,
+            }
+            let text: str = if refused_size { "a limit must be between 512 MiB and 1 TiB" } else { "no such session" }
+            queue_to(mut inner, id, error_msg(text), now_ns)
+            return .None
+        }
+    }
+    // Refuse a NEW attachment visibly instead of evicting anyone's. A retry
+    // works against unchanged state.
+    if msg is .Open { name: _, cursor: _ } {
+        if !can_start_viewer(inner, id, now_ns) {
+            queue_to(mut inner, id, error_msg("too many viewers; retry shortly"), now_ns)
+            return .None
+        }
+    }
+    match msg {
+        .Create { name, cwd: _, kind: _, title } => {
+            if title.is_some() {
+                track_title_pending(mut inner, id, name, title, true, now_ns)
+            }
+        }
+        .SetTitle { name, title } => track_title_pending(mut inner, id, name, title, false, now_ns),
+        _ => {}
+    }
+    // Borrow bookkeeping BEFORE `open` moves: a client changing what it looks
+    // at releases what it held.
+    match msg {
+        .Open { name, cursor: _ } => {
+            let same: bool = match previous {
+                .Some(p) => p == name,
+                .None => false,
+            }
+            if !same {
+                release_all(mut inner, id, now_ns)
+            }
+            note_open(mut inner, id, name)
+        }
+        .Close { name } => release_borrow(mut inner, id, name, now_ns),
+        .Release => release_all(mut inner, id, now_ns),
+        .Resize { name, cols, rows } => note_resize(mut inner, id, name, cols, rows),
+        _ => {}
+    }
+    // A release may have queued to a full daemon link and evicted nothing
+    // here, but the index is looked up again all the same.
+    let .Some(at) = client_index(inner, id) else { return .None }
+    match msg {
+        .PiOpen { name } => inner.clients[at].pi = .Some(name.clone()),
+        .PiClose { name } => {
+            let mine: bool = match inner.clients[at].pi {
+                .Some(pi) => pi == name,
+                .None => false,
+            }
+            if mine {
+                inner.clients[at].pi = .None
+            }
+        }
+        _ => {}
+    }
+    match msg {
+        .Open { name, cursor: _ } => inner.clients[at].open = .Some(name.clone()),
+        .Close { name: _ } | .PiOpen { name: _ } => inner.clients[at].open = .None,
+        _ => {}
+    }
+    let started: Vec<amber.web.viewer.Spec> = Vec.new_linear<amber.web.viewer.Spec>()
+    for i in 0..controls.len() {
+        match controls[i] {
+            // Terminal attachments are PRIVATE per viewer: never written to
+            // the shared link, and they can't affect another's stream.
+            .Attach { name, raw_client: _, preview: _, resume: _ } => {
+                let cursor: Option<amber.web.viewer.Cursor> = match msg {
+                    .Open { name: _, cursor: c } => match c {
+                        .Some(c) => .Some(amber.web.viewer.Cursor { epoch: c.epoch, offset: c.offset }),
+                        .None => .None,
+                    },
+                    _ => .None,
+                }
+                // One message holds at most one Attach.
+                if started.is_empty() {
+                    let spec: amber.web.viewer.Spec = h.register_viewer(mut inner, id, name, cursor)
+                    started.push_linear(move spec)
+                }
+            }
+            .Detach { name } => stop_viewer(mut inner, id, .Some(name.clone())),
+            // A `Frame.Backlog` carries no client id: remember who asked.
+            .DumpBacklog { name } => {
+                let ids: Vec<u64> = inner.dump_pending.get_cloned(name) ?? []
+                ids.push(id)
+                inner.dump_pending.insert(name.clone(), move ids)
+                write_control(mut inner, amber.proto.ControlMsg.DumpBacklog { name: name.clone() }, now_ns)
+            }
+            _ => write_control(mut inner, controls[i].clone(), now_ns),
+        }
+    }
+    let only: Result<amber.web.viewer.Spec, std.NotFound> = try started.pop()
+    started.drain_with { move extra => amber.web.viewer.Spec.release(move extra) }
+    match move only {
+        .Ok(spec) => .Some(move spec),
+        .Err(_) => .None,
+    }
+}
+
+/// One browser binary frame: input for that client's open session.
+pub fn Hub.input(h: Hub, id: u64, bytes: Vec<u8>) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let now: i64 = h.now_ns()
+    h.inner.with { mut inner =>
+        if inner.snapshot_received {
+            if client_index(inner, id) is .Some(pos) {
+                if inner.clients[pos].open is .Some(session) {
+                    let frame: amber.proto.Frame = .Data { session: session.clone(), bytes: bytes.clone() }
+                    write_daemon(mut inner, frame, now)
+                }
+            }
+        }
+    }
+}

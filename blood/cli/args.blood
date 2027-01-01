@@ -1,0 +1,128 @@
+//! The command line of main.rs: one value per command and subcommand, with the
+//! fields of the Rust enums. `amber.args.parse` answers it, or the text and
+//! exit status clap would end with.
+///
+/// Path arguments are kept as the bytes the shell passed; `amber.args.path`
+/// turns one into text where it is used.
+namespace amber.args
+
+pub enum Command {
+    /// No subcommand: a new shell session, attached.
+    New
+    Daemon { root: Option<std.bytes.Bytes>, socket: Option<std.bytes.Bytes>, meminfo: std.bytes.Bytes }
+    Attach { name: Option<str>, no_prefix: bool, no_status: bool, force: bool, socket: Option<std.bytes.Bytes> }
+    Ls { socket: Option<std.bytes.Bytes> }
+    Create { name: str, cwd: std.bytes.Bytes, kind: str, title: Option<str>, socket: Option<std.bytes.Bytes> }
+    Kill { name: str, socket: Option<std.bytes.Bytes> }
+    Freeze { name: str, socket: Option<std.bytes.Bytes> }
+    Unfreeze { name: str, socket: Option<std.bytes.Bytes> }
+    Protect { name: str, socket: Option<std.bytes.Bytes> }
+    Limit { name: str, size: Option<str>, socket: Option<std.bytes.Bytes> }
+    Top { once: bool, json: bool, socket: Option<std.bytes.Bytes> }
+    Unprotect { name: str, socket: Option<std.bytes.Bytes> }
+    Rename { from: str, to: str, socket: Option<std.bytes.Bytes> }
+    Title { name: str, title: Option<str>, clear: bool, socket: Option<std.bytes.Bytes> }
+    Web { port: u16, new_token: bool, print_url: bool, root: Option<std.bytes.Bytes>, socket: Option<std.bytes.Bytes> }
+    Run { name: str, kind: str, slot: Option<u32> }
+    CgroupExec { slot: u32, role: amber.cgroup.CgroupRole, command: Vec<std.bytes.Bytes> }
+    Hook
+    Handoff { session_id: str }
+    Ctl { action: CtlAction }
+}
+
+pub enum CtlAction {
+    Doctor { root: Option<std.bytes.Bytes> }
+    Usage { json: bool, socket: Option<std.bytes.Bytes> }
+    Status { socket: Option<std.bytes.Bytes> }
+    Budget { set: Option<str>, systemd: bool, socket: Option<std.bytes.Bytes> }
+    Memory { summary: bool, details: bool, json: bool, socket: Option<std.bytes.Bytes> }
+    ThawAll
+    SnapshotNow { socket: Option<std.bytes.Bytes> }
+    BrowserHost { action: BrowserHostAction, root: Option<std.bytes.Bytes>, socket: Option<std.bytes.Bytes>, json: bool }
+    Web { action: WebAction, port: u16, json: bool, root: Option<std.bytes.Bytes> }
+    Router { action: RouterAction, port: u16, json: bool, root: Option<std.bytes.Bytes> }
+    Install { dry_run: bool, web: bool }
+    Uninstall { dry_run: bool, purge_binary: bool, purge_state: bool, web: bool }
+    InstallCodexSkill
+    PurgeCodexSkill
+    InstallPiExtension
+}
+
+@derive(Eq, Copy)
+pub enum BrowserHostAction {
+    Ensure
+    Status
+    Enable
+}
+
+@derive(Eq, Copy)
+pub enum WebAction {
+    Status
+    Start
+    Stop
+    Restart
+    Enable
+    Disable
+    Url
+    RotateToken
+}
+
+pub enum RouterAction {
+    Status
+    Start
+    Stop
+    Restart
+    Enable
+    Disable
+    Url
+    RotateToken
+    InstallPiProvider
+    Slots
+    SetSlots
+    Key { name: str }
+    Complete
+}
+
+/// `amber ctl web --port`, and `amber web --port`.
+pub const WEB_PORT: u16 = 7717u16
+/// `amber.routerctl`'s default port.
+pub const ROUTER_PORT: u16 = 7719u16
+
+/// How a command line ends without a command: clap's help or error text, as it
+/// is written (it ends with its own newline).
+pub struct Stop {
+    pub code: u8
+    pub to_stderr: bool
+    pub text: str
+}
+
+/// A path argument as text. `None` when it is not UTF-8, which Blood's file
+/// and socket calls cannot take; Rust would use it.
+pub fn path(bytes: std.bytes.Bytes) -> Option<str> {
+    let read: Result<str, std.Malformed> = try std.bytes.Bytes.into_str(bytes.clone())
+    match read {
+        .Ok(text) => .Some(text.clone()),
+        .Err(_) => .None,
+    }
+}
+
+/// The words after the program name, as clap reads them. `program` is the file
+/// name the program was started as. `color_out` and `color_err` say whether
+/// that stream gets clap's styles.
+pub fn parse(program: str, words: Vec<std.bytes.Bytes>, color_out: bool, color_err: bool) -> Result<Command, Stop> {
+    let root = root_spec()
+    // As clap does it: the text is always written with its styles, and a stream
+    // without colour gets it stripped. A word in the message that holds an
+    // escape sequence then comes out as it does there.
+    let cx = Context { color_out: true, color_err: true }
+    match parse_level(root, program, words, 0u64, cx) {
+        .Ok(found) => .Ok(build(found)),
+        .Err(stop) => {
+            let colored = if stop.to_stderr { color_err } else { color_out }
+            if !colored {
+                stop.text = strip_ansi(stop.text)
+            }
+            .Err(move stop)
+        }
+    }
+}

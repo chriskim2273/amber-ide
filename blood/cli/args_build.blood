@@ -1,0 +1,157 @@
+//! From the words of each argument to a `Command`.
+namespace amber.args
+
+/// The words of the innermost command that was given `name`: a global option
+/// given to a subcommand wins over one given before it.
+fn last(found: Found, name: str) -> Option<std.bytes.Bytes> {
+    let value: Option<std.bytes.Bytes> = .None
+    for i in 0..found.given.len() {
+        if found.given[i].name == name && !found.given[i].values.is_empty() {
+            value = .Some(found.given[i].values[0u64].clone())
+        }
+    }
+    value
+}
+
+fn on(found: Found, name: str) -> bool {
+    for i in 0..found.given.len() {
+        if found.given[i].name == name {
+            return true
+        }
+    }
+    false
+}
+
+fn optional(found: Found, name: str) -> Option<str> {
+    match last(found, name) {
+        .Some(bytes) => path(bytes),
+        .None => .None,
+    }
+}
+
+fn text(found: Found, name: str) -> str {
+    optional(found, name) ?? ""
+}
+
+fn port(found: Found, otherwise: u16) -> u16 {
+    let .Some(given) = optional(found, "port") else { return otherwise }
+    let n = 0u64
+    for i in 0..given.len() {
+        let b = given.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            n = n.saturating_mul(10u64).saturating_add((b - 48u8).to_u64())
+        }
+    }
+    if n > 65535u64 { otherwise } else { n.to_u16() }
+}
+
+fn slot(found: Found) -> Option<u32> {
+    let .Some(given) = optional(found, "slot") else { return .None }
+    amber.cmd_run.parse_slot(given)
+}
+
+fn build(found: Found) -> Command {
+    if found.path.is_empty() {
+        return .New
+    }
+    let socket = last(found, "socket")
+    let root = last(found, "root")
+    let first: str = found.path[0u64].clone()
+    match first {
+        "daemon" => .Daemon {
+            root, socket,
+            meminfo: last(found, "meminfo") ?? std.bytes.Bytes.from_vec(std.bytes.of_str("/proc/meminfo")),
+        },
+        "attach" => .Attach { name: optional(found, "NAME"), no_prefix: on(found, "no-prefix"), no_status: on(found, "no-status"), force: on(found, "force"), socket },
+        "ls" => .Ls { socket },
+        "create" => .Create {
+            name: text(found, "NAME"),
+            cwd: last(found, "cwd") ?? std.bytes.Bytes.new(),
+            kind: optional(found, "kind") ?? "shell",
+            title: optional(found, "title"),
+            socket,
+        },
+        "kill" => .Kill { name: text(found, "NAME"), socket },
+        "freeze" => .Freeze { name: text(found, "NAME"), socket },
+        "unfreeze" => .Unfreeze { name: text(found, "NAME"), socket },
+        "protect" => .Protect { name: text(found, "NAME"), socket },
+        "limit" => .Limit { name: text(found, "NAME"), size: optional(found, "SIZE"), socket },
+        "top" => .Top { once: on(found, "once"), json: on(found, "json"), socket },
+        "unprotect" => .Unprotect { name: text(found, "NAME"), socket },
+        "rename" => .Rename { from: text(found, "FROM"), to: text(found, "TO"), socket },
+        "title" => .Title { name: text(found, "NAME"), title: optional(found, "TITLE"), clear: on(found, "clear"), socket },
+        "web" => .Web { port: port(found, WEB_PORT), new_token: on(found, "new-token"), print_url: on(found, "print-url"), root, socket },
+        "run" => .Run { name: text(found, "NAME"), kind: optional(found, "kind") ?? "claude", slot: slot(found) },
+        "__cgroup-exec" => {
+            let command: Vec<std.bytes.Bytes> = []
+            for i in 0..found.given.len() {
+                if found.given[i].name == "COMMAND" {
+                    for k in 0..found.given[i].values.len() {
+                        command.push(found.given[i].values[k].clone())
+                    }
+                }
+            }
+            let role: amber.cgroup.CgroupRole = if text(found, "role") == "supervisor" { .Supervisor } else { .Workload }
+            .CgroupExec { slot: slot(found) ?? 1u32, role, command: move command }
+        }
+        "hook" => .Hook,
+        "handoff" => .Handoff { session_id: text(found, "SESSION_ID") },
+        _ => .Ctl { action: build_ctl(found, move root, move socket) },
+    }
+}
+
+fn build_ctl(found: Found, move root: Option<std.bytes.Bytes>, move socket: Option<std.bytes.Bytes>) -> CtlAction {
+    let action: str = if found.path.len() > 1u64 { found.path[1u64].clone() } else { "" }
+    let leaf: str = if found.path.len() > 2u64 { found.path[2u64].clone() } else { "" }
+    match action {
+        "doctor" => .Doctor { root },
+        "usage" => .Usage { json: on(found, "json"), socket },
+        "status" => .Status { socket },
+        "budget" => .Budget { set: optional(found, "SET"), systemd: on(found, "systemd"), socket },
+        "memory" => .Memory { summary: on(found, "summary"), details: on(found, "details"), json: on(found, "json"), socket },
+        "thaw-all" => .ThawAll,
+        "snapshot-now" => .SnapshotNow { socket },
+        "browser-host" => {
+            let what: BrowserHostAction = if leaf == "ensure" { .Ensure } else if leaf == "status" { .Status } else { .Enable }
+            .BrowserHost { action: what, root, socket, json: on(found, "json") }
+        }
+        "web" => .Web { action: web_action(leaf), port: port(found, WEB_PORT), json: on(found, "json"), root },
+        "router" => .Router { action: router_action(leaf, text(found, "NAME")), port: port(found, ROUTER_PORT), json: on(found, "json"), root },
+        "install" => .Install { dry_run: on(found, "dry-run"), web: on(found, "web") },
+        "uninstall" => .Uninstall { dry_run: on(found, "dry-run"), purge_binary: on(found, "purge-binary"), purge_state: on(found, "purge-state"), web: on(found, "web") },
+        "install-codex-skill" => .InstallCodexSkill,
+        "purge-codex-skill" => .PurgeCodexSkill,
+        _ => .InstallPiExtension,
+    }
+}
+
+fn web_action(leaf: str) -> WebAction {
+    match leaf {
+        "status" => .Status,
+        "start" => .Start,
+        "stop" => .Stop,
+        "restart" => .Restart,
+        "enable" => .Enable,
+        "disable" => .Disable,
+        "url" => .Url,
+        _ => .RotateToken,
+    }
+}
+
+fn router_action(leaf: str, move name: str) -> RouterAction {
+    match leaf {
+        "status" => .Status,
+        "start" => .Start,
+        "stop" => .Stop,
+        "restart" => .Restart,
+        "enable" => .Enable,
+        "disable" => .Disable,
+        "url" => .Url,
+        "rotate-token" => .RotateToken,
+        "install-pi-provider" => .InstallPiProvider,
+        "slots" => .Slots,
+        "set-slots" => .SetSlots,
+        "key" => .Key { name },
+        _ => .Complete,
+    }
+}

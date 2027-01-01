@@ -1,0 +1,30 @@
+/// Free space on a volume: `statvfs`, through cli/ctl_shim.c.
+namespace amber.ctl
+
+pub shareable extern service Volume {
+    fn space(path: [u8], mut out: [u64]) -> i32 = "amber_ctl_volume"
+    fn source_file(mut out: [u8]) -> i32 = "amber_ctl_source_file"
+}
+
+/// Free bytes, and free inodes where the platform reports them. `None` where
+/// the query fails: callers render that as unavailable, never as zero.
+pub fn volume_space(path: str) -> Option<(u64, Option<u64>)> needs { Volume } {
+    let out: Vec<u64> = Vec.filled<u64>(3, 0u64)
+    let bytes: [u8] = path
+    if Volume.space(bytes, mut out) != 0i32 {
+        return .None
+    }
+    let inodes: Option<u64> = if out[2u64] == 1u64 { .Some(out[1u64]) } else { .None }
+    .Some((out[0u64], inodes))
+}
+
+/// The path this build's C shim was compiled from.
+pub fn source_file() -> Option<str> needs { Volume } {
+    let out: Vec<u8> = Vec.filled<u8>(4096, 0u8)
+    let n = Volume.source_file(mut out)
+    if n <= 0i32 {
+        return .None
+    }
+    let length = std.num.min(n.to_u64(), out.len())
+    .Some(std.text.from_utf8_lossy(out[0u64..length]))
+}

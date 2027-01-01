@@ -1,0 +1,290 @@
+/// The server side of RFC 6455, as tungstenite 0.30 does it with its default
+/// limits. No sockets: bytes go in, messages or an error come out. Any error
+/// ends the connection; Rust's reader sends no close frame for one.
+namespace amber.web.ws
+
+pub const MAX_FRAME: u64 = 16777216
+pub const MAX_MESSAGE: u64 = 67108864
+
+const GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+/// The `Sec-WebSocket-Accept` of a request's `Sec-WebSocket-Key`.
+pub fn accept_key(key: str) -> str {
+    let input: std.bytes.Bytes = std.bytes.Bytes.new()
+    input.push_str(key)
+    input.push_str(GUID)
+    let digest: [u8; 20] = std.crypto.sha1(input.view_of())
+    let out: Vec<u8> = []
+    for i in 0..20u64 {
+        out.push(digest[i])
+    }
+    std.enc.base64_str(out.view_of(), std.enc.Base64.Standard)
+}
+
+pub enum Message {
+    Text { text: str }
+    Binary { data: Vec<u8> }
+    Ping { data: Vec<u8> }
+    Pong
+    Close
+}
+
+/// Where a check for UTF-8 is, between fragments.
+@derive(Copy)
+struct Utf8 {
+    need: u8
+    lo: u8
+    hi: u8
+}
+
+fn utf8_start() -> Utf8 {
+    Utf8 { need: 0u8, lo: 0x80u8, hi: 0xBFu8 }
+}
+
+/// False as soon as the bytes can't be the start of any UTF-8 text.
+fn utf8_feed(mut state: Utf8, bytes: [u8]) -> bool {
+    for i in 0..bytes.len() {
+        let b: u8 = bytes[i]
+        if state.need == 0u8 {
+            if b < 0x80u8 {
+                continue
+            }
+            state.lo = 0x80u8
+            state.hi = 0xBFu8
+            if b >= 0xC2u8 && b <= 0xDFu8 {
+                state.need = 1u8
+            } else if b >= 0xE0u8 && b <= 0xEFu8 {
+                state.need = 2u8
+                if b == 0xE0u8 {
+                    state.lo = 0xA0u8
+                }
+                if b == 0xEDu8 {
+                    state.hi = 0x9Fu8
+                }
+            } else if b >= 0xF0u8 && b <= 0xF4u8 {
+                state.need = 3u8
+                if b == 0xF0u8 {
+                    state.lo = 0x90u8
+                }
+                if b == 0xF4u8 {
+                    state.hi = 0x8Fu8
+                }
+            } else {
+                return false
+            }
+        } else {
+            if b < state.lo || b > state.hi {
+                return false
+            }
+            state.need -= 1u8
+            state.lo = 0x80u8
+            state.hi = 0xBFu8
+        }
+    }
+    true
+}
+
+fn valid_text(bytes: [u8]) -> bool {
+    let state: Utf8 = utf8_start()
+    utf8_feed(mut state, bytes) && state.need == 0u8
+}
+
+/// A message that has started and not finished. `kind` is 0 when there is none.
+struct Partial {
+    kind: u8
+    data: std.bytes.Bytes
+    utf8: Utf8
+}
+
+pub struct Decoder {
+    priv buf: std.bytes.Bytes
+    priv start: u64
+    priv partial: Partial
+}
+
+pub fn Decoder.new() -> Decoder {
+    Decoder { buf: std.bytes.Bytes.new(), start: 0u64, partial: Partial { kind: 0u8, data: std.bytes.Bytes.new(), utf8: utf8_start() } }
+}
+
+pub fn Decoder.feed(mut d: Decoder, chunk: [u8]) {
+    // Consumed bytes go once they are at least as many as those kept, so a
+    // large frame is not moved again for every chunk.
+    if d.start > 0u64 && d.start >= d.buf.len().saturating_sub(d.start) {
+        d.buf.consume(d.start)
+        d.start = 0u64
+    }
+    d.buf.push_bytes(chunk)
+}
+
+fn bad(message: str) -> amber.Error {
+    amber.Error { message: "WebSocket protocol error: $message" }
+}
+
+@derive(Copy)
+struct Header {
+    fin: bool
+    rsv: u8
+    opcode: u8
+    masked: bool
+    mask: u32
+    len: u64
+    /// Bytes of the header itself.
+    size: u64
+}
+
+/// `.None` until the whole header is there.
+fn parse_header(b: std.bytes.Bytes, at: u64) -> Option<Header> {
+    let have: u64 = b.len().saturating_sub(at)
+    if have < 2u64 {
+        return .None
+    }
+    let first: u8 = b.byte(at)
+    let second: u8 = b.byte(at + 1u64)
+    let masked: bool = (second & 0x80u8) != 0u8
+    let short: u8 = second & 0x7Fu8
+    let extra: u64 = if short == 126u8 { 2u64 } else if short == 127u8 { 8u64 } else { 0u64 }
+    let size: u64 = 2u64 + extra + if masked { 4u64 } else { 0u64 }
+    if have < size {
+        return .None
+    }
+    let len: u64 = short.to_u64()
+    if extra > 0u64 {
+        len = 0u64
+        for i in 0..extra {
+            len = (len << 8u64) | b.byte(at + 2u64 + i).to_u64()
+        }
+    }
+    let mask: u32 = 0u32
+    if masked {
+        for i in 0..4u64 {
+            mask = (mask << 8u32) | b.byte(at + 2u64 + extra + i).to_u32()
+        }
+    }
+    .Some(Header { fin: (first & 0x80u8) != 0u8, rsv: first & 0x70u8, opcode: first & 0x0Fu8, masked, mask, len, size })
+}
+
+fn unmask(mut payload: std.bytes.Bytes, mask: u32) {
+    let key: [u8; 4] = [
+        ((mask >> 24u32) & 0xFFu32).to_u8(),
+        ((mask >> 16u32) & 0xFFu32).to_u8(),
+        ((mask >> 8u32) & 0xFFu32).to_u8(),
+        (mask & 0xFFu32).to_u8(),
+    ]
+    for i in 0..payload.len() {
+        payload.set(i, payload.byte(i) ^ key[i % 4u64])
+    }
+}
+
+fn to_text(move data: std.bytes.Bytes) -> str fails { amber.Error } {
+    let text: Result<str, std.Malformed> = try std.bytes.Bytes.into_str(move data)
+    match move text {
+        .Ok(s) => move s,
+        .Err(_) => fail bad("invalid UTF-8"),
+    }
+}
+
+/// The next message, or `.None` when more bytes are needed.
+pub fn Decoder.next(mut d: Decoder) -> Option<Message> fails { amber.Error } {
+    loop {
+        let .Some(h) = parse_header(d.buf, d.start) else { return .None }
+        if (h.opcode >= 3u8 && h.opcode <= 7u8) || h.opcode >= 11u8 {
+            fail bad("invalid opcode")
+        }
+        if h.len > MAX_FRAME {
+            fail bad("frame too long")
+        }
+        let have: u64 = d.buf.len().saturating_sub(d.start)
+        if have < h.size + h.len {
+            return .None
+        }
+        let from: u64 = d.start + h.size
+        let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(h.len)
+        payload.push_bytes(d.buf.view_range(from, from + h.len))
+        d.start = from + h.len
+        if !h.masked {
+            fail bad("unmasked frame from client")
+        }
+        unmask(mut payload, h.mask)
+        if h.rsv != 0u8 {
+            fail bad("reserved bits are non-zero")
+        }
+        if h.opcode >= 8u8 {
+            if !h.fin {
+                fail bad("fragmented control frame")
+            }
+            if payload.len() > 125u64 {
+                fail bad("control frame too big")
+            }
+            if h.opcode == 8u8 {
+                if payload.len() == 1u64 {
+                    fail bad("invalid close sequence")
+                }
+                if payload.len() >= 2u64 && !valid_text(payload.view_range(2u64, payload.len())) {
+                    fail bad("invalid UTF-8")
+                }
+                return .Some(.Close)
+            }
+            if h.opcode == 9u8 {
+                return .Some(.Ping { data: std.bytes.Bytes.into_vec(move payload) })
+            }
+            return .Some(.Pong)
+        }
+        if h.opcode == 0u8 {
+            if d.partial.kind == 0u8 {
+                fail bad("continue frame but nothing to continue")
+            }
+        } else if d.partial.kind != 0u8 {
+            fail bad("expected a fragment")
+        } else if h.fin {
+            if h.opcode == 1u8 {
+                return .Some(.Text { text: to_text(move payload)? })
+            }
+            return .Some(.Binary { data: std.bytes.Bytes.into_vec(move payload) })
+        } else {
+            d.partial.kind = h.opcode
+            d.partial.utf8 = utf8_start()
+        }
+        if payload.len() > MAX_MESSAGE.saturating_sub(d.partial.data.len()) {
+            fail bad("message too long")
+        }
+        if d.partial.kind == 1u8 && !utf8_feed(mut d.partial.utf8, payload.view_of()) {
+            fail bad("invalid UTF-8")
+        }
+        d.partial.data.push_bytes(payload.view_of())
+        if h.fin {
+            let kind: u8 = d.partial.kind
+            d.partial.kind = 0u8
+            let data: std.bytes.Bytes = std.mem.replace(mut d.partial.data, std.bytes.Bytes.new())
+            if kind == 1u8 {
+                return .Some(.Text { text: to_text(move data)? })
+            }
+            return .Some(.Binary { data: std.bytes.Bytes.into_vec(move data) })
+        }
+    }
+    .None
+}
+
+// ---- writing ------------------------------------------------------------------
+
+pub const TEXT: u8 = 1u8
+pub const BINARY: u8 = 2u8
+pub const CLOSE: u8 = 8u8
+pub const PONG: u8 = 10u8
+
+/// One whole unmasked frame, as a server sends it.
+pub fn frame(opcode: u8, payload: [u8]) -> std.bytes.Bytes {
+    let len: u64 = payload.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len.saturating_add(10u64))
+    out.push_byte(0x80u8 | opcode)
+    if len < 126u64 {
+        out.push_byte((len & 0x7Fu64).to_u8())
+    } else if len <= 65535u64 {
+        out.push_byte(126u8)
+        out.push_u16_be((len & 0xFFFFu64).to_u16())
+    } else {
+        out.push_byte(127u8)
+        out.push_u64_be(len)
+    }
+    out.push_bytes(payload)
+    out
+}

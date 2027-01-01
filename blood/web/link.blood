@@ -1,0 +1,398 @@
+/// The shared daemon connection and its writer, and the one-second poll.
+namespace amber.web
+
+pub const RECONNECT_MIN_MS: u64 = 250
+pub const RECONNECT_MAX_MS: u64 = 5000
+/// A link that dies sooner than this counts toward leaving `WatchSessions`.
+pub const QUICK_LINK_DROP_MS: u64 = 10000
+pub const QUICK_DROPS_BEFORE_SESSION_UNSUBSCRIBE: u32 = 2
+/// Cadence of the pty-geometry refresh.
+pub const GEOMETRY_POLL_MS: u64 = 1000
+/// Plan quota refresh, the daemon's own poller interval.
+pub const USAGE_POLL_MS: u64 = 60000
+
+/// Invalidates whatever link is installed.
+pub fn Hub.drop_upstream(h: Hub) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let now: i64 = h.now_ns()
+    h.inner.with { mut inner =>
+        let current: Option<u64> = match inner.daemon {
+            .Some(handle) => .Some(handle.generation()),
+            .None => .None,
+        }
+        if current is .Some(generation) {
+            let _ = invalidate_upstream(mut inner, generation, now)
+        } else {
+            inner.dump_pending.clear()
+            inner.title_pending.clear()
+        }
+    }
+}
+
+pub fn Hub.drop_generation(h: Hub, generation: u64) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let now: i64 = h.now_ns()
+    h.inner.with { mut inner =>
+        let _ = invalidate_upstream(mut inner, generation, now)
+    }
+}
+
+/// A viewer thread that trapped never closes its socket: do it here.
+pub fn Hub.viewer_trapped(h: Hub, client: u64, generation: u64) needs { std.os.Libc, amber.host.Native } {
+    h.inner.with { mut inner =>
+        if viewer_index(inner, client) is .Some(v) {
+            if inner.viewers[v].handle.generation == generation {
+                stop_viewer(mut inner, client, .None)
+            }
+        }
+        // Stopped by now, by the line above or by the browser leaving first.
+        for i in 0..inner.retired.len() {
+            if inner.retired[i].handle.generation == generation {
+                inner.retired[i].handle.close_socket()
+            }
+        }
+        forget_retired(mut inner, generation)
+    }
+}
+
+// ---- the writer thread --------------------------------------------------------
+
+pub struct UpstreamArgs {
+    pub state: std.sync.Shared<amber.web.upstream.State>
+    pub hub: std.sync.Shared<Hub>
+    /// The writer's own hold of the socket, closed with its thread.
+    pub fd: i32
+    pub generation: u64
+}
+
+pub fn upstream_discard(move args: UpstreamArgs) {
+    let UpstreamArgs { state, hub, fd: _, generation: _ } = move args
+    amber.web.upstream.State.release(move state)
+    Hub.release(move hub)
+}
+
+pub fn upstream_main(move args: UpstreamArgs, scope: amber.host.Scope) -> u32 needs {
+    std.sys.Net, std.sys.Clock, std.sys.Stdio, std.os.Libc,
+} {
+    let UpstreamArgs { state, hub, fd, generation } = move args
+    state.with { s =>
+        amber.web.upstream.run_writer(
+            s,
+            { |bytes, timeout_ms| write_frame(fd, bytes, timeout_ms) },
+            { || amber.daemon.shut_socket(fd) },
+            { || hub.with { h => h.drop_generation(generation) } },
+        )
+    }
+    amber.web.upstream.State.release(move state)
+    Hub.release(move hub)
+    0u32
+}
+
+priv fn write_frame(fd: i32, bytes: [u8], timeout_ms: u64) -> Option<str> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let copy: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    copy.push_bytes(bytes)
+    let wrote: Result<(), amber.Error> = try amber.daemon.write_bounded(fd, copy, timeout_ms)
+    match move wrote {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e.message.clone()),
+    }
+}
+
+// ---- the link thread ------------------------------------------------------------
+
+pub struct LinkArgs {
+    pub hub: std.sync.Shared<Hub>
+    pub notes: std.sync.Sink<Note>
+}
+
+pub fn link_discard(move args: LinkArgs) {
+    let LinkArgs { hub, notes } = move args
+    Hub.release(move hub)
+    notes.release()
+}
+
+pub fn start_link(hub: std.sync.Shared<Hub>, notes: std.sync.Sink<Note>) needs {
+    std.sys.Threads, std.os.Libc, std.sys.Fs, amber.host.Native,
+} fails { amber.Error } {
+    let args: LinkArgs = LinkArgs { hub: hub.share(), notes: notes.share() }
+    launch("web-link", amber.host.Work.WebLink { args: move args }, [], .Link, notes)?
+}
+
+pub fn link_main(move args: LinkArgs, scope: amber.host.Scope) -> u32 needs {
+    std.sys.Unix, std.sys.Net, std.sys.Threads, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, pty.PtySys, amber.host.Native,
+} {
+    let LinkArgs { hub, notes } = move args
+    run_daemon_link(hub, notes, scope)
+    Hub.release(move hub)
+    notes.release()
+    0u32
+}
+
+priv fn stopped(hub: std.sync.Shared<Hub>) -> bool {
+    hub.with { h => h.stop.load(.SeqCst) }
+}
+
+priv fn nap(hub: std.sync.Shared<Hub>, ms: u64) needs { std.sys.Clock } {
+    let left: u64 = ms
+    while left > 0u64 && !stopped(hub) {
+        let step: u64 = std.num.min(left, 50u64)
+        std.time.sleep(std.time.millis(step.to_i64()))
+        left = left.saturating_sub(step)
+    }
+}
+
+/// Keeps the single daemon connection up. A connect that fails is reported as
+/// "daemon unreachable". A link that drops keeps the last session list, since
+/// publishing `sessions:[]` remounts the UI. The drop this guards against is
+/// the daemon's watcher queue overflowing on one `MemoryStat` per session:
+/// after two links that die within `QUICK_LINK_DROP_MS`, `WatchSessions` is no
+/// longer sent, until `amber web` restarts. Viewer connections are their own
+/// and are not touched.
+pub fn run_daemon_link(hub: std.sync.Shared<Hub>, notes: std.sync.Sink<Note>, scope: amber.host.Scope) needs {
+    std.sys.Unix, std.sys.Net, std.sys.Threads, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, pty.PtySys, amber.host.Native,
+} {
+    let backoff: u64 = RECONNECT_MIN_MS
+    let quick_drops: u32 = 0u32
+    let watch_sessions: bool = true
+    let socket: str = hub.with { h => h.socket.clone() }
+    while !stopped(hub) {
+        let opened: Result<std.os.Fd, std.sys.IoError> = try amber.transport.connect(socket)
+        match move opened {
+            .Ok(stream) => {
+                let fd: i32 = std.os.into_raw(move stream)
+                scope.own(fd)
+                backoff = RECONNECT_MIN_MS
+                let timer: std.time.Timer = std.time.Timer.start()
+                if !install_writer(hub, notes, fd, watch_sessions) {
+                    scope.close(fd)
+                    nap(hub, backoff)
+                    continue
+                }
+                hub.with { h => h.read_loop(fd) }
+                if watch_sessions {
+                    if timer.elapsed_ms() < QUICK_LINK_DROP_MS {
+                        quick_drops = quick_drops.saturating_add(1u32)
+                        if quick_drops >= QUICK_DROPS_BEFORE_SESSION_UNSUBSCRIBE {
+                            watch_sessions = false
+                            std.sys.Stdio.eprintln("amber web: daemon link dropped twice within 10s; leaving WatchSessions off so a per-session memory sweep cannot evict this connection")
+                        }
+                    } else {
+                        quick_drops = 0u32
+                    }
+                }
+                // Invalidate at once, even if the reconnect below is quick.
+                // The session list and layout stay.
+                hub.with { h => h.drop_upstream() }
+                scope.close(fd)
+            }
+            .Err(_) => {
+                hub.with { h => h.tell_unreachable() }
+            }
+        }
+        nap(hub, backoff)
+        backoff = std.num.min(backoff * 2u64, RECONNECT_MAX_MS)
+    }
+    // The stop is a test's: leave no writer behind.
+    hub.with { h => h.drop_upstream() }
+}
+
+pub fn Hub.tell_unreachable(h: Hub) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let now: i64 = h.now_ns()
+    h.inner.with { mut inner => queue_all(mut inner, error_msg("daemon unreachable"), now) }
+}
+
+/// Starts the writer of a fresh connection, installs it and sends the
+/// subscriptions. False when the writer could not be started.
+priv fn install_writer(hub: std.sync.Shared<Hub>, notes: std.sync.Sink<Note>, fd: i32, watch_sessions: bool) -> bool needs {
+    std.sys.Threads, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, pty.PtySys, amber.host.Native,
+} {
+    let _nonblocking = try std.os.fcntl_nonblocking(fd, true)
+    let generation: u64 = hub.with { h => h.next_upstream_generation.fetch_add(1u64, .Relaxed) + 1u64 }
+    let handle: amber.web.upstream.Handle = amber.web.upstream.Handle.new(generation, amber.web.upstream.Limits.production(DAEMON_WRITE_TIMEOUT_MS))
+    let writer_fd: i32 = pty.PtySys.dup(fd)
+    let main_fd: i32 = pty.PtySys.dup(fd)
+    if writer_fd < 0i32 || main_fd < 0i32 {
+        std.sys.Stdio.eprintln("amber web: cannot duplicate the daemon socket")
+        if writer_fd >= 0i32 {
+            amber.host.Native.close(writer_fd)
+        }
+        if main_fd >= 0i32 {
+            amber.host.Native.close(main_fd)
+        }
+        amber.web.upstream.Handle.release(move handle)
+        return false
+    }
+    let args: UpstreamArgs = UpstreamArgs { state: handle.state(), hub: hub.share(), fd: writer_fd, generation }
+    let started: Result<(), amber.Error> = try launch(
+        "web-upstream",
+        amber.host.Work.WebUpstream { args: move args },
+        [writer_fd],
+        .Upstream { generation, fd: main_fd },
+        notes,
+    )
+    if started is .Err(e) {
+        std.sys.Stdio.eprintln("amber web: ${e.message}")
+        amber.host.Native.close(main_fd)
+        amber.web.upstream.Handle.release(move handle)
+        return false
+    }
+    let carried: Vec<amber.web.upstream.Handle> = Vec.new_linear<amber.web.upstream.Handle>()
+    carried.push_linear(move handle)
+    hub.with { h => h.install(mut carried, watch_sessions) }
+    carried.drain_with { move unused => amber.web.upstream.Handle.release(move unused) }
+    true
+}
+
+/// Makes `handle` the link and asks for everything a fresh connection needs.
+pub fn Hub.install(h: Hub, mut carried: Vec<amber.web.upstream.Handle>, watch_sessions: bool) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let now: i64 = h.now_ns()
+    h.inner.with { mut inner =>
+        let taken: Result<amber.web.upstream.Handle, std.NotFound> = try carried.pop()
+        let next: Option<amber.web.upstream.Handle> = match move taken {
+            .Ok(handle) => .Some(move handle),
+            .Err(_) => .None,
+        }
+        let old: Option<amber.web.upstream.Handle> = std.mem.replace(mut inner.daemon, move next)
+        if move old is .Some(previous) {
+            previous.disconnect()
+            amber.web.upstream.Handle.release(move previous)
+        }
+        // The next full snapshot is published even if unchanged.
+        inner.snapshot_received = false
+        // Answered before the sessions, as it is asked first.
+        inner.task_manager = false
+        write_control(mut inner, .GetCapabilities, now)
+        if watch_sessions {
+            write_control(mut inner, .WatchSessions, now)
+        }
+        write_control(mut inner, .WatchMemoryPressure { version: 2u16 }, now)
+        write_control(mut inner, .WatchMemoryGuard { version: 1u16 }, now)
+        let pi: Vec<str> = []
+        for i in 0..inner.clients.len() {
+            if inner.clients[i].pi is .Some(name) {
+                if !pi.contains(name) {
+                    pi.push(name.clone())
+                }
+            }
+        }
+        pi.sort()
+        if !pi.is_empty() {
+            write_control(mut inner, .WatchPiEvents { version: 1u16 }, now)
+        }
+        for i in 0..pi.len() {
+            write_control(mut inner, .PiBridgeCommand { name: pi[i].clone(), command: .Snapshot }, now)
+        }
+        // No terminal re-attach: viewers hold their own connections.
+    }
+}
+
+/// Reads the link until it ends or says something that can't be decoded.
+pub fn Hub.read_loop(h: Hub, fd: i32) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let decoder: amber.proto.Decoder = amber.proto.Decoder.new()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
+    loop {
+        buf.clear()
+        match amber.daemon.read_wait(fd, mut buf, 65536u64) {
+            .Got { n: _ } => {}
+            .Ended => {
+                std.sys.Stdio.eprintln("amber web: daemon link closed")
+                return
+            }
+            .Failed { message } => {
+                std.sys.Stdio.eprintln("amber web: daemon link read failed: $message")
+                return
+            }
+        }
+        decoder.feed(buf.view_of())
+        loop {
+            let next: Result<Option<amber.proto.Decoded>, amber.Error> = try decoder.next_decoded()
+            let found: Option<amber.proto.Decoded> = match move next {
+                .Ok(o) => move o,
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("amber web: daemon frame decode failed: ${e.message}")
+                    return
+                }
+            }
+            let .Some(decoded) = move found else { break }
+            match move decoded {
+                .Frame(frame) => h.on_frame(frame),
+                .UndecodableControl(error) => std.sys.Stdio.eprintln("amber web: skipping unknown daemon control: $error"),
+            }
+        }
+    }
+}
+
+// ---- the poll ---------------------------------------------------------------------
+
+pub struct TickerArgs {
+    pub hub: std.sync.Shared<Hub>
+}
+
+pub fn ticker_discard(move args: TickerArgs) {
+    let TickerArgs { hub } = move args
+    Hub.release(move hub)
+}
+
+pub fn start_ticker(hub: std.sync.Shared<Hub>, notes: std.sync.Sink<Note>) needs {
+    std.sys.Threads, std.os.Libc, std.sys.Fs, amber.host.Native,
+} fails { amber.Error } {
+    let args: TickerArgs = TickerArgs { hub: hub.share() }
+    launch("web-ticker", amber.host.Work.WebTicker { args: move args }, [], .Ticker, notes)?
+}
+
+/// `SessionInfo.cols/rows` is the pty's live winsize and the phone renders at
+/// it, but a desktop `Resize` broadcasts nothing: hence the 1 s poll. The same
+/// tick re-reads the layout sidecar, so file IO never runs on the link's read
+/// thread. The plan quota has its own, far slower beat.
+pub fn ticker_main(move args: TickerArgs) -> u32 needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc,
+} {
+    let TickerArgs { hub } = move args
+    let root: str = hub.with { h => h.root.clone() }
+    let cache: amber.mosaic.LayoutCache = amber.mosaic.LayoutCache.new()
+    let usage_timer: std.time.Timer = std.time.Timer.start()
+    let usage_due_ms: u64 = 0u64
+    while !stopped(hub) {
+        if usage_timer.elapsed_ms() >= usage_due_ms {
+            usage_due_ms = usage_due_ms.saturating_add(USAGE_POLL_MS)
+            hub.with { h => h.ask_if_connected(.GetUsage) }
+        }
+        nap(hub, GEOMETRY_POLL_MS)
+        if stopped(hub) {
+            break
+        }
+        let file: amber.mosaic.LayoutFile = cache.load(root)
+        hub.with { h => h.poll_tick(file) }
+    }
+    Hub.release(move hub)
+    0u32
+}
+
+pub fn Hub.ask_if_connected(h: Hub, move msg: amber.proto.ControlMsg) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let now: i64 = h.now_ns()
+    h.inner.with { mut inner =>
+        if daemon_connected(inner) {
+            write_control(mut inner, msg.clone(), now)
+        }
+    }
+}
+
+pub fn Hub.poll_tick(h: Hub, file: amber.mosaic.LayoutFile) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let now: i64 = h.now_ns()
+    h.inner.with { mut inner =>
+        prune_title_pending(mut inner, now)
+        let rendered: str = render_layout(file, inner.sessions.view_of())
+        if rendered != inner.layout {
+            inner.layout = rendered.clone()
+            inner.layout_dirty = true
+        }
+        inner.file = file.clone()
+        if daemon_connected(inner) {
+            write_control(mut inner, .ListSessionsDetailed, now)
+        }
+    }
+}
+
+/// Queues `msg` if there is any link; without one it is dropped.
+pub fn Hub.ask_if_linked(h: Hub, move msg: amber.proto.ControlMsg) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let now: i64 = h.now_ns()
+    h.inner.with { mut inner => write_control(mut inner, msg.clone(), now) }
+}

@@ -6,6 +6,40 @@ pub struct Error {
     pub message: str
 }
 
+/// A failed system call as Rust prints its `io::Error`: the text of the error
+/// and its number, without the path. A number that is not listed stays as Blood
+/// prints it.
+pub fn os_error_text(e: std.sys.IoError) -> str {
+    let (text, code): (str, i32) = match e.kind {
+        .NotFound => ("No such file or directory", 2i32),
+        .Denied => ("Permission denied", 13i32),
+        .Exists => ("File exists", 17i32),
+        .NotDir => ("Not a directory", 20i32),
+        .IsDir => ("Is a directory", 21i32),
+        .Invalid => ("Invalid argument", 22i32),
+        .NotEmpty => ("Directory not empty", 39i32),
+        .BrokenPipe => ("Broken pipe", 32i32),
+        .WouldBlock => ("Resource temporarily unavailable", 11i32),
+        .NotPermitted => ("Operation not permitted", 1i32),
+        .Other { code } => match code {
+            5i32 => ("Input/output error", code),
+            13i32 => ("Permission denied", code),
+            24i32 => ("Too many open files", code),
+            26i32 => ("Text file busy", code),
+            28i32 => ("No space left on device", code),
+            30i32 => ("Read-only file system", code),
+            36i32 => ("File name too long", code),
+            40i32 => ("Too many levels of symbolic links", code),
+            104i32 => ("Connection reset by peer", code),
+            111i32 => ("Connection refused", code),
+            122i32 => ("Disk quota exceeded", code),
+            _ => return "${e}",
+        },
+        _ => return "${e}",
+    }
+    "$text (os error $code)"
+}
+
 impl std.Show for Error {
     fn show(x: Error, mut out: str) {
         out.push(x.message)

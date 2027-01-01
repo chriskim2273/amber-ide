@@ -24,6 +24,9 @@ pub shareable extern service Native {
     fn contain(job: u64, name: [u8], mut status: u32) -> u32 = "amber_contain"
     fn join(thread: u64, name: [u8], mut result: u64) -> u32 = "amber_join"
     fn close(fd: i32) = "amber_close"
+    /// `posix_spawn` with a thread that waits for the child (cli/ctl_shim.c).
+    fn spawn_detached(argv: [u8]) -> i32 = "amber_ctl_spawn_detached"
+    fn error_text(code: i32, mut out: [u8]) -> i32 = "amber_ctl_error_text"
     fn die(reason: [u8]) = "amber_die"
     fn exit(code: i32) = "amber_exit"
 }
@@ -59,11 +62,23 @@ pub enum Work {
     Usage { args: amber.usage.UsageArgs }
     /// The run-state reporter of `amber run`.
     RunState { args: amber.supervisor.ReporterArgs }
+    /// One connection of `amber web`.
+    WebConn { args: amber.web.ConnArgs }
+    /// The writer of one browser's WebSocket.
+    WebWriter { args: amber.web.WriterArgs }
+    /// The daemon link of `amber web`.
+    WebLink { args: amber.web.LinkArgs }
+    /// The writer of one daemon link.
+    WebUpstream { args: amber.web.UpstreamArgs }
+    /// The one-second poll of `amber web`.
+    WebTicker { args: amber.web.TickerArgs }
+    /// One browser's private daemon connection.
+    WebViewer { args: amber.web.viewer.ViewerArgs }
 }
 
 // Every service a worker may `need`. Nothing further down can provide one.
 fn dispatch(move work: Work, scope: Scope) -> u32 needs {
-    std.sys.Unix, std.sys.Poll,
+    amber.assets.Embedded, std.sys.Unix, std.sys.Poll,
     pty.PtySys, std.sys.Fs, std.sys.Threads, std.sys.Clock, std.sys.Net, std.sys.Env, std.sys.Process, std.sys.ProcSys,
     std.sys.Random, std.sys.Stdio, std.os.Libc, std.os.FdAtSys, amber.cgroup.Sys, amber.host.Native, amber.memory_guard.Guard, amber.supervisor.Sys,
 } {
@@ -87,6 +102,12 @@ fn dispatch(move work: Work, scope: Scope) -> u32 needs {
         Work.Restore { args } => amber.manager.restore_main(move args, scope),
         Work.Usage { args } => amber.usage.usage_main(move args, scope),
         Work.RunState { args } => amber.supervisor.reporter_main(move args, scope),
+        Work.WebConn { args } => amber.web.conn_main(move args, scope),
+        Work.WebWriter { args } => amber.web.writer_main(move args, scope),
+        Work.WebLink { args } => amber.web.link_main(move args, scope),
+        Work.WebUpstream { args } => amber.web.upstream_main(move args, scope),
+        Work.WebTicker { args } => amber.web.ticker_main(move args),
+        Work.WebViewer { args } => amber.web.viewer.viewer_main(move args),
     }
 }
 
@@ -109,6 +130,12 @@ fn discard(move work: Work) needs { std.os.Libc, std.sys.Fs, amber.host.Native }
         Work.Restore { args } => amber.manager.restore_discard(move args),
         Work.Usage { args } => amber.usage.usage_discard(move args),
         Work.RunState { args } => amber.supervisor.reporter_discard(move args),
+        Work.WebConn { args } => amber.web.conn_discard(move args),
+        Work.WebWriter { args } => amber.web.writer_discard(move args),
+        Work.WebLink { args } => amber.web.link_discard(move args),
+        Work.WebUpstream { args } => amber.web.upstream_discard(move args),
+        Work.WebTicker { args } => amber.web.ticker_discard(move args),
+        Work.WebViewer { args } => amber.web.viewer.viewer_discard(move args),
     }
 }
 
@@ -324,7 +351,7 @@ fn thread_main(move start: Start) -> u64 needs { Native } {
 /// The body of a worker thread, called by `amber_contain` on that thread.
 @export("amber_work")
 pub fn amber_work(job: u64) -> i32 {
-    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys, amber.memory_guard.Guard, amber.supervisor.Sys } {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys, amber.memory_guard.Guard, amber.supervisor.Sys, amber.assets.Embedded } {
         provide { std.sys.Threads.Live, Native } {
             match std.hot.try_box_into_inner<Spawned>(job) {
                 .Some(spawned) => {
@@ -445,7 +472,7 @@ pub fn split_args(raw: [u8]) -> Vec<std.bytes.Bytes> {
 /// The program's entry, called by main.c. Answers 1 + the exit status.
 @export("amber_main")
 pub fn amber_main(args: [u8]) -> i32 {
-    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys, amber.memory_guard.Guard, amber.supervisor.Sys } {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys, amber.memory_guard.Guard, amber.supervisor.Sys, amber.tty.Sys, amber.ctl.Volume, amber.assets.Embedded } {
         provide { std.sys.Threads.Live, Native } {
             1i32 + amber.run(split_args(args)).to_i32()
         }

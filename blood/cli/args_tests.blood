@@ -1,0 +1,155 @@
+namespace amber.args
+
+fn words(list: [str]) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = []
+    for i in 0..list.len() {
+        out.push(std.bytes.Bytes.from_vec(std.bytes.of_str(list[i])))
+    }
+    out
+}
+
+fn read(list: [str]) -> Result<Command, Stop> {
+    parse("amber", words(list), false, false)
+}
+
+fn refused(list: [str]) -> str {
+    match read(list) {
+        .Ok(_) => "",
+        .Err(stop) => stop.text.clone(),
+    }
+}
+
+fn usage_error(message: str) -> str {
+    "error: $message\n\nUsage: amber daemon [OPTIONS]\n\nFor more information, try '--help'.\n"
+}
+
+test "parses_hidden_cgroup_launcher_without_rewriting_agent_flags" {
+    let parsed = read(["__cgroup-exec", "--slot", "7", "--role", "workload", "--", "/bin/sh", "-l"])
+    assert parsed is .Ok(_)
+    if move parsed is .Ok(command) {
+        assert command is .CgroupExec { .. }
+        if move command is .CgroupExec { slot, role, command: program } {
+            assert slot == 7u32
+            assert role is .Workload
+            assert program.len() == 2u64
+            assert path(program[0u64]) == .Some("/bin/sh")
+            assert path(program[1u64]) == .Some("-l")
+        }
+    }
+}
+
+test "hidden_cgroup_launcher_rejects_zero_unknown_role_and_empty_command" {
+    assert read(["__cgroup-exec", "--slot", "0", "--role", "workload", "--", "/bin/sh"]) is .Err(_)
+    assert read(["__cgroup-exec", "--slot", "7", "--role", "other", "--", "/bin/sh"]) is .Err(_)
+    assert read(["__cgroup-exec", "--slot", "7", "--role", "supervisor"]) is .Err(_)
+}
+
+// clap's answers, as `amber daemon` of the Rust build gives them.
+test "daemon_options_refuses_what_clap_refuses" {
+    let none = "error: a value is required for '--socket <SOCKET>' but none was supplied\n\nFor more information, try '--help'.\n"
+    assert refused(["daemon", "--socket", "--root", "x"]) == none
+    assert refused(["daemon", "--socket", "-h"]) == none
+    assert refused(["daemon", "--socket", "--"]) == none
+    assert refused(["daemon", "--socket="]) == none
+    assert refused(["daemon", "--socket", ""]) == none
+    assert refused(["daemon", "--socket", "-x"]) == usage_error("unexpected argument '-x' found")
+    assert refused(["daemon", "--socket=a", "--socket", "b", "-h"]) == usage_error("the argument '--socket <SOCKET>' cannot be used multiple times")
+    assert refused(["daemon", "--socket", "-"]) == ""
+    assert refused(["daemon", "--socket=-x"]) == ""
+    let help = read(["daemon", "-h", "--socket=a", "--socket=b"])
+    assert help is .Err(_)
+    if help is .Err(stop) {
+        assert stop.code == 0u8
+    }
+}
+
+test "internal_run_accepts_explicit_slot_and_legacy_invocation" {
+    let explicit = read(["run", "name", "--kind", "claude", "--slot", "7"])
+    assert explicit is .Ok(_)
+    if move explicit is .Ok(command) {
+        assert command is .Run { .. }
+        if move command is .Run { name, kind, slot } {
+            assert name == "name"
+            assert kind == "claude"
+            assert slot == .Some(7u32)
+        }
+    }
+    let legacy = read(["run", "name"])
+    assert legacy is .Ok(_)
+    if move legacy is .Ok(command) {
+        assert command is .Run { .. }
+        if move command is .Run { name: _, kind: _, slot } {
+            assert slot == .None
+        }
+    }
+}
+
+// Found by comparing generated command lines with the Rust build.
+test "a_role_without_a_value_lists_the_possible_ones" {
+    assert refused(["__cgroup-exec", "--role"]) == "error: a value is required for '--role <ROLE>' but none was supplied\n  [possible values: supervisor, workload]\n\nFor more information, try '--help'.\n"
+}
+
+test "a_refused_value_still_counts_in_the_usage_line" {
+    let args = words(["kill", "x", "--details"])
+    args[1u64] = std.bytes.Bytes.from_vec([255u8])
+    let parsed = parse("amber", args, false, false)
+    assert parsed is .Err(_)
+    if parsed is .Err(stop) {
+        assert stop.text.contains("Usage: amber kill <NAME>\n")
+    }
+}
+
+// The lines below are what the Rust build prints for the same words.
+fn usage_of(list: [str]) -> str {
+    let text = refused(list)
+    for line in text.lines() {
+        if line.starts_with("Usage: ") {
+            return line["Usage: ".len()..line.len()].clone()
+        }
+    }
+    ""
+}
+
+test "a_value_on_a_flag_shows_the_group_once_something_was_applied" {
+    assert usage_of(["attach", "--no-prefix", "--help=x"]) == "amber attach --help <NAME|--no-prefix|--no-status|--force|--socket <SOCKET>>"
+    assert usage_of(["attach", "--no-prefix", "--force=1"]) == "amber attach <NAME|--no-prefix|--no-status|--force|--socket <SOCKET>>"
+    assert usage_of(["ls", "--socket=s", "--help=1"]) == "amber ls --help <--socket <SOCKET>>"
+    assert usage_of(["title", "--clear", "--help=1"]) == "amber title --help <NAME|TITLE|--clear|--socket <SOCKET>>"
+    assert usage_of(["top", "--once", "--json=1"]) == "amber top <--once|--json|--socket <SOCKET>>"
+    assert usage_of(["ctl", "web", "--port=1", "--help=1"]) == "amber ctl web --help <--port <PORT>|--json|--root <ROOT>> <COMMAND>"
+    assert usage_of(["__cgroup-exec", "--role", "supervisor", "--slot", "1", "--help=1"]) == "amber __cgroup-exec --help <--slot <SLOT>|--role <ROLE>|COMMAND>"
+    // Nothing applied yet, or only an option handed down by the parent.
+    assert usage_of(["ls", "--socket", "s", "--help=1"]) == "amber ls --help"
+    assert usage_of(["ctl", "web", "status", "--json", "--help=1"]) == "amber ctl web status --json --help"
+    assert usage_of(["kill", "x", "--help=1"]) == "amber kill --help <NAME>"
+}
+
+test "an_option_given_twice_leaves_the_later_usage_line" {
+    assert usage_of(["kill", "--socket", "a", "--socket", "b", "--bogus"]) == "amber kill [OPTIONS] <NAME>"
+    assert usage_of(["create", "x", "--kind", "a", "--kind", "b", "--bogus"]) == "amber create --cwd <CWD> <NAME>"
+}
+
+test "a_long_name_that_is_not_utf8_is_never_a_trailing_word" {
+    let args = words(["__cgroup-exec", "--x"])
+    args[1u64] = std.bytes.Bytes.from_vec([45u8, 45u8, 255u8])
+    let parsed = parse("amber", args, false, false)
+    assert parsed is .Err(_)
+    if parsed is .Err(stop) {
+        assert stop.text.starts_with("error: unexpected argument '--\u{fffd}' found\n")
+    }
+}
+
+test "without_colour_the_words_lose_their_escape_sequences" {
+    assert refused(["top", "a\x1b[31mb\x07c\x7fd\te"]) == "error: unexpected argument 'abcd\te' found\n\nUsage: amber top [OPTIONS]\n\nFor more information, try '--help'.\n"
+    assert refused(["top", "\x1b]2;title\x07é\x1bPq\x1b\\z"]) == "error: unexpected argument 'éz' found\n\nUsage: amber top [OPTIONS]\n\nFor more information, try '--help'.\n"
+    let coloured = parse("amber", words(["top", "a\x1b[31mb"]), false, true)
+    if coloured is .Err(stop) {
+        assert stop.text.contains("a\x1b[31mb")
+    }
+}
+
+// The value stands between clap's own styles, so an unfinished sequence in it
+// ends at the reset that follows and takes no later text with it.
+test "an_escape_at_the_end_of_a_word_does_not_eat_the_message" {
+    assert refused(["top", "-\x1b[31m"]).starts_with("error: unexpected argument '-' found\n")
+}

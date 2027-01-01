@@ -67,7 +67,7 @@ def main(wanted):
     good = build('good')
     missed = []
     for name in wanted or FAULTS:
-        file, old, new = FAULTS[name]
+        file, old, new, *script = FAULTS[name]
         path = tree / file
         text = path.read_text()
         if old not in text:
@@ -76,7 +76,7 @@ def main(wanted):
         bad = build(name)
         path.write_text(text)
         os.utime(path)
-        run = subprocess.run([sys.executable, str(HERE / 'session.py'), str(good), str(bad), '1'],
+        run = subprocess.run([sys.executable, str(HERE / (script or ['session.py'])[0]), str(good), str(bad), '1'],
                              capture_output=True, text=True)
         lines = run.stdout.splitlines()
         first = next((x for x in lines if x.startswith('step ')), '')

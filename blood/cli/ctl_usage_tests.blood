@@ -1,0 +1,41 @@
+namespace amber.ctl
+
+priv fn usage_gauge(label: str, percent: f64, resets_at: Option<i64>, stale: bool) -> amber.proto.Gauge {
+    amber.proto.Gauge { kind: "session", label: label.clone(), percent, resets_at, stale }
+}
+
+priv fn provider(name: str, move plan: Option<str>, move gauges: Vec<amber.proto.Gauge>, state: str, move detail: Option<str>) -> amber.proto.ProviderUsage {
+    amber.proto.ProviderUsage { provider: name.clone(), plan: move plan, gauges: move gauges, updated: 0, state: state.clone(), detail: move detail }
+}
+
+test "format_usage_shows_remaining_and_names_absent_sources" {
+    let none: Vec<amber.proto.Gauge> = []
+    let rows: Vec<amber.proto.ProviderUsage> = [
+        provider("claude", .Some("pro"), [usage_gauge("5h window", 15.0, .Some(3600i64), false)], "ok", .None),
+        provider("grok", .None, move none, "unavailable", .Some("grok exposes no quota data")),
+    ]
+    let out = format_usage(rows.view_of(), 0i64)
+    assert out.contains("claude")
+    assert out.contains("85% left")
+    assert out.contains("1h 0m")
+    assert out.contains("grok exposes no quota data")
+    assert !out.contains("0%")
+}
+
+test "format_usage_renders_a_rolled_window_as_words" {
+    let rows: Vec<amber.proto.ProviderUsage> = [
+        provider("codex", .None, [usage_gauge("5h window", 88.0, .Some(10i64), true)], "ok", .None),
+    ]
+    let out = format_usage(rows.view_of(), 1000i64)
+    assert out.contains("rolled")
+    assert !out.contains("88")
+}
+
+test "format_usage_states_needs_auth_as_an_action" {
+    let none: Vec<amber.proto.Gauge> = []
+    let rows: Vec<amber.proto.ProviderUsage> = [
+        provider("claude", .None, move none, "needs-auth", .Some("claude token expired — run claude to refresh")),
+    ]
+    let out = format_usage(rows.view_of(), 0i64)
+    assert out.contains("run claude to refresh")
+}

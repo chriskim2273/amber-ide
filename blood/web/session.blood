@@ -1,0 +1,157 @@
+/// One browser WebSocket. Reads happen on the connection's thread; ALL writes
+/// happen on a writer thread fed by the hub's bounded queue, so a slow phone
+/// never stalls the daemon link or another browser.
+namespace amber.web
+
+pub const WS_WRITE_TIMEOUT_MS: u64 = 10000
+
+pub struct WriterArgs {
+    pub outbox: std.sync.Shared<Outbox>
+    pub hub: std.sync.Shared<Hub>
+    pub client: u64
+    pub fd: i32
+}
+
+pub fn writer_discard(move args: WriterArgs) {
+    let WriterArgs { outbox, hub, client: _, fd: _ } = move args
+    Outbox.release(move outbox)
+    Hub.release(move hub)
+}
+
+pub fn writer_main(move args: WriterArgs, scope: amber.host.Scope) -> u32 needs { std.sys.Net, std.os.Libc } {
+    let WriterArgs { outbox, hub, client, fd } = move args
+    outbox.with { o => run_writer(o, hub, client, fd) }
+    Outbox.release(move outbox)
+    Hub.release(move hub)
+    0u32
+}
+
+priv fn send_frame(fd: i32, bytes: std.bytes.Bytes) -> bool needs { std.sys.Net, std.os.Libc } {
+    let sent: Result<(), amber.Error> = try send_all(fd, bytes, WS_WRITE_TIMEOUT_MS)
+    sent.is_ok()
+}
+
+priv fn run_writer(o: Outbox, hub: std.sync.Shared<Hub>, client: u64, fd: i32) needs { std.sys.Net, std.os.Libc } {
+    loop {
+        match o.take() {
+            .End => break,
+            .Nothing => o.wait(1000u64),
+            .Pong { data } => {
+                if !send_frame(fd, amber.web.ws.frame(amber.web.ws.PONG, data.view_of())) {
+                    break
+                }
+            }
+            .Frame { out } => {
+                let frame: std.bytes.Bytes = match out {
+                    .Text { text } => amber.web.ws.frame(amber.web.ws.TEXT, std.bytes.of_str(text).view_of()),
+                    .Binary { bytes } => amber.web.ws.frame(amber.web.ws.BINARY, bytes.view_of()),
+                }
+                let sent: bool = send_frame(fd, frame)
+                // Released whether it worked or not: a failed send ends the
+                // connection, and removal subtracts what else remains.
+                hub.with { h => h.note_out_sent(client, out.charge()) }
+                if !sent {
+                    break
+                }
+            }
+        }
+    }
+    let _closed = send_frame(fd, amber.web.ws.frame(amber.web.ws.CLOSE, std.bytes.of_str("").view_of()))
+    // Unblocks the reader, whatever ended this connection.
+    amber.daemon.shut_socket(fd)
+}
+
+/// Registers the browser, starts its writer and reads until the socket ends.
+pub fn ws_session(fd: i32, hub: std.sync.Shared<Hub>, conn: u64, notes: std.sync.Sink<Note>) needs {
+    std.sys.Net, std.sys.Threads, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, pty.PtySys, amber.host.Native,
+} {
+    let writer_fd: i32 = pty.PtySys.dup(fd)
+    let main_fd: i32 = pty.PtySys.dup(fd)
+    if writer_fd < 0i32 || main_fd < 0i32 {
+        std.sys.Stdio.eprintln("amber web: connection error: cannot duplicate the socket")
+        if writer_fd >= 0i32 {
+            amber.host.Native.close(writer_fd)
+        }
+        if main_fd >= 0i32 {
+            amber.host.Native.close(main_fd)
+        }
+        return
+    }
+    let added: Added = hub.with { h => h.add_client() }
+    let Added { id, outbox } = move added
+    let _ = notes.send(Note.Registered { conn, client: id })
+    let args: WriterArgs = WriterArgs { outbox: outbox.share(), hub: hub.share(), client: id, fd: writer_fd }
+    let started: Result<(), amber.Error> = try launch(
+        "web-writer",
+        amber.host.Work.WebWriter { args: move args },
+        [writer_fd],
+        .Writer { client: id, fd: main_fd },
+        notes,
+    )
+    match move started {
+        .Err(e) => {
+            std.sys.Stdio.eprintln("amber web: connection error: ${e.message}")
+            amber.host.Native.close(main_fd)
+        }
+        .Ok(_) => outbox.with { o => read_browser(fd, hub, id, o, notes) },
+    }
+    // Closes the queue: the writer sends what is left and then closes.
+    hub.with { h => h.remove_client(id) }
+    Outbox.release(move outbox)
+}
+
+priv fn read_browser(fd: i32, hub: std.sync.Shared<Hub>, id: u64, outbox: Outbox, notes: std.sync.Sink<Note>) needs {
+    std.sys.Net, std.sys.Threads, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, amber.host.Native,
+} {
+    let decoder: amber.web.ws.Decoder = amber.web.ws.Decoder.new()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
+    loop {
+        buf.clear()
+        match amber.daemon.read_wait(fd, mut buf, 65536u64) {
+            .Got { n: _ } => {}
+            .Ended => return,
+            .Failed { message: _ } => return,
+        }
+        decoder.feed(buf.view_of())
+        loop {
+            let next: Result<Option<amber.web.ws.Message>, amber.Error> = try decoder.next()
+            let found: Option<amber.web.ws.Message> = match move next {
+                .Ok(o) => move o,
+                .Err(_) => return,
+            }
+            let .Some(message) = move found else { break }
+            match move message {
+                .Text { text } => {
+                    let opened: Option<amber.web.viewer.Spec> = hub.with { h => h.handle_browser(id, text) }
+                    if move opened is .Some(spec) {
+                        start_viewer(hub, move spec, notes)
+                    }
+                }
+                .Binary { data } => hub.with { h => h.input(id, data.clone()) },
+                .Ping { data } => outbox.pong(data.view_of()),
+                .Pong => {}
+                .Close => return,
+            }
+        }
+    }
+}
+
+/// Starts the thread of a registered viewer, with no lock held.
+pub fn start_viewer(hub: std.sync.Shared<Hub>, move spec: amber.web.viewer.Spec, notes: std.sync.Sink<Note>) needs {
+    std.sys.Threads, std.sys.Fs, std.sys.Stdio, std.os.Libc, amber.host.Native,
+} {
+    let client: u64 = spec.client
+    let generation: u64 = spec.generation
+    let args: amber.web.viewer.ViewerArgs = amber.web.viewer.ViewerArgs { spec: move spec, hub: hub.share() }
+    let started: Result<(), amber.Error> = try launch(
+        "web-viewer",
+        amber.host.Work.WebViewer { args: move args },
+        [],
+        .Viewer { client, generation },
+        notes,
+    )
+    if started is .Err(e) {
+        std.sys.Stdio.eprintln("amber web: ${e.message}")
+        hub.with { h => h.viewer_finished(client, generation) }
+    }
+}

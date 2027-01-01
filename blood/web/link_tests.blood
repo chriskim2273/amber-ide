@@ -1,0 +1,1061 @@
+/// `web.rs`'s tests that need a daemon socket (played by hand, so that drops
+/// and reconnects are deterministic), the viewer threads and the upload route.
+namespace amber.web
+
+// ---- a daemon played by the test ------------------------------------------------
+
+struct PlayedListener {
+    fd: i32
+    path: str
+}
+
+priv fn played_listen() -> PlayedListener needs { std.sys.Unix, std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let made: Result<std.test.TempDir, std.sys.IoError> = try std.test.TempDir.with_prefix("amber-web")
+    let dir: str = match move made {
+        .Ok(d) => std.test.TempDir.keep(move d),
+        .Err(_) => {
+            assert false // "no temporary directory"
+            "".clone()
+        }
+    }
+    let path: str = std.path.join(dir, "d.sock")
+    let bound: Result<std.os.Fd, std.sys.IoError> = try amber.transport.bind(path)
+    let fd: i32 = match move bound {
+        .Ok(found) => std.os.into_raw(move found),
+        .Err(_) => {
+            assert false // "cannot listen"
+            -1i32
+        }
+    }
+    let _nonblocking = try std.os.fcntl_nonblocking(fd, true)
+    PlayedListener { fd, path: move path }
+}
+
+/// One accepted connection.
+struct Peer {
+    fd: i32
+    decoder: amber.proto.Decoder
+}
+
+priv fn PlayedListener.accept(l: PlayedListener, limit_ms: u64) -> Peer needs { std.sys.Unix, std.os.Libc } {
+    assert std.os.term_poll(l.fd, std.os.POLLIN, limit_ms.to_i32()) > 0i32 // "nobody connected"
+    let lent: std.os.Fd = std.os.from_raw(l.fd)
+    let accepted: Result<std.os.Fd, std.sys.IoError> = try amber.transport.accept(lent)
+    let _ = std.os.into_raw(move lent)
+    let fd: i32 = match move accepted {
+        .Ok(found) => std.os.into_raw(move found),
+        .Err(_) => {
+            assert false // "accept failed"
+            -1i32
+        }
+    }
+    let _nonblocking = try std.os.fcntl_nonblocking(fd, true)
+    Peer { fd, decoder: amber.proto.Decoder.new() }
+}
+
+/// The next frame within `limit_ms`; `.None` on the limit or the end.
+priv fn Peer.try_next(mut p: Peer, limit_ms: u64) -> Option<amber.proto.Frame> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let timer: std.time.Timer = std.time.Timer.start()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
+    loop {
+        let next: Result<Option<amber.proto.Frame>, amber.Error> = try p.decoder.next_frame()
+        let found: Option<amber.proto.Frame> = match move next {
+            .Ok(o) => move o,
+            .Err(_) => {
+                assert false // "an undecodable frame"
+                .None
+            }
+        }
+        if move found is .Some(frame) {
+            return .Some(move frame)
+        }
+        let left: u64 = limit_ms.saturating_sub(timer.elapsed_ms())
+        if std.os.term_poll(p.fd, std.os.POLLIN, left.to_i32()) <= 0i32 {
+            return .None
+        }
+        buf.clear()
+        match amber.daemon.read_wait(p.fd, mut buf, 65536u64) {
+            .Got { n: _ } => p.decoder.feed(buf.view_of()),
+            .Ended => return .None,
+            .Failed { message: _ } => return .None,
+        }
+    }
+    .None
+}
+
+priv fn Peer.next(mut p: Peer) -> amber.proto.Frame needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let found: Option<amber.proto.Frame> = p.try_next(5000u64)
+    match move found {
+        .Some(frame) => move frame,
+        .None => {
+            assert false // "no frame came"
+            .Control(amber.proto.ControlMsg.ListSessions)
+        }
+    }
+}
+
+priv fn Peer.control(mut p: Peer) -> amber.proto.ControlMsg needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    match p.next() {
+        .Control(msg) => msg.clone(),
+        _ => {
+            assert false // "expected a control frame"
+            amber.proto.ControlMsg.ListSessions
+        }
+    }
+}
+
+priv fn Peer.write(p: Peer, bytes: std.bytes.Bytes) needs { std.sys.Net, std.os.Libc } {
+    let sent: Result<(), amber.Error> = try send_all(p.fd, bytes, 5000u64)
+    assert sent.is_ok() // "the played daemon cannot write"
+}
+
+priv fn Peer.send(p: Peer, move msg: amber.proto.ControlMsg) needs { std.sys.Net, std.os.Libc } {
+    let frame: amber.proto.Frame = .Control(move msg)
+    p.write(std.bytes.Bytes.from_vec(amber.proto.encode(frame)))
+}
+
+priv fn Peer.output(p: Peer, session: str, text: str) needs { std.sys.Net, std.os.Libc } {
+    let frame: amber.proto.Frame = .Data { session: session.clone(), bytes: raw_bytes(text) }
+    p.write(std.bytes.Bytes.from_vec(amber.proto.encode(frame)))
+}
+
+priv fn raw_bytes(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let view = std.bytes.of_str(text).view_of()
+    for i in 0..view.len() {
+        out.push(view[i])
+    }
+    out
+}
+
+priv fn Peer.hang_up(move p: Peer) needs { std.os.Libc, amber.host.Native } {
+    let Peer { fd, decoder: _ } = move p
+    amber.daemon.shut_socket(fd)
+    amber.host.Native.close(fd)
+}
+
+// ---- a hub with its link ------------------------------------------------------------
+
+struct Rig {
+    hub: std.sync.Shared<Hub>
+    notes: std.sync.Channel<Note>
+    sink: std.sync.Sink<Note>
+    crew: Crew
+}
+
+priv fn Rig.new(socket: str) -> Rig needs { std.sys.Clock } {
+    let notes: std.sync.Channel<Note> = std.sync.Channel.unbounded<Note>()
+    let sink: std.sync.Sink<Note> = notes.sink()
+    Rig { hub: Hub.new(socket, "/nonexistent"), notes: move notes, sink: move sink, crew: Crew.new() }
+}
+
+priv fn Rig.linked(socket: str) -> Rig needs { std.sys.Clock, std.sys.Threads, std.sys.Fs, std.os.Libc, amber.host.Native } {
+    let rig: Rig = Rig.new(socket)
+    let started: Result<(), amber.Error> = try start_link(rig.hub, rig.sink)
+    assert started.is_ok() // "cannot start the link"
+    rig
+}
+
+/// Ends the link, its writer and any viewer, and joins them all.
+priv fn Rig.finish(move rig: Rig) needs { std.sys.Clock, std.sys.Threads, std.sys.Fs, std.sys.Stdio, std.os.Libc, amber.host.Native } {
+    rig.hub.with { h => h.stop.store(true, .SeqCst) }
+    let waited: u64 = 0u64
+    loop {
+        rig.hub.with { h => h.drop_upstream() }
+        rig.crew.take_in(rig.notes)
+        rig.crew.reap(rig.hub, rig.sink)
+        if rig.crew.running() == 0u64 {
+            break
+        }
+        assert waited < 10000u64 // "a thread of the hub did not end"
+        std.time.sleep(std.time.millis(10))
+        waited += 10u64
+    }
+    let Rig { hub, notes, sink, crew: _ } = move rig
+    sink.release()
+    notes.close_drain { move _note => {} }
+    Hub.release(move hub)
+}
+
+/// One browser message; a viewer it registers is started.
+priv fn Rig.say(rig: Rig, id: u64, text: str) needs { std.sys.Clock, std.sys.Threads, std.sys.Fs, std.sys.Stdio, std.os.Libc, amber.host.Native } {
+    let opened: Option<amber.web.viewer.Spec> = rig.hub.with { h => h.handle_browser(id, text) }
+    if move opened is .Some(spec) {
+        start_viewer(rig.hub, move spec, rig.sink)
+    }
+}
+
+priv fn link_sessions(hub: std.sync.Shared<Hub>) -> u64 {
+    hub.with { h => h.inner.with({ inner => inner.sessions.len() }) }
+}
+
+priv fn link_has_daemon(hub: std.sync.Shared<Hub>) -> bool {
+    hub.with { h => h.inner.with({ inner => inner.daemon.is_some() }) }
+}
+
+priv fn link_fresh(hub: std.sync.Shared<Hub>) -> bool {
+    hub.with { h => h.inner.with({ inner => inner.snapshot_received }) }
+}
+
+priv fn link_write(hub: std.sync.Shared<Hub>, move msg: amber.proto.ControlMsg) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    hub.with { h =>
+        let now: i64 = h.now_ns()
+        h.inner.with { mut inner => write_control(mut inner, msg.clone(), now) }
+    }
+}
+
+priv fn link_pause(ms: i64) needs { std.sys.Clock } {
+    std.time.sleep(std.time.millis(ms))
+}
+
+/// Waits at most `limit_ms` for `done`.
+priv fn link_await(limit_ms: u64, done: || -> bool from { done }) -> bool needs { std.sys.Clock } {
+    let waited: u64 = 0u64
+    while !done() {
+        if waited >= limit_ms {
+            return false
+        }
+        std.time.sleep(std.time.millis(5))
+        waited += 5u64
+    }
+    true
+}
+
+priv fn link_sessions_http(hub: std.sync.Shared<Hub>) -> str {
+    hub.with { h => h.sessions_json() }
+}
+
+priv fn fresh_flag(text: str) -> bool {
+    (json_of(text).get("upstreamFresh") ?? amber.json.Value.Null) is .Bool { v: true }
+}
+
+priv fn member(v: amber.json.Value, key: str) -> amber.json.Value {
+    v.get(key) ?? amber.json.Value.Null
+}
+
+priv fn link_out_text(move out: Out) -> str {
+    match move out {
+        .Text { text } => move text,
+        .Binary { bytes: _ } => {
+            assert false // "expected text"
+            "".clone()
+        }
+    }
+}
+
+// ---- the link itself ---------------------------------------------------------------
+
+test "daemon_link_subscribes_to_sessions_pressure_and_the_memory_guard" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let listener = played_listen()
+            let rig = Rig.linked(listener.path)
+            let peer = listener.accept(5000u64)
+            let frames: Vec<amber.proto.ControlMsg> = []
+            for i in 0..4u64 {
+                frames.push(peer.control())
+            }
+            // Asked first, so that its answer is there before the sessions.
+            assert frames[0u64] == amber.proto.ControlMsg.GetCapabilities
+            assert frames.contains(amber.proto.ControlMsg.WatchSessions)
+            assert frames.contains(amber.proto.ControlMsg.WatchMemoryPressure { version: 2u16 })
+            assert frames.contains(amber.proto.ControlMsg.WatchMemoryGuard { version: 1u16 })
+            rig.finish()
+            peer.hang_up()
+            amber.host.Native.close(listener.fd)
+        }
+    }
+}
+
+// ---- the task manager --------------------------------------------------------------
+
+priv const ASK_TASKS: str = r#"{"t":"tasks","id":1,"open":["a"],"history":false}"#
+priv const END_TASK: str = r#"{"t":"task-action","id":1,"name":"a","pid":41,"startTime":7,"wholeTree":false,"action":"end"}"#
+
+/// A linked hub whose daemon has told its features and one session, `a`.
+struct Played {
+    rig: Rig
+    peer: Peer
+    listener: i32
+}
+
+priv fn Played.start(feature: str) -> Played needs { std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Clock, std.sys.Threads, std.sys.Fs, std.os.Libc, amber.host.Native } {
+    let listener = played_listen()
+    let rig = Rig.linked(listener.path)
+    let peer = listener.accept(5000u64)
+    let features: Vec<str> = [feature.clone()]
+    peer.send(.Capabilities { features: move features })
+    peer.send(.Sessions { sessions: hub_one("a", "shell") })
+    let hub = rig.hub.share()
+    assert link_await(5000u64, { => link_fresh(hub) }) // "the hub never got the sessions"
+    Hub.release(move hub)
+    Played { rig: move rig, peer: move peer, listener: listener.fd }
+}
+
+priv fn Played.finish(move p: Played) needs { std.sys.Clock, std.sys.Threads, std.sys.Fs, std.sys.Stdio, std.os.Libc, amber.host.Native } {
+    let Played { rig, peer, listener } = move p
+    rig.finish()
+    peer.hang_up()
+    amber.host.Native.close(listener)
+}
+
+priv fn Played.browser(p: Played) -> Tab needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let tab = Tab.open(p.rig.hub)
+    let _sessions = tab.receive()
+    tab
+}
+
+/// The number of the next request for the task manager.
+priv fn Played.next_request(mut p: Played) -> u64 needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    loop {
+        match p.peer.control() {
+            .GetTasks { request_id, open: _, history: _ } => return request_id,
+            .TaskAction { request_id, pane: _, pid: _, start_time: _, whole_tree: _, action: _ } => return request_id,
+            _ => {}
+        }
+    }
+    0u64
+}
+
+priv fn Played.requests_so_far(mut p: Played) -> u64 needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    std.time.sleep(std.time.millis(100))
+    let count: u64 = 0u64
+    loop {
+        let found: Option<amber.proto.Frame> = p.peer.try_next(0u64)
+        let .Some(frame) = move found else { break }
+        if frame is .Control(msg) {
+            match msg {
+                .GetTasks { request_id: _, open: _, history: _ } => count += 1u64,
+                .TaskAction { request_id: _, pane: _, pid: _, start_time: _, whole_tree: _, action: _ } => count += 1u64,
+                _ => {}
+            }
+        }
+    }
+    count
+}
+
+priv fn Played.list(p: Played, request_id: u64, source: str) needs { std.sys.Net, std.os.Libc } {
+    let report: amber.tasks.TasksReport = std.Default.default()
+    report.source = source.clone()
+    p.peer.send(.Tasks { request_id, report: move report })
+}
+
+priv fn json_out(tab: Tab) -> amber.json.Value needs { std.sys.Clock } {
+    json_of(tab.text())
+}
+
+test "each_browser_gets_only_its_own_task_answers" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let daemon = Played.start(amber.proto.FEATURE_TASK_MANAGER)
+            let one = daemon.browser()
+            let two = daemon.browser()
+            let gone = daemon.browser()
+            // All of them use the same number.
+            daemon.rig.say(one.id, ASK_TASKS)
+            let first = daemon.next_request()
+            daemon.rig.say(two.id, ASK_TASKS)
+            let second = daemon.next_request()
+            daemon.rig.say(gone.id, ASK_TASKS)
+            let third = daemon.next_request()
+            daemon.rig.hub.with { h => h.remove_client(gone.id) }
+
+            daemon.list(third, "for nobody")
+            daemon.list(second, "for two")
+            daemon.list(first, "for one")
+            let answers: [amber.json.Value; 2] = [json_out(one), json_out(two)]
+            let sources: [str; 2] = ["for one", "for two"]
+            for i in 0..2u64 {
+                assert member(answers[i], "t").as_str() == .Some("tasks")
+                assert member(answers[i], "id").as_u64() == .Some(1u64)
+                assert member(member(answers[i], "report"), "source").as_str() == .Some(sources[i].clone())
+            }
+            assert one.quiet() // "someone else's answer"
+            assert two.quiet() // "someone else's answer"
+            assert gone.quiet()
+
+            daemon.rig.say(two.id, END_TASK)
+            let request_id = daemon.next_request()
+            daemon.peer.send(.TaskActionDone { request_id, reached: 1, error: .None })
+            assert json_out(two).to_compact() == hub_canon(r#"{"t":"task-action-done","id":1,"reached":1,"error":null}"#)
+            assert one.quiet()
+            one.close()
+            two.close()
+            gone.close()
+            daemon.finish()
+        }
+    }
+}
+
+test "a_browser_has_at_most_four_task_requests_open" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let daemon = Played.start(amber.proto.FEATURE_TASK_MANAGER)
+            let busy = daemon.browser()
+            let other = daemon.browser()
+            daemon.rig.say(busy.id, ASK_TASKS)
+            let first = daemon.next_request()
+            for i in 0..5u64 {
+                daemon.rig.say(busy.id, ASK_TASKS)
+            }
+            assert daemon.requests_so_far() == 3u64
+            // Nobody is left to wonder whether an action happened.
+            daemon.rig.say(busy.id, END_TASK)
+            assert member(json_out(busy), "error").as_str() == .Some("Amber is busy right now. Nothing was done.")
+            assert daemon.requests_so_far() == 0u64
+            daemon.rig.say(other.id, ASK_TASKS)
+            assert daemon.requests_so_far() == 1u64 // "others aren't held up"
+            daemon.list(first, "x")
+            let _answer = json_out(busy)
+            daemon.rig.say(busy.id, ASK_TASKS)
+            assert daemon.requests_so_far() == 1u64 // "an answer makes room"
+
+            // So does time: the daemon leaves out answers when it has too much
+            // to do.
+            daemon.rig.hub.with { h =>
+                let old: i64 = h.now_ns() - TASK_ANSWER_WITHIN_MS.to_i64() * 1_000_000i64
+                h.inner.with { mut inner =>
+                    for (number, request) in inner.task_requests.entries_cloned() {
+                        let aged: TaskRequest = TaskRequest { client: request.client, id: request.id, is_action: request.is_action, since_ns: old }
+                        inner.task_requests.insert(number, aged)
+                    }
+                }
+            }
+            daemon.rig.say(busy.id, ASK_TASKS)
+            assert daemon.requests_so_far() == 1u64
+            busy.close()
+            other.close()
+            daemon.finish()
+        }
+    }
+}
+
+test "a_daemon_without_a_task_manager_is_not_asked" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let daemon = Played.start("capabilities")
+            let tab = daemon.browser()
+            daemon.rig.say(tab.id, ASK_TASKS)
+            assert json_out(tab).to_compact() == hub_canon(r#"{"t":"tasks","id":1,"unavailable":true}"#)
+            daemon.rig.say(tab.id, END_TASK)
+            assert member(json_out(tab), "error").as_str() == .Some("This version of Amber has no task manager yet.")
+            assert daemon.requests_so_far() == 0u64
+            tab.close()
+            daemon.finish()
+        }
+    }
+}
+
+test "an_action_is_answered_when_the_daemon_goes_away" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let daemon = Played.start(amber.proto.FEATURE_TASK_MANAGER)
+            let tab = daemon.browser()
+            daemon.rig.say(tab.id, r#"{"t":"task-action","id":1,"name":"closed","pid":41,"startTime":7,"wholeTree":false,"action":"end"}"#)
+            assert member(json_out(tab), "error").as_str() == .Some("That pane is closed.")
+
+            daemon.rig.say(tab.id, ASK_TASKS)
+            let _list = daemon.next_request()
+            daemon.rig.say(tab.id, END_TASK)
+            let _action = daemon.next_request()
+            let _ = try std.os.Libc.shutdown(daemon.peer.fd, 2i32)
+            assert json_out(tab).to_compact() == hub_canon(r#"{"t":"upstream","fresh":false}"#)
+            assert json_out(tab).to_compact() == hub_canon(r#"{"t":"task-action-done","id":1,"reached":0,"error":"The connection to Amber was lost. Check whether it worked."}"#)
+            // Nothing is sent while there is no connection, and that is said.
+            daemon.rig.say(tab.id, END_TASK)
+            assert member(json_out(tab), "error").as_str() == .Some("Amber isn't connected right now. Nothing was done.")
+            assert daemon.rig.hub.with({ h => h.inner.with({ inner => inner.task_requests.len() }) }) == 0u64
+            tab.close()
+            daemon.finish()
+        }
+    }
+}
+
+// ---- drops and reconnects -----------------------------------------------------------
+
+test "quick_daemon_drops_keep_sessions_and_drop_watch_sessions" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            // Two links that die at once are the live watcher-queue eviction. The
+            // browser must not see `sessions:[]` or "daemon unreachable" from
+            // them, and the third link must not send WatchSessions.
+            let listener = played_listen()
+            let rig = Rig.linked(listener.path)
+            let conn = listener.accept(5000u64)
+            for i in 0..3u64 {
+                let _frame = conn.next()
+            }
+            conn.send(.Sessions { sessions: hub_one("amber-1-1-0-a", "shell") })
+            let watched = rig.hub.share()
+            assert link_await(5000u64, { => link_sessions(watched) > 0u64 }) // "hub never learned the session"
+            Hub.release(move watched)
+            let tab = Tab.open(rig.hub)
+            let text: str = tab.text()
+            assert text.contains("amber-1-1-0-a")
+            assert fresh_flag(text)
+            conn.hang_up()
+
+            let conn2 = listener.accept(5000u64)
+            let saw_watch: bool = false
+            let saw_pressure: bool = false
+            for i in 0..4u64 {
+                match conn2.control() {
+                    .GetCapabilities => {}
+                    .WatchSessions => saw_watch = true,
+                    .WatchMemoryPressure { version: 2u16 } => saw_pressure = true,
+                    .WatchMemoryGuard { version: 1u16 } => {}
+                    _ => assert false, // "unexpected second-link frame"
+                }
+            }
+            assert saw_watch && saw_pressure // "one quick drop must still watch sessions"
+            assert json_out(tab).to_compact() == hub_canon(r#"{"t":"upstream","fresh":false}"#)
+
+            // The replacement writer is connected, but has sent no full list.
+            let joining = Tab.open(rig.hub)
+            let cached: amber.json.Value = json_out(joining)
+            assert member(cached, "upstreamFresh") is .Bool { v: false }
+            assert cached.to_compact().contains("\"name\":\"amber-1-1-0-a\"")
+            assert !fresh_flag(link_sessions_http(rig.hub))
+            rig.say(joining.id, r#"{"t":"kill","name":"amber-1-1-0-a"}"#)
+            assert joining.text().contains("daemon unreachable")
+            // The list doubles as recovery confirmation after an outage: even an
+            // unchanged one must reach the clients on the new connection.
+            conn2.send(.Sessions { sessions: hub_one("amber-1-1-0-a", "shell") })
+            let recovered: str = tab.text()
+            assert recovered.contains("amber-1-1-0-a")
+            assert fresh_flag(recovered)
+            assert fresh_flag(joining.text())
+            assert fresh_flag(link_sessions_http(rig.hub))
+            conn2.hang_up()
+
+            let conn3 = listener.accept(5000u64)
+            let frames: Vec<amber.proto.ControlMsg> = []
+            let timer: std.time.Timer = std.time.Timer.start()
+            while timer.elapsed_ms() < 700u64 {
+                let found: Option<amber.proto.Frame> = conn3.try_next(100u64)
+                let .Some(frame) = move found else { continue }
+                if frame is .Control(msg) {
+                    frames.push(msg.clone())
+                }
+            }
+            assert frames.contains(amber.proto.ControlMsg.WatchMemoryPressure { version: 2u16 }) // "third link dropped pressure watch"
+            assert frames.contains(amber.proto.ControlMsg.WatchMemoryGuard { version: 1u16 })
+            assert !frames.contains(amber.proto.ControlMsg.WatchSessions) // "third link still subscribed"
+
+            let quiet: std.time.Timer = std.time.Timer.start()
+            while quiet.elapsed_ms() < 300u64 {
+                let found: Option<Out> = tab.take()
+                if move found is .Some(out) {
+                    let pushed: str = link_out_text(move out)
+                    assert !pushed.contains("daemon unreachable")
+                    let value: amber.json.Value = json_of(pushed)
+                    if member(value, "t").as_str() == .Some("sessions") {
+                        let rows: amber.json.Value = member(value, "sessions")
+                        assert rows is .List { items: _ }
+                        if rows is .List { items } {
+                            assert items.len() > 0u64 // "daemon drop published an empty session list"
+                        }
+                    }
+                } else {
+                    link_pause(20)
+                }
+            }
+            assert link_sessions(rig.hub) == 1u64
+            tab.close()
+            joining.close()
+            rig.finish()
+            conn3.hang_up()
+            amber.host.Native.close(listener.fd)
+        }
+    }
+}
+
+test "failed_daemon_write_wakes_reader_and_reconnects" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let listener = played_listen()
+            let rig = Rig.linked(listener.path)
+            let first = listener.accept(5000u64)
+            let _capabilities = first.next()
+            let _watch = first.next()
+
+            let _ = try std.os.Libc.shutdown(first.fd, 0i32)
+            assert link_has_daemon(rig.hub)
+            link_write(rig.hub, .WatchSessions)
+            // The enqueued frame fails on the writer thread, whose hook then
+            // drops the handle and shuts the socket down to wake the reader.
+            let watched = rig.hub.share()
+            assert link_await(2000u64, { => !link_has_daemon(watched) }) // "failed upstream writer never dropped the daemon handle"
+            Hub.release(move watched)
+            // The reader is not blocked: the link connects again.
+            let second = listener.accept(2000u64)
+            rig.finish()
+            first.hang_up()
+            second.hang_up()
+            amber.host.Native.close(listener.fd)
+        }
+    }
+}
+
+/// A wedged upstream writer must not stall unrelated hub work, overload must
+/// withdraw freshness at once, and nothing queued behind the stuck frame may be
+/// sent after the link is torn down.
+test "backpressured_upstream_never_blocks_hub_and_overload_invalidates" {
+    provide { std.sys.Host, std.os.Libc } {
+        provide { std.sys.Threads.Live } {
+            let hub = hub_borrowing([])
+            let tab = Tab.open(hub)
+            tab.greeted()
+            hub_frame(hub, .Sessions { sessions: hub_one("amber-1-1-0-a", "shell") })
+            let _pushed = tab.receive()
+            hub.with { h => h.inner.with({ mut inner => inner.clients[0u64].open = .Some("amber-1-1-0-a") }) }
+
+            let link = amber.web.upstream.Link.spawn(77u64, amber.web.upstream.Limits { max_msgs: 2u64, max_bytes: 1048576u64, max_age_ms: 30000u64, write_timeout_ms: 200u64 }, false)
+            hub.with { h =>
+                h.inner.with { mut inner =>
+                    let old: Option<amber.web.upstream.Handle> = std.mem.replace(mut inner.daemon, .Some(link.handle.duplicate()))
+                    if move old is .Some(previous) {
+                        amber.web.upstream.Handle.release(move previous)
+                    }
+                    inner.snapshot_received = true
+                }
+            }
+
+            link_input(hub, tab.id, 97u8)
+            link_input(hub, tab.id, 98u8)
+            link.wait_entered(1u64)
+            assert link.handle.stats().msgs == 2u64 // "in-flight + queued, both charged"
+
+            // Unrelated hub work completes while the writer is wedged.
+            let body: str = link_sessions_http(hub)
+            assert body.contains("amber-1-1-0-a")
+            assert body.contains("\"upstreamFresh\":true")
+
+            // The next input overloads the tiny queue: explicit disconnect, and
+            // freshness withdrawn while the writer is still stalled.
+            link_input(hub, tab.id, 99u8)
+            assert !link_has_daemon(hub) // "overloaded upstream must leave the hub now"
+            assert !link_fresh(hub) // "freshness must invalidate promptly"
+            assert !fresh_flag(link_sessions_http(hub))
+            assert json_out(tab).to_compact() == hub_canon(r#"{"t":"upstream","fresh":false}"#)
+
+            // Input on a stale link is gated off entirely, never queued.
+            link_input(hub, tab.id, 100u8)
+
+            link.release_writes()
+            link.await_done()
+            let held: Vec<u8> = Vec.filled(8u64, 97u8)
+            let expected: amber.proto.Frame = .Data { session: "amber-1-1-0-a", bytes: move held }
+            // Only the frame in flight may complete.
+            assert link.written() == amber.proto.encode(expected)
+            assert link.shutdowns() == 1u64
+            assert link.failures() == 1u64
+            assert link.handle.stats() == (amber.web.upstream.Stats { msgs: 0u64, bytes: 0u64, oldest_age_ms: .None }) // "overload must release every upstream reservation"
+            link.finish()
+            tab.close()
+            Hub.release(move hub)
+        }
+    }
+}
+
+priv fn link_input(hub: std.sync.Shared<Hub>, id: u64, byte: u8) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let bytes: Vec<u8> = Vec.filled(8u64, byte)
+    hub.with { h => h.input(id, bytes.clone()) }
+}
+
+struct WriterJob {
+    state: std.sync.Shared<amber.web.upstream.State>
+    hub: std.sync.Shared<Hub>
+    failures: std.sync.Shared<std.sync.Atomic<u64>>
+    fd: i32
+    generation: u64
+}
+
+priv fn release_count(move c: std.sync.Shared<std.sync.Atomic<u64>>) {
+    c.release_with { move v => let _ = std.sync.Atomic.into_inner(move v) }
+}
+
+priv fn job_write(fd: i32, bytes: [u8]) -> Option<str> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let copy: std.bytes.Bytes = std.bytes.Bytes.new()
+    copy.push_bytes(bytes)
+    let wrote: Result<(), amber.Error> = try amber.daemon.write_bounded(fd, copy, 1000u64)
+    match move wrote {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e.message.clone()),
+    }
+}
+
+priv fn run_writer_job(move job: WriterJob) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let WriterJob { state, hub, failures, fd, generation } = move job
+    state.with { s =>
+        amber.web.upstream.run_writer(
+            s,
+            { |bytes, _timeout| job_write(fd, bytes) },
+            { => amber.daemon.shut_socket(fd) },
+            { =>
+                let _ = failures.with({ f => f.fetch_add(1u64, .SeqCst) })
+                hub.with { h => h.drop_generation(generation) }
+            },
+        )
+    }
+    amber.web.upstream.State.release(move state)
+    Hub.release(move hub)
+    release_count(move failures)
+}
+
+struct ReaderJob {
+    hub: std.sync.Shared<Hub>
+    done: std.sync.Sink<u8>
+    fd: i32
+}
+
+priv fn run_reader_job(move job: ReaderJob) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let ReaderJob { hub, done, fd } = move job
+    hub.with { h => h.read_loop(fd) }
+    let _ = done.send(1u8)
+    done.release()
+    Hub.release(move hub)
+}
+
+/// Installs a fresh writer of `generation` on `fd` and runs it on a thread.
+priv fn link_writer(
+    hub: std.sync.Shared<Hub>,
+    failures: std.sync.Shared<std.sync.Atomic<u64>>,
+    fd: i32,
+    generation: u64,
+    mut threads: Vec<std.sys.Thread<()>>,
+) needs { std.sys.Clock, std.sys.Threads, std.sys.Net, std.sys.Stdio, std.os.Libc } {
+    let handle: amber.web.upstream.Handle = amber.web.upstream.Handle.new(generation, amber.web.upstream.Limits.production(1000u64))
+    let job: WriterJob = WriterJob { state: handle.state(), hub: hub.share(), failures: failures.share(), fd, generation }
+    hub.with { h =>
+        h.inner.with { mut inner =>
+            let old: Option<amber.web.upstream.Handle> = std.mem.replace(mut inner.daemon, .Some(handle.duplicate()))
+            if move old is .Some(previous) {
+                amber.web.upstream.Handle.release(move previous)
+            }
+        }
+    }
+    amber.web.upstream.Handle.release(move handle)
+    match std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, { move j => run_writer_job(move j) }) {
+        .Ok(thread) => threads.push_linear(move thread),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move e
+            assert false // "could not start the writer"
+            let WriterJob { state, hub: held, failures: counted, fd: _, generation: _ } = move arg
+            amber.web.upstream.State.release(move state)
+            Hub.release(move held)
+            release_count(move counted)
+        }
+    }
+}
+
+/// Disconnecting a link's writer wakes its blocked reader, the hook invalidates
+/// the hub's generation, and a replacement serves only new frames.
+test "upstream_disconnect_wakes_reader_and_replacement_writer_serves" {
+    provide { std.sys.Host, std.os.Libc } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let listener = played_listen()
+            let hub = hub_borrowing([])
+            let failures: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+            let web_end: i32 = link_connect(listener.path)
+            let peer = listener.accept(5000u64)
+            let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+            link_writer(hub, failures, web_end, 41u64, mut threads)
+            hub.with { h => h.inner.with({ mut inner => inner.snapshot_received = true }) }
+
+            let done: std.sync.Channel<u8> = std.sync.Channel.unbounded<u8>()
+            let reader: ReaderJob = ReaderJob { hub: hub.share(), done: done.sink(), fd: web_end }
+            match std.sys.Thread.spawn(move reader, std.sys.Thread.Options {}, { move j => run_reader_job(move j) }) {
+                .Ok(thread) => threads.push_linear(move thread),
+                .Err(e) => {
+                    let std.sys.Thread.SpawnError { arg, error: _ } = move e
+                    assert false // "could not start the reader"
+                    let ReaderJob { hub: held, done: sink, fd: _ } = move arg
+                    sink.release()
+                    Hub.release(move held)
+                }
+            }
+            link_write(hub, .WatchSessions)
+            assert peer.control() == amber.proto.ControlMsg.WatchSessions
+
+            hub.with { h =>
+                h.inner.with { inner =>
+                    if inner.daemon is .Some(handle) {
+                        handle.disconnect()
+                    }
+                }
+            }
+            // The reader half must not stay blocked.
+            assert done.recv_timeout(2_000_000_000u64).is_ok()
+            let watched = hub.share()
+            let counted = failures.share()
+            assert link_await(2000u64, { => !link_has_daemon(watched) && counted.with({ f => f.load(.SeqCst) }) == 1u64 }) // "writer/hook teardown never settled"
+            Hub.release(move watched)
+            release_count(move counted)
+            assert failures.with({ f => f.load(.SeqCst) }) == 1u64
+            assert !link_fresh(hub)
+
+            let web_end2: i32 = link_connect(listener.path)
+            let peer2 = listener.accept(5000u64)
+            link_writer(hub, failures, web_end2, 42u64, mut threads)
+            link_write(hub, .WatchMemoryPressure { version: 2u16 })
+            assert peer2.control() == amber.proto.ControlMsg.WatchMemoryPressure { version: 2u16 }
+            assert peer2.try_next(300u64).is_none() // "dead link's frames must not replay"
+
+            hub.with { h => h.drop_upstream() }
+            assert std.os.term_poll(peer2.fd, std.os.POLLIN, 2000i32) > 0i32 // "replacement writer never exited"
+            threads.drain_with { move t => t.join() }
+            done.close_drain { move _v => {} }
+            peer.hang_up()
+            peer2.hang_up()
+            amber.host.Native.close(web_end)
+            amber.host.Native.close(web_end2)
+            amber.host.Native.close(listener.fd)
+            release_count(move failures)
+            Hub.release(move hub)
+        }
+    }
+}
+
+priv fn link_connect(path: str) -> i32 needs { std.sys.Unix, std.os.Libc } {
+    let opened: Result<std.os.Fd, std.sys.IoError> = try amber.transport.connect(path)
+    let fd: i32 = match move opened {
+        .Ok(found) => std.os.into_raw(move found),
+        .Err(_) => {
+            assert false // "cannot connect"
+            -1i32
+        }
+    }
+    let _nonblocking = try std.os.fcntl_nonblocking(fd, true)
+    fd
+}
+
+test "daemon_link_skips_unknown_control_and_keeps_decoding" {
+    provide { std.sys.Host, std.os.Libc } {
+        provide { amber.host.Native } {
+            let listener = played_listen()
+            let hub = hub_borrowing([])
+            let web_end: i32 = link_connect(listener.path)
+            let peer = listener.accept(5000u64)
+
+            let json = r#"{"FutureDaemonEvent":{"version":2}}"#
+            let unknown: std.bytes.Bytes = std.bytes.Bytes.new()
+            unknown.push_u32_be((json.len() + 1u64).to_u32())
+            unknown.push_byte(0u8)
+            unknown.push_str(json)
+            peer.write(unknown)
+            peer.send(.Sessions { sessions: hub_one("still-connected", "shell") })
+            peer.hang_up()
+            hub.with { h => h.read_loop(web_end) }
+
+            assert hub.with({ h => h.inner.with({ inner => inner.sessions[0u64].name.clone() }) }) == "still-connected"
+            amber.host.Native.close(web_end)
+            amber.host.Native.close(listener.fd)
+            Hub.release(move hub)
+        }
+    }
+}
+
+// ---- viewers over a daemon that restarts --------------------------------------------
+
+/// The marker for `name`, then the one binary frame that must follow it.
+priv fn next_backlog(tab: Tab, name: str) -> (amber.json.Value, Vec<u8>) needs { std.sys.Clock } {
+    let marker: amber.json.Value = amber.json.Value.Null
+    loop {
+        if tab.receive() is .Text { text } {
+            let value: amber.json.Value = json_of(text)
+            if member(value, "t").as_str() == .Some("backlog") && member(value, "name").as_str() == .Some(name.clone()) {
+                marker = move value
+                break
+            }
+        }
+    }
+    let payload: Vec<u8> = []
+    match tab.receive() {
+        .Binary { bytes } => payload = bytes.clone(),
+        .Text { text: _ } => assert false, // "expected the backlog payload right after its marker"
+    }
+    (move marker, move payload)
+}
+
+/// Both links reconnect on their own, in either order: answers the viewer's new
+/// connection and the resume it asked for, and the other one to hang up later.
+struct Reconnected {
+    viewer: Peer
+    control: Peer
+    resume: Option<amber.proto.AttachResume>
+}
+
+priv fn reconnected(listener: PlayedListener) -> Reconnected needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc, amber.host.Native } {
+    let a: Peer = listener.accept(5000u64)
+    let b: Peer = listener.accept(5000u64)
+    let first: Option<amber.proto.AttachResume> = attach_of(mut a, "s1")
+    let second: Option<amber.proto.AttachResume> = attach_of(mut b, "s1")
+    if first.is_some() {
+        Reconnected { viewer: move a, control: move b, resume: move first }
+    } else {
+        assert second.is_some() // "viewer never reconnected on its own"
+        Reconnected { viewer: move b, control: move a, resume: move second }
+    }
+}
+
+priv fn attach_of(mut p: Peer, name: str) -> Option<amber.proto.AttachResume> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    match p.control() {
+        .Attach { name: asked, raw_client: _, preview: _, resume } => if asked == name { resume } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn backlog_note(epoch: u64, end_offset: u64, full: bool) -> amber.proto.ControlMsg {
+    .AttachBacklog { name: "s1", epoch: amber.proto.Epoch { value: epoch }, end_offset, full }
+}
+
+priv fn pair(r: Option<amber.proto.AttachResume>) -> (u64, u64) {
+    match r {
+        .Some(found) => (found.epoch.value, found.offset),
+        .None => (999u64, 999u64),
+    }
+}
+
+/// When the DAEMON restarts with no browser event, the viewer's own connection
+/// reconnects and its replay arrives tagged like the first one.
+test "daemon_reconnect_reattach_tags_its_backlog_reply" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let listener = played_listen()
+            let rig = Rig.linked(listener.path)
+            let control = listener.accept(5000u64)
+            control.send(.Sessions { sessions: hub_one("s1", "shell") })
+            let watched = rig.hub.share()
+            assert link_await(5000u64, { => link_sessions(watched) > 0u64 }) // "hub never learned about s1"
+            Hub.release(move watched)
+
+            let tab = Tab.open(rig.hub)
+            assert tab.text().contains("\"t\":\"sessions\"")
+            rig.say(tab.id, r#"{"t":"open","name":"s1"}"#)
+            // A PRIVATE connection, answered as the real daemon does.
+            let viewer = listener.accept(5000u64)
+            assert attach_of(mut viewer, "s1").is_some()
+            viewer.send(backlog_note(1u64, 13u64, true))
+            viewer.output("s1", "first-backlog")
+            let (_marker, payload) = next_backlog(tab, "s1")
+            assert payload == raw_bytes("first-backlog")
+
+            control.hang_up()
+            viewer.hang_up()
+            let again: Reconnected = reconnected(listener)
+            let Reconnected { viewer: viewer2, control: control2, resume: _ } = move again
+            viewer2.send(backlog_note(1u64, 23u64, true))
+            viewer2.output("s1", "replayed-after-restart")
+            let (_marker, payload) = next_backlog(tab, "s1")
+            assert payload == raw_bytes("replayed-after-restart")
+
+            rig.hub.with { h => h.remove_client(tab.id) }
+            tab.close()
+            rig.finish()
+            viewer2.hang_up()
+            control2.hang_up()
+            amber.host.Native.close(listener.fd)
+        }
+    }
+}
+
+/// A reconnect must not present the browser's first cursor again: the daemon
+/// would replay the delta a second time into an appending terminal.
+test "viewer_reconnect_after_negotiated_attach_forces_full_replay" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let listener = played_listen()
+            let rig = Rig.linked(listener.path)
+            let control = listener.accept(5000u64)
+            control.send(.Sessions { sessions: hub_one("s1", "shell") })
+            let watched = rig.hub.share()
+            assert link_await(5000u64, { => link_sessions(watched) > 0u64 }) // "hub never learned about s1"
+            Hub.release(move watched)
+
+            let tab = Tab.open(rig.hub)
+            assert tab.text().contains("\"t\":\"sessions\"")
+            rig.say(tab.id, r#"{"t":"open","name":"s1","cursor":{"epoch":"9","offset":5}}"#)
+            let viewer = listener.accept(5000u64)
+            // First attach: the negotiated cursor rides along verbatim.
+            assert pair(attach_of(mut viewer, "s1")) == (9u64, 5u64)
+            viewer.send(backlog_note(9u64, 13u64, false))
+            viewer.output("s1", "delta-tail")
+
+            let (marker, payload) = next_backlog(tab, "s1")
+            assert member(marker, "full") is .Bool { v: false }
+            assert member(marker, "epoch").as_str() == .Some("9")
+            assert member(marker, "endOffset").as_u64() == .Some(13u64)
+            assert payload == raw_bytes("delta-tail")
+
+            control.hang_up()
+            viewer.hang_up()
+            let again: Reconnected = reconnected(listener)
+            let Reconnected { viewer: viewer2, control: control2, resume } = move again
+            // THE regression assertion.
+            assert pair(resume) == (0u64, 0u64) // "reconnect resent the stale initial cursor"
+            viewer2.send(backlog_note(9u64, 29u64, true))
+            viewer2.output("s1", "full-history-again")
+
+            let (marker, payload) = next_backlog(tab, "s1")
+            assert member(marker, "full") is .Bool { v: true }
+            assert member(marker, "epoch").as_str() == .Some("9")
+            assert member(marker, "endOffset").as_u64() == .Some(29u64)
+            assert payload == raw_bytes("full-history-again")
+
+            rig.hub.with { h => h.remove_client(tab.id) }
+            tab.close()
+            rig.finish()
+            viewer2.hang_up()
+            control2.hang_up()
+            amber.host.Native.close(listener.fd)
+        }
+    }
+}
+
+test "a_trapped_viewer_leaves_no_socket_open_when_its_browser_left_first" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys, amber.assets.Embedded } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let rig: Rig = Rig.new("/nonexistent/d.sock")
+            let added: Added = rig.hub.with { h => h.add_client() }
+            let Added { id, outbox } = move added
+            let spec: amber.web.viewer.Spec = rig.hub.with { h => h.inner.with({ mut inner => h.register_viewer(mut inner, id, "a", .None) }) }
+            let wire: std.sync.Shared<amber.web.wire.Wire> = spec.wire()
+            let listener: i32 = bare_fd(move (try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})))
+            let flag: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+            // The thread's daemon socket: any open descriptor will do.
+            assert wire.with { w => w.replace(listener, flag) }
+            // It trapped, and the browser went before main looked.
+            rig.hub.with { h => h.remove_client(id) }
+            rig.hub.with { h => h.viewer_trapped(id, 1u64) }
+            assert wire.with { w => w.raw() } == -1i32
+            amber.web.viewer.Spec.release(move spec)
+            amber.web.wire.Wire.release(move wire)
+            Outbox.release(move outbox)
+            let _ = flag.into_inner()
+            rig.finish()
+        }
+    }
+}
+
+// Rust's viewer threads are detached and freed as they end. Here an ended one
+// keeps its stack until main joins it, so how long main sleeps bounds how many
+// a browser that opens panes in a loop can pile up.
+test "main_looks_for_finished_threads_often_while_threads_come_and_go" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys, amber.assets.Embedded } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let rig: Rig = Rig.new("/nonexistent/d.sock")
+            assert rig.crew.wait_ms() == 200i32
+            let started: Result<(), amber.Error> = try launch("web-conn", amber.host.Work.Probe { probe: amber.host.Probe.Echo { value: 0u32 } }, [], .Conn { conn: 1u64 }, rig.sink)
+            assert started.is_ok()
+            rig.crew.take_in(rig.notes)
+            assert rig.crew.wait_ms() == 10i32
+            // The browser only watches now.
+            for _i in 0..100u64 {
+                rig.crew.take_in(rig.notes)
+            }
+            assert rig.crew.wait_ms() == 200i32
+            rig.finish()
+        }
+    }
+}

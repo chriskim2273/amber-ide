@@ -1,0 +1,68 @@
+/// A browser's non-blocking socket: reads with the limit Rust's has, writes
+/// that give up only when the peer takes nothing for a whole timeout.
+namespace amber.web
+
+const TIMED_OUT: str = "Resource temporarily unavailable (os error 11)"
+
+/// One read of at most `max` bytes. 0 at the end of the stream. `timeout_ms`
+/// 0 waits for ever.
+pub fn recv_some(fd: i32, mut into: std.bytes.Bytes, max: u64, timeout_ms: u64) -> u64 needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { amber.Error } {
+    if timeout_ms > 0u64 {
+        let timer: std.time.Timer = std.time.Timer.start()
+        loop {
+            let left: u64 = timeout_ms.saturating_sub(timer.elapsed_ms())
+            if left == 0u64 {
+                fail amber.Error { message: TIMED_OUT.clone() }
+            }
+            if std.os.term_poll(fd, std.os.POLLIN, std.num.min(left, 1_000_000u64).to_i32()) > 0i32 {
+                break
+            }
+        }
+    }
+    match amber.daemon.read_wait(fd, mut into, max) {
+        .Got { n } => n,
+        .Ended => 0u64,
+        .Failed { message } => fail amber.Error { message: message.clone() },
+    }
+}
+
+priv fn send_once(fd: i32, bytes: std.bytes.Bytes, from: u64) -> Result<u64, std.sys.IoError> needs { std.sys.Net, std.os.Libc } {
+    // Lent for the one call: the number stays the caller's.
+    let lent: std.os.Fd = std.os.from_raw(fd)
+    let sent: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(lent, bytes, from)
+    let _ = std.os.into_raw(move lent)
+    move sent
+}
+
+/// Writes all of `bytes`. `stall_ms` restarts with every byte the peer takes,
+/// so a slow phone still gets a 2 MiB replay; 0 waits for ever.
+pub fn send_all(fd: i32, bytes: std.bytes.Bytes, stall_ms: u64) needs { std.sys.Net, std.os.Libc } fails { amber.Error } {
+    let from: u64 = 0u64
+    while from < bytes.len() {
+        match send_once(fd, bytes, from) {
+            .Ok(n) => {
+                if n == 0u64 {
+                    fail amber.Error { message: "failed to write whole buffer" }
+                }
+                from = from.saturating_add(n)
+            }
+            .Err(e) => {
+                match e.kind {
+                    .WouldBlock => {
+                        let bound: i32 = if stall_ms == 0u64 { -1i32 } else { std.num.min(stall_ms, 1_000_000u64).to_i32() }
+                        let ready: i32 = std.os.term_poll(fd, std.os.POLLOUT, bound)
+                        if ready == 0i32 {
+                            fail amber.Error { message: TIMED_OUT.clone() }
+                        }
+                    }
+                    .Other(code) => {
+                        if code != std.os.EINTR {
+                            fail amber.Error { message: "${e}" }
+                        }
+                    }
+                    _ => fail amber.Error { message: "${e}" },
+                }
+            }
+        }
+    }
+}

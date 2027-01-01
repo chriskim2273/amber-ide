@@ -1,0 +1,170 @@
+/// `amber top`: what it asks the daemon before it shows anything. Without a
+/// terminal it prints one table, like `--once`.
+namespace amber.top
+
+const DAEMON_REPLY_TIMEOUT_MS: u64 = 5000u64
+const PROBE_TIMEOUT_MS: u64 = 3000u64
+
+struct Link {
+    fd: i32
+    decoder: amber.proto.Decoder
+}
+
+fn Link.send(l: Link, move message: amber.proto.ControlMsg) needs { amber.tty.Sys } fails { amber.Error } {
+    let bytes = amber.proto.encode(amber.proto.Frame.Control(move message))
+    amber.tty.write_all(l.fd, bytes.view_of())?
+}
+
+fn kind_of(message: amber.proto.ControlMsg) -> str {
+    match message {
+        .Capabilities { .. } => "Capabilities",
+        .Sessions { .. } => "Sessions",
+        .Tasks { .. } => "Tasks",
+        .Error { .. } => "Error",
+        _ => "",
+    }
+}
+
+/// Reads until a message of one of the kinds in `want`. Silence is meaningful
+/// (an older daemon), so nothing is retried.
+fn Link.reply(mut l: Link, timeout_ms: u64, want: [str]) -> amber.proto.ControlMsg needs { amber.tty.Sys, std.sys.Clock } fails { amber.Error } {
+    let clock = std.time.Timer.start()
+    let buf: Vec<u8> = Vec.filled<u8>(8192, 0u8)
+    loop {
+        if l.decoder.next_frame()? is .Some(frame) {
+            if move frame is .Control(message) {
+                let kind = kind_of(message)
+                for i in 0..want.len() {
+                    if want[i] == kind {
+                        return message
+                    }
+                }
+            }
+            continue
+        }
+        let spent = clock.elapsed_ms()
+        if spent >= timeout_ms {
+            fail amber.Error { message: "timed out waiting for the daemon's reply — is it older than this command? restart amber and retry" }
+        }
+        let ready = amber.tty.Sys.wait(l.fd, -1i32, (timeout_ms - spent).to_i32())
+        if ready < 0i32 {
+            fail amber.tty.error_of(ready)
+        }
+        if (ready & 1i32) == 0i32 {
+            continue
+        }
+        let n = amber.tty.read_some(l.fd, mut buf)?
+        if n == 0u64 {
+            fail amber.Error { message: "no reply from the daemon — is it older than this command? restart amber and retry" }
+        }
+        l.decoder.feed(buf.view_of()[0u64..n])
+    }
+}
+
+fn Link.features(mut l: Link) -> Vec<str> needs { amber.tty.Sys, std.sys.Clock } fails { amber.Error } {
+    l.send(amber.proto.ControlMsg.GetCapabilities)?
+    match move l.reply(PROBE_TIMEOUT_MS, ["Capabilities", "Error"])? {
+        .Capabilities { features } => features,
+        .Error { msg } => fail amber.Error { message: "daemon refused capability probe: $msg" },
+        _ => fail amber.Error { message: "unexpected reply to capability probe" },
+    }
+}
+
+fn Link.report(mut l: Link, move open: Vec<str>, history: bool) -> amber.tasks.TasksReport needs { amber.tty.Sys, std.sys.Clock } fails { amber.Error } {
+    l.send(amber.proto.ControlMsg.GetTasks { request_id: 1u64, open: move open, history })?
+    match move l.reply(DAEMON_REPLY_TIMEOUT_MS, ["Tasks"])? {
+        .Tasks { report, .. } => report,
+        _ => fail amber.Error { message: "unexpected reply" },
+    }
+}
+
+fn has_task_manager(features: [str]) -> bool {
+    for i in 0..features.len() {
+        if features[i] == amber.proto.FEATURE_TASK_MANAGER {
+            return true
+        }
+    }
+    false
+}
+
+// Rust's `println!`.
+fn print_line(text: str) needs { amber.tty.Sys } fails { amber.Error } {
+    let out = text.concat("\n")
+    amber.tty.write_all(1i32, std.bytes.of_str(out).view_of())?
+}
+
+// Rust's `str::trim_end`: a mark in front keeps the start as it is.
+fn trim_end(text: str) -> str {
+    let marked = amber.trim_white_space("x".concat(text))
+    marked[1u64..marked.len()].clone()
+}
+
+fn top(socket: str, once: bool, json: bool) needs { amber.tty.Sys, std.sys.Clock } fails { amber.Error } {
+    let connected: Result<i32, amber.Error> = try amber.tty.connect(socket)
+    let fd = match connected {
+        .Ok(found) => found,
+        .Err(e) => fail amber.Error {
+            message: "cannot reach the amber daemon at $socket (${e.message}) — is it running? start it with `amber daemon` or the systemd/launchd service",
+        },
+    }
+    defer { amber.tty.Sys.close(fd) }
+    let link = Link { fd, decoder: amber.proto.Decoder.new() }
+    let probed: Result<Vec<str>, amber.Error> = try link.features()
+    let features: Vec<str> = match move probed {
+        .Ok(found) => found,
+        // A daemon from before capabilities ignores that question, but not this
+        // one. A slow one answers neither, or the first one late.
+        .Err(_) => {
+            link.send(amber.proto.ControlMsg.ListSessionsDetailed)?
+            let answer: Result<amber.proto.ControlMsg, amber.Error> = try link.reply(DAEMON_REPLY_TIMEOUT_MS, ["Capabilities", "Sessions"])
+            match answer {
+                .Ok(message) => match message {
+                    .Sessions { .. } => Vec.new<str>(),
+                    _ => fail amber.Error { message: "Amber doesn't answer right now. Try again in a moment" },
+                },
+                .Err(_) => fail amber.Error { message: "Amber doesn't answer right now. Try again in a moment" },
+            }
+        }
+    }
+    if !has_task_manager(features.view_of()) {
+        fail amber.Error { message: "this daemon has no task manager yet. Restart amber to use it" }
+    }
+    let report = link.report([], false)?
+    if report.source == amber.tasks.TASKS_SOURCE_UNAVAILABLE {
+        fail amber.Error { message: "this system can't list processes" }
+    }
+    if json {
+        let all: Vec<str> = []
+        for i in 0..report.panes.len() {
+            all.push(report.panes[i].name.clone())
+        }
+        let full = link.report(move all, true)?
+        print_line(std.json.encode_pretty(full))?
+        return
+    }
+    if !once && amber.tty.Sys.isatty(0i32) != 0i32 && amber.tty.Sys.isatty(1i32) != 0i32 {
+        window(fd)?
+        return
+    }
+    link.send(amber.proto.ControlMsg.ListSessionsDetailed)?
+    let view = View.new()
+    if move link.reply(DAEMON_REPLY_TIMEOUT_MS, ["Sessions"])? is .Sessions { sessions } {
+        view.titles = titles_of(sessions.view_of())
+    }
+    let rows = table(report, view)
+    for i in 0..rows.len() {
+        print_line(trim_end(rows[i]))?
+    }
+}
+
+/// `amber top`. Answers the exit status.
+pub fn run_top(socket: str, once: bool, json: bool) -> u8 needs { amber.tty.Sys, std.sys.Clock, std.sys.Stdio } {
+    let ran: Result<(), amber.Error> = try top(socket, once, json)
+    match ran {
+        .Ok(_) => 0u8,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("Error: ${e.message}")
+            1u8
+        }
+    }
+}

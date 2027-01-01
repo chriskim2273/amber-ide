@@ -1,0 +1,19 @@
+namespace amber.serde_text
+
+priv fn said(text: str) -> str {
+    refusal(text) ?? "ok"
+}
+
+test "the_messages_are_serde_jsons" {
+    assert said("notjson") == "expected ident at line 1 column 2"
+    assert said("") == "EOF while parsing a value at line 1 column 0"
+    assert said("{") == "EOF while parsing an object at line 1 column 1"
+    assert said("[1,]") == "trailing comma at line 1 column 4"
+    assert said("{\"a\" 1}") == "expected `:` at line 1 column 6"
+    assert said("{a:1}") == "key must be a string at line 1 column 2"
+    assert said("1 2") == "trailing characters at line 1 column 3"
+    assert said("\n  x") == "expected value at line 2 column 3"
+    assert said("\"ab") == "EOF while parsing a string at line 1 column 3"
+    assert said("01") == "invalid number at line 1 column 2"
+    assert said("{\"a\":[true,null,-1.5e3,\"\\u0041\"]}") == "ok"
+}

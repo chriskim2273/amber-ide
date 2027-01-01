@@ -1,4 +1,5 @@
-/// The command line. The process entry is host/main.c.
+/// The command line. The process entry is host/main.c; amber.args reads the
+/// words, and each command has its entry in the module that owns it.
 namespace amber
 
 /// Answers the exit status.
@@ -6,136 +7,248 @@ pub fn run(args: Vec<std.bytes.Bytes>) -> u8 needs {
     std.sys.Unix, std.sys.Poll, std.sys.Signals, pty.PtySys, std.sys.Fs, std.sys.Threads, std.sys.Clock,
     std.sys.Net, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.os.FdAtSys,
     amber.cgroup.Sys, amber.host.Native, std.sys.Random, amber.memory_guard.Guard, amber.supervisor.Sys,
+    amber.tty.Sys, amber.ctl.Volume,
 } {
-    if !args.is_empty() && is(args[0], "daemon") {
-        return daemon_command(args, 1u64)
-    }
-    if !args.is_empty() && is(args[0], "run") {
-        return run_command(args)
-    }
-    if !args.is_empty() && is(args[0], "hook") {
-        return amber.cmd_hook.run()
-    }
-    if !args.is_empty() && is(args[0], "__cgroup-exec") {
-        return cgroup_exec_command(args)
-    }
-    if args.len() >= 2u64 && is(args[0], "help") && is(args[1], "daemon") {
-        let _written = try std.sys.Stdio.write_out(DAEMON_HELP_LINE)
-        return 0u8
-    }
-    if !args.is_empty() && is(args[0], "--version") {
-        // The Rust build has no version flag and answers with clap's error.
-        std.sys.Stdio.eprintln(unknown_argument("--version"))
-    } else if !args.is_empty() && is(args[0], "-V") {
-        std.sys.Stdio.eprintln(unknown_argument("-V"))
-    } else {
-        std.sys.Stdio.eprintln("amber: not ported yet")
-    }
-    2u8
-}
-
-fn is(arg: std.bytes.Bytes, word: str) -> bool {
-    arg.view_of() == std.bytes.of_str(word).view_of()
-}
-
-/// clap's answer to an argument it does not know, without the final newline.
-pub fn unknown_argument(arg: str) -> str {
-    "error: unexpected argument '$arg' found\n\nUsage: amber [COMMAND]\n\nFor more information, try '--help'."
-}
-
-/// The words after the command name. `None` when one is not UTF-8.
-fn words_after(args: Vec<std.bytes.Bytes>, from: u64) -> Option<Vec<str>> {
-    let words: Vec<str> = []
-    for i in from..args.len() {
-        let next: Result<str, std.Malformed> = try std.bytes.Bytes.into_str(args[i].clone())
-        match next {
-            .Ok(w) => words.push(w.clone()),
-            .Err(_) => return .None,
+    let parsed: Result<amber.args.Command, amber.args.Stop> = amber.args.parse(program_name(), args, colored(1), colored(2))
+    match move parsed {
+        .Ok(command) => dispatch(move command),
+        .Err(stop) => {
+            if stop.to_stderr {
+                let _written = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(stop.text).view_of())
+            } else {
+                let _written = try std.sys.Stdio.write_out(stop.text)
+            }
+            stop.code
         }
     }
-    .Some(words)
 }
 
-/// `amber run`, the command inside every agent pane.
-fn run_command(args: Vec<std.bytes.Bytes>) -> u8 needs {
-    pty.PtySys, std.sys.Fs, std.sys.Threads, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random,
-    std.sys.Stdio, std.os.Libc, amber.cgroup.Sys, amber.host.Native, amber.supervisor.Sys,
-} {
-    let parsed: Option<amber.cmd_run.RunArgs> = match words_after(args, 1u64) {
-        .Some(words) => amber.cmd_run.parse_run(words),
+/// The file name of argv[0], which clap shows in usage lines.
+fn program_name() -> str needs { std.sys.Fs } {
+    let read: Result<std.Vec<u8>, std.sys.IoError> = try std.sys.Fs.read("/proc/self/cmdline")
+    let line: std.Vec<u8> = match move read {
+        .Ok(bytes) => move bytes,
+        .Err(_) => return "amber",
+    }
+    let end = 0u64
+    let start = 0u64
+    while end < line.len() && line[end] != 0u8 {
+        if line[end] == 47u8 {
+            start = end + 1u64
+        }
+        end += 1u64
+    }
+    if start == end {
+        return "amber"
+    }
+    std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(line.view_of()[start..end].to_vec()))
+}
+
+/// anstream's automatic choice for one stream. It asks with `var_os`, so a value
+/// that is not UTF-8 counts like any other.
+fn colored(fd: i32) -> bool needs { std.sys.Env, std.sys.Stdio } {
+    if is_filled(std.sys.Env.var_bytes("NO_COLOR")) {
+        return false
+    }
+    if is_filled(std.sys.Env.var_bytes("CLICOLOR_FORCE")) {
+        return true
+    }
+    // "0" switches colour off, any other value asks for it.
+    let clicolor: Option<bool> = match std.sys.Env.var_bytes("CLICOLOR") {
+        .Some(v) => .Some(!(v.len() == 1u64 && v.byte(0u64) == 48u8)),
         .None => .None,
     }
-    match move parsed {
-        .Some(run) => amber.cmd_run.run(run),
-        .None => {
-            std.sys.Stdio.eprintln("error: invalid arguments\n\nUsage: amber run [OPTIONS] <NAME>\n\nFor more information, try '--help'.")
-            2u8
-        }
+    if clicolor == .Some(false) {
+        return false
+    }
+    if !std.sys.Stdio.is_tty(fd) {
+        return false
+    }
+    let term_colors = match std.sys.Env.var_bytes("TERM") {
+        .Some(term) => !(term.len() == 4u64 && term.byte(0u64) == 100u8 && term.byte(1u64) == 117u8 && term.byte(2u64) == 109u8 && term.byte(3u64) == 98u8),
+        .None => false,
+    }
+    term_colors || clicolor == .Some(true) || std.sys.Env.var_bytes("CI").is_some()
+}
+
+fn is_filled(value: Option<std.bytes.Bytes>) -> bool {
+    match value {
+        .Some(v) => !v.is_empty(),
+        .None => false,
     }
 }
 
-/// What the words of `__cgroup-exec` ask for.
-pub struct CgroupExec {
-    pub slot: u32
-    pub role: amber.cgroup.CgroupRole
-    pub command: Vec<str>
+/// A path the command line gave. Rust takes any bytes as a path; this build
+/// refuses one that is not UTF-8.
+fn text_path(given: Option<std.bytes.Bytes>) -> Result<Option<str>, u8> needs { std.sys.Stdio } {
+    match given {
+        .Some(bytes) => match amber.args.path(bytes) {
+            .Some(text) => .Ok(.Some(text.clone())),
+            .None => {
+                std.sys.Stdio.eprintln("error: invalid UTF-8 was detected in one or more arguments")
+                .Err(2u8)
+            }
+        },
+        .None => .Ok(.None),
+    }
 }
 
-/// `--slot N --role supervisor|workload -- PROGRAM ARGS...`, as the manager
-/// writes it. `None` is a usage error.
-pub fn parse_cgroup_exec(words: Vec<str>) -> Option<CgroupExec> {
-    let slot: Option<u32> = .None
-    let role: Option<amber.cgroup.CgroupRole> = .None
-    let command: Vec<str> = []
-    let i: u64 = 0u64
-    let options: bool = true
-    while i < words.len() {
-        let word: str = words[i].clone()
-        i += 1u64
-        if options && word == "--" {
-            options = false
-        } else if options && word == "--slot" && i < words.len() {
-            slot = amber.cmd_run.parse_slot(words[i])
-            if slot is .None {
-                return .None
+fn resolve_socket(move explicit: Option<str>) -> str needs { std.sys.Env } {
+    match move explicit {
+        .Some(socket) => socket,
+        .None => amber.platform.socket_name(),
+    }
+}
+
+fn dispatch(move command: amber.args.Command) -> u8 needs {
+    std.sys.Unix, std.sys.Poll, std.sys.Signals, pty.PtySys, std.sys.Fs, std.sys.Threads, std.sys.Clock,
+    std.sys.Net, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.os.FdAtSys,
+    amber.cgroup.Sys, amber.host.Native, std.sys.Random, amber.memory_guard.Guard, amber.supervisor.Sys,
+    amber.tty.Sys, amber.ctl.Volume,
+} {
+    match move command {
+        .New => amber.attach.run_new(amber.platform.socket_name()),
+        .Daemon { root, socket, meminfo } => {
+            let root_text = match text_path(root) { .Ok(p) => p.clone(), .Err(code) => return code }
+            let socket_text = match text_path(socket) { .Ok(p) => p.clone(), .Err(code) => return code }
+            let meminfo_text = match text_path(.Some(meminfo.clone())) { .Ok(p) => p.clone() ?? "/proc/meminfo", .Err(code) => return code }
+            daemon_command(move root_text, move socket_text, move meminfo_text)
+        }
+        .Attach { name, no_prefix, no_status, force, socket } => match text_path(socket) {
+            .Ok(s) => amber.attach.run_attach(resolve_socket(s.clone()), name.clone(), no_prefix, no_status, force),
+            .Err(code) => code,
+        },
+        .Ls { socket } => match text_path(socket) {
+            .Ok(s) => amber.sessions.run_ls(resolve_socket(s.clone())),
+            .Err(code) => code,
+        },
+        .Create { name, cwd, kind, title, socket } => match text_path(socket) {
+            .Ok(s) => amber.sessions.run_create(resolve_socket(s.clone()), name, cwd, kind, title.clone()),
+            .Err(code) => code,
+        },
+        .Kill { name, socket } => match text_path(socket) {
+            .Ok(s) => amber.sessions.run_kill(resolve_socket(s.clone()), name),
+            .Err(code) => code,
+        },
+        .Freeze { name, socket } => match text_path(socket) {
+            .Ok(s) => amber.sessions.run_suspend(resolve_socket(s.clone()), name, true),
+            .Err(code) => code,
+        },
+        .Unfreeze { name, socket } => match text_path(socket) {
+            .Ok(s) => amber.sessions.run_suspend(resolve_socket(s.clone()), name, false),
+            .Err(code) => code,
+        },
+        .Protect { name, socket } => match text_path(socket) {
+            .Ok(s) => amber.sessions.run_protect(resolve_socket(s.clone()), name, true),
+            .Err(code) => code,
+        },
+        .Unprotect { name, socket } => match text_path(socket) {
+            .Ok(s) => amber.sessions.run_protect(resolve_socket(s.clone()), name, false),
+            .Err(code) => code,
+        },
+        .Limit { name, size, socket } => match text_path(socket) {
+            .Ok(s) => amber.sessions.run_limit(resolve_socket(s.clone()), name, size.clone()),
+            .Err(code) => code,
+        },
+        .Top { once, json, socket } => match text_path(socket) {
+            .Ok(s) => amber.top.run_top(resolve_socket(s.clone()), once, json),
+            .Err(code) => code,
+        },
+        .Rename { from, to, socket } => match text_path(socket) {
+            .Ok(s) => amber.sessions.run_rename(resolve_socket(s.clone()), from, to),
+            .Err(code) => code,
+        },
+        .Title { name, title, clear, socket } => match text_path(socket) {
+            .Ok(s) => amber.sessions.run_title(resolve_socket(s.clone()), name, title.clone(), clear),
+            .Err(code) => code,
+        },
+        .Web { port, new_token, print_url, root, socket } => {
+            let root_text = match text_path(root) { .Ok(p) => p.clone(), .Err(code) => return code }
+            let socket_text = match text_path(socket) { .Ok(p) => p.clone(), .Err(code) => return code }
+            amber.web.run_web(move root_text, move socket_text, port, new_token, print_url)
+        }
+        .Run { name, kind, slot } => amber.cmd_run.run(amber.cmd_run.RunArgs { name: name.clone(), kind: kind.clone(), slot }),
+        .CgroupExec { slot, role, command: program } => {
+            let words: Vec<str> = match utf8_words(program) {
+                .Some(w) => w.clone(),
+                .None => {
+                    std.sys.Stdio.eprintln("error: invalid UTF-8 was detected in one or more arguments")
+                    return 2u8
+                }
             }
-            i += 1u64
-        } else if options && word == "--role" && i < words.len() {
-            if words[i] == "supervisor" {
-                role = .Some(amber.cgroup.CgroupRole.Supervisor)
-            } else if words[i] == "workload" {
-                role = .Some(amber.cgroup.CgroupRole.Workload)
-            } else {
-                return .None
-            }
-            i += 1u64
-        } else if options && word.starts_with("-") {
-            return .None
-        } else {
-            options = false
-            command.push(move word)
+            cgroup_exec_command(slot, role, move words)
+        }
+        .Hook => amber.cmd_hook.run(),
+        .Handoff { session_id } => amber.sessions.run_handoff(session_id),
+        .Ctl { action } => ctl(move action),
+    }
+}
+
+fn ctl(move action: amber.args.CtlAction) -> u8 needs {
+    std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net,
+    std.sys.Clock, std.os.Libc, amber.ctl.Volume, amber.host.Native,
+} {
+    match move action {
+        .Doctor { root } => match text_path(root) {
+            .Ok(r) => amber.ctl.run_doctor(r.clone()),
+            .Err(code) => code,
+        },
+        .Usage { json, socket } => match text_path(socket) {
+            .Ok(s) => amber.ctl.run_usage(json, resolve_socket(s.clone())),
+            .Err(code) => code,
+        },
+        .Status { socket } => match text_path(socket) {
+            .Ok(s) => amber.ctl.run_status(resolve_socket(s.clone())),
+            .Err(code) => code,
+        },
+        .Budget { set, systemd, socket } => match text_path(socket) {
+            .Ok(s) => amber.ctl.run_budget(set.clone(), systemd, resolve_socket(s.clone())),
+            .Err(code) => code,
+        },
+        .Memory { summary, details, json, socket } => match text_path(socket) {
+            .Ok(s) => amber.ctl.run_memory(summary, details, json, resolve_socket(s.clone())),
+            .Err(code) => code,
+        },
+        .ThawAll => amber.ctl.run_thaw_all(),
+        .SnapshotNow { socket } => match text_path(socket) {
+            .Ok(s) => amber.ctl.run_snapshot_now(resolve_socket(s.clone())),
+            .Err(code) => code,
+        },
+        .BrowserHost { action: what, root, socket, json } => {
+            let root_text = match text_path(root) { .Ok(p) => p.clone(), .Err(code) => return code }
+            let socket_text = match text_path(socket) { .Ok(p) => p.clone(), .Err(code) => return code }
+            amber.ctl.run_ctl_browser_host(what, move root_text, move socket_text, json)
+        }
+        .Web { action: what, port, json, root } => match text_path(root) {
+            .Ok(r) => amber.ctl.run_ctl_web(what, port, json, r.clone()),
+            .Err(code) => code,
+        },
+        .Router { action: what, port, json, root } => match text_path(root) {
+            .Ok(r) => amber.ctl.run_ctl_router(move what, port, json, r.clone()),
+            .Err(code) => code,
+        },
+        .Install { dry_run, web } => amber.ctl.run_install(dry_run, web),
+        .Uninstall { dry_run, purge_binary, purge_state, web } => amber.ctl.run_uninstall(dry_run, purge_binary, purge_state, web),
+        .InstallCodexSkill => amber.ctl.run_install_codex_skill(),
+        .PurgeCodexSkill => amber.ctl.run_purge_codex_skill(),
+        .InstallPiExtension => amber.ctl.run_install_pi_extension(),
+    }
+}
+
+fn utf8_words(words: Vec<std.bytes.Bytes>) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    for i in 0..words.len() {
+        match amber.args.path(words[i]) {
+            .Some(w) => out.push(w.clone()),
+            .None => return .None,
         }
     }
-    let .Some(n) = slot else { return .None }
-    let .Some(r) = role else { return .None }
-    if command.is_empty() {
-        return .None
-    }
-    .Some(CgroupExec { slot: n, role: r, command: move command })
+    .Some(out)
 }
 
 /// The launcher the daemon puts in front of a pane's program. It only returns
 /// when the program could not be started.
-fn cgroup_exec_command(args: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Fs, std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.ProcSys } {
-    let parsed: Option<CgroupExec> = match words_after(args, 1u64) {
-        .Some(words) => parse_cgroup_exec(words),
-        .None => .None,
-    }
-    let .Some(exec) = move parsed else {
-        std.sys.Stdio.eprintln("error: invalid arguments\n\nUsage: amber __cgroup-exec --slot <SLOT> --role <ROLE> -- <COMMAND>...")
-        return 2u8
-    }
-    let CgroupExec { slot, role, command } = move exec
+fn cgroup_exec_command(slot: u32, role: amber.cgroup.CgroupRole, move command: Vec<str>) -> u8 needs { std.sys.Fs, std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.ProcSys } {
     let ran: Result<(), amber.cgroup.Error> = try amber.cgroup.exec_current_into(slot, role, command)
     match ran {
         .Ok(_) => 0u8,
@@ -146,128 +259,12 @@ fn cgroup_exec_command(args: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Fs, std
     }
 }
 
-const DAEMON_HELP_LINE: str = "Run the daemon (the boot unit runs this)\n\nUsage: amber daemon [OPTIONS]\n\nOptions:\n      --root <ROOT>      \n      --socket <SOCKET>  \n  -h, --help             Print help\n"
-
-/// The options of `amber daemon`. `--meminfo` is hidden: tests use it.
-pub struct DaemonOptions {
-    pub root: Option<str>
-    pub socket: Option<str>
-    pub meminfo: Option<str>
-    pub help: bool
-}
-
-fn usage_error(message: str) -> str {
-    "error: $message\n\nUsage: amber daemon [OPTIONS]\n\nFor more information, try '--help'."
-}
-
-fn value_required(shown: str) -> str {
-    "error: a value is required for '$shown' but none was supplied\n\nFor more information, try '--help'."
-}
-
-fn is_daemon_option(word: str) -> bool {
-    if word == "-h" || word == "--help" || word == "--" {
-        return true
-    }
-    for option in ["--root", "--socket", "--meminfo"] {
-        if word == option || word.starts_with(option.concat("=")) {
-            return true
-        }
-    }
-    false
-}
-
-/// `.Err` is the text of clap's error.
-pub fn daemon_options(args: Vec<std.bytes.Bytes>, from: u64) -> Result<DaemonOptions, str> {
-    let options: DaemonOptions = DaemonOptions { root: .None, socket: .None, meminfo: .None, help: false }
-    let i: u64 = from
-    while i < args.len() {
-        let word: str = std.bytes.Bytes.into_str_lossy(args[i].clone())
-        i += 1
-        if word == "-h" || word == "--help" {
-            options.help = true
-            return .Ok(move options)
-        }
-        let name: str = word.clone()
-        let inline: Option<str> = .None
-        for option in ["--root", "--socket", "--meminfo"] {
-            let assigned: str = option.concat("=")
-            if word.starts_with(assigned) {
-                name = option.clone()
-                inline = .Some((word.strip_prefix(assigned) ?? "").clone())
-            }
-        }
-        if !(name == "--root" || name == "--socket" || name == "--meminfo") {
-            return .Err(usage_error("unexpected argument '$word' found"))
-        }
-        let shown: str = if name == "--root" { "--root <ROOT>" } else if name == "--socket" { "--socket <SOCKET>" } else { "--meminfo <MEMINFO>" }
-        let value: str = match inline {
-            .Some(v) => v.clone(),
-            .None => {
-                if i >= args.len() {
-                    return .Err(value_required(shown))
-                }
-                let next: Result<str, std.Malformed> = try std.bytes.Bytes.into_str(args[i].clone())
-                i += 1
-                match next {
-                    // clap does not take an option as the value.
-                    .Ok(v) => if v.len() > 1u64 && v.starts_with("-") {
-                        if is_daemon_option(v) {
-                            return .Err(value_required(shown))
-                        }
-                        return .Err(usage_error("unexpected argument '$v' found"))
-                    } else {
-                        v.clone()
-                    },
-                    // Deviation: Rust takes any bytes as a path.
-                    .Err(_) => return .Err(usage_error("invalid UTF-8 was detected in one or more arguments")),
-                }
-            }
-        }
-        if value.is_empty() {
-            return .Err(value_required(shown))
-        }
-        let given: bool = if name == "--root" {
-            options.root.is_some()
-        } else if name == "--socket" {
-            options.socket.is_some()
-        } else {
-            options.meminfo.is_some()
-        }
-        if given {
-            return .Err(usage_error("the argument '$shown' cannot be used multiple times"))
-        }
-        if name == "--root" {
-            options.root = .Some(move value)
-        } else if name == "--socket" {
-            options.socket = .Some(move value)
-        } else {
-            options.meminfo = .Some(move value)
-        }
-    }
-    .Ok(move options)
-}
-
-fn daemon_command(args: Vec<std.bytes.Bytes>, from: u64) -> u8 needs {
+fn daemon_command(move root: Option<str>, move socket: Option<str>, move meminfo: str) -> u8 needs {
     std.sys.Unix, std.sys.Poll, std.sys.Signals, pty.PtySys, std.sys.Fs, std.sys.Threads, std.sys.Clock,
     std.sys.Net, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.os.FdAtSys,
     amber.cgroup.Sys, amber.host.Native,
 } {
-    let options: DaemonOptions = match daemon_options(args, from) {
-        .Ok(found) => move found,
-        .Err(text) => {
-            std.sys.Stdio.eprintln(text)
-            return 2u8
-        }
-    }
-    if options.help {
-        let _written = try std.sys.Stdio.write_out(DAEMON_HELP_LINE)
-        return 0u8
-    }
-    let meminfo: str = match options.meminfo {
-        .Some(path) => path.clone(),
-        .None => "/proc/meminfo",
-    }
-    let ran: Result<(), amber.Error> = try daemon_main(options.root.clone(), options.socket.clone(), meminfo)
+    let ran: Result<(), amber.Error> = try daemon_main(move root, move socket, meminfo)
     match ran {
         .Ok(_) => 0u8,
         .Err(e) => {
@@ -277,70 +274,17 @@ fn daemon_command(args: Vec<std.bytes.Bytes>, from: u64) -> u8 needs {
     }
 }
 
-fn word(text: str) -> std.bytes.Bytes {
-    std.bytes.Bytes.from_vec(std.bytes.of_str(text))
-}
-
-test "unknown_argument matches the fixture" {
-    assert unknown_argument("-V") == "error: unexpected argument '-V' found\n\nUsage: amber [COMMAND]\n\nFor more information, try '--help'."
-}
-
-test "daemon options take both spellings and reject the rest" {
-    let words: Vec<std.bytes.Bytes> = [word("--root=/a"), word("--socket"), word("/b")]
-    let parsed: Result<DaemonOptions, str> = daemon_options(words, 0u64)
-    assert parsed is .Ok(_)
-    if parsed is .Ok(o) {
-        assert o.root == .Some("/a")
-        assert o.socket == .Some("/b")
-        assert o.meminfo == .None
-        assert !o.help
-    }
-    let bad: Result<DaemonOptions, str> = daemon_options([word("--nope")], 0u64)
-    assert bad is .Err(_)
-}
-
-// The Rust build's `daemon_entrypoint_is_available_to_secondary_binaries` pins
-// the signature of `daemon_main`; here the call in `daemon_command` does.
-
-// Rust: parses_hidden_cgroup_launcher_without_rewriting_agent_flags
-test "parses_hidden_cgroup_launcher_without_rewriting_agent_flags" {
-    let parsed: Option<CgroupExec> = parse_cgroup_exec(["--slot", "7", "--role", "workload", "--", "/bin/sh", "-l"])
-    assert parsed is .Some(_)
-    if parsed is .Some(exec) {
-        assert exec.slot == 7u32
-        assert exec.role is .Workload
-        assert exec.command == ["/bin/sh", "-l"]
-    }
-}
-
-test "hidden_cgroup_launcher_rejects_zero_unknown_role_and_empty_command" {
-    assert parse_cgroup_exec(["--slot", "0", "--role", "workload", "--", "/bin/sh"]) is .None
-    assert parse_cgroup_exec(["--slot", "7", "--role", "other", "--", "/bin/sh"]) is .None
-    assert parse_cgroup_exec(["--slot", "7", "--role", "supervisor"]) is .None
-}
-
-// clap's answers, as `amber daemon` of the Rust build gives them.
-test "daemon_options_refuses_what_clap_refuses" {
-    let none = "error: a value is required for '--socket <SOCKET>' but none was supplied\n\nFor more information, try '--help'."
-    assert refused_options(["--socket", "--root", "x"]) == none
-    assert refused_options(["--socket", "-h"]) == none
-    assert refused_options(["--socket", "--"]) == none
-    assert refused_options(["--socket="]) == none
-    assert refused_options(["--socket", ""]) == none
-    assert refused_options(["--socket", "-x"]) == usage_error("unexpected argument '-x' found")
-    assert refused_options(["--socket=a", "--socket", "b", "-h"]) == usage_error("the argument '--socket <SOCKET>' cannot be used multiple times")
-    assert refused_options(["--socket", "-"]) == ""
-    assert refused_options(["--socket=-x"]) == ""
-    assert refused_options(["-h", "--socket=a", "--socket=b"]) == ""
-}
-
-fn refused_options(words: [str]) -> str {
-    let args: Vec<std.bytes.Bytes> = []
-    for i in 0..words.len() {
-        args.push(word(words[i]))
-    }
-    match daemon_options(args, 0u64) {
-        .Ok(_) => "",
-        .Err(text) => text.clone(),
+// anstream asks with `var_os`: a value that is not UTF-8 counts like any other.
+test "colour_variables_count_with_any_bytes" {
+    provide { std.sys.Host } {
+        let off = std.sys.EnvMap.empty().set_bytes(std.bytes.of_str("NO_COLOR").view_of(), [255u8])?
+        let off = (move off).set("CLICOLOR_FORCE", "1")?
+        provide { std.sys.Env.Fixed(move off) } {
+            assert !colored(1i32)
+        }
+        let forced = std.sys.EnvMap.empty().set_bytes(std.bytes.of_str("CLICOLOR_FORCE").view_of(), [255u8])?
+        provide { std.sys.Env.Fixed(move forced) } {
+            assert colored(1i32)
+        }
     }
 }

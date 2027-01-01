@@ -1,0 +1,31 @@
+namespace amber.web
+
+priv fn util_same(a: str, b: str) -> bool {
+    let x = std.bytes.of_str(a)
+    let y = std.bytes.of_str(b)
+    ct_eq(x.view_of(), y.view_of())
+}
+
+priv fn util_encoded(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    base64url(bytes.view_of())
+}
+
+test "ct_eq_matches_semantics_of_equality" {
+    assert util_same("abc", "abc")
+    assert !util_same("abc", "abd")
+    assert !util_same("abc", "ab")
+    assert util_same("", "")
+}
+
+test "base64url_is_unpadded_rfc4648" {
+    assert util_encoded("") == ""
+    assert util_encoded("f") == "Zg"
+    assert util_encoded("fo") == "Zm8"
+    assert util_encoded("foo") == "Zm9v"
+    assert util_encoded("foob") == "Zm9vYg"
+    assert util_encoded("foobar") == "Zm9vYmFy"
+    // The url-safe alphabet: no '+' or '/'.
+    let high: [u8; 3] = [251, 255, 254]
+    assert base64url(high) == "-__-"
+}

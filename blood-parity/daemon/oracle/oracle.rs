@@ -226,3 +226,63 @@ pub mod daemon {
 }
 
 pub use daemon::prepare_socket as bind;
+
+/// Stands where `amber::web` stood: `serve` runs `<binary> web`.
+pub mod web {
+    use super::*;
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    pub use amber::web::AUTH_MAX_FAILS;
+
+    pub fn load_or_create_token(root: &Path, new_token: bool) -> anyhow::Result<String> {
+        let mut command = Command::new(BINARY);
+        command.args(["web", "--print-url", "--root"]).arg(root);
+        if new_token {
+            command.arg("--new-token");
+        }
+        let out = command.stdin(Stdio::null()).output()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let token = text.trim().split_once("#t=").map(|(_, token)| token.to_string());
+        token.filter(|_| out.status.success()).ok_or_else(|| {
+            anyhow::anyhow!("web --print-url: {}", String::from_utf8_lossy(&out.stderr))
+        })
+    }
+
+    /// Holds a free port until `serve` gives it to the program under test.
+    pub fn bind(port: u16) -> anyhow::Result<TcpListener> {
+        Ok(TcpListener::bind(("127.0.0.1", port))?)
+    }
+
+    /// The token is not passed on: the program reads it from `root`.
+    pub fn serve(listener: TcpListener, socket: PathBuf, root: PathBuf, _token: String) -> anyhow::Result<()> {
+        let port = listener.local_addr()?.port().to_string();
+        drop(listener);
+        let log = std::fs::File::create(root.join("oracle-web.log"))?;
+        let mut command = Command::new(BINARY);
+        command.args(["web", "--port", &port, "--root"]).arg(&root).arg("--socket").arg(socket);
+        command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(log);
+        unsafe {
+            command.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                Ok(())
+            });
+        }
+        // This thread lives as long as the test does, so PDEATHSIG is safe.
+        let status = command.spawn()?.wait()?;
+        anyhow::bail!("amber web ended: {status}")
+    }
+
+    pub fn ready(addr: SocketAddr) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // A connect alone would succeed on the port holder: ask for an answer.
+        let answers = || -> std::io::Result<bool> {
+            let mut stream = TcpStream::connect(addr)?;
+            stream.set_read_timeout(Some(Duration::from_millis(200)))?;
+            stream.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?;
+            Ok(stream.read(&mut [0u8; 1])? == 1)
+        };
+        while !matches!(answers(), Ok(true)) {
+            assert!(Instant::now() < deadline, "the web server under test did not start");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}

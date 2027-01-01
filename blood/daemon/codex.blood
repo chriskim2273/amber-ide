@@ -982,7 +982,7 @@ pub fn configure_shell(root: str, shell: str) -> ShellSetup needs { std.sys.Env,
     try {
         std.sys.Fs.make_dir_all(dir)?
     } catch {
-        std.sys.IoError { kind, path } => fail amber.Error { message: "${std.sys.IoError { kind, path }}" }
+        std.sys.IoError { kind, path } => fail amber.Error { message: amber.os_error_text(std.sys.IoError { kind, path }) }
     }
     // `function name` (LAUNCHER) avoids expanding a user's alias while defining
     // the function; the alias still supplies its normal options when invoked.

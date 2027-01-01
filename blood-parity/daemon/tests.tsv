@@ -2,6 +2,8 @@
 # use: as-is    = runs the binary; the copy only names the binary under test
 #      daemon   = as-is plus: amber::{daemon,manager,watchers} and transport::bind
 #                 point at oracle/oracle.rs, which starts the binary's daemon
+#      web      = daemon plus: amber::web points at oracle/oracle.rs, which starts
+#                 `<binary> web` of the program under test
 #      limits   = needs a control group from systemd: limits.sh runs it
 #      no       = cannot judge another binary (reason in the last column)
 activity	output_broadcasts_rate_limited_activity_and_silence_stays_silent	daemon	
@@ -153,47 +155,47 @@ usage_control	get_usage_without_a_poller_is_an_empty_list_not_an_error	no	expect
 watch	memory_pressure_reaches_only_versioned_opt_in_watchers	no	broadcasts from inside the daemon
 watch	watcher_sees_create_and_kill_deltas	daemon	
 watch	watcher_snapshot_arrives_before_later_deltas	daemon	
-web	a_sidecar_only_change_still_reaches_the_browser	daemon	
-web	a_signed_in_browser_lists_and_ends_a_process	daemon	
-web	a_stale_http_writer_is_rejected_after_a_concurrent_write_lands	daemon	
-web	a_valid_browser_resize_reaches_the_pty_within_bounds	daemon	
-web	an_out_of_bounds_browser_resize_is_rejected	daemon	
-web	bad_token_is_refused_then_throttled	daemon	
-web	bootstrap_carries_a_non_empty_home_behind_the_cookie	daemon	
-web	browser_host_proxy_is_behind_the_cookie_boundary_and_leaks_no_token	daemon	
-web	clipboard_image_route_is_authed_and_session_gated_on_the_live_server	daemon	
+web	a_sidecar_only_change_still_reaches_the_browser	web	
+web	a_signed_in_browser_lists_and_ends_a_process	web	
+web	a_stale_http_writer_is_rejected_after_a_concurrent_write_lands	web	
+web	a_valid_browser_resize_reaches_the_pty_within_bounds	web	
+web	an_out_of_bounds_browser_resize_is_rejected	web	
+web	bad_token_is_refused_then_throttled	web	
+web	bootstrap_carries_a_non_empty_home_behind_the_cookie	web	
+web	browser_host_proxy_is_behind_the_cookie_boundary_and_leaks_no_token	web	
+web	clipboard_image_route_is_authed_and_session_gated_on_the_live_server	web	
 web	concurrent_token_creation_returns_the_single_established_token	no	Windows only: deferred
-web	create_and_kill_from_the_browser_reach_the_daemon	daemon	
-web	cursor_viewer_reattaches_with_empty_delta	daemon	
-web	funnel_and_spoofed_serve_headers_still_need_the_token	daemon	
-web	gateway_sign_in_is_owner_bound_and_needs_no_browser_link	daemon	
-web	good_token_yields_a_cookie_that_lists_daemon_sessions_with_real_geometry	daemon	
-web	layout_load_reports_null_then_a_real_version_after_a_save	daemon	
-web	layout_routes_are_behind_the_same_cookie_boundary_as_sessions	daemon	
-web	layout_save_rejects_a_stale_version_and_returns_409_with_fresh_content	daemon	
-web	legacy_web_installs_unicode_graphemes_before_rendering	daemon	
-web	malformed_or_oversized_sidecar_polling_keeps_the_mosaic_on_its_fallback	daemon	
-web	quota_refresh_is_authenticated_same_origin_and_nonblocking	daemon	
-web	router_control_is_behind_the_cookie_boundary	daemon	
-web	router_key_reveal_requires_a_real_slot_name	daemon	
-web	router_status_is_managed_and_carries_no_secrets	daemon	
-web	router_unknown_action_is_rejected_without_touching_systemd	daemon	
-web	second_viewer_gets_private_backlog	daemon	
-web	sessions_response_carries_the_mosaic_and_the_slot	daemon	
-web	static_assets_are_public_so_the_page_can_exchange_its_token	daemon	
-web	tailscale_serve_identity_skips_the_fragment_token	daemon	
-web	the_mosaic_is_behind_the_cookie_boundary	daemon	
-web	token_file_is_private_and_stable_until_regenerated	no	calls web::load_token only
-web	unauthenticated_data_routes_and_ws_are_refused	daemon	
+web	create_and_kill_from_the_browser_reach_the_daemon	web	
+web	cursor_viewer_reattaches_with_empty_delta	web	
+web	funnel_and_spoofed_serve_headers_still_need_the_token	web	
+web	gateway_sign_in_is_owner_bound_and_needs_no_browser_link	web	
+web	good_token_yields_a_cookie_that_lists_daemon_sessions_with_real_geometry	web	
+web	layout_load_reports_null_then_a_real_version_after_a_save	web	
+web	layout_routes_are_behind_the_same_cookie_boundary_as_sessions	web	
+web	layout_save_rejects_a_stale_version_and_returns_409_with_fresh_content	web	
+web	legacy_web_installs_unicode_graphemes_before_rendering	web	
+web	malformed_or_oversized_sidecar_polling_keeps_the_mosaic_on_its_fallback	web	
+web	quota_refresh_is_authenticated_same_origin_and_nonblocking	web	
+web	router_control_is_behind_the_cookie_boundary	web	
+web	router_key_reveal_requires_a_real_slot_name	web	
+web	router_status_is_managed_and_carries_no_secrets	web	
+web	router_unknown_action_is_rejected_without_touching_systemd	web	
+web	second_viewer_gets_private_backlog	web	
+web	sessions_response_carries_the_mosaic_and_the_slot	web	
+web	static_assets_are_public_so_the_page_can_exchange_its_token	web	
+web	tailscale_serve_identity_skips_the_fragment_token	web	
+web	the_mosaic_is_behind_the_cookie_boundary	web	
+web	token_file_is_private_and_stable_until_regenerated	web	
+web	unauthenticated_data_routes_and_ws_are_refused	web	
 web	websocket_focus_refreshes_a_live_session	no	reads the last-use clock inside the daemon
-web	websocket_open_and_input_reach_the_pty_and_output_comes_back	daemon	
-web_assets	api_errors_and_auth_responses_stay_no_store	daemon	
-web_assets	encoding_negotiation_and_cache_policy	daemon	
-web_assets	head_matches_get_headers_without_a_body	daemon	
-web_assets	legacy_embedded_pages_keep_no_store_identity	daemon	
-web_assets	missing_variant_falls_back_to_identity	daemon	
-web_assets	only_hashed_assets_are_cached_or_compressed	daemon	
-web_assets	variant_suffixes_and_traversal_are_not_served	daemon	
+web	websocket_open_and_input_reach_the_pty_and_output_comes_back	web	
+web_assets	api_errors_and_auth_responses_stay_no_store	web	
+web_assets	encoding_negotiation_and_cache_policy	web	
+web_assets	head_matches_get_headers_without_a_body	web	
+web_assets	legacy_embedded_pages_keep_no_store_identity	web	
+web_assets	missing_variant_falls_back_to_identity	web	
+web_assets	only_hashed_assets_are_cached_or_compressed	web	
+web_assets	variant_suffixes_and_traversal_are_not_served	web	
 wedged_client	non_reading_client_is_dropped_and_never_freezes_the_daemon	daemon	
 windows_attach	windows_attach_loop_returns_when_the_real_named_pipe_peer_closes	no	Windows only: deferred
 windows_attach	windows_attach_loop_uses_a_real_named_pipe_for_focus_attach_resize_input_and_detach	no	Windows only: deferred

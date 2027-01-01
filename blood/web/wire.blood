@@ -1,0 +1,70 @@
+/// A socket to the daemon that other threads may have to shut down. Only its
+/// owner reads, writes and closes it; the owner closes it under the lock after
+/// writing -1, so a shutdown never reaches a number that was handed out again.
+namespace amber.web.wire
+
+pub struct Wire {
+    priv fd: std.sync.Mutex<i32>
+}
+
+pub fn Wire.new(fd: i32) -> std.sync.Shared<Wire> {
+    std.sync.Shared.new(Wire { fd: std.sync.Mutex.new(fd) })
+}
+
+priv fn dispose(move w: Wire) {
+    let Wire { fd } = move w
+    let _ = fd.into_inner()
+}
+
+pub fn Wire.release(move w: std.sync.Shared<Wire>) {
+    w.release_with { move v => dispose(move v) }
+}
+
+/// Wakes whoever is blocked on the socket.
+pub fn Wire.shutdown(w: Wire) needs { std.os.Libc } {
+    if w.fd.is_poisoned() {
+        return
+    }
+    w.fd.with { mut fd =>
+        if fd >= 0i32 {
+            amber.daemon.shut_socket(fd)
+        }
+    }
+}
+
+/// By the owner, or by main once the owner has trapped.
+pub fn Wire.close(w: Wire) needs { std.os.Libc, amber.host.Native } {
+    if w.fd.is_poisoned() {
+        return
+    }
+    w.fd.with { mut fd =>
+        if fd >= 0i32 {
+            amber.daemon.shut_socket(fd)
+            amber.host.Native.close(fd)
+            fd = -1i32
+        }
+    }
+}
+
+/// The owner's next socket. Closes `next` at once and answers false when
+/// `cancelled` is already set: whoever cancels sets it before it shuts down.
+pub fn Wire.replace(w: Wire, next: i32, cancelled: std.sync.Atomic<bool>) -> bool needs { std.os.Libc, amber.host.Native } {
+    w.fd.with { mut fd =>
+        if fd >= 0i32 {
+            amber.host.Native.close(fd)
+        }
+        if cancelled.load(.SeqCst) {
+            fd = -1i32
+            amber.host.Native.close(next)
+            false
+        } else {
+            fd = next
+            true
+        }
+    }
+}
+
+/// -1 when there is none.
+pub fn Wire.raw(w: Wire) -> i32 {
+    w.fd.with { fd => fd }
+}

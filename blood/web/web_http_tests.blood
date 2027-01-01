@@ -1,0 +1,153 @@
+namespace amber.web
+
+/// The request, `.None` while incomplete. An error fails the test.
+priv fn http_request(text: str) -> Option<Request> {
+    let bytes = std.bytes.of_str(text)
+    let parsed: Result<Option<Request>, amber.Error> = try parse_request(bytes.view_of())
+    match move parsed {
+        .Ok(found) => found,
+        .Err(_) => {
+            assert false // "the request was refused"
+            .None
+        }
+    }
+}
+
+priv fn http_complete(text: str) -> Request {
+    match http_request(text) {
+        .Some(found) => found.clone(),
+        .None => {
+            assert false // "the request is incomplete"
+            Request { method: "", path: "", headers: Vec.new<Header>(), body: Vec.new<u8>() }
+        }
+    }
+}
+
+priv fn http_refused(bytes: [u8]) -> bool {
+    let parsed: Result<Option<Request>, amber.Error> = try parse_request(bytes)
+    !parsed.is_ok()
+}
+
+priv fn http_head_refused(bytes: [u8]) -> bool {
+    let parsed: Result<Option<Head>, amber.Error> = try parse_head(bytes)
+    !parsed.is_ok()
+}
+
+test "parse_request_needs_full_head_and_body" {
+    assert http_request("GET / HT").is_none()
+    assert http_request("GET / HTTP/1.1\r\nHost: x\r\n").is_none()
+    let req = http_complete("GET /app.js HTTP/1.1\r\nHost: x\r\nCookie: a=b\r\n\r\n")
+    assert req.method == "GET"
+    assert req.path == "/app.js"
+    assert req.header("host") == .Some("x")
+    assert req.header("cookie") == .Some("a=b")
+    assert req.body.len() == 0
+    // Header names are matched case-insensitively (browsers vary).
+    let other = http_complete("GET / HTTP/1.1\r\nHOST: y\r\n\r\n")
+    assert other.header("host") == .Some("y")
+}
+
+test "parse_request_waits_for_content_length_body" {
+    assert http_request("POST /api/auth HTTP/1.1\r\nContent-Length: 5\r\n\r\nab").is_none()
+    let req = http_complete("POST /api/auth HTTP/1.1\r\nContent-Length: 5\r\n\r\nabcde")
+    assert req.method == "POST"
+    let body: Vec<u8> = ['a', 'b', 'c', 'd', 'e']
+    assert req.body == body
+}
+
+test "parse_request_rejects_oversize_and_malformed" {
+    let big: Vec<u8> = Vec.filled(MAX_REQUEST_LEN + 1, 'x')
+    assert http_refused(big.view_of())
+    let garbage = std.bytes.of_str("GARBAGE\r\n\r\n")
+    assert http_refused(garbage.view_of())
+}
+
+test "parse_head_reads_headers_without_the_body" {
+    let partial = std.bytes.of_str("POST /x HT")
+    let none: Result<Option<Head>, amber.Error> = try parse_head(partial.view_of())
+    match move none {
+        .Ok(found) => assert found.is_none(),
+        .Err(_) => assert false, // "refused"
+    }
+    let bytes = std.bytes.of_str("POST /api/clipboard-image?name=a HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\n\r\nab")
+    let parsed: Result<Option<Head>, amber.Error> = try parse_head(bytes.view_of())
+    match move parsed {
+        .Ok(.Some(head)) => {
+            assert head.method == "POST"
+            assert head.path == "/api/clipboard-image?name=a"
+            let found = ""
+            for i in 0..head.headers.len() {
+                if head.headers[i].name == "content-length" {
+                    found = head.headers[i].value.clone()
+                    break
+                }
+            }
+            assert found == "10"
+            // The two body bytes already arrived with the head.
+            assert bytes.len() == head.body_start + 2
+        }
+        _ => assert false, // "no head"
+    }
+    // Garbage with no terminator past the head cap is an error, not a wait.
+    let big: Vec<u8> = Vec.filled(MAX_HEAD_LEN + 1, 'x')
+    assert http_head_refused(big.view_of())
+    let garbage = std.bytes.of_str("GARBAGE\r\n\r\n")
+    assert http_head_refused(garbage.view_of())
+}
+
+test "cookie_value_extracts_the_named_cookie" {
+    assert cookie_value("amber_web=abc", "amber_web") == .Some("abc")
+    assert cookie_value("x=1; amber_web=abc; y=2", "amber_web") == .Some("abc")
+    assert cookie_value("x=1;amber_web=abc", "amber_web") == .Some("abc")
+    assert cookie_value("x=1", "amber_web").is_none()
+    // A cookie whose name merely ends with ours must not match.
+    assert cookie_value("not_amber_web=abc", "amber_web").is_none()
+    assert cookie_value("", "amber_web").is_none()
+}
+
+test "origin_ok_requires_same_host" {
+    assert origin_ok(.Some("https://box.tailnet.ts.net"), .Some("box.tailnet.ts.net"), .None)
+    assert origin_ok(.Some("http://127.0.0.1:7717"), .Some("127.0.0.1:7717"), .None)
+    // Cross-origin page on the phone driving the socket via the cookie.
+    assert !origin_ok(.Some("https://evil.example"), .Some("box.tailnet.ts.net"), .None)
+    // No Origin at all: not a browser page (curl, tests), allowed.
+    assert origin_ok(.None, .Some("127.0.0.1:7717"), .None)
+    // An Origin with no host at all to compare against is refused.
+    assert !origin_ok(.Some("https://evil.example"), .None, .None)
+
+    // Behind `tailscale serve`: Host is rewritten to the backend and the real
+    // tailnet name arrives in X-Forwarded-Host.
+    assert origin_ok(.Some("https://box.ts.net"), .Some("127.0.0.1:7717"), .Some("box.ts.net"))
+    assert !origin_ok(.Some("https://evil.example"), .Some("127.0.0.1:7717"), .Some("box.ts.net"))
+}
+
+priv fn refusal_of(head: [u8]) -> str {
+    let read: Result<Option<Request>, amber.Error> = try parse_request(head)
+    match move read {
+        .Ok(_) => "",
+        .Err(error) => "$error",
+    }
+}
+
+priv fn refusal_of_length(length: str) -> str {
+    let text: str = "POST / HTTP/1.1\r\nContent-Length: $length\r\n\r\n"
+    refusal_of(std.bytes.of_str(text))
+}
+
+// The texts are the ones the Rust program logs.
+test "a_refused_content_length_is_worded_as_rust_words_it" {
+    assert refusal_of_length("ten") == "invalid digit found in string"
+    assert refusal_of_length("-1") == "invalid digit found in string"
+    assert refusal_of_length("+") == "invalid digit found in string"
+    assert refusal_of_length("") == "cannot parse integer from empty string"
+    assert refusal_of_length("99999999999999999999") == "number too large to fit in target type"
+}
+
+test "a_head_that_is_not_utf8_is_worded_as_rust_words_it" {
+    let stray = [71u8, 0xffu8, 13u8, 10u8, 13u8, 10u8]
+    assert refusal_of(stray) == "invalid utf-8 sequence of 1 bytes from index 1"
+    let cut = [71u8, 0xe2u8, 0x82u8, 13u8, 10u8, 13u8, 10u8]
+    assert refusal_of(cut) == "incomplete utf-8 byte sequence from index 1"
+    let broken = [71u8, 0xe2u8, 0x82u8, 120u8, 13u8, 10u8, 13u8, 10u8]
+    assert refusal_of(broken) == "invalid utf-8 sequence of 2 bytes from index 1"
+}

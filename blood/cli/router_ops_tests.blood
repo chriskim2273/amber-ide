@@ -1,0 +1,103 @@
+namespace amber.router_ops
+
+priv fn repeated(c: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n {
+        out.push(c)
+    }
+    out
+}
+
+priv fn refused(doc: str) -> OpsError {
+    let got: Result<str, OpsError> = try parse_enhance_prompt(doc)
+    assert got.is_err()
+    match move got {
+        .Ok(_) => ops(0u16, ""),
+        .Err(e) => move e,
+    }
+}
+
+priv fn not_extracted(status: u16, body: str) -> OpsError {
+    let got: Result<str, OpsError> = try extract_enhanced_text(status, body)
+    assert got.is_err()
+    match move got {
+        .Ok(_) => ops(0u16, ""),
+        .Err(e) => move e,
+    }
+}
+
+test "slot_names_reject_paths_and_junk" {
+    assert valid_slot_name("alpha")
+    assert valid_slot_name("a_1-b")
+    assert !valid_slot_name("")
+    assert !valid_slot_name("../router-token")
+    assert !valid_slot_name("a/b")
+    assert !valid_slot_name("alpha.beta")
+    assert !valid_slot_name(repeated("a", 65u64))
+}
+
+test "query_param_reads_the_named_value" {
+    assert query_param("name=alpha", "name") == .Some("alpha")
+    assert query_param("x=1&name=../router-token", "name") == .Some("../router-token")
+    assert query_param("x=1", "name") == .None
+}
+
+test "unknown_action_is_rejected_before_any_io" {
+    provide { std.sys.Host, std.os.Libc } {
+        let ran: Result<(), OpsError> = try run_action("/tmp", 7719u16, "snapshot")
+        assert ran.is_err()
+        if ran.err() is .Some(err) {
+            assert err.status == 400u16
+            assert err.message.contains("unknown action snapshot")
+        }
+    }
+}
+
+test "enhance_input_validation" {
+    let good: Result<str, OpsError> = try parse_enhance_prompt(r#"{"prompt": "  make it better  "}"#)
+    assert good.is_ok()
+    if good.ok() is .Some(text) {
+        assert text == "make it better"
+    }
+    assert refused("not json").status == 400u16
+    assert refused(r#"{"prompt": 42}"#).status == 400u16
+    assert refused(r#"{"prompt": "   "}"#).status == 400u16
+    assert refused(r#"{}"#).status == 400u16
+    let long = repeated("x", ENHANCE_MAX_CHARS + 1u64)
+    let err = refused("{\"prompt\": \"$long\"}")
+    assert err.status == 400u16
+    assert err.message.contains("too long")
+}
+
+test "enhance_body_targets_auto_without_streaming" {
+    let parsed: Result<amber.json.Value, amber.Error> = try amber.json.parse_str(enhance_chat_body("do the thing"))
+    assert parsed.is_ok()
+    if parsed.ok() is .Some(body) {
+        assert member(body, "model").to_compact() == "\"auto\""
+        assert member(body, "stream").to_compact() == "false"
+        let messages = member(body, "messages")
+        assert messages is .List { .. }
+        if messages is .List { items } {
+            assert items.len() == 2u64
+            assert member(items[0], "role").to_compact() == "\"system\""
+            assert member(items[0], "content").to_compact().contains("ONLY the rewritten prompt")
+            assert items[1].to_compact() == r#"{"content":"do the thing","role":"user"}"#
+        }
+    }
+}
+
+test "enhance_extraction_reads_first_choice" {
+    let body = r#"{"choices": [{ "message": { "role": "assistant", "content": "  Do the thing, clearly.  " } }]}"#
+    let text: Result<str, OpsError> = try extract_enhanced_text(200u16, body)
+    assert text.is_ok()
+    if text.ok() is .Some(t) {
+        assert t == "Do the thing, clearly."
+    }
+    // A router error surfaces its own message, not the raw envelope.
+    let err = not_extracted(502u16, r#"{ "error": { "message": "every credential in the chain is dead" } }"#)
+    assert err.status == 502u16
+    assert err.message.contains("every credential")
+    // 200 with no usable choice is an error, not an empty rewrite.
+    assert not_extracted(200u16, r#"{ "choices": [] }"#).status == 502u16
+    assert not_extracted(200u16, r#"{ "choices": [{ "message": { "content": "  " } }] }"#).status == 502u16
+}

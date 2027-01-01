@@ -1,0 +1,245 @@
+//! The HTTP request parser with its limits, cookies and the origin check.
+namespace amber.web
+
+/// Largest accepted request head + body. Auth is a short token; slot saves are
+/// a small JSON list. Anything larger is hostile or garbage. (The clipboard
+/// image route carries its large body past this through an early
+/// `Content-Length` check, never through this cap.)
+pub const MAX_REQUEST_LEN: u64 = 32768
+
+/// Cap on the HTTP head (request line + headers) when reading any request.
+pub const MAX_HEAD_LEN: u64 = 16384
+
+/// A header, its name lowercased.
+@derive(Eq)
+pub struct Header {
+    pub name: str
+    pub value: str
+}
+
+/// A parsed HTTP/1.1 request.
+@derive(Eq)
+pub struct Request {
+    pub method: str
+    pub path: str
+    pub headers: Vec<Header>
+    pub body: Vec<u8>
+}
+
+priv fn first_header(headers: [Header], name: str) -> Option<str> {
+    for i in 0..headers.len() {
+        if headers[i].name == name {
+            return .Some(headers[i].value.clone())
+        }
+    }
+    .None
+}
+
+pub fn Request.header(r: Request, name: str) -> Option<str> {
+    first_header(r.headers.view_of(), name)
+}
+
+/// A request head: everything but the body. The clipboard image route
+/// authorizes and validates from it BEFORE reading a multi-MiB body.
+@derive(Eq)
+pub struct Head {
+    pub method: str
+    pub path: str
+    pub headers: Vec<Header>
+    pub body_start: u64
+}
+
+/// Where the first blank line starts.
+priv fn head_end_of(buf: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i + 4 <= buf.len() {
+        if buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub const LENGTH_OVERFLOWS: str = "request length overflows"
+
+priv fn refuse(message: str) -> amber.Error {
+    amber.Error { message: message.clone() }
+}
+
+/// `str::parse::<usize>`, with Rust's words for what it refuses.
+priv fn parse_length(text: str) -> u64 fails { amber.Error } {
+    let bytes = std.bytes.of_str(text)
+    if bytes.len() == 0 {
+        fail refuse("cannot parse integer from empty string")
+    }
+    // A lone sign is not a number.
+    let from: u64 = if bytes[0] == '+' && bytes.len() > 1 { 1 } else { 0 }
+    let n: u64 = 0
+    for i in from..bytes.len() {
+        let c = bytes[i]
+        if c < '0' || c > '9' {
+            fail refuse("invalid digit found in string")
+        }
+        let digit = (c - '0').to_u64()
+        if n > (18446744073709551615 - digit) / 10 {
+            fail refuse("number too large to fit in target type")
+        }
+        n = n * 10 + digit
+    }
+    n
+}
+
+/// `Utf8Error`'s text for the first sequence that is not UTF-8. (The std error
+/// says where it gave up, Rust says where that sequence starts.)
+priv fn utf8_refusal(text: [u8]) -> str {
+    let at: u64 = 0
+    while at < text.len() {
+        let lead = text[at]
+        let width: u64 = if lead < 0x80u8 {
+            1
+        } else if lead >= 0xc2u8 && lead <= 0xdfu8 {
+            2
+        } else if lead >= 0xe0u8 && lead <= 0xefu8 {
+            3
+        } else if lead >= 0xf0u8 && lead <= 0xf4u8 {
+            4
+        } else {
+            0
+        }
+        if width == 0 {
+            return "invalid utf-8 sequence of 1 bytes from index $at"
+        }
+        for k in 1..width {
+            if at + k >= text.len() {
+                return "incomplete utf-8 byte sequence from index $at"
+            }
+            let c = text[at + k]
+            // The second byte has a narrower range after these leads.
+            let low: u8 = if k == 1 && lead == 0xe0u8 { 0xa0u8 } else if k == 1 && lead == 0xf0u8 { 0x90u8 } else { 0x80u8 }
+            let high: u8 = if k == 1 && lead == 0xedu8 { 0x9fu8 } else if k == 1 && lead == 0xf4u8 { 0x8fu8 } else { 0xbfu8 }
+            if c < low || c > high {
+                return "invalid utf-8 sequence of $k bytes from index $at"
+            }
+        }
+        at += width
+    }
+    "invalid utf-8 sequence of 1 bytes from index $at"
+}
+
+/// `line.split_once(':')`.
+priv fn header_of(line: str) -> Option<Header> {
+    for i in 0..line.len() {
+        if line.byte(i) == ':' {
+            let name = line[0..i].clone()
+            let value = line[i + 1..line.len()].clone()
+            return .Some(Header { name: std.text.ascii_lower_str(amber.trim_white_space(name)), value: amber.trim_white_space(value) })
+        }
+    }
+    .None
+}
+
+/// Parse the head of `buf`. `.None` means "need more bytes"; fails when no head
+/// terminator appears within `MAX_HEAD_LEN`, and on garbage.
+pub fn parse_head(buf: [u8]) -> Option<Head> fails { amber.Error } {
+    let .Some(head_end) = head_end_of(buf) else {
+        if buf.len() > MAX_HEAD_LEN {
+            fail refuse("request head exceeds $MAX_HEAD_LEN bytes")
+        }
+        return .None
+    }
+    if head_end + 4 > MAX_HEAD_LEN {
+        fail refuse("request head exceeds $MAX_HEAD_LEN bytes")
+    }
+    let head = std.text.from_utf8_slice(buf[0..head_end]) catch {
+        std.Malformed {} => fail refuse(utf8_refusal(buf[0..head_end]))
+    }
+    let lines = head.split("\r\n")
+    let start = if lines.len() > 0 { lines[0].clone() } else { "" }
+    let parts = start.split(" ")
+    if parts.len() < 3 || !parts[2].starts_with("HTTP/") {
+        fail refuse("malformed request line: ${amber.platform.debug_quoted(start)}")
+    }
+    let headers: Vec<Header> = []
+    for i in 1..lines.len() {
+        let .Some(header) = header_of(lines[i]) else {
+            fail refuse("malformed header line: ${amber.platform.debug_quoted(lines[i])}")
+        }
+        headers.push(move header)
+    }
+    .Some(Head { method: parts[0].clone(), path: parts[1].clone(), headers: headers, body_start: head_end + 4 })
+}
+
+/// Parse one complete request from `buf`. `.None` means "need more bytes".
+pub fn parse_request(buf: [u8]) -> Option<Request> fails { amber.Error } {
+    if buf.len() > MAX_REQUEST_LEN {
+        fail refuse("request exceeds $MAX_REQUEST_LEN bytes")
+    }
+    let .Some(head) = parse_head(buf)? else {
+        return .None
+    }
+    let len: u64 = 0
+    if first_header(head.headers.view_of(), "content-length") is .Some(text) {
+        len = parse_length(text)?
+    }
+    // Rust panics on a length this large, which closes the connection.
+    if len > 18446744073709551615 - head.body_start {
+        fail refuse(LENGTH_OVERFLOWS)
+    }
+    if buf.len() < head.body_start + len {
+        return .None
+    }
+    let body: Vec<u8> = Vec.with_capacity(len)
+    for i in head.body_start..head.body_start + len {
+        body.push(buf[i])
+    }
+    .Some(Request { method: head.method.clone(), path: head.path.clone(), headers: head.headers.clone(), body: body })
+}
+
+/// Value of cookie `name` in a `Cookie:` header value, if present.
+pub fn cookie_value(header: str, name: str) -> Option<str> {
+    for pair in header.split(";") {
+        for i in 0..pair.len() {
+            if pair.byte(i) == '=' {
+                let key = pair[0..i].clone()
+                if amber.trim_white_space(key) == name {
+                    let value = pair[i + 1..pair.len()].clone()
+                    return .Some(amber.trim_white_space(value))
+                }
+                break
+            }
+        }
+    }
+    .None
+}
+
+/// Same-origin check for the WebSocket upgrade (spec section 3.5). The tailnet
+/// hostname is unknowable here, so the rule is: an `Origin`, if present, must
+/// name a host the request was addressed to. A request with no `Origin` is not
+/// a browser page (curl, the tests) and is allowed.
+///
+/// BOTH `Host` and `X-Forwarded-Host` count: `tailscale serve` terminates TLS
+/// and proxies to 127.0.0.1, so the real tailnet name may arrive only in
+/// `X-Forwarded-Host`. The cookie is `HttpOnly; SameSite=Strict`, which already
+/// keeps a foreign origin from attaching it; this check is defence in depth.
+pub fn origin_ok(origin: Option<str>, host: Option<str>, fwd_host: Option<str>) -> bool {
+    let .Some(from) = origin else {
+        return true
+    }
+    // Strip the scheme; what remains is `host[:port]`.
+    let authority = match (try from.find("://")) {
+        .Ok(at) => from[at + 3..from.len()].clone(),
+        .Err(_) => from.clone(),
+    }
+    if host is .Some(h) {
+        if std.text.eq_ignore_ascii_case(authority, h) {
+            return true
+        }
+    }
+    if fwd_host is .Some(h) {
+        if std.text.eq_ignore_ascii_case(authority, h) {
+            return true
+        }
+    }
+    false
+}

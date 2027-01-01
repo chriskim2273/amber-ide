@@ -1,0 +1,190 @@
+/// The listener, its main loop and the command `amber web`.
+namespace amber.web
+
+
+/// **127.0.0.1 only.** No flag exposes another interface; a phone comes
+/// through `tailscale serve`.
+pub fn bind(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+}
+
+pub struct ConnArgs {
+    pub hub: std.sync.Shared<Hub>
+    pub auth: std.sync.Shared<Auth>
+    pub notes: std.sync.Sink<Note>
+    pub served: Served
+    pub fd: i32
+    pub conn: u64
+}
+
+pub fn conn_discard(move args: ConnArgs) {
+    let ConnArgs { hub, auth, notes, served: _, fd: _, conn: _ } = move args
+    Hub.release(move hub)
+    Auth.release(move auth)
+    notes.release()
+}
+
+pub fn conn_main(move args: ConnArgs, scope: amber.host.Scope) -> u32 needs {
+    amber.assets.Embedded, std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Threads, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.os.Libc, pty.PtySys, amber.host.Native,
+} {
+    let ConnArgs { hub, auth, notes, served, fd, conn } = move args
+    // The listener is on 127.0.0.1, so nobody else can be the peer.
+    let answered: Result<bool, amber.Error> = try handle_conn(fd, hub, auth, served, "127.0.0.1")
+    match move answered {
+        .Ok(upgraded) => {
+            if upgraded {
+                ws_session(fd, hub, conn, notes)
+            }
+        }
+        .Err(e) => {
+            // Rust panics on this one, and its report starts with an empty line.
+            if e.message == LENGTH_OVERFLOWS {
+                std.sys.Stdio.eprintln("")
+            }
+            std.sys.Stdio.eprintln("amber web: connection error: ${e.message}")
+        }
+    }
+    // Rust drops the stream here. Left to the reap, the browser would wait for
+    // the end of its answer until main next wakes.
+    scope.close(fd)
+    Hub.release(move hub)
+    Auth.release(move auth)
+    notes.release()
+    0u32
+}
+
+/// Serves until the listener fails. `root` holds the app's `ui-layout.json`;
+/// `token` is the shared secret of `<state>/web-token`.
+pub fn serve(move listener: std.os.Fd, daemon_socket: str, root: str, token: str) needs {
+    std.sys.Net, std.sys.Threads, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, amber.host.Native,
+} fails { amber.Error } {
+    // The port actually bound: a caller's argument could be 0.
+    let bound: Result<u16, std.sys.IoError> = try std.sys.Net.local_port(listener)
+    let port: u16 = match move bound {
+        .Ok(p) => p,
+        .Err(_) => 0u16,
+    }
+    let raw: i32 = std.os.into_raw(move listener)
+    let loaded: Result<Option<Gateway>, amber.Error> = try Gateway.load(root)
+    match move loaded {
+        .Err(e) => {
+            amber.host.Native.close(raw)
+            fail move e
+        }
+        .Ok(gateway) => accept_loop(raw, daemon_socket, root, port, std.sync.Shared.new(Auth.new(token, move gateway))),
+    }
+}
+
+priv fn accept_loop(raw: i32, daemon_socket: str, root: str, port: u16, move auth: std.sync.Shared<Auth>) needs {
+    std.sys.Net, std.sys.Threads, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, amber.host.Native,
+} {
+    let hub: std.sync.Shared<Hub> = Hub.new(daemon_socket, root)
+    let notes: std.sync.Channel<Note> = std.sync.Channel.unbounded<Note>()
+    let sink: std.sync.Sink<Note> = notes.sink()
+    let linked: Result<(), amber.Error> = try start_link(hub, sink)
+    let polling: Result<(), amber.Error> = try start_ticker(hub, sink)
+    // The program can't serve without these two threads.
+    if linked is .Err(e) {
+        amber.host.die("amber web: ${e.message}")
+    }
+    if polling is .Err(e) {
+        amber.host.die("amber web: ${e.message}")
+    }
+    let crew: Crew = Crew.new()
+    let conn: u64 = 0u64
+    let _blocking = try std.os.fcntl_nonblocking(raw, true)
+    while !hub.with({ h => h.stop.load(.SeqCst) }) {
+        let ready: i32 = std.os.term_poll(raw, std.os.POLLIN, crew.wait_ms())
+        crew.take_in(notes)
+        crew.reap(hub, sink)
+        if hub_poisoned(hub) {
+            amber.host.die("amber web: a thread trapped while holding the hub lock")
+        }
+        if ready <= 0i32 {
+            continue
+        }
+        let lent: std.os.Fd = std.os.from_raw(raw)
+        let accepted: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(lent)
+        let _ = std.os.into_raw(move lent)
+        match move accepted {
+            .Ok(stream) => {
+                let _nonblocking = try std.sys.Net.set_nonblocking(stream, true)
+                let fd: i32 = std.os.into_raw(move stream)
+                conn += 1u64
+                let args: ConnArgs = ConnArgs {
+                    hub: hub.share(),
+                    auth: auth.share(),
+                    notes: sink.share(),
+                    served: Served { root: root.clone(), port },
+                    fd,
+                    conn,
+                }
+                let started: Result<(), amber.Error> = try launch("web-conn", amber.host.Work.WebConn { args: move args }, [fd], .Conn { conn }, sink)
+                if started is .Err(e) {
+                    std.sys.Stdio.eprintln("amber web: connection error: ${e.message}")
+                }
+            }
+            // Out of descriptors and the like: don't spin on it.
+            .Err(_) => std.time.sleep(std.time.millis(50)),
+        }
+    }
+    amber.host.Native.close(raw)
+    sink.release()
+    notes.close_drain { move _note => {} }
+    Hub.release(move hub)
+    Auth.release(move auth)
+}
+
+priv fn stderr_is_terminal() -> bool needs { std.sys.Fs } {
+    let link: Result<str, std.sys.IoError> = try std.sys.Fs.read_link("/proc/self/fd/2")
+    match move link {
+        .Ok(target) => target.starts_with("/dev/pts/") || target.starts_with("/dev/tty"),
+        .Err(_) => false,
+    }
+}
+
+/// `amber web`. Answers the exit status.
+pub fn run_web(move root: Option<str>, move socket: Option<str>, port: u16, new_token: bool, print_url: bool) -> u8 needs {
+    std.sys.Net, std.sys.Env, std.sys.Threads, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.os.Libc, amber.host.Native,
+} {
+    let ran: Result<(), amber.Error> = try web_command(move root, move socket, port, new_token, print_url)
+    match move ran {
+        .Ok(_) => 0u8,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("Error: ${e.message}")
+            1u8
+        }
+    }
+}
+
+priv fn web_command(move root: Option<str>, move socket: Option<str>, port: u16, new_token: bool, print_url: bool) needs {
+    std.sys.Net, std.sys.Env, std.sys.Threads, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.os.Libc, amber.host.Native,
+} fails { amber.Error } {
+    let (state, daemon_socket) = amber.platform.resolve_paths(move root, move socket)
+    let made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(state)
+    if made is .Err(e) {
+        fail amber.Error { message: "${e}" }
+    }
+    let token: str = load_or_create_token(state, new_token)?
+    let url: str = "http://127.0.0.1:$port/#t=$token"
+    if print_url {
+        amber.platform.print_out("$url\n")
+        return
+    }
+    let bound: Result<std.os.Fd, std.sys.IoError> = try bind(port)
+    let listener: std.os.Fd = match move bound {
+        .Ok(fd) => move fd,
+        // Rust prints the OS error alone, without the address.
+        .Err(e) => fail amber.Error { message: amber.cgroup.fs_error(e).message.clone() },
+    }
+    std.sys.Stdio.eprintln("amber web: listening on 127.0.0.1:$port (daemon $daemon_socket)")
+    // The token is a full-authority credential: it goes only to a terminal,
+    // never into a journal or a log file.
+    if stderr_is_terminal() {
+        std.sys.Stdio.eprintln("amber web: open $url")
+    } else {
+        std.sys.Stdio.eprintln("amber web: run `amber web --print-url` in a terminal for the login URL")
+    }
+    std.sys.Stdio.eprintln("amber web: expose it to your tailnet with: tailscale serve --bg $port")
+    serve(move listener, daemon_socket, state, token)?
+}

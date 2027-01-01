@@ -1,0 +1,730 @@
+//! clap 4's parser, for the settings this command line uses
+//! (`clap_builder::parser`, `Parser::parse` and `Validator`).
+namespace amber.args
+
+/// One argument of one command with the words given to it.
+pub struct Given {
+    pub name: str
+    pub values: Vec<std.bytes.Bytes>
+}
+
+/// What one command and its subcommands were given: the names of the
+/// subcommands, and the arguments, outer ones first.
+pub struct Found {
+    pub path: Vec<str>
+    pub given: Vec<Given>
+}
+
+struct Level {
+    /// The arguments given, in the order of their first appearance.
+    hits: Vec<u64>
+    values: Vec<Vec<std.bytes.Bytes>>
+    /// An argument whose values were read and not yet applied.
+    pending: Option<u64>
+    pending_values: Vec<std.bytes.Bytes>
+}
+
+fn bytes_of(text: str) -> std.bytes.Bytes {
+    std.bytes.Bytes.from_vec(std.bytes.of_str(text))
+}
+
+fn part(word: std.bytes.Bytes, from: u64, to: u64) -> std.bytes.Bytes {
+    let view = word.view_of()
+    std.bytes.Bytes.from_vec(view[from..to].to_vec())
+}
+
+fn lossy(word: std.bytes.Bytes) -> str {
+    std.bytes.Bytes.into_str_lossy(word.clone())
+}
+
+fn starts(word: std.bytes.Bytes, prefix: str) -> bool {
+    let p = std.bytes.of_str(prefix)
+    if word.len() < p.len() {
+        return false
+    }
+    let view = word.view_of()
+    for i in 0..p.len() {
+        if view[i] != p[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn is_word(word: std.bytes.Bytes, text: str) -> bool {
+    word.len() == std.bytes.of_str(text).len() && starts(word, text)
+}
+
+fn join(name: str, sub: str) -> str {
+    "$name $sub"
+}
+
+fn find_long(c: CmdSpec, long: str) -> Option<u64> {
+    for i in 0..c.args.len() {
+        if !c.args[i].long.is_empty() && c.args[i].long == long {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn find_help(c: CmdSpec) -> Option<u64> {
+    for i in 0..c.args.len() {
+        if c.args[i].kind == .HelpFlag {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The n-th positional, from 1.
+fn positional_at(c: CmdSpec, n: u64) -> Option<u64> {
+    let seen = 0u64
+    for i in 0..c.args.len() {
+        if c.args[i].long.is_empty() {
+            seen += 1u64
+            if seen == n {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+fn has_positionals(c: CmdSpec) -> bool {
+    positional_at(c, 1u64).is_some()
+}
+
+fn find_sub(c: CmdSpec, word: std.bytes.Bytes) -> Option<u64> {
+    for i in 0..c.subs.len() {
+        if is_word(word, c.subs[i].name) || (!c.subs[i].alias.is_empty() && is_word(word, c.subs[i].alias)) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn sub_names(c: CmdSpec) -> Vec<str> {
+    let names: Vec<str> = []
+    for i in 0..c.subs.len() {
+        names.push(c.subs[i].name.clone())
+        if !c.subs[i].alias.is_empty() {
+            names.push(c.subs[i].alias.clone())
+        }
+    }
+    names
+}
+
+fn long_names(c: CmdSpec) -> Vec<str> {
+    let names: Vec<str> = []
+    for i in 0..c.args.len() {
+        if !c.args[i].long.is_empty() {
+            names.push(c.args[i].long.clone())
+        }
+    }
+    names
+}
+
+fn position_of(level: Level, arg: u64) -> Option<u64> {
+    for i in 0..level.hits.len() {
+        if level.hits[i] == arg {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The given arguments that usage lines show: hidden ones stay out.
+fn shown(c: CmdSpec, level: Level) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..level.hits.len() {
+        if !c.args[level.hits[i]].hidden {
+            out.push(level.hits[i])
+        }
+    }
+    out
+}
+
+fn error_stop(body: str, usage_line: str, help: bool, cx: Context) -> Stop {
+    let text = error_text(body, usage_line, help, Pen { on: cx.color_err })
+    Stop { code: 2u8, to_stderr: true, text: move text }
+}
+
+/// An error that shows the command's full usage.
+fn full_usage_error(c: CmdSpec, name: str, body: str, cx: Context) -> Stop {
+    let p = Pen { on: cx.color_err }
+    error_stop(body, usage(c, name, [], p), !c.is_help, cx)
+}
+
+fn pen(cx: Context) -> Pen {
+    Pen { on: cx.color_err }
+}
+
+fn help_stop(c: CmdSpec, name: str, long: bool, cx: Context) -> Stop {
+    Stop { code: 0u8, to_stderr: false, text: help_page(c, name, long, Pen { on: cx.color_out }) }
+}
+
+/// The value parser of one argument.
+fn check_value(c: CmdSpec, name: str, a: ArgSpec, value: std.bytes.Bytes, cx: Context) fails { Stop } {
+    let p = pen(cx)
+    let shown_arg = display(a)
+    if a.kind == .Path {
+        if value.is_empty() {
+            let bad = invalid(p, shown_arg)
+            fail error_stop("a value is required for '$bad' but none was supplied", "", true, cx)
+        }
+        return
+    }
+    if a.kind == .Role {
+        if is_word(value, "supervisor") || is_word(value, "workload") {
+            return
+        }
+        fail role_error(lossy(value), shown_arg, cx)
+    }
+    if a.kind == .Trailing {
+        return
+    }
+    let read: Option<str> = path(value)
+    let .Some(text) = read else {
+        fail full_usage_error(c, name, "invalid UTF-8 was detected in one or more arguments", cx)
+    }
+    let reason: str = if a.kind == .Port {
+        port_refusal(text)
+    } else if a.kind == .Slot {
+        if amber.cmd_run.parse_slot(text) is .Some(_) { "" } else { "slot must be at least 1" }
+    } else {
+        ""
+    }
+    if !reason.is_empty() {
+        let bad = invalid(p, text)
+        let named = strong(p, shown_arg)
+        fail error_stop("invalid value '$bad' for '$named': $reason", "", true, cx)
+    }
+}
+
+fn role_error(value: str, shown_arg: str, cx: Context) -> Stop {
+    let p = pen(cx)
+    let named = invalid(p, shown_arg)
+    let first = valid(p, "supervisor")
+    let second = valid(p, "workload")
+    if value.is_empty() {
+        return error_stop("a value is required for '$named' but none was supplied\n  [possible values: $first, $second]", "", true, cx)
+    }
+    let bad = invalid(p, value)
+    let literal_arg = strong(p, shown_arg)
+    let body = "invalid value '$bad' for '$literal_arg'\n  [possible values: $first, $second]"
+    let close = did_you_mean(value, ["supervisor", "workload"])
+    if !close.is_empty() {
+        let tip = valid(p, "tip:")
+        let best = valid(p, close[close.len() - 1u64])
+        body.push("\n\n  $tip a similar value exists: '$best'")
+    }
+    error_stop(body, "", true, cx)
+}
+
+/// Why `value_parser!(u16)` refuses `text`; empty when it does not.
+fn port_refusal(text: str) -> str {
+    if text.is_empty() {
+        return "cannot parse integer from empty string"
+    }
+    let negative = text.starts_with("-")
+    let from = if negative || text.starts_with("+") { 1u64 } else { 0u64 }
+    if text.len() <= from {
+        return "invalid digit found in string"
+    }
+    let limit: u64 = if negative { 9223372036854775808u64 } else { 9223372036854775807u64 }
+    let n = 0u64
+    for i in from..text.len() {
+        let b = text.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return "invalid digit found in string"
+        }
+        let digit = (b - 48u8).to_u64()
+        if n > (limit - digit) / 10u64 {
+            return if negative { "number too small to fit in target type" } else { "number too large to fit in target type" }
+        }
+        n = n * 10u64 + digit
+    }
+    if (negative && n != 0u64) || n > 65535u64 {
+        let sign: str = if negative { "-" } else { "" }
+        return "$sign$n is not in 0..=65535"
+    }
+    ""
+}
+
+/// `Parser::react`: applies one occurrence of an argument.
+fn apply(mut level: Level, c: CmdSpec, name: str, arg: u64, move values: Vec<std.bytes.Bytes>, cx: Context) fails { Stop } {
+    let a = c.args[arg]
+    if !a.value.is_empty() && values.is_empty() {
+        if a.kind == .Role {
+            fail role_error("", display(a), cx)
+        }
+        let p = pen(cx)
+        let bad = invalid(p, display(a))
+        fail error_stop("a value is required for '$bad' but none was supplied", "", true, cx)
+    }
+    if a.kind == .HelpFlag {
+        fail help_stop(c, name, true, cx)
+    }
+    let at = position_of(level, arg)
+    if at is .Some(i) && a.kind != .Trailing {
+        // clap takes the first occurrence out before it refuses the second, so
+        // a usage line written after this error no longer names the argument.
+        let _ = try level.hits.remove(i)
+        let _ = try level.values.remove(i)
+        let p = pen(cx)
+        let bad = invalid(p, display(a))
+        fail full_usage_error(c, name, "the argument '$bad' cannot be used multiple times", cx)
+    }
+    // clap counts an argument as given before its value is read, so the usage
+    // line of a later error names it even when the value was refused.
+    let slot: u64 = match at {
+        .Some(i) => i,
+        .None => {
+            level.hits.push(arg)
+            level.values.push([])
+            level.hits.len() - 1u64
+        }
+    }
+    for k in 0..values.len() {
+        level.values[slot].push(values[k].clone())
+    }
+    for i in 0..values.len() {
+        check_value(c, name, a, values[i], cx)?
+    }
+}
+
+fn resolve_pending(mut level: Level, c: CmdSpec, name: str, cx: Context) fails { Stop } {
+    let .Some(arg) = level.pending else { return }
+    level.pending = .None
+    let values = std.mem.take(mut level.pending_values)
+    apply(mut level, c, name, arg, move values, cx)?
+}
+
+/// `let _ = self.resolve_pending(matcher)` of clap's error paths.
+fn drop_pending(mut level: Level, c: CmdSpec, name: str, cx: Context) {
+    let _ = try resolve_pending(mut level, c, name, cx)
+}
+
+fn add_pending(mut level: Level, c: CmdSpec, name: str, arg: u64, value: std.bytes.Bytes, cx: Context) fails { Stop } {
+    if !(level.pending is .Some(p) && p == arg) {
+        resolve_pending(mut level, c, name, cx)?
+    }
+    level.pending = .Some(arg)
+    level.pending_values.push(value.clone())
+}
+
+/// A word that starts with `--` and names no argument of this command.
+fn unknown_long(mut level: Level, c: CmdSpec, name: str, long: str, words: Vec<std.bytes.Bytes>, rest: u64, trailing: bool, cx: Context) -> Stop {
+    drop_pending(mut level, c, name, cx)
+    let p = pen(cx)
+    let suggestion = ""
+    let in_sub = ""
+    let close = did_you_mean(long, long_names(c))
+    if !close.is_empty() {
+        suggestion = close[close.len() - 1u64].clone()
+    } else {
+        let best = std.u64.MAX
+        for i in 0..c.subs.len() {
+            let found = did_you_mean(long, long_names(c.subs[i]))
+            if found.is_empty() {
+                continue
+            }
+            for k in rest..words.len() {
+                if is_word(words[k], c.subs[i].name) {
+                    if k < best {
+                        best = k
+                        suggestion = found[found.len() - 1u64].clone()
+                        in_sub = c.subs[i].name.clone()
+                    }
+                    break
+                }
+            }
+        }
+    }
+    if !suggestion.is_empty() {
+        if find_long(c, suggestion) is .Some(arg) {
+            if position_of(level, arg) is .None {
+                level.hits.push(arg)
+                level.values.push([])
+            }
+        }
+    }
+    let word = "--$long"
+    let bad = invalid(p, word)
+    let body = "unexpected argument '$bad' found"
+    let tip = valid(p, "tip:")
+    let trailing_tip = suggestion.is_empty() && !trailing && has_positionals(c)
+    // A trailing argument keeps the `--` tip beside a suggestion.
+    for i in 0..c.args.len() {
+        if c.args[i].long.is_empty() && c.args[i].kind == .Trailing && !c.is_help {
+            trailing_tip = !trailing
+        }
+    }
+    if !suggestion.is_empty() && in_sub.is_empty() {
+        let best = valid(p, "--$suggestion")
+        body.push("\n\n  $tip a similar argument exists: '$best'")
+        if trailing_tip {
+            let as_value = valid(p, "-- $word")
+            body.push("\n  $tip to pass '$bad' as a value, use '$as_value'")
+        }
+    } else if !suggestion.is_empty() {
+        let best = valid(p, "$in_sub --$suggestion")
+        body.push("\n\n  $tip '$best' exists")
+    } else if trailing_tip {
+        let as_value = valid(p, "-- $word")
+        body.push("\n\n  $tip to pass '$bad' as a value, use '$as_value'")
+    }
+    error_stop(body, usage(c, name, shown(c, level), p), !c.is_help, cx)
+}
+
+fn unexpected(c: CmdSpec, name: str, word: str, dash_tip: bool, cx: Context) -> Stop {
+    let p = pen(cx)
+    let bad = invalid(p, word)
+    let body = "unexpected argument '$bad' found"
+    if dash_tip {
+        let tip = valid(p, "tip:")
+        let as_value = valid(p, "-- $word")
+        body.push("\n\n  $tip to pass '$bad' as a value, use '$as_value'")
+    }
+    full_usage_error(c, name, body, cx)
+}
+
+fn unrecognized(c: CmdSpec, name: str, word: str, cx: Context) -> Stop {
+    let bad = invalid(pen(cx), word)
+    full_usage_error(c, name, "unrecognized subcommand '$bad'", cx)
+}
+
+/// `Parser::match_arg_error`: a word with no place for it.
+fn stray_word(c: CmdSpec, name: str, word: std.bytes.Bytes, trailing: bool, cx: Context) -> Stop {
+    let p = pen(cx)
+    let text = lossy(word)
+    if trailing && find_sub(c, word) is .Some(_) {
+        let bad = invalid(p, text)
+        let tip = valid(p, "tip:")
+        let sub = valid(p, text)
+        let dashes = invalid(p, "--")
+        let body = "unexpected argument '$bad' found\n\n  $tip subcommand '$sub' exists; to use it, remove the '$dashes' before it"
+        return full_usage_error(c, name, body, cx)
+    }
+    let dashed = word.len() > 1u64 && starts(word, "-")
+    let dash_tip = !trailing && has_positionals(c) && dashed
+    if !c.subs.is_empty() {
+        let close = did_you_mean(text, sub_names(c))
+        if !close.is_empty() {
+            let bad = invalid(p, text)
+            let body = "unrecognized subcommand '$bad'"
+            let tip = valid(p, "tip:")
+            body.push("\n\n  $tip ")
+            body.push(if close.len() == 1u64 { "a similar subcommand exists: " } else { "some similar subcommands exist: " })
+            for i in 0..close.len() {
+                if i != 0u64 {
+                    body.push(", ")
+                }
+                let one = valid(p, close[i])
+                body.push("'$one'")
+            }
+            return full_usage_error(c, name, body, cx)
+        }
+        if !has_positionals(c) {
+            return unrecognized(c, name, text, cx)
+        }
+    }
+    unexpected(c, name, text, dash_tip, cx)
+}
+
+/// `amber help a b`: the help of the command the words name.
+fn help_command(c: CmdSpec, name: str, words: Vec<std.bytes.Bytes>, from: u64, cx: Context) -> Stop {
+    if from >= words.len() {
+        return help_stop(c, name, true, cx)
+    }
+    match find_sub(c, words[from]) {
+        .Some(i) => {
+            let sub: str = c.subs[i].name.clone()
+            help_command(c.subs[i], join(name, sub), words, from + 1u64, cx)
+        }
+        .None => unrecognized(c, name, lossy(words[from]), cx),
+    }
+}
+
+/// A value option with an optional `=value`.
+fn take_option(mut level: Level, c: CmdSpec, name: str, arg: u64, move attached: Option<std.bytes.Bytes>, cx: Context) -> bool fails { Stop } {
+    match move attached {
+        .Some(value) => {
+            resolve_pending(mut level, c, name, cx)?
+            apply(mut level, c, name, arg, [value.clone()], cx)?
+            false
+        }
+        .None => {
+            resolve_pending(mut level, c, name, cx)?
+            level.pending = .Some(arg)
+            true
+        }
+    }
+}
+
+/// `--flag=value`.
+fn unneeded_value(mut level: Level, c: CmdSpec, name: str, arg: u64, value: str, cx: Context) -> Stop {
+    let p = pen(cx)
+    let used: Vec<u64> = []
+    let present = shown(c, level)
+    for i in 0..present.len() {
+        if !c.args[present[i]].required && present[i] != arg {
+            used.push(present[i])
+        }
+    }
+    used.push(arg)
+    // Once an argument of this command is applied, clap's group of them all is
+    // given too, and the usage line lists that in place of its members.
+    let grouped = false
+    for i in 0..level.hits.len() {
+        grouped = grouped || in_group(c, c.args[level.hits[i]])
+    }
+    drop_pending(mut level, c, name, cx)
+    let bad = invalid(p, value)
+    let named = strong(p, display(c.args[arg]))
+    let line = if grouped { group_usage(c, name, used, p) } else { usage(c, name, used, p) }
+    error_stop("unexpected value '$bad' for '$named' found; no more were expected", line, true, cx)
+}
+
+/// Parses the words from `from` for `c`, which was reached as `name`.
+fn parse_level(c: CmdSpec, name: str, words: Vec<std.bytes.Bytes>, from: u64, cx: Context) -> Result<Found, Stop> {
+    let parsed: Result<Found, Stop> = try parse_words(c, name, words, from, cx)
+    move parsed
+}
+
+fn parse_words(c: CmdSpec, name: str, words: Vec<std.bytes.Bytes>, from: u64, cx: Context) -> Found fails { Stop } {
+    let level = Level { hits: [], values: [], pending: .None, pending_values: [] }
+    // The option waiting for its value.
+    let waiting: Option<u64> = .None
+    // A positional that takes every further word has started.
+    let collecting = false
+    let next_positional = 1u64
+    let trailing = false
+    let sub: Option<u64> = .None
+    let i = from
+    while i < words.len() {
+        let word = words[i].clone()
+        i += 1u64
+        if !trailing {
+            if waiting is .None && !collecting {
+                if find_sub(c, word) is .Some(found) {
+                    if c.subs[found].is_help {
+                        fail help_command(c, name, words, i, cx)
+                    }
+                    sub = .Some(found)
+                    break
+                }
+            }
+            let hyphens = positional_at(c, next_positional) is .Some(n) && c.args[n].kind == .Trailing
+            if is_word(word, "--") {
+                trailing = true
+                continue
+            } else if starts(word, "--") {
+                let view = word.view_of()
+                let end = word.len()
+                for k in 2..word.len() {
+                    if view[k] == 61u8 {
+                        end = k
+                        break
+                    }
+                }
+                let long_bytes = part(word, 2u64, end)
+                let attached: Option<std.bytes.Bytes> = if end < word.len() { .Some(part(word, end + 1u64, word.len())) } else { .None }
+                let long = lossy(long_bytes)
+                let known: Option<u64> = if path(long_bytes) is .Some(_) { find_long(c, long) } else { .None }
+                if known is .Some(arg) {
+                    if c.args[arg].value.is_empty() {
+                        if attached is .Some(value) {
+                            fail unneeded_value(mut level, c, name, arg, lossy(value), cx)
+                        }
+                        resolve_pending(mut level, c, name, cx)?
+                        apply(mut level, c, name, arg, [], cx)?
+                        waiting = .None
+                    } else {
+                        let wait = take_option(mut level, c, name, arg, move attached, cx)?
+                        waiting = if wait { .Some(arg) } else { .None }
+                    }
+                    continue
+                }
+                // A name that is not UTF-8 is never taken as a trailing word.
+                if !hyphens || path(long_bytes) is .None {
+                    fail unknown_long(mut level, c, name, long, words, i, trailing, cx)
+                }
+            } else if word.len() > 1u64 && starts(word, "-") {
+                let view = word.view_of()
+                let all_known = true
+                for k in 1..word.len() {
+                    if view[k] != 104u8 {
+                        all_known = false
+                    }
+                }
+                if !(hyphens && !all_known) {
+                    if view[1u64] == 104u8 && find_help(c) is .Some(_) {
+                        resolve_pending(mut level, c, name, cx)?
+                        fail help_stop(c, name, false, cx)
+                    }
+                    drop_pending(mut level, c, name, cx)
+                    let rest = lossy(part(word, 1u64, word.len()))
+                    let short = first_flag(part(word, 1u64, word.len()), rest)
+                    fail unexpected(c, name, "-$short", !trailing && has_positionals(c), cx)
+                }
+            }
+            if waiting is .Some(arg) {
+                add_pending(mut level, c, name, arg, word, cx)?
+                waiting = .None
+                continue
+            }
+        }
+        if positional_at(c, next_positional) is .Some(arg) {
+            if c.args[arg].kind == .Trailing {
+                trailing = true
+                collecting = true
+            } else {
+                next_positional += 1u64
+            }
+            if !(level.pending is .Some(p) && p == arg) {
+                resolve_pending(mut level, c, name, cx)?
+            }
+            add_pending(mut level, c, name, arg, word, cx)?
+        } else {
+            drop_pending(mut level, c, name, cx)
+            fail stray_word(c, name, word, trailing, cx)
+        }
+    }
+    let inner = Found { path: [], given: [] }
+    if sub is .Some(k) {
+        let below: str = c.subs[k].name.clone()
+        let found = parse_words(c.subs[k], join(name, below), words, i, cx)?
+        inner.path.push(move below)
+        for p in 0..found.path.len() {
+            inner.path.push(found.path[p].clone())
+        }
+        inner.given = copy_given(found.given)
+    }
+    resolve_pending(mut level, c, name, cx)?
+    if sub is .None && needs_subcommand(c) {
+        fail no_subcommand(c, name, level.hits.is_empty(), cx)
+    }
+    check_conflicts(c, name, level, cx)?
+    check_required(c, name, level, cx)?
+    let given: Vec<Given> = []
+    for h in 0..level.hits.len() {
+        let a = c.args[level.hits[h]]
+        let key: str = if a.long.is_empty() { a.value.clone() } else { a.long.clone() }
+        let values: Vec<std.bytes.Bytes> = []
+        for v in 0..level.values[h].len() {
+            values.push(level.values[h][v].clone())
+        }
+        given.push(Given { name: move key, values: move values })
+    }
+    for g in 0..inner.given.len() {
+        given.push(copy_one(inner.given[g]))
+    }
+    Found { path: inner.path.clone(), given: move given }
+}
+
+fn copy_one(g: Given) -> Given {
+    let values: Vec<std.bytes.Bytes> = []
+    for i in 0..g.values.len() {
+        values.push(g.values[i].clone())
+    }
+    Given { name: g.name.clone(), values: move values }
+}
+
+fn copy_given(list: Vec<Given>) -> Vec<Given> {
+    let out: Vec<Given> = []
+    for i in 0..list.len() {
+        out.push(copy_one(list[i]))
+    }
+    out
+}
+
+/// The character clap names in `-x`: the first one, or all the bytes when they
+/// do not start with UTF-8.
+fn first_flag(raw: std.bytes.Bytes, rest: str) -> str {
+    let view = raw.view_of()
+    for length in 1..=4u64 {
+        if length > raw.len() {
+            break
+        }
+        let head = std.bytes.Bytes.from_vec(view[0u64..length].to_vec())
+        if path(head) is .Some(text) {
+            return text.clone()
+        }
+    }
+    rest.clone()
+}
+
+fn no_subcommand(c: CmdSpec, name: str, nothing_given: bool, cx: Context) -> Stop {
+    if nothing_given {
+        return Stop { code: 2u8, to_stderr: true, text: help_page(c, name, false, pen(cx)) }
+    }
+    let p = pen(cx)
+    let bad = invalid(p, name)
+    let body = "'$bad' requires a subcommand but one was not provided\n  [subcommands: "
+    let names = sub_names(c)
+    for i in 0..names.len() {
+        if i != 0u64 {
+            body.push(", ")
+        }
+        body.push(valid(p, names[i]))
+    }
+    body.push("]")
+    full_usage_error(c, name, body, cx)
+}
+
+fn conflict(c: CmdSpec, one: u64, other: u64) -> bool {
+    let a = c.args[one]
+    let b = c.args[other]
+    (!a.conflicts.is_empty() && a.conflicts == b.long) || (!b.conflicts.is_empty() && b.conflicts == a.long)
+}
+
+fn check_conflicts(c: CmdSpec, name: str, level: Level, cx: Context) fails { Stop } {
+    for i in 0..level.hits.len() {
+        for k in 0..level.hits.len() {
+            if i == k || !conflict(c, level.hits[i], level.hits[k]) {
+                continue
+            }
+            let p = pen(cx)
+            let first = invalid(p, display(c.args[level.hits[i]]))
+            let second = invalid(p, display(c.args[level.hits[k]]))
+            let used: Vec<u64> = []
+            let present = shown(c, level)
+            for n in 0..present.len() {
+                if present[n] != level.hits[k] {
+                    used.push(present[n])
+                }
+            }
+            fail error_stop("the argument '$first' cannot be used with '$second'", usage(c, name, used, p), true, cx)
+        }
+    }
+}
+
+fn check_required(c: CmdSpec, name: str, level: Level, cx: Context) fails { Stop } {
+    let missing: Vec<u64> = []
+    for i in 0..c.args.len() {
+        if c.args[i].required && !c.args[i].long.is_empty() && position_of(level, i) is .None {
+            missing.push(i)
+        }
+    }
+    for i in 0..c.args.len() {
+        if c.args[i].required && c.args[i].long.is_empty() && position_of(level, i) is .None {
+            missing.push(i)
+        }
+    }
+    if missing.is_empty() {
+        return
+    }
+    let p = pen(cx)
+    let body = "the following required arguments were not provided:"
+    for i in 0..missing.len() {
+        let one = valid(p, display(c.args[missing[i]]))
+        body.push("\n  $one")
+    }
+    let used = shown(c, level)
+    for i in 0..missing.len() {
+        used.push(missing[i])
+    }
+    fail error_stop(body, usage(c, name, used, p), true, cx)
+}

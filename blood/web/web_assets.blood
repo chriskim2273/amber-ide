@@ -1,0 +1,400 @@
+//! The embedded front end, content types and the static bundle with its
+//! precompressed variants.
+//!
+//! A file name from a URL never leaves the bundle folders: anything with `..`
+//! is refused and leading slashes are dropped. Symlinks inside a bundle folder
+//! are followed, as Rust's `std::fs` follows them.
+namespace amber.web
+
+pub const CT_HTML: str = "text/html; charset=utf-8"
+pub const CT_JS: str = "text/javascript; charset=utf-8"
+pub const CT_CSS: str = "text/css; charset=utf-8"
+pub const CT_JSON: str = "application/json"
+pub const CT_MANIFEST: str = "application/manifest+json"
+pub const CT_PNG: str = "image/png"
+pub const CT_WASM: str = "application/wasm"
+
+/// Cache policy for everything except content-hashed public bundle assets:
+/// HTML, manifest, cookies, control and API answers and errors must never be
+/// cached.
+pub const CACHE_NO_STORE: str = "no-store"
+/// For content-hashed public bundle assets only: the URL changes whenever the
+/// bytes do.
+pub const CACHE_IMMUTABLE: str = "public, max-age=31536000, immutable"
+
+/// The embedded page for a path, and its content type. These are **public**:
+/// the URL carries the token in the fragment, which the browser never sends, so
+/// only script on the served page can read it and POST it to `/api/auth`. The
+/// security boundary is the data surface, which requires the cookie.
+pub fn asset(path: str) -> Option<(str, str)> needs { amber.assets.Embedded } {
+    let (id, ctype) = match path {
+        "/" | "/index.html" => (amber.assets.INDEX_HTML, CT_HTML),
+        "/app.js" => (amber.assets.APP_JS, CT_JS),
+        "/style.css" => (amber.assets.STYLE_CSS, CT_CSS),
+        "/xterm.js" => (amber.assets.XTERM_JS, CT_JS),
+        "/xterm-unicode-graphemes.js" => (amber.assets.XTERM_UNICODE_GRAPHEMES_JS, CT_JS),
+        "/xterm.css" => (amber.assets.XTERM_CSS, CT_CSS),
+        _ => return .None,
+    }
+    .Some((amber.assets.text(id), ctype))
+}
+
+priv fn without_leading_slashes(rel: str) -> str {
+    let from: u64 = 0
+    while from < rel.len() && rel.byte(from) == '/' {
+        from += 1
+    }
+    rel[from..rel.len()].clone()
+}
+
+priv fn has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0 {
+            return true
+        }
+    }
+    false
+}
+
+/// `Path::is_file`: follows links. A NUL would cut the path short for the
+/// kernel, where Rust refuses it.
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    if has_nul(path) {
+        return false
+    }
+    let found: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    match move found {
+        .Ok(st) => st.kind is .File,
+        .Err(_) => false,
+    }
+}
+
+priv fn read_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if has_nul(path) {
+        return .None
+    }
+    let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    match move read {
+        .Ok(bytes) => .Some(bytes),
+        .Err(_) => .None,
+    }
+}
+
+/// The installed bundle under `<root>/web/` when the file is there (the one
+/// that works under systemd, where the CWD is `/`), else the dev build at
+/// `app/out/web/`. `rel` has no leading slash and no `..`.
+priv fn web_bundle_path(root: str, rel: str) -> str needs { std.sys.Fs } {
+    let installed = std.path.join(std.path.join(root, "web"), rel)
+    if is_file(installed) { installed } else { std.path.join("app/out/web", rel) }
+}
+
+priv fn content_type_for(rel: str) -> str {
+    if rel.ends_with(".js") {
+        CT_JS
+    } else if rel.ends_with(".css") {
+        CT_CSS
+    } else if rel.ends_with(".wasm") {
+        CT_WASM
+    } else if rel.ends_with(".png") {
+        CT_PNG
+    } else if rel.ends_with(".webmanifest") {
+        CT_MANIFEST
+    } else {
+        CT_HTML
+    }
+}
+
+/// One file of the built web bundle and its content type.
+pub fn web_asset(root: str, rel: str) -> Option<(Vec<u8>, str)> needs { std.sys.Fs } {
+    if rel.contains("..") {
+        return .None
+    }
+    let name = without_leading_slashes(rel)
+    let path = web_bundle_path(root, name)
+    let ctype = content_type_for(name)
+    match read_file(path) {
+        .Some(bytes) => .Some((bytes, ctype)),
+        .None => .None,
+    }
+}
+
+priv fn is_hash_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+/// Whether `rel` names a content-hashed public bundle asset: under `assets/`, a
+/// `.js`/`.css`/`.wasm` file whose stem ends `-<hash>` with Vite's 8-character
+/// base64url hash. Mirrors `app/scripts/precompress-web.mjs`.
+priv fn is_hashed_asset(rel: str) -> bool {
+    let name = without_leading_slashes(rel)
+    if !name.starts_with("assets/") {
+        return false
+    }
+    let rest = name[7..name.len()].clone()
+    let parts = rest.split("/")
+    let base = if parts.len() > 0 { parts[parts.len() - 1].clone() } else { rest.clone() }
+    let dot = base.len()
+    let i = base.len()
+    while i > 0 {
+        i -= 1
+        if base.byte(i) == '.' {
+            dot = i
+            break
+        }
+    }
+    if dot == base.len() {
+        return false
+    }
+    let ext = base[dot + 1..base.len()].clone()
+    if ext != "js" && ext != "css" && ext != "wasm" {
+        return false
+    }
+    // `<name>-<8-char hash>`: the dash sits 9 bytes before the end of the stem
+    // (the hash itself may contain `-`, so anchor on the length).
+    if dot <= 9 || base.byte(dot - 9) != '-' {
+        return false
+    }
+    for j in dot - 8..dot {
+        if !is_hash_byte(base.byte(j)) {
+            return false
+        }
+    }
+    true
+}
+
+/// A precompressed content encoding the bundle can offer, in server preference
+/// order for equal quality weights (Brotli first: it is the smaller one).
+@derive(Copy, Eq)
+pub enum ContentEncoding { Brotli, Gzip }
+
+pub fn ContentEncoding.token(e: ContentEncoding) -> str {
+    match e {
+        .Brotli => "br",
+        .Gzip => "gzip",
+    }
+}
+
+priv fn suffix(e: ContentEncoding) -> str {
+    match e {
+        .Brotli => ".br",
+        .Gzip => ".gz",
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Negotiated {
+    Encoding { e: ContentEncoding },
+    Identity,
+    NotAcceptable,
+}
+
+/// An RFC 9110 `qvalue` (`0`, `0.5`, `1.000`), in thousandths. Anything
+/// malformed or above 1 is `.None`, and the caller treats the whole encoding
+/// token as absent.
+priv fn parse_qvalue(raw: str) -> Option<u32> {
+    let text = amber.trim_white_space(raw)
+    let dot = text.len()
+    for i in 0..text.len() {
+        if text.byte(i) == '.' {
+            dot = i
+            break
+        }
+    }
+    if dot == 0 {
+        return .None
+    }
+    // The whole part may be any number of digits; only 0 and 1 are in range.
+    let whole: u32 = 0
+    for i in 0..dot {
+        let c = text.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        whole = std.num.min(whole * 10 + (c - '0').to_u32(), 2)
+    }
+    let thousandths: u32 = 0
+    let scale: u32 = 100
+    if dot < text.len() {
+        if text.len() - dot - 1 > 3 {
+            return .None
+        }
+        for i in dot + 1..text.len() {
+            let c = text.byte(i)
+            if c < '0' || c > '9' {
+                return .None
+            }
+            thousandths += (c - '0').to_u32() * scale
+            scale = scale / 10
+        }
+    }
+    let value = whole * 1000 + thousandths
+    if value <= 1000 { .Some(value) } else { .None }
+}
+
+/// The weights carried by one `Accept-Encoding` value, each `.None` when not
+/// listed with a valid `q`. The first valid occurrence of a token wins.
+@derive(Copy)
+priv struct Qualities {
+    br: Option<u32>
+    gzip: Option<u32>
+    identity: Option<u32>
+    star: Option<u32>
+}
+
+priv fn encoding_qualities(header: str) -> Qualities {
+    let out = Qualities { br: .None, gzip: .None, identity: .None, star: .None }
+    for part in header.split(",") {
+        let pieces = part.split(";")
+        if pieces.len() == 0 {
+            continue
+        }
+        let first = pieces[0].clone()
+        let token = std.text.ascii_lower_str(amber.trim_white_space(first))
+        let quality: Option<u32> = .Some(1000)
+        for i in 1..pieces.len() {
+            let param = pieces[i].clone()
+            let equals = param.len()
+            for j in 0..param.len() {
+                if param.byte(j) == '=' {
+                    equals = j
+                    break
+                }
+            }
+            if equals == param.len() {
+                continue
+            }
+            let name = param[0..equals].clone()
+            if std.text.eq_ignore_ascii_case(amber.trim_white_space(name), "q") {
+                let value = param[equals + 1..param.len()].clone()
+                quality = parse_qvalue(value)
+                break
+            }
+        }
+        let .Some(q) = quality else {
+            continue
+        }
+        if token == "br" {
+            if out.br.is_none() {
+                out.br = .Some(q)
+            }
+        } else if token == "gzip" {
+            if out.gzip.is_none() {
+                out.gzip = .Some(q)
+            }
+        } else if token == "identity" {
+            if out.identity.is_none() {
+                out.identity = .Some(q)
+            }
+        } else if token == "*" {
+            if out.star.is_none() {
+                out.star = .Some(q)
+            }
+        }
+    }
+    out
+}
+
+priv fn effective(q: Option<u32>, star: Option<u32>) -> Option<u32> {
+    match q {
+        .Some(v) => .Some(v),
+        .None => star,
+    }
+}
+
+/// One representation for an `Accept-Encoding` header. The highest-quality
+/// available encoding wins, Brotli breaking ties; an encoding the client did
+/// not list counts only via `*`. Identity is the fallback unless the client
+/// excluded it; then, with nothing acceptable left, the answer is
+/// `NotAcceptable` rather than bytes the client refused.
+priv fn negotiate_encoding(accept: Option<str>, has_br: bool, has_gzip: bool) -> Negotiated {
+    let .Some(header) = accept else {
+        return .Identity
+    }
+    let q = encoding_qualities(header)
+    let best: Option<ContentEncoding> = .None
+    let best_q: u32 = 0
+    if has_br && effective(q.br, q.star) is .Some(v) {
+        if v > 0 {
+            best = .Some(.Brotli)
+            best_q = v
+        }
+    }
+    // Only a strictly higher quality displaces Brotli.
+    if has_gzip && effective(q.gzip, q.star) is .Some(v) {
+        if v > 0 && (best.is_none() || v > best_q) {
+            best = .Some(.Gzip)
+            best_q = v
+        }
+    }
+    if best is .Some(e) {
+        return .Encoding { e }
+    }
+    match effective(q.identity, q.star) {
+        .Some(v) => if v == 0 { .NotAcceptable } else { .Identity },
+        .None => .Identity,
+    }
+}
+
+/// Every `Accept-Encoding` line joined (HTTP allows repeating the header).
+pub fn accept_encoding_header(req: Request) -> Option<str> {
+    let joined: Option<str> = .None
+    for i in 0..req.headers.len() {
+        if req.headers[i].name != "accept-encoding" {
+            continue
+        }
+        let value = req.headers[i].value.clone()
+        joined = match move joined {
+            .Some(first) => .Some("$first,$value"),
+            .None => .Some(value),
+        }
+    }
+    joined
+}
+
+pub struct StaticAsset {
+    pub body: Vec<u8>
+    pub ctype: str
+    pub encoding: Option<ContentEncoding>
+    pub immutable: bool
+}
+
+@derive(Copy, Eq)
+pub enum StaticAssetError { NotFound, NotAcceptable }
+
+/// Load one `/assets/...` file, negotiating a precompressed sibling when the
+/// asset is content-hashed script or style and the client accepts a variant
+/// that is there. Direct requests for a `.gz`/`.br` file are refused. Variants
+/// come from the directory the original resolved to.
+pub fn web_asset_negotiated(root: str, rel: str, accept_encoding: Option<str>) -> StaticAsset needs { std.sys.Fs } fails { StaticAssetError } {
+    if rel.contains("..") || rel.ends_with(".gz") || rel.ends_with(".br") {
+        fail .NotFound
+    }
+    let name = without_leading_slashes(rel)
+    let immutable = is_hashed_asset(name)
+    let compressible = immutable && (name.ends_with(".js") || name.ends_with(".css"))
+    let path = web_bundle_path(root, name)
+    if !is_file(path) {
+        fail .NotFound
+    }
+    let brotli_path = "$path.br"
+    let gzip_path = "$path.gz"
+    let has_br = compressible && is_file(brotli_path)
+    let has_gzip = compressible && is_file(gzip_path)
+    let ctype = content_type_for(name)
+    match negotiate_encoding(accept_encoding, has_br, has_gzip) {
+        .NotAcceptable => fail .NotAcceptable,
+        .Identity => {}
+        .Encoding { e } => {
+            let end = suffix(e)
+            // A variant that vanished since the check falls back to the
+            // original bytes, without the encoding label.
+            if read_file("$path$end") is .Some(body) {
+                return StaticAsset { body: body.clone(), ctype, encoding: .Some(e), immutable }
+            }
+        }
+    }
+    let .Some(body) = read_file(path) else {
+        fail .NotFound
+    }
+    StaticAsset { body: body.clone(), ctype, encoding: .None, immutable }
+}

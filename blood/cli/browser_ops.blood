@@ -1,0 +1,244 @@
+/// Cookie-gated loopback client for the resident Electron browser host.
+///
+/// `amber web` talks to `browser-host.sock` with the UI role. The
+/// `browser-host-token` never leaves this module.
+namespace amber.browser_ops
+
+priv const MAX_JSON: u64 = 1048576
+priv const MAX_BINARY: u64 = 10485760
+priv const TIMEOUT_MS: u64 = 30000
+
+pub struct OpsError {
+    pub status: u16
+    pub message: str
+}
+
+priv fn ops(status: u16, message: str) -> OpsError {
+    OpsError { status, message: message.clone() }
+}
+
+priv fn unavailable(status: u16) -> OpsError {
+    ops(status, "BROWSER_HOST_UNAVAILABLE")
+}
+
+pub struct UiReply {
+    pub value: amber.json.Value
+    pub attachment: Option<Vec<u8>>
+    pub events: Vec<amber.json.Value>
+}
+
+/// One frame: a big-endian length, then the JSON.
+pub fn encode(value: amber.json.Value) -> Vec<u8> fails { OpsError } {
+    let text = value.to_compact()
+    if text.len() > MAX_JSON {
+        fail ops(400u16, "REQUEST_LIMIT")
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len() + 4u64)
+    out.push_u32_be(text.len().to_u32())
+    out.push_str(text)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn read_frame(conn: amber.loopback.Conn, max: u64) -> Vec<u8> needs { std.sys.Net, std.os.Libc } fails { OpsError } {
+    let prefix: Result<Vec<u8>, amber.Error> = try conn.read_exact(4u64)
+    let .Ok(head) = move prefix else { fail unavailable(503u16) }
+    let length: u64 = 0
+    for b in head {
+        length = length * 256u64 + b.to_u64()
+    }
+    if length == 0u64 || length > max {
+        fail unavailable(502u16)
+    }
+    let body: Result<Vec<u8>, amber.Error> = try conn.read_exact(length)
+    match move body {
+        .Ok(bytes) => move bytes,
+        .Err(_) => fail unavailable(503u16),
+    }
+}
+
+priv fn read_json(conn: amber.loopback.Conn) -> amber.json.Value needs { std.sys.Net, std.os.Libc } fails { OpsError } {
+    let body = read_frame(conn, MAX_JSON)?
+    let parsed: Result<amber.json.Value, amber.Error> = try amber.json.parse(body.view_of())
+    match move parsed {
+        .Ok(v) => move v,
+        .Err(_) => fail unavailable(502u16),
+    }
+}
+
+priv fn write_value(conn: amber.loopback.Conn, value: amber.json.Value) needs { std.sys.Net, std.os.Libc, std.sys.Clock } fails { OpsError } {
+    let frame = encode(value)?
+    let sent: Result<(), amber.Error> = try conn.send_bytes(frame.view_of())
+    if sent.is_err() {
+        fail unavailable(503u16)
+    }
+}
+
+priv fn is_ok(value: amber.json.Value) -> bool {
+    match value.get("ok") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+priv fn string_at(value: amber.json.Value, key: str) -> Option<str> {
+    match value.get(key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn object_of(move members: std.BTreeMap<str, amber.json.Value>) -> amber.json.Value {
+    .Object { members: move members }
+}
+
+/// One UI-role session: token hello, `{role:ui}`, then every `request` on the
+/// same connection. Context then command MUST share a connection: the host
+/// actor is per-socket, so a follow-up open with no context is `NO_ACTIVE_TAB`.
+pub fn ui_roundtrip(socket: str, token: str, requests: [amber.json.Value]) -> UiReply needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc } fails { OpsError } {
+    let opened: Result<amber.loopback.Conn, amber.Error> = try amber.loopback.Conn.open_unix(socket, TIMEOUT_MS)
+    let .Ok(conn) = move opened else { fail unavailable(503u16) }
+    let reply: Result<UiReply, OpsError> = try session(conn, token, requests)
+    conn.close()
+    match move reply {
+        .Ok(r) => move r,
+        .Err(e) => fail move e,
+    }
+}
+
+priv fn session(conn: amber.loopback.Conn, token: str, requests: [amber.json.Value]) -> UiReply needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { OpsError } {
+    let auth = std.BTreeMap.new<str, amber.json.Value>()
+    auth.insert("token", amber.json.string(token))
+    write_value(conn, object_of(move auth))?
+    let hello = read_json(conn)?
+    if !is_ok(hello) {
+        fail unavailable(503u16)
+    }
+    let claim = std.BTreeMap.new<str, amber.json.Value>()
+    claim.insert("version", .Number { text: "1" })
+    claim.insert("role", amber.json.string("ui"))
+    write_value(conn, object_of(move claim))?
+    let role = read_json(conn)?
+    if !is_ok(role) {
+        let message: str = string_at(role, "error") ?? "BROWSER_HOST_UNAVAILABLE"
+        // A host from before the UI role treats `{role:"ui"}` as a Pi broker
+        // request and replies INVALID_REQUEST. Collapsing that to a generic
+        // unavailable made the /app Browser button look dead.
+        if message == "INVALID_REQUEST" {
+            fail ops(503u16, "BROWSER_HOST_OUTDATED: restart Amber on the daemon machine to enable web browser control")
+        }
+        fail ops(503u16, message)
+    }
+    let events: Vec<amber.json.Value> = []
+    let last: Option<amber.json.Value> = .None
+    for i in 0..requests.len {
+        write_value(conn, requests[i])?
+        let expected: Option<str> = string_at(requests[i], "requestId")
+        let value: amber.json.Value = .Null
+        loop {
+            let candidate = read_json(conn)?
+            let other: bool = match expected {
+                .Some(id) => match string_at(candidate, "requestId") {
+                    .Some(got) => got != id,
+                    .None => true,
+                },
+                .None => false,
+            }
+            if other {
+                events.push(move candidate)
+                continue
+            }
+            value = move candidate
+            break
+        }
+        if !is_ok(value) {
+            let message: str = string_at(value, "error") ?? "BROWSER_HOST_UNAVAILABLE"
+            let status: u16 = if message == "UNAUTHORIZED" { 401u16 } else { 502u16 }
+            fail ops(status, message)
+        }
+        last = .Some(move value)
+    }
+    let .Some(value) = move last else { fail ops(400u16, "INVALID_REQUEST") }
+    let attachment: Option<Vec<u8>> = .None
+    if attached_length(value) is .Some(expected) {
+        let bytes = read_frame(conn, MAX_BINARY)?
+        if bytes.len() != expected {
+            fail unavailable(502u16)
+        }
+        attachment = .Some(move bytes)
+    }
+    UiReply { value: move value, attachment: move attachment, events: move events }
+}
+
+/// The announced size, when the reply says a binary frame follows.
+priv fn attached_length(value: amber.json.Value) -> Option<u64> {
+    let .Some(result) = value.get("result") else { return .None }
+    let .Some(attachment) = result.get("attachment") else { return .None }
+    let .Some(encoding) = string_at(attachment, "encoding") else { return .None }
+    if encoding != "binary-frame" {
+        return .None
+    }
+    match attachment.get("byteLength") {
+        .Some(n) => .Some(n.as_u64() ?? 0u64),
+        .None => .Some(0u64),
+    }
+}
+
+/// Send UI requests on one connection. Ensure the host only if the socket is
+/// down. Never returns the token.
+pub fn send(root: str, requests: [amber.json.Value]) -> UiReply needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc, amber.host.Native } fails { OpsError } {
+    let socket = amber.browser_host_ctl.socket_path(.None)
+    send_on(root, socket, requests)?
+}
+
+pub fn send_on(root: str, socket: str, requests: [amber.json.Value]) -> UiReply needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc, amber.host.Native } fails { OpsError } {
+    let first: Result<UiReply, OpsError> = try roundtrip(root, socket, requests)
+    match move first {
+        .Ok(reply) => move reply,
+        .Err(e) => {
+            if !(e.status == 503u16 && e.message == "BROWSER_HOST_UNAVAILABLE") {
+                fail move e
+            }
+            let _ensured: Result<(), amber.browser_host_ctl.LaunchError> = try amber.browser_host_ctl.ensure(root, socket, 10000u64)
+            roundtrip(root, socket, requests)?
+        }
+    }
+}
+
+priv fn roundtrip(root: str, socket: str, requests: [amber.json.Value]) -> UiReply needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc } fails { OpsError } {
+    let .Some(token) = amber.browser_host_ctl.token(root) else { fail unavailable(503u16) }
+    ui_roundtrip(socket, token, requests)?
+}
+
+priv fn is_kind(event: amber.json.Value, kind: str) -> bool {
+    match string_at(event, "kind") {
+        .Some(k) => k == kind,
+        .None => false,
+    }
+}
+
+pub fn json_ok(reply: UiReply) -> str {
+    let out = std.BTreeMap.new<str, amber.json.Value>()
+    out.insert("ok", .Bool { v: true })
+    out.insert("result", reply.value.get("result") ?? .Null)
+    let events: Vec<amber.json.Value> = []
+    for event in reply.events {
+        // The last association wins.
+        if is_kind(event, "association") {
+            out.insert("association", event.clone())
+        }
+        if is_kind(event, "event") {
+            events.push(event.clone())
+        }
+    }
+    if !events.is_empty() {
+        out.insert("events", .List { items: move events })
+    }
+    object_of(move out).to_compact()
+}
+
+pub fn json_err(error: OpsError) -> (u16, str) {
+    let out = std.BTreeMap.new<str, amber.json.Value>()
+    out.insert("ok", .Bool { v: false })
+    out.insert("error", amber.json.string(error.message))
+    (error.status, object_of(move out).to_compact())
+}

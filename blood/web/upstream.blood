@@ -1,0 +1,313 @@
+/// The single ordered writer for the hub's shared daemon (control) link.
+///
+/// Every byte this process sends to the daemon on that link goes through one
+/// queue drained by one thread per connection. Callers (always holding the hub
+/// lock) only reserve and enqueue. No socket write happens under the hub lock,
+/// so a daemon that stops reading can wedge its writer without stalling browser
+/// control, geometry polls or any other client.
+///
+/// Bounds (all charged before a frame is queued, the one being written
+/// included): count, encoded bytes, and the age of the oldest. Overload is
+/// explicit: the queue is closed, every unsent frame is discarded, and the
+/// socket is shut down so the reader wakes and the link reconnects. Nothing
+/// queued on a failed link is ever resent on its replacement, which is why
+/// freshness is withdrawn instead of letting the client believe otherwise.
+namespace amber.web.upstream
+
+/// Typing and the 1 s poll are small frames; this absorbs a burst without
+/// letting a wedged daemon collect an unbounded backlog.
+pub const MAX_QUEUED_MSGS: u64 = 512
+/// Sized for a large paste and the small frames behind it. A single larger
+/// frame is still admitted onto an empty queue (the only way it can go at all).
+pub const MAX_QUEUED_BYTES: u64 = 4194304
+/// Oldest a queued frame may get: bounds slow draining, not one blocked write.
+pub const MAX_QUEUED_AGE_MS: u64 = 5000
+pub const FRAME_OVERHEAD: u64 = 64
+
+@derive(Copy)
+pub struct Limits {
+    pub max_msgs: u64
+    pub max_bytes: u64
+    pub max_age_ms: u64
+    /// Wall-clock bound for writing one frame.
+    pub write_timeout_ms: u64
+}
+
+pub fn Limits.production(write_timeout_ms: u64) -> Limits {
+    Limits { max_msgs: MAX_QUEUED_MSGS, max_bytes: MAX_QUEUED_BYTES, max_age_ms: MAX_QUEUED_AGE_MS, write_timeout_ms }
+}
+
+/// Both are terminal for the connection.
+@derive(Copy, Eq)
+pub enum SendError {
+    Overloaded
+    Closed
+}
+
+/// What is reserved now, the frame being written included.
+@derive(Copy, Eq)
+pub struct Stats {
+    pub msgs: u64
+    pub bytes: u64
+    pub oldest_age_ms: Option<u64>
+}
+
+pub struct Queued {
+    priv bytes: Vec<u8>
+    priv charge: u64
+    priv at_ns: u64
+}
+
+struct Inner {
+    queue: Vec<Queued>
+    /// When the frame now being written was queued.
+    inflight_at: Option<u64>
+    queued_bytes: u64
+    queued_msgs: u64
+    closed: bool
+}
+
+pub struct State {
+    priv inner: std.sync.Mutex<Inner>
+    /// Holds one token when the writer has something to look at.
+    priv ready: std.sync.Channel<u8>
+    priv limits: Limits
+    priv cancelled: std.sync.Atomic<bool>
+    priv done: std.sync.Atomic<bool>
+    priv clock: std.time.Timer
+}
+
+priv fn dispose(move s: State) {
+    let State { inner, ready, limits: _, cancelled: _, done: _, clock: _ } = move s
+    let _ = inner.into_inner()
+    ready.close_drain { move _token => {} }
+}
+
+pub fn State.release(move s: std.sync.Shared<State>) {
+    s.release_with { move v => dispose(move v) }
+}
+
+/// One connection's queue, as the hub holds it.
+pub struct Handle {
+    priv state: std.sync.Shared<State>
+    priv generation: u64
+}
+
+pub fn Handle.new(generation: u64, limits: Limits) -> Handle needs { std.sys.Clock } {
+    let state: State = State {
+        inner: std.sync.Mutex.new(Inner { queue: [], inflight_at: .None, queued_bytes: 0u64, queued_msgs: 0u64, closed: false }),
+        ready: std.sync.Channel.new(1u64),
+        limits,
+        cancelled: std.sync.Atomic.new(false),
+        done: std.sync.Atomic.new(false),
+        clock: std.time.Timer.start(),
+    }
+    Handle { state: std.sync.Shared.new(move state), generation }
+}
+
+/// A second hold on the queue, for the writer thread.
+pub fn Handle.state(h: Handle) -> std.sync.Shared<State> {
+    h.state.share()
+}
+
+pub fn Handle.duplicate(h: Handle) -> Handle {
+    Handle { state: h.state.share(), generation: h.generation }
+}
+
+pub fn Handle.release(move h: Handle) {
+    let Handle { state, generation: _ } = move h
+    State.release(move state)
+}
+
+pub fn Handle.generation(h: Handle) -> u64 {
+    h.generation
+}
+
+/// Gives back what every unsent frame reserved. The one being written keeps its
+/// reservation until the writer has finished it.
+priv fn clear_queue(mut inner: Inner) {
+    for q in inner.queue {
+        inner.queued_bytes = inner.queued_bytes.saturating_sub(q.charge)
+        inner.queued_msgs = inner.queued_msgs.saturating_sub(1u64)
+    }
+    inner.queue.clear()
+}
+
+priv fn mark_closed(s: State, mut inner: Inner) {
+    inner.closed = true
+    s.cancelled.store(true, .SeqCst)
+    clear_queue(mut inner)
+}
+
+priv fn oldest_at(inner: Inner) -> Option<u64> {
+    if inner.inflight_at is .Some(at) {
+        return .Some(at)
+    }
+    if inner.queue.is_empty() {
+        .None
+    } else {
+        .Some(inner.queue[0u64].at_ns)
+    }
+}
+
+priv fn wake(s: State) {
+    // Full means a token is already there.
+    let _ = s.ready.try_send(1u8)
+}
+
+/// Reserves for `frame` and queues it, or closes the queue. Never waits for the
+/// socket.
+pub fn Handle.try_send(h: Handle, frame: amber.proto.Frame) -> Option<SendError> needs { std.sys.Clock } {
+    let bytes: Vec<u8> = amber.proto.encode(frame)
+    let charge: u64 = bytes.len() + FRAME_OVERHEAD
+    h.state.with { s => push(s, bytes.clone(), charge) }
+}
+
+priv fn push(s: State, move bytes: Vec<u8>, charge: u64) -> Option<SendError> needs { std.sys.Clock } {
+    if s.inner.is_poisoned() {
+        return .Some(.Closed)
+    }
+    let limits: Limits = s.limits
+    let now: u64 = s.clock.elapsed_ns()
+    let refused: Option<SendError> = s.inner.with { mut inner =>
+        if inner.closed {
+            .Some(SendError.Closed)
+        } else {
+            let expired: bool = if oldest_at(inner) is .Some(at) {
+                now.saturating_sub(at) > limits.max_age_ms.saturating_mul(1_000_000u64)
+            } else {
+                false
+            }
+            let over: bool = inner.queued_msgs >= limits.max_msgs || inner.queued_bytes.saturating_add(charge) > limits.max_bytes
+            if expired || (inner.queued_msgs > 0u64 && over) {
+                mark_closed(s, mut inner)
+                .Some(SendError.Overloaded)
+            } else {
+                inner.queue.push(Queued { bytes: bytes.clone(), charge, at_ns: now })
+                inner.queued_msgs += 1u64
+                inner.queued_bytes = inner.queued_bytes.saturating_add(charge)
+                .None
+            }
+        }
+    }
+    wake(s)
+    refused
+}
+
+/// Closes the queue and discards what is unsent. No socket work, so it is safe
+/// under the hub lock. The writer sees it at its next frame (at once when
+/// idle), shuts the socket down and ends.
+pub fn Handle.disconnect(h: Handle) {
+    h.state.with { s =>
+        if !s.inner.is_poisoned() {
+            s.inner.with { mut inner =>
+                if !inner.closed {
+                    mark_closed(s, mut inner)
+                }
+            }
+            wake(s)
+        }
+    }
+}
+
+/// Whether the link is known to be dead. Takes no queue lock.
+pub fn Handle.is_closed(h: Handle) -> bool {
+    h.state.with { s => s.cancelled.load(.SeqCst) }
+}
+
+/// Whether the writer has ended.
+pub fn Handle.is_done(h: Handle) -> bool {
+    h.state.with { s => s.done.load(.SeqCst) }
+}
+
+pub fn Handle.stats(h: Handle) -> Stats needs { std.sys.Clock } {
+    h.state.with { s =>
+        if s.inner.is_poisoned() {
+            Stats { msgs: 0u64, bytes: 0u64, oldest_age_ms: .None }
+        } else {
+            let now: u64 = s.clock.elapsed_ns()
+            s.inner.with { inner =>
+                let age: Option<u64> = if oldest_at(inner) is .Some(at) {
+                    .Some(now.saturating_sub(at) / 1_000_000u64)
+                } else {
+                    .None
+                }
+                Stats { msgs: inner.queued_msgs, bytes: inner.queued_bytes, oldest_age_ms: age }
+            }
+        }
+    }
+}
+
+priv enum Next {
+    Frame { bytes: Vec<u8>, charge: u64, at_ns: u64 }
+    Wait
+    End
+}
+
+priv fn take(s: State) -> Next {
+    s.inner.with { mut inner =>
+        if inner.closed {
+            clear_queue(mut inner)
+            Next.End
+        } else {
+            let first: Result<Queued, std.NotFound> = try inner.queue.remove(0u64)
+            match move first {
+                .Ok(q) => {
+                    inner.inflight_at = .Some(q.at_ns)
+                    Next.Frame { bytes: q.bytes.clone(), charge: q.charge, at_ns: q.at_ns }
+                }
+                .Err(_) => Next.Wait,
+            }
+        }
+    }
+}
+
+/// The writer. `write` sends one frame within the time given and answers the
+/// error text if it could not; `shutdown` closes both directions, so that the
+/// reader wakes; `on_failure` runs once, with no lock held.
+pub fn run_writer(
+    s: State,
+    write: |[u8], u64| -> Option<str> from { write },
+    shutdown: || -> () from { shutdown },
+    on_failure: || -> () from { on_failure },
+) needs { std.sys.Clock, std.sys.Stdio } {
+    let limits: Limits = s.limits
+    loop {
+        match take(s) {
+            .End => break,
+            .Wait => {
+                let _token: Result<u8, std.sync.RecvTimeoutError> = s.ready.recv_timeout(1_000_000_000u64)
+            }
+            .Frame { bytes, charge, at_ns } => {
+                // A frame that waited out its lifetime is stale input: fail
+                // the link rather than apply it late.
+                let expired: bool = s.clock.elapsed_ns().saturating_sub(at_ns) > limits.max_age_ms.saturating_mul(1_000_000u64)
+                let failed: Option<str> = if expired {
+                    .Some("upstream frame expired in queue")
+                } else {
+                    write(bytes.view_of(), limits.write_timeout_ms)
+                }
+                let end: bool = s.inner.with { mut inner =>
+                    inner.queued_bytes = inner.queued_bytes.saturating_sub(charge)
+                    inner.queued_msgs = inner.queued_msgs.saturating_sub(1u64)
+                    inner.inflight_at = .None
+                    if failed.is_some() || inner.closed {
+                        if failed is .Some(error) {
+                            std.sys.Stdio.eprintln("amber web: daemon upstream write failed: $error")
+                        }
+                        mark_closed(s, mut inner)
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if end {
+                    break
+                }
+            }
+        }
+    }
+    shutdown()
+    on_failure()
+    s.done.store(true, .SeqCst)
+}

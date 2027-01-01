@@ -33,7 +33,13 @@ def rewrite(text, how, dropped):
         if name in dropped:
             text = text[:start] + text[end:]
     text = text.replace('env!("CARGO_BIN_EXE_amber")', '"/tmp/amb/bin/amber"')
-    if how == 'daemon':
+    if how == 'web':
+        text = text.replace('use amber::web;', 'use oracle::web;')
+        # The server is a program of its own here: wait until it listens.
+        text, fixtures = re.subn(r'\n    (Fixture \{[^\n]*\}\n\})', r'\n    oracle::web::ready(addr);\n    \1', text)
+        if 'fn fixture' in text and not fixtures:
+            sys.exit('no place to wait for the web server')
+    if how in ('daemon', 'web'):
         text = re.sub(r'\bamber::(daemon|manager|watchers)\b', r'oracle::\1', text)
         text = re.sub(r'\btransport::bind\(', 'oracle::bind(', text)
         # after the file's own inner attributes and comments
@@ -50,11 +56,13 @@ def put(path, data):
 
 def main(repo, tree):
     rows = table()
-    modes = {}  # file -> 'daemon' if it needs the stand-in
+    modes = {}  # file -> what of the stand-in it needs: 'web' includes 'daemon'
     dropped = {}
     for file, name, use, *_ in rows:
+        if use == 'web':
+            modes[file] = 'web'
         if use == 'daemon':
-            modes[file] = 'daemon'
+            modes.setdefault(file, 'daemon')
         if use in ('no', 'limits'):
             dropped.setdefault(file, set()).add(name)
     listed = {(r[0], r[1]) for r in rows}

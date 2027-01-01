@@ -61,7 +61,9 @@ for flavour in dev release static; do
         cat "$work/build.log"
         continue
     }
-    plain="$work/$flavour"
+    # Named `amber`: usage lines show the file name of the program.
+    mkdir -p "$work/$flavour.d"
+    plain="$work/$flavour.d/amber"
     "$here/build.sh" "${flags[@]}" -o "$plain" >"$work/build.log" 2>&1 || {
         bad "build"
         cat "$work/build.log"
@@ -131,6 +133,15 @@ for flavour in dev release static; do
     has "the abort says why" "amber: fatal: a worker trapped while holding the session table lock"
     is "nothing runs after the abort" "$(count "NOT ABORTED")" 0
 
+    # The terminal after a trap, in a pty of its own (util-linux `script`).
+    log="$work/out.log"
+    timeout 60 script -qec "stty ixany; stty -g; '$bin' __selftest tty-trap; echo \" rc=\$?\"; stty -g" /dev/null </dev/null |
+        tr -d '\r' >"$log"
+    has "trap in raw mode: raw mode was on" "raw=0"
+    has "and the armed bytes are written before the report" "<undone>amber: trapped: code"
+    has "and it exits 101" " rc=101"
+    is "and the settings are as before" "$(tail -1 "$log")" "$(head -1 "$log")"
+
     run main-trap
     is "trap on the main thread: exit" "$rc" 101
     has "and it is reported" "amber: trapped: code 1"
@@ -149,16 +160,21 @@ for flavour in dev release static; do
         fi
     done
     "$bin" __selftest main-trap >"$work/o" 2>&1
-    is "the normal binary has no self-test" "$? $(cat "$work/o")" "2 amber: not ported yet"
-    "$bin" ls 2>&-
-    is "closed stderr is harmless" "$?" 2
+    is "the normal binary has no self-test" "$? $(head -1 "$work/o")" "2 error: unrecognized subcommand '__selftest'"
+    # No daemon at that path: the message can't be written, as in the Rust build.
+    "$bin" ls --socket "$work/none.sock" 2>&-
+    is "closed stderr is harmless" "$?" 1
+    # Output that can't be written ends the command as Rust's println! does.
+    mkdir -p "$work/home"
+    HOME="$work/home" "$bin" ctl install-codex-skill >/dev/full 2>"$work/e"
+    is "full standard output" "$? $(cat "$work/e")" "101 failed printing to stdout: No space left on device (os error 28)"
     echo "  size $(stat -c %s "$plain") bytes"
 done
 
-if command -v file >/dev/null 2>&1 && [ -f "$work/static" ]; then
-    case "$(file -b "$work/static")" in
+if command -v file >/dev/null 2>&1 && [ -f "$work/static.d/amber" ]; then
+    case "$(file -b "$work/static.d/amber")" in
         *"statically linked"* | *"static-pie linked"*) ok "the static build is static" ;;
-        *) bad "the static build is dynamic: $(file -b "$work/static")" ;;
+        *) bad "the static build is dynamic: $(file -b "$work/static.d/amber")" ;;
     esac
 fi
 

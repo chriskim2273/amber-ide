@@ -1,0 +1,238 @@
+/// The attach client's event loop, apart from terminal and signal setup, so
+/// that tests can drive it with socket pairs. One thread: standard input and
+/// the socket are waited for together, so a closed socket ends it at once and
+/// a window size change is seen between waits.
+namespace amber.attach
+
+/// How long one wait lasts when nothing happens.
+const POLL_TICK_MS: i32 = 100i32
+
+/// Where the terminal's bytes go.
+pub struct Output {
+    /// `.None` collects them in `captured`.
+    pub fd: Option<i32>
+    pub captured: std.bytes.Bytes
+    /// Not yet written.
+    priv pending: std.bytes.Bytes
+}
+
+pub fn Output.to(fd: i32) -> Output {
+    Output { fd: .Some(fd), captured: std.bytes.Bytes.new(), pending: std.bytes.Bytes.new() }
+}
+
+pub fn Output.collect() -> Output {
+    Output { fd: .None, captured: std.bytes.Bytes.new(), pending: std.bytes.Bytes.new() }
+}
+
+fn Output.put(mut out: Output, bytes: [u8]) {
+    out.pending.push_bytes(bytes)
+}
+
+fn Output.flush(mut out: Output) needs { amber.tty.Sys } fails { amber.Error } {
+    if out.pending.is_empty() {
+        return
+    }
+    match out.fd {
+        .Some(fd) => amber.tty.write_all(fd, out.pending.view_of())?,
+        .None => out.captured.push_bytes(out.pending.view_of()),
+    }
+    out.pending.clear()
+}
+
+pub struct Client {
+    priv sock: i32
+    priv input: i32
+    pub out: Output
+    priv name: str
+    priv prefix: Option<u8>
+    pub ui: StatusUi
+    priv cols: u16
+    pub rows: u16
+    /// A prefix can end one read and its command start the next.
+    priv armed: bool
+    priv alt: AltScreenTracker
+    priv decoder: amber.proto.Decoder
+    priv sock_buf: Vec<u8>
+    priv input_buf: Vec<u8>
+}
+
+fn Client.bar_at(c: Client, rows: u16) -> bool {
+    c.ui.bar && rows >= 2u16
+}
+
+fn Client.child_rows(c: Client, rows: u16) -> u16 {
+    if c.bar_at(rows) { rows - 1u16 } else { rows }
+}
+
+fn Client.send(c: Client, move frame: amber.proto.Frame) needs { amber.tty.Sys } fails { amber.Error } {
+    let bytes = amber.proto.encode(frame)
+    amber.tty.write_all(c.sock, bytes.view_of())?
+}
+
+fn Client.resize(c: Client) needs { amber.tty.Sys } fails { amber.Error } {
+    let name = c.name.clone()
+    c.send(amber.proto.Frame.Control(amber.proto.ControlMsg.Resize { name, cols: c.cols, rows: c.child_rows(c.rows) }))?
+}
+
+fn Client.decorate(mut c: Client) {
+    if !c.bar_at(c.rows) {
+        return
+    }
+    let line = render_status_line(c.name, c.cols, c.ui.hint)
+    let area = set_scroll_region(c.rows - 1u16)
+    c.out.put(std.bytes.of_str(area).view_of())
+    let bar = draw_bar(c.rows, line)
+    c.out.put(std.bytes.of_str(bar).view_of())
+}
+
+/// Focuses, attaches and sizes the session, and prepares the terminal.
+pub fn Client.start(
+    sock: i32,
+    input: i32,
+    move out: Output,
+    name: str,
+    prefix: Option<u8>,
+    move ui: StatusUi,
+) -> Client needs { amber.tty.Sys } fails { amber.Error } {
+    let (cols, rows) = amber.tty.current_size()
+    let c = Client {
+        sock, input, out: move out, name: name.clone(), prefix, ui: move ui, cols, rows,
+        armed: false, alt: AltScreenTracker.new(), decoder: amber.proto.Decoder.new(),
+        sock_buf: Vec.filled<u8>(8192, 0u8), input_buf: Vec.filled<u8>(4096, 0u8),
+    }
+    let focused = name.clone()
+    c.send(amber.proto.Frame.Control(amber.proto.ControlMsg.Focus { name: focused }))?
+    let attached = name.clone()
+    c.send(amber.proto.Frame.Control(amber.proto.ControlMsg.Attach { name: attached, raw_client: true, preview: false, resume: .None }))?
+    c.resize()?
+    // Reset the terminal before any replayed history can arrive.
+    c.out.put(std.bytes.of_str(TERM_RESET).view_of())
+    if c.ui.title {
+        let title = title_set(name)
+        c.out.put(std.bytes.of_str(title).view_of())
+    }
+    c.decorate()
+    c.out.flush()?
+    c
+}
+
+/// One wait and what came of it. `winch` says that the window size may have
+/// changed. `.Some` is the end.
+pub fn Client.turn(mut c: Client, winch: bool) -> Option<ClientEnd> needs { amber.tty.Sys } fails { amber.Error } {
+    if winch {
+        let (cols, rows) = amber.tty.current_size()
+        c.cols = cols
+        c.rows = rows
+        c.resize()?
+        if c.bar_at(rows) && !c.alt.is_alt() {
+            c.decorate()
+            c.out.flush()?
+        }
+    }
+    let ready = amber.tty.Sys.wait(c.input, c.sock, POLL_TICK_MS)
+    if ready < 0i32 {
+        fail amber.tty.error_of(ready)
+    }
+    if (ready & 2i32) != 0i32 {
+        if c.from_daemon()? is .Some(end) {
+            return .Some(end)
+        }
+    }
+    if (ready & 1i32) != 0i32 {
+        if c.from_input()? is .Some(end) {
+            return .Some(end)
+        }
+    }
+    .None
+}
+
+fn Client.from_daemon(mut c: Client) -> Option<ClientEnd> needs { amber.tty.Sys } fails { amber.Error } {
+    let n = amber.tty.read_some(c.sock, mut c.sock_buf)?
+    if n == 0u64 {
+        return .Some(.SocketClosed)
+    }
+    c.decoder.feed(c.sock_buf.view_of()[0u64..n])
+    let was_alt = c.alt.is_alt()
+    let end: Option<ClientEnd> = .None
+    loop {
+        let next: Result<Option<amber.proto.Frame>, amber.Error> = try c.decoder.next_frame()
+        match move next {
+            .Err(e) => {
+                // What came before the broken frame still reaches the terminal.
+                c.out.flush()?
+                fail e
+            }
+            .Ok(found) => {
+                let .Some(frame) = move found else { break }
+                match move frame {
+                    .Data { session: _session, bytes } => {
+                        c.alt.feed(bytes.view_of())
+                        c.out.put(bytes.view_of())
+                    }
+                    .Control(message) => {
+                        match move message {
+                            .Exit { name, code } => {
+                                if name == c.name {
+                                    end = .Some(.SessionExit(code))
+                                }
+                            }
+                            // The daemon refused the attach.
+                            .Error { msg } => {
+                                end = .Some(.Rejected(msg.clone()))
+                            }
+                            _ => {}
+                        }
+                    }
+                    .Backlog { .. } => {}
+                }
+                if end is .Some(_) {
+                    break
+                }
+            }
+        }
+    }
+    // Redraw the bar only when the child has just left the alternate screen.
+    // Never after every chunk: the daemon's chunks cut escape sequences, and a
+    // redraw between two halves of one would corrupt it.
+    if c.bar_at(c.rows) && was_alt && !c.alt.is_alt() {
+        c.decorate()
+    }
+    c.out.flush()?
+    end
+}
+
+fn Client.from_input(mut c: Client) -> Option<ClientEnd> needs { amber.tty.Sys } fails { amber.Error } {
+    let n = amber.tty.read_some(c.input, mut c.input_buf)?
+    if n == 0u64 {
+        return .Some(.StdinEof)
+    }
+    let detach = false
+    let forward: Vec<u8> = match c.prefix {
+        .None => c.input_buf.view_of()[0u64..n].to_vec(),
+        .Some(p) => {
+            let scanned = scan_prefix(c.input_buf.view_of()[0u64..n], p, c.armed)
+            c.armed = scanned.armed
+            detach = scanned.detach
+            scanned.forward.clone()
+        }
+    }
+    if !forward.is_empty() {
+        let session = c.name.clone()
+        c.send(amber.proto.Frame.Data { session, bytes: move forward })?
+    }
+    if detach {
+        let name = c.name.clone()
+        c.send(amber.proto.Frame.Control(amber.proto.ControlMsg.Detach { name }))?
+        return .Some(.Detached)
+    }
+    .None
+}
+
+/// Undoes the decoration on every way out, ignoring errors.
+pub fn teardown(ui: StatusUi) needs { amber.tty.Sys } {
+    let (_, rows) = amber.tty.current_size()
+    let bytes = restore_bytes(ui, rows)
+    if !bytes.is_empty() {
+        let _ = amber.tty.Sys.write(1i32, bytes.view_of())
+    }
+}

@@ -23,7 +23,7 @@ pub fn skill_file(home: str) -> str {
 }
 
 priv fn failed(e: std.sys.IoError) -> amber.Error {
-    amber.Error { message: "${e}" }
+    amber.Error { message: amber.os_error_text(e) }
 }
 
 /// `lstat`, with "not there" as `None`.

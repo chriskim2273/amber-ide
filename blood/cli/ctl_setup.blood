@@ -1,0 +1,353 @@
+/// `amber ctl doctor`, `install`, `uninstall`, the Codex skill and the Pi
+/// extension.
+namespace amber.ctl
+
+priv struct Agent {
+    label: str
+    name: str
+}
+
+priv fn missing_line(a: Agent) -> str {
+    "${a.label}not found via your login shell (${a.name} panes will fall back to a shell)"
+}
+
+priv fn agent(label: str, name: str) -> Agent {
+    Agent { label: label.clone(), name: name.clone() }
+}
+
+/// Which setting an agent's path goes into.
+priv fn record(mut config: amber.state.Config, name: str, path: str) {
+    let value: Option<str> = .Some(path.clone())
+    match name {
+        "muse" => config.muse_path = move value,
+        "grok" => config.grok_path = move value,
+        "codex" => config.codex_path = move value,
+        "opencode" => config.opencode_path = move value,
+        "hermes" => config.hermes_path = move value,
+        "pi" => config.pi_path = move value,
+        _ => config.claude_path = move value,
+    }
+}
+
+priv fn resolve_agent(name: str) -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    match name {
+        "muse" => amber.muse.resolve_muse(),
+        "grok" => amber.grok.resolve_grok(),
+        "codex" => amber.codex.resolve_codex(),
+        "opencode" => amber.opencode.resolve_opencode(),
+        "hermes" => amber.hermes.resolve_hermes(),
+        "pi" => amber.pi.resolve_pi(),
+        _ => amber.claude.resolve_claude(),
+    }
+}
+
+/// Record where an agent is. Grok, codex, opencode, hermes, pi and muse are
+/// optional: a machine with only claude is a working amber.
+priv fn check_agent(store: amber.state.StateStore, a: Agent) needs {
+    std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio,
+} fails { amber.Error } {
+    let .Some(path) = resolve_agent(a.name) else {
+        say(missing_line(a))
+        return
+    }
+    let config = store.load_config()?
+    record(mut config, a.name, path)
+    store.save_config(config)?
+    if a.name == "hermes" {
+        amber.hermes.ensure_global_hermes_plugin(path)
+    }
+    say("${a.label}$path (recorded in config)")
+}
+
+pub fn memory_doctor_lines(
+    old_soft_limit: bool,
+    memory: amber.state.MemoryConfig,
+    physical_kb: Option<u64>,
+    service: Result<(), str>,
+) -> Vec<str> {
+    let limit: Result<u64, str> = if !memory.pane_limit {
+        .Err("switched off with pane_limit = false")
+    } else {
+        match service {
+            .Ok(_) => match amber.pane_limit.configured_pane_max_kb(memory, physical_kb) {
+                .Some(kb) => .Ok(kb),
+                .None => .Err("cannot read how much memory this machine has"),
+            },
+            .Err(why) => .Err(why.clone()),
+        }
+    }
+    let lines: Vec<str> = []
+    if old_soft_limit {
+        lines.push("session_high_mb is no longer used; panes now have a hard limit (amber limit)")
+    }
+    match limit {
+        .Ok(kb) => lines.push("pane limits: ${amber.pane_limit.format_memory(kb)} default"),
+        .Err(reason) => lines.push("pane limits: unavailable ($reason)"),
+    }
+    lines
+}
+
+/// Whether Amber may set memory limits below its own service.
+priv fn service_controls_memory() -> Result<(), str> needs { std.sys.Process, std.sys.Fs } {
+    if !(std.os.target() is .Linux) {
+        return .Err("Linux only")
+    }
+    let names: Vec<str> = ["ControlGroup"]
+    let shown: Result<Vec<str>, amber.Error> = try show_service(names.view_of())
+    let group: str = match move shown {
+        .Ok(values) => values.get_cloned(0u64) ?? "",
+        .Err(e) => return .Err(e.message.clone()),
+    }
+    if group.is_empty() {
+        return .Err("amber.service is not running")
+    }
+    let start: u64 = 0
+    while start < group.len() && group.byte(start) == '/' {
+        start += 1u64
+    }
+    let path = std.path.join(std.path.join("/sys/fs/cgroup", group[start..group.len()].clone()), "cgroup.controllers")
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    if move read is .Some(names_text) {
+        for name in std.text.split_whitespace(names_text) {
+            if name == "memory" {
+                return .Ok(())
+            }
+        }
+    }
+    .Err("amber.service needs Delegate=cpu memory")
+}
+
+pub fn codex_hook_diagnostic_line(path: str, diagnostic: amber.codex.HookDiagnostic) -> str {
+    let summary = diagnostic.summary()
+    match diagnostic {
+        .Present => "codex-hook: $summary ($path)",
+        _ => "codex-hook: ⚠ $summary ($path)",
+    }
+}
+
+/// Read-only Codex hook diagnostic: classifies the hooks file without
+/// installing anything, following a link, or printing its contents, the hook
+/// command or any credential. Advisory only: it never changes the exit status.
+priv fn print_codex_hook_diagnostic() needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Stdio } {
+    let .Some(path) = amber.codex.hooks_path() else {
+        say("codex-hook: ⚠ could not locate the Codex hooks file")
+        return
+    }
+    // The exact command this binary would install; when the program cannot be
+    // resolved, any amber hook still counts.
+    let resolved: Result<str, amber.Error> = try amber.manager.resolve_command_exe()
+    let expected: Option<str> = match move resolved {
+        .Ok(exe) => .Some(amber.manager.hook_command(exe)),
+        .Err(_) => .None,
+    }
+    let diagnostic = amber.codex.diagnose_global_codex_hook_in(path, expected)
+    say(codex_hook_diagnostic_line(path, diagnostic))
+}
+
+/// Resolve the agent programs through the login shell and keep their paths in
+/// the settings, so that the daemon (whose own PATH is stripped) finds them.
+priv fn doctor(move explicit: Option<str>) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.os.Libc, Volume,
+} fails { amber.Error } {
+    let root = amber.platform.resolve_state_root(move explicit)
+    amber.loopback.make_dirs(root)?
+    let store = amber.state.StateStore.new(root)
+    let code: Result<u8, amber.Error> = try examine(store, root)
+    store.close()
+    match move code {
+        .Ok(c) => c,
+        .Err(e) => fail move e,
+    }
+}
+
+priv fn examine(store: amber.state.StateStore, root: str) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.os.Libc, Volume,
+} fails { amber.Error } {
+    // Asked first: saving the settings below drops the key when nobody chose it.
+    let old_soft_limit = store.sets_unused_soft_limit()
+    let unusable = store.unusable_memory_settings()
+    check_agent(store, agent("muse:   ", "muse"))?
+    check_agent(store, agent("grok:   ", "grok"))?
+    check_agent(store, agent("codex:  ", "codex"))?
+    print_codex_hook_diagnostic()
+    check_agent(store, agent("opencode: ", "opencode"))?
+    check_agent(store, agent("hermes: ", "hermes"))?
+    check_agent(store, agent("pi:     ", "pi"))?
+    print_snapshot_health(root, .None)
+    for line in unusable {
+        say("config: $line")
+    }
+    let config = store.load_config()?
+    let physical = amber.procinfo.total_memory_kb()
+    for line in memory_doctor_lines(old_soft_limit, config.memory, physical, service_controls_memory()) {
+        say(line)
+    }
+    match amber.claude.resolve_claude() {
+        .Some(path) => {
+            let latest = store.load_config()?
+            record(mut latest, "claude", path)
+            store.save_config(latest)?
+            say("claude: $path (recorded in config)")
+            0u8
+        }
+        .None => {
+            say("claude: NOT FOUND via your login shell — install it or add it to PATH")
+            1u8
+        }
+    }
+}
+
+pub fn run_doctor(move root: Option<str>) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.os.Libc, Volume,
+} {
+    let done: Result<u8, amber.Error> = try doctor(move root)
+    match done {
+        .Ok(code) => code,
+        .Err(e) => fail_line(e.message),
+    }
+}
+
+priv fn script_above(from: str) -> Option<str> needs { std.os.Libc } {
+    let dir: str = from.clone()
+    loop {
+        let candidate = std.path.join(dir, "infra/daemon/install.sh")
+        if amber.loopback.stat_raw(candidate, true) is .Ok(st) {
+            if (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o100000u32 {
+                return .Some(candidate)
+            }
+        }
+        let parent: Option<str> = match try std.path.parent(dir) {
+            .Ok(up) => .Some(up.clone()),
+            .Err(_) => .None,
+        }
+        let .Some(next) = move parent else { return .None }
+        if next == dir || next.is_empty() {
+            return .None
+        }
+        dir = move next
+    }
+}
+
+/// The checkout's `infra/daemon/install.sh`, found by walking up from the
+/// running program, then from the sources this program was built from.
+priv fn find_install_script() -> Option<str> needs { std.os.Libc, Volume } {
+    let exe: Result<str, amber.Error> = try amber.loopback.current_exe()
+    if move exe is .Ok(path) {
+        if script_above(path) is .Some(found) {
+            return .Some(found.clone())
+        }
+    }
+    let .Some(source) = source_file() else { return .None }
+    script_above(source)
+}
+
+priv fn run_script(what: str, how: str, args: [str], dry_run: bool) -> u8 needs { std.os.Libc, std.sys.Process, std.sys.Stdio, Volume } {
+    let .Some(script) = find_install_script() else {
+        std.sys.Stdio.eprintln("amber ctl $what: could not locate infra/daemon/install.sh relative to this binary.\nRun it from a checkout instead:\n\n    bash <amber-repo>/infra/daemon/install.sh$how\n")
+        return fail_line("install script not found")
+    }
+    let words: Vec<str> = [script.clone()]
+    for i in 0..args.len() {
+        words.push(args[i].clone())
+    }
+    if dry_run {
+        let line = "would run: bash ${std.text.join(words, " ")}"
+        say(line)
+        return 0u8
+    }
+    match amber.loopback.status("bash", words.view_of()) {
+        .Ok(ran) => if ran.success {
+            0u8
+        } else {
+            fail_line("$what script failed with ${ran.status}")
+        },
+        .Err(e) => fail_line(e.message()),
+    }
+}
+
+/// A thin wrapper over `infra/daemon/install.sh`, which builds the release
+/// program, installs it and enables the boot unit.
+pub fn run_install(dry_run: bool, web: bool) -> u8 needs { std.os.Libc, std.sys.Process, std.sys.Stdio, Volume } {
+    let args: Vec<str> = []
+    if web {
+        args.push("install")
+        args.push("--web")
+    }
+    run_script("install", "", args.view_of(), dry_run)
+}
+
+/// The same script's `uninstall`. The installed program and the state are kept
+/// unless asked for.
+pub fn run_uninstall(dry_run: bool, purge_binary: bool, purge_state: bool, web: bool) -> u8 needs {
+    std.os.Libc, std.sys.Process, std.sys.Stdio, Volume,
+} {
+    let args: Vec<str> = ["uninstall"]
+    if purge_binary {
+        args.push("--purge-binary")
+    }
+    if purge_state {
+        args.push("--purge-state")
+    }
+    if web {
+        args.push("--web")
+    }
+    run_script("uninstall", " uninstall", args.view_of(), dry_run)
+}
+
+priv fn skill_home() -> str needs { std.sys.Env } fails { amber.Error } {
+    let .Some(home) = amber.platform.user_home() else {
+        fail amber.Error { message: "amber ctl: HOME or USERPROFILE must be set and non-empty" }
+    }
+    home
+}
+
+priv fn conflict_warning() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("amber: ~/.agents/skills/claude-handoff exists but is not Amber-owned; leaving it unchanged")
+}
+
+priv fn install_skill() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { amber.Error } {
+    let home = skill_home()?
+    let file = amber.codex_skill.skill_file(home)
+    match amber.codex_skill.install(home)? {
+        .Installed => say("installed $file"),
+        .Updated => say("updated $file"),
+        .Conflict => conflict_warning(),
+    }
+}
+
+priv fn purge_skill() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { amber.Error } {
+    let home = skill_home()?
+    let file = amber.codex_skill.skill_file(home)
+    match amber.codex_skill.remove(home)? {
+        .Removed => say("removed $file"),
+        .Missing => {}
+        .Conflict => conflict_warning(),
+    }
+}
+
+pub fn run_install_codex_skill() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let done: Result<(), amber.Error> = try install_skill()
+    match done {
+        .Ok(_) => 0u8,
+        .Err(e) => fail_line(e.message),
+    }
+}
+
+pub fn run_purge_codex_skill() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let done: Result<(), amber.Error> = try purge_skill()
+    match done {
+        .Ok(_) => 0u8,
+        .Err(e) => fail_line(e.message),
+    }
+}
+
+pub fn run_install_pi_extension() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let done: Result<str, amber.Error> = try amber.pi.install_global_pi_extension()
+    match done {
+        .Ok(path) => {
+            say("installed $path")
+            0u8
+        }
+        .Err(e) => fail_line(e.message),
+    }
+}

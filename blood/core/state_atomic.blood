@@ -17,7 +17,7 @@ pub enum AtomicStep {
 }
 
 priv fn io_error(e: std.sys.IoError) -> amber.Error {
-    amber.Error { message: "${e}" }
+    amber.Error { message: amber.os_error_text(e) }
 }
 
 /// Whether something stands at `path`, following symlinks. Any failure is "no",
@@ -214,9 +214,25 @@ priv fn read_json<T: std.Json>(path: str) -> Option<T> needs { std.sys.Fs } fail
         return .None
     }
     let value: T = std.json.decode_bytes<T>(bytes.view_of()) catch {
-        std.json.Bad { at, field, expected, found } => fail amber.Error { message: "${std.json.Bad { at, field, expected, found }}" }
+        std.json.Bad { field, expected, found, .. } => fail amber.Error { message: unreadable(bytes.view_of(), field, expected, found) }
     }
     .Some(value)
+}
+
+/// A refused syntax is worded as serde words it. A field of the wrong type or
+/// a missing one is named, without serde's position.
+priv fn unreadable(bytes: [u8], field: Option<str>, expected: str, found: std.json.Token) -> str {
+    if amber.serde_text.refusal(std.text.from_utf8_lossy(bytes)) is .Some(why) {
+        return why.clone()
+    }
+    match field {
+        .Some(name) => if found is .Missing {
+            "missing field `$name`"
+        } else {
+            "invalid type for `$name`, expected $expected"
+        },
+        .None => "invalid type, expected $expected",
+    }
 }
 
 /// Write `value` as the Rust build does (serde_json pretty, no final newline).

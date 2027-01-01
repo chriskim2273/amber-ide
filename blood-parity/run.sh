@@ -60,11 +60,15 @@ kills() { # writer, recoverer, number of this part
 }
 config() {
     mkdir "$work/c" "$work/repos"
-    cp -r "$root"/blood/{core,daemon,host,pty,main.blood,package.blood,package.lock} "$work/c/"
+    cp -r "$root"/blood/{core,daemon,host,pty,cli,web,main.blood,package.blood,package.lock} "$work/c/"
+    # host/assets.c takes these files in, by a path beside the package.
+    mkdir -p "$work/crates/amber"
+    cp -r "$root/crates/amber/assets" "$work/crates/amber/"
     for t in config git; do sed "s#@WORK@#$work#" "$here/drivers/${t}_parity_tests.blood" > "$work/c/core/${t}_parity_tests.blood"; done
     clean bash "$here/mkrepos.sh" "$work/repos" > /dev/null 2>&1
     clean "$work/config-rust" "$seed" 3000 > "$work/config.json"
-    clean "$work/config-rust" git "$work/repos" > "$work/git.json"
+    # From the folder the Blood side runs in: some cases are relative paths.
+    (cd "$work/c" && clean "$work/config-rust" git "$work/repos") > "$work/git.json"
     if (cd "$work/c" && clean blood test core/config_parity_tests.blood core/git_parity_tests.blood --show-output) > "$work/c.log" 2>&1; then
         grep -ho 'reads .*\|dirs .*' "$work/c.log" | sed 's/^/config and git: /'
     else

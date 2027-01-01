@@ -1,0 +1,121 @@
+//! A command's connection to the daemon: send a message, wait for replies.
+namespace amber.sessions
+
+/// The size of `sun_path`.
+const SUN_LEN: u64 = 108u64
+
+const DAEMON_REPLY_TIMEOUT_MS: u64 = 5000u64
+
+const EARLY_CLOSE: str = "daemon closed the connection before replying"
+
+const REPLY_TIMEOUT: str = "timed out waiting for the daemon's reply"
+
+const NO_TITLES: str = "daemon does not support session titles; restart/update amber"
+
+pub struct Link {
+    fd: std.os.Fd
+    decoder: amber.proto.Decoder
+}
+
+/// A connection whose failure is reported as it is.
+fn open(socket: str) -> Link needs { std.sys.Unix, std.sys.Net } fails { amber.Error } {
+    let connected: Result<std.os.Fd, std.sys.IoError> = try amber.transport.connect(socket)
+    match move connected {
+        .Ok(fd) => {
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            Link { fd, decoder: amber.proto.Decoder.new() }
+        }
+        .Err(e) => fail amber.Error { message: connect_message(socket, e) },
+    }
+}
+
+/// Why a connect failed. Rust refuses a path that does not fit the address
+/// before it asks the system.
+fn connect_message(socket: str, e: std.sys.IoError) -> str {
+    if socket.len() >= SUN_LEN {
+        return "path must be shorter than SUN_LEN"
+    }
+    amber.os_error_text(e)
+}
+
+/// `connect_daemon` of main.rs: says what to do when nothing listens.
+pub fn Link.connect(socket: str) -> Link needs { std.sys.Unix, std.sys.Net } fails { amber.Error } {
+    let opened: Result<Link, amber.Error> = try open(socket)
+    match move opened {
+        .Ok(link) => link,
+        .Err(e) => fail amber.Error {
+            message: "cannot reach the amber daemon at $socket (${e.message}) — is it running? start it with `amber daemon` or the systemd/launchd service",
+        },
+    }
+}
+
+pub fn Link.close(move link: Link) needs { std.sys.Net } {
+    let Link { fd, decoder: _ } = move link
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn Link.send(link: Link, move message: amber.proto.ControlMsg) needs { std.sys.Net, std.os.Libc, std.sys.Clock } fails { amber.Error } {
+    let bytes = std.bytes.Bytes.from_vec(amber.proto.encode(amber.proto.Frame.Control(move message)))
+    amber.daemon.write_bounded(link.fd.borrow().raw_fd(), bytes, DAEMON_REPLY_TIMEOUT_MS)?
+}
+
+/// What one attempt to read brought.
+@derive(Copy)
+enum Chunk {
+    Bytes { n: u64 }
+    Closed
+    Late
+}
+
+/// One read onto `into`, waiting until `deadline_ms` of `timer` at most.
+fn Link.read_chunk(link: Link, mut into: std.bytes.Bytes, timer: std.time.Timer, deadline_ms: u64) -> Chunk needs { std.sys.Net, std.os.Libc, std.sys.Clock } fails { amber.Error } {
+    loop {
+        let spent = timer.elapsed_ms()
+        if spent >= deadline_ms {
+            return .Late
+        }
+        let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(link.fd, mut into, 8192u64)
+        match got {
+            .Ok(n) => return if n == 0u64 { .Closed } else { .Bytes { n } },
+            .Err(e) => match e.kind {
+                .WouldBlock => amber.daemon.wait_fd(link.fd.borrow().raw_fd(), std.os.POLLIN, deadline_ms - spent),
+                .Other(code) if code == std.os.EINTR => {}
+                _ => fail amber.Error { message: amber.os_error_text(e) },
+            },
+        }
+    }
+}
+
+/// A reply, or why there is none.
+pub enum Reply {
+    Message { message: amber.proto.ControlMsg }
+    Closed
+    Late
+}
+
+/// The next control message before `deadline_ms` of `timer`.
+pub fn Link.reply(mut link: Link, timer: std.time.Timer, deadline_ms: u64) -> Reply needs { std.sys.Net, std.os.Libc, std.sys.Clock } fails { amber.Error } {
+    loop {
+        if link.decoder.next_frame()? is .Some(frame) {
+            if move frame is .Control(message) {
+                return .Message { message }
+            }
+            continue
+        }
+        let chunk = std.bytes.Bytes.new()
+        match link.read_chunk(mut chunk, timer, deadline_ms)? {
+            .Bytes { n: _ } => link.decoder.feed(chunk.view_of()),
+            .Closed => return .Closed,
+            .Late => return .Late,
+        }
+    }
+}
+
+/// The next control message, with the usual errors for none.
+fn Link.next(mut link: Link, timer: std.time.Timer) -> amber.proto.ControlMsg needs { std.sys.Net, std.os.Libc, std.sys.Clock } fails { amber.Error } {
+    match move link.reply(timer, DAEMON_REPLY_TIMEOUT_MS)? {
+        .Message { message } => message,
+        .Closed => fail amber.Error { message: EARLY_CLOSE },
+        .Late => fail amber.Error { message: REPLY_TIMEOUT },
+    }
+}

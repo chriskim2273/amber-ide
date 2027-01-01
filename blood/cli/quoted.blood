@@ -1,0 +1,13 @@
+/// Rust's `{:?}` of a string, for the command line's messages.
+namespace amber.platform
+
+pub fn debug_quoted(s: str) -> str {
+    rust_quoted(s)
+}
+
+// As `format!("{:?}", ...)` prints them in the Rust build.
+test "combining_marks_are_escaped_as_rust_escapes_them" {
+    assert debug_quoted("é\u{200b}\u{301}") == "\"é\\u{200b}\\u{301}\""
+    assert debug_quoted("e\u{301}\u{fe0f}\u{1e944}") == "\"e\\u{301}\\u{fe0f}\\u{1e944}\""
+    assert debug_quoted("가ा") == "\"가ा\""
+}

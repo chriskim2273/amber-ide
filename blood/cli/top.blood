@@ -1,0 +1,668 @@
+/// `amber top`: panes and their processes in a terminal. The list, its keys
+/// and its wording; the window is in top_window.blood.
+namespace amber.top
+
+@derive(Copy, Eq)
+pub enum Sort {
+    Cpu,
+    Memory,
+    Name,
+    Processes,
+}
+
+fn Sort.next(s: Sort) -> Sort {
+    match s {
+        .Cpu => .Memory,
+        .Memory => .Name,
+        .Name => .Processes,
+        .Processes => .Cpu,
+    }
+}
+
+fn Sort.label(s: Sort) -> str {
+    match s {
+        .Cpu => "CPU",
+        .Memory => "memory",
+        .Name => "name",
+        .Processes => "processes",
+    }
+}
+
+/// A line of the list: a pane, or one of its processes with its start time.
+pub struct Row {
+    pub pane: str
+    pub process: Option<(u32, u64)>
+}
+
+fn Row.duplicate(row: Row) -> Row {
+    Row { pane: row.pane.clone(), process: row.process }
+}
+
+pub struct View {
+    pub sort: Sort
+    pub open: Set<str>
+    /// Names people gave their panes.
+    pub titles: Map<str, str>
+    pub message: Option<str>
+    priv selected: Option<Row>
+    /// Where the selected line was, for when it goes away.
+    priv position: u64
+    priv question: Option<Question>
+}
+
+pub fn View.new() -> View {
+    View {
+        sort: .Cpu, open: Set.new<str>(), titles: Map.new<str, str>(), message: .None,
+        selected: .None, position: 0u64, question: .None,
+    }
+}
+
+struct Question {
+    text: str
+    request: Request
+    /// Processes it would reach with everything it started.
+    count: u64
+}
+
+/// A question answered with yes.
+pub struct Request {
+    pub pane: str
+    pub pid: u32
+    pub start_time: u64
+    pub whole_tree: bool
+    pub action: amber.tasks.TaskSignal
+}
+
+pub enum Step {
+    Stay,
+    /// Ask the daemon for the list again: another pane was opened.
+    Refresh,
+    Ask(Request),
+    Quit,
+}
+
+pub fn cpu_label(cpu: Option<u32>) -> str {
+    let .Some(value) = cpu else { return "-" }
+    let percent = value.saturating_add(5u32) / 10u32
+    "$percent%"
+}
+
+/// The program with its script. Nothing in it can control a terminal.
+fn program(process: amber.tasks.TaskProcess) -> str {
+    match process.script {
+        .Some(script) => amber.proc_facts.printable("${process.name} $script"),
+        .None => amber.proc_facts.printable(process.name),
+    }
+}
+
+fn pane_title(pane: str, view: View) -> str {
+    match view.titles.lookup(pane) {
+        .Some(title) => amber.proc_facts.printable(title),
+        .None => amber.proc_facts.printable(pane),
+    }
+}
+
+/// The same words as in the app and on the simple page.
+fn question_text(action: amber.tasks.TaskSignal, it: str, pane: str, agent: bool, shell: bool) -> str {
+    let title: str = ""
+    let text: str = ""
+    match action {
+        .Interrupt => {
+            title = "Interrupt $it?"
+            text = if agent {
+                "The agent quits and leaves a shell in $pane. Its conversation stays saved."
+            } else {
+                "This is like pressing Ctrl-C in $pane."
+            }
+        }
+        .ForceEnd => {
+            title = "Force end $it?"
+            text = "$it in $pane stops at once. Unsaved work is lost."
+        }
+        _ => {
+            title = "End $it?"
+            text = "$it in $pane is asked to finish."
+        }
+    }
+    let ends = match action {
+        .End => true,
+        .ForceEnd => true,
+        _ => false,
+    }
+    let more = if ends && agent {
+        " Amber then starts it again with the same conversation. To stop it and free its memory, freeze the pane instead."
+    } else if ends && shell {
+        " This is the pane's shell. Ending it closes the pane."
+    } else {
+        ""
+    }
+    "$title $text$more"
+}
+
+// Descending, and what wasn't measured comes last.
+fn larger_first_u32(a: Option<u32>, b: Option<u32>) -> std.Ordering {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => y.cmp(x),
+            .None => .Less,
+        },
+        .None => if b is .Some(_) { .Greater } else { .Equal },
+    }
+}
+
+fn larger_first_u64(a: Option<u64>, b: Option<u64>) -> std.Ordering {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => y.cmp(x),
+            .None => .Less,
+        },
+        .None => if b is .Some(_) { .Greater } else { .Equal },
+    }
+}
+
+/// Positions in `report.panes`, in the order they are shown.
+fn sorted_panes(report: amber.tasks.TasksReport, sort: Sort) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..report.panes.len() {
+        order.push(i)
+    }
+    order.sort_by { a, b =>
+        let first = match sort {
+            .Cpu => larger_first_u32(report.panes[a].cpu, report.panes[b].cpu),
+            .Memory => larger_first_u64(report.panes[a].memory_kb, report.panes[b].memory_kb),
+            .Name => std.Ordering.Equal,
+            .Processes => report.panes[b].process_count.cmp(report.panes[a].process_count),
+        }
+        match first {
+            .Equal => match report.panes[a].slot.cmp(report.panes[b].slot) {
+                .Equal => report.panes[a].name.cmp(report.panes[b].name),
+                other => other,
+            },
+            other => other,
+        }
+    }
+    order
+}
+
+/// A process of the opened pane: where it is in the list and how deep.
+@derive(Copy)
+struct Line {
+    depth: u64
+    at: u64
+}
+
+/// The processes of a pane, each below the one that started it.
+fn process_lines(processes: [amber.tasks.TaskProcess], sort: Sort) -> Vec<Line> {
+    let order: Vec<u64> = []
+    for i in 0..processes.len() {
+        order.push(i)
+    }
+    order.sort_by { a, b =>
+        let first = match sort {
+            .Cpu => larger_first_u32(processes[a].cpu, processes[b].cpu),
+            .Name => processes[a].name.cmp(processes[b].name),
+            .Memory => processes[b].memory_kb.cmp(processes[a].memory_kb),
+            .Processes => processes[b].memory_kb.cmp(processes[a].memory_kb),
+        }
+        match first {
+            .Equal => processes[a].pid.cmp(processes[b].pid),
+            other => other,
+        }
+    }
+    let listed: Set<u32> = Set.new<u32>()
+    // Who started whom, so that a long list isn't searched once per process.
+    let children: Map<u32, Vec<u64>> = Map.new<u32, Vec<u64>>()
+    for i in 0..processes.len() {
+        listed.insert(processes[i].pid)
+    }
+    for k in 0..order.len() {
+        let i = order[order.len() - 1u64 - k]
+        let parent = processes[i].parent
+        let found = children.remove(parent) ?? Vec.new<u64>()
+        found.push(i)
+        children.insert(parent, move found)
+    }
+    // A stack: the last is shown first.
+    let waiting: Vec<Line> = []
+    for k in 0..order.len() {
+        let i = order[order.len() - 1u64 - k]
+        if processes[i].parent == processes[i].pid || !listed.contains(processes[i].parent) {
+            waiting.push(Line { depth: 0u64, at: i })
+        }
+    }
+    let seen: Set<u32> = Set.new<u32>()
+    let lines: Vec<Line> = []
+    loop {
+        let next: Line = waiting.pop() catch { std.NotFound {} => break }
+        let pid = processes[next.at].pid
+        if !seen.insert(pid) {
+            continue
+        }
+        let depth = next.depth
+        lines.push(move next)
+        if children.lookup(pid) is .Some(found) {
+            for k in 0..found.len() {
+                waiting.push(Line { depth: depth + 1u64, at: found[k] })
+            }
+        }
+    }
+    lines
+}
+
+/// How many processes a tree has, the first one included.
+fn tree_size(processes: [amber.tasks.TaskProcess], pid: u32) -> u64 {
+    let found: Vec<u32> = [pid]
+    let known: Set<u32> = Set.new<u32>()
+    known.insert(pid)
+    let next = 0u64
+    while next < found.len() {
+        let parent = found[next]
+        next += 1u64
+        for i in 0..processes.len() {
+            if processes[i].parent == parent && known.insert(processes[i].pid) {
+                found.push(processes[i].pid)
+            }
+        }
+    }
+    found.len()
+}
+
+struct Entry {
+    row: Option<Row>
+    text: str
+}
+
+fn pad_left(text: str, width: u64) -> str {
+    let chars = 0u64
+    let at = 0u64
+    while at < text.len() {
+        at += std.text.decode_char(text, at).len
+        chars += 1u64
+    }
+    let out: str = ""
+    for _ in chars..width {
+        out.push(" ")
+    }
+    out.push(text)
+    out
+}
+
+fn line(cpu: Option<u32>, memory: Option<u64>, count: str, text: str) -> str {
+    let shown = match memory {
+        .Some(kb) => amber.pane_limit.format_memory(kb),
+        .None => "-",
+    }
+    "${pad_left(cpu_label(cpu), 6u64)} ${pad_left(shown, 10u64)} ${pad_left(count, 8u64)}  $text"
+}
+
+fn process_entry(pane: str, process: amber.tasks.TaskProcess, depth: u64) -> Entry {
+    // Deep trees stay readable.
+    let text: str = "  "
+    for _ in 0..std.num.min(depth, 12u64) {
+        text.push("  ")
+    }
+    text.push(program(process))
+    for port in process.ports {
+        text.push(" :$port")
+    }
+    if process.paused {
+        text.push("  [paused]")
+    }
+    if process.left_behind {
+        text.push("  [left behind]")
+    }
+    let row = Row { pane: pane.clone(), process: .Some((process.pid, process.start_time)) }
+    let id = "${process.pid}"
+    Entry { row: .Some(move row), text: line(process.cpu, .Some(process.memory_kb), id, text) }
+}
+
+/// Every line of the list with what it stands for.
+fn entries(report: amber.tasks.TasksReport, view: View) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let order = sorted_panes(report, view.sort)
+    for o in 0..order.len() {
+        let p = order[o]
+        let name: str = report.panes[p].name.clone()
+        let open = view.open.contains(name)
+        let text: str = if open { "- " } else { "+ " }
+        if report.panes[p].slot > 0u32 {
+            text.push("#${report.panes[p].slot} ")
+        }
+        text.push(pane_title(name, view))
+        if report.panes[p].paused_count > 0u32 {
+            text.push("  [${report.panes[p].paused_count} paused]")
+        }
+        if report.panes[p].left_behind_count > 0u32 {
+            text.push("  [${report.panes[p].left_behind_count} left behind]")
+        }
+        let row = Row { pane: name.clone(), process: .None }
+        let count = "${report.panes[p].process_count}"
+        out.push(Entry { row: .Some(move row), text: line(report.panes[p].cpu, report.panes[p].memory_kb, count, text) })
+        if !open {
+            continue
+        }
+        if report.panes[p].processes is .Some(processes) {
+            let lines = process_lines(processes.view_of(), view.sort)
+            for l in 0..lines.len() {
+                let at = lines[l].at
+                out.push(process_entry(name, processes[at], lines[l].depth))
+            }
+        }
+        if report.panes[p].not_listed > 0u32 {
+            let more = "  and ${report.panes[p].not_listed} smaller ones"
+            out.push(Entry { row: .None, text: line(.None, .None, "", more) })
+        }
+    }
+    out
+}
+
+fn used(total: Option<u64>, free: Option<u64>) -> str {
+    if total is .Some(t) {
+        if free is .Some(f) {
+            return "${amber.pane_limit.format_memory(t.saturating_sub(f))} of ${amber.pane_limit.format_memory(t)}"
+        }
+    }
+    "-"
+}
+
+fn header(report: amber.tasks.TasksReport) -> Vec<str> {
+    let cpu = cpu_label(report.machine.cpu)
+    let memory = used(report.machine.total_kb, report.machine.available_kb)
+    let swap = used(report.machine.swap_total_kb, report.machine.swap_free_kb)
+    let first = "CPU $cpu of ${report.machine.cores} cores   memory $memory   swap $swap"
+    let second = "${pad_left("CPU", 6u64)} ${pad_left("MEMORY", 10u64)} ${pad_left("COUNT/ID", 8u64)}  PANE"
+    [move first, move second]
+}
+
+/// The whole table, for a file or another program.
+pub fn table(report: amber.tasks.TasksReport, view: View) -> Vec<str> {
+    let out = header(report)
+    let rows = entries(report, view)
+    for i in 0..rows.len() {
+        out.push(rows[i].text.clone())
+    }
+    out
+}
+
+/// At most `height` lines, none wider than `width` columns.
+pub fn render(report: amber.tasks.TasksReport, view: View, width: u64, height: u64) -> Vec<str> {
+    let footer: Vec<str> = []
+    if view.question is .Some(question) {
+        let all: str = if question.count > 1u64 {
+            "   a: yes, with the ${question.count - 1u64} it started"
+        } else {
+            ""
+        }
+        footer = wrap(question.text, width)
+        let answers = wrap("y: yes$all   any other key: no", width)
+        for i in 0..answers.len() {
+            footer.push(answers[i].clone())
+        }
+    } else if view.message is .Some(message) {
+        footer = wrap(message, width)
+    } else {
+        let sort = view.sort.label()
+        footer.push("arrows move  enter open/close  s sort (by $sort)  e end  E force end  q quit")
+    }
+    let lines = entries(report, view)
+    if lines.is_empty() {
+        lines.push(Entry { row: .None, text: "No panes." })
+    }
+    let head = header(report)
+    // The answer to a question matters more than the list above it.
+    while footer.len() > height {
+        let _: str = footer.pop() catch { std.NotFound {} => break }
+    }
+    let space = height.saturating_sub(head.len() + footer.len())
+    let selected = selected_index(lines.view_of(), view)
+    let first = std.num.min(selected.saturating_sub(space / 2u64), lines.len().saturating_sub(space))
+    let screen: Vec<str> = Vec.with_capacity<str>(std.num.min(height, 65536u64))
+    for i in 0..head.len() {
+        screen.push("  ".concat(head[i]))
+    }
+    for k in 0..std.num.min(space, lines.len().saturating_sub(first)) {
+        let index = first + k
+        let mark = if index == selected { ">" } else { " " }
+        screen.push("$mark ${lines[index].text}")
+    }
+    let room = height - footer.len()
+    while screen.len() > room {
+        let _: str = screen.pop() catch { std.NotFound {} => break }
+    }
+    while screen.len() < room {
+        screen.push("")
+    }
+    for i in 0..footer.len() {
+        screen.push(footer[i].clone())
+    }
+    let out: Vec<str> = []
+    for i in 0..screen.len() {
+        out.push(cut(screen[i], width))
+    }
+    out
+}
+
+fn same_row(row: Option<Row>, pane: str, process: Option<(u32, u64)>) -> bool {
+    if row is .Some(found) {
+        return found.pane == pane && found.process == process
+    }
+    false
+}
+
+fn selected_index(lines: [Entry], view: View) -> u64 {
+    if view.selected is .Some(selected) {
+        for i in 0..lines.len() {
+            if same_row(lines[i].row, selected.pane, selected.process) {
+                return i
+            }
+        }
+        // The pane of a process that ended is the next best.
+        for i in 0..lines.len() {
+            if same_row(lines[i].row, selected.pane, .None) {
+                return i
+            }
+        }
+    }
+    std.num.min(view.position, lines.len().saturating_sub(1u64))
+}
+
+/// Terminal columns of a character. Marks that combine with the one before are
+/// counted too, so a line can end early but never late.
+fn columns(c: u32) -> u64 {
+    let wide = (c >= 0x1100u32 && c <= 0x115Fu32)
+        || (c >= 0x231Au32 && c <= 0x231Bu32)
+        || (c >= 0x23E9u32 && c <= 0x23F3u32)
+        || (c >= 0x25FDu32 && c <= 0x25FEu32)
+        || (c >= 0x2614u32 && c <= 0x27BFu32)
+        || (c >= 0x2B1Bu32 && c <= 0x2B55u32)
+        || (c >= 0x2E80u32 && c <= 0xA4CFu32)
+        || (c >= 0xA960u32 && c <= 0xA97Fu32)
+        || (c >= 0xAC00u32 && c <= 0xD7A3u32)
+        || (c >= 0xF900u32 && c <= 0xFAFFu32)
+        || (c >= 0xFE10u32 && c <= 0xFE6Fu32)
+        || (c >= 0xFF00u32 && c <= 0xFF60u32)
+        || (c >= 0xFFE0u32 && c <= 0xFFE6u32)
+        || (c >= 0x16FE0u32 && c <= 0x1B2FFu32)
+        || (c >= 0x1F000u32 && c <= 0x1FAFFu32)
+        || (c >= 0x20000u32 && c <= 0x3FFFDu32)
+    if wide { 2u64 } else { 1u64 }
+}
+
+/// The columns `text` takes.
+fn width_of(text: str) -> u64 {
+    let total = 0u64
+    let at = 0u64
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        total += columns(decoded.c)
+        at += decoded.len
+    }
+    total
+}
+
+fn cut(text: str, width: u64) -> str {
+    let taken = 0u64
+    let at = 0u64
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        taken += columns(decoded.c)
+        if taken > width {
+            return text[0u64..at].clone()
+        }
+        at += decoded.len
+    }
+    text.clone()
+}
+
+fn wrap(text: str, width: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    let current: str = ""
+    let words = text.split(" ")
+    for i in 0..words.len() {
+        let word: str = words[i].clone()
+        if !current.is_empty() && width_of(current) + 1u64 + width_of(word) > width {
+            lines.push(std.mem.replace(mut current, move word))
+        } else {
+            if !current.is_empty() {
+                current.push(" ")
+            }
+            current.push(word)
+        }
+    }
+    lines.push(move current)
+    lines
+}
+
+/// Act on what was typed.
+pub fn key(mut view: View, report: amber.tasks.TasksReport, bytes: [u8]) -> Step {
+    let at = 0u64
+    let result: Step = .Stay
+    while at < bytes.len() {
+        let typed = bytes[at]
+        let after = at + 1u64
+        if typed == 27u8 && after < bytes.len() && (bytes[after] == '[' || bytes[after] == 'O') {
+            if after + 1u64 < bytes.len() && bytes[after + 1u64] == 'A' {
+                typed = 'k'
+                after = after + 2u64
+            } else if after + 1u64 < bytes.len() && bytes[after + 1u64] == 'B' {
+                typed = 'j'
+                after = after + 2u64
+            } else {
+                // Any other sequence: none of its letters is meant as a key.
+                let end = after + 1u64
+                while end < bytes.len() && !(bytes[end] >= 0x40u8 && bytes[end] <= 0x7eu8) {
+                    end += 1u64
+                }
+                after = if end < bytes.len() { end + 1u64 } else { bytes.len() }
+            }
+        }
+        at = after
+        match press(mut view, report, typed) {
+            .Stay => {}
+            .Refresh => result = .Refresh,
+            .Ask(request) => return .Ask(copy_of(request)),
+            .Quit => return .Quit,
+        }
+    }
+    result
+}
+
+fn copy_of(request: Request) -> Request {
+    Request {
+        pane: request.pane.clone(),
+        pid: request.pid,
+        start_time: request.start_time,
+        whole_tree: request.whole_tree,
+        action: request.action,
+    }
+}
+
+// Remembers line `index`, and what it stands for.
+fn choose(mut view: View, lines: [Entry], index: u64) {
+    view.position = index
+    view.selected = .None
+    if index < lines.len() {
+        if lines[index].row is .Some(row) {
+            view.selected = .Some(row.duplicate())
+        }
+    }
+}
+
+fn press(mut view: View, report: amber.tasks.TasksReport, typed: u8) -> Step {
+    let ctrl_c: u8 = 3u8
+    if typed == ctrl_c {
+        return .Quit
+    }
+    view.message = .None
+    let pending = std.mem.replace(mut view.question, .None)
+    if move pending is .Some(question) {
+        let request = copy_of(question.request)
+        request.whole_tree = typed == 'a' && question.count > 1u64
+        return if typed == 'y' || request.whole_tree { .Ask(move request) } else { .Stay }
+    }
+    let lines = entries(report, view)
+    let selected = selected_index(lines.view_of(), view)
+    if typed == 'q' {
+        return .Quit
+    } else if typed == 'k' {
+        choose(mut view, lines.view_of(), selected.saturating_sub(1u64))
+    } else if typed == 'j' {
+        choose(mut view, lines.view_of(), std.num.min(selected + 1u64, lines.len().saturating_sub(1u64)))
+    } else if typed == 's' {
+        // The same line stays selected.
+        choose(mut view, lines.view_of(), selected)
+        view.sort = view.sort.next()
+    } else if typed == '\r' || typed == '\n' {
+        choose(mut view, lines.view_of(), selected)
+        if view.selected is .Some(row) {
+            let pane: str = row.pane.clone()
+            if !view.open.remove(pane.clone()) {
+                view.open.insert(move pane)
+                return .Refresh
+            }
+            view.selected = .Some(Row { pane: move pane, process: .None })
+        }
+    } else if typed == 'e' || typed == 'E' {
+        choose(mut view, lines.view_of(), selected)
+        let action: amber.tasks.TaskSignal = if typed == 'e' { .End } else { .ForceEnd }
+        match ask(view, report, action) {
+            .Some(question) => view.question = .Some(move question),
+            .None => view.message = .Some("Open a pane with Enter and choose a process."),
+        }
+    }
+    .Stay
+}
+
+fn ask(view: View, report: amber.tasks.TasksReport, action: amber.tasks.TaskSignal) -> Option<Question> {
+    let .Some(row) = view.selected else { return .None }
+    let .Some((pid, start_time)) = row.process else { return .None }
+    for p in 0..report.panes.len() {
+        if report.panes[p].name != row.pane {
+            continue
+        }
+        let .Some(processes) = report.panes[p].processes else { return .None }
+        for i in 0..processes.len() {
+            if processes[i].pid != pid || processes[i].start_time != start_time {
+                continue
+            }
+            let agent = false
+            let shell = false
+            if report.panes[p].main is .Some(main) {
+                if main.pid == pid {
+                    agent = main.is_agent
+                    shell = !main.is_agent
+                }
+            }
+            let name: str = report.panes[p].name.clone()
+            let title = pane_title(name, view)
+            let what = program(processes[i])
+            return .Some(Question {
+                text: question_text(action, what, title, agent, shell),
+                request: Request { pane: row.pane.clone(), pid, start_time, whole_tree: false, action },
+                count: tree_size(processes.view_of(), pid),
+            })
+        }
+        return .None
+    }
+    .None
+}

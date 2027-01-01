@@ -1,0 +1,105 @@
+/// Boot-unit rendering and lifecycle argv for the router service.
+///
+/// Same shape and discipline as `amber.webctl`: everything here is PURE (it
+/// returns strings and argv and does no IO), so the substitutions are testable
+/// without writing a unit into somebody's home directory.
+namespace amber.routerctl
+
+/// systemd user unit file name (matches `infra/daemon/amber-router.service`).
+pub const SYSTEMD_UNIT_NAME: str = "amber-router.service"
+/// launchd label (matches `infra/daemon/com.amber-ide.router.plist.in`).
+pub const LAUNCHD_LABEL: str = "com.amber-ide.router"
+/// Loopback port the shipped unit uses. Must match `amber-router`'s default.
+pub const DEFAULT_PORT: u16 = 7719
+
+/// The systemd unit with an absolute `amber-router` path substituted for the
+/// shipped `%h/.local/bin/amber-router`. Structural, as `amber.webctl` is.
+pub fn render_systemd_unit(bin: str, port: u16) -> str {
+    amber.webctl.rewrite_exec_start(SYSTEMD_TEMPLATE, "ExecStart=$bin serve --port $port")
+}
+
+pub fn render_launchd_plist(bin: str, port: u16) -> str needs { std.sys.Env } {
+    render_launchd_plist_with_home(bin, port, std.sys.Env.var("HOME") ?? "/")
+}
+
+/// The port is the `<string>` that POSITIONALLY follows `--port`, never a
+/// literal `7719` match: that number could legitimately appear elsewhere.
+pub fn render_launchd_plist_with_home(bin: str, port: u16, home: str) -> str {
+    amber.webctl.rewrite_plist(LAUNCHD_TEMPLATE, "__AMBER_ROUTER_BIN__", bin, port, home)
+}
+
+/// Where the unit file belongs for this platform.
+pub fn unit_path(home: str) -> str {
+    if std.os.target() is .MacOs {
+        std.path.join(std.path.join(std.path.join(home, "Library"), "LaunchAgents"), "$LAUNCHD_LABEL.plist")
+    } else {
+        std.path.join(std.path.join(std.path.join(std.path.join(home, ".config"), "systemd"), "user"), SYSTEMD_UNIT_NAME)
+    }
+}
+
+/// The `amber-router` that ships beside the running `amber`.
+pub fn sibling_binary(amber_exe: str) -> str {
+    let parent: Option<str> = match try std.path.parent(amber_exe) {
+        .Ok(dir) => .Some(dir.clone()),
+        .Err(_) => .None,
+    }
+    match move parent {
+        .Some(dir) => std.path.join(dir, "amber-router"),
+        .None => "amber-router",
+    }
+}
+
+pub fn enable_argv() -> Vec<amber.webctl.Argv> {
+    if std.os.target() is .MacOs {
+        [amber.webctl.argv("launchctl", ["load", "-w", "__UNIT__"])]
+    } else {
+        [
+            amber.webctl.argv("systemctl", ["--user", "daemon-reload"]),
+            amber.webctl.argv("systemctl", ["--user", "enable", SYSTEMD_UNIT_NAME]),
+            amber.webctl.argv("systemctl", ["--user", "restart", SYSTEMD_UNIT_NAME]),
+        ]
+    }
+}
+
+pub fn disable_argv() -> Vec<amber.webctl.Argv> {
+    if std.os.target() is .MacOs {
+        [amber.webctl.argv("launchctl", ["unload", "-w", "__UNIT__"])]
+    } else {
+        [
+            amber.webctl.argv("systemctl", ["--user", "stop", SYSTEMD_UNIT_NAME]),
+            amber.webctl.argv("systemctl", ["--user", "disable", SYSTEMD_UNIT_NAME]),
+        ]
+    }
+}
+
+pub fn start_argv() -> amber.webctl.Argv {
+    if std.os.target() is .MacOs {
+        amber.webctl.argv("launchctl", ["load", "__UNIT__"])
+    } else {
+        amber.webctl.argv("systemctl", ["--user", "start", SYSTEMD_UNIT_NAME])
+    }
+}
+
+pub fn stop_argv() -> amber.webctl.Argv {
+    if std.os.target() is .MacOs {
+        amber.webctl.argv("launchctl", ["unload", "__UNIT__"])
+    } else {
+        amber.webctl.argv("systemctl", ["--user", "stop", SYSTEMD_UNIT_NAME])
+    }
+}
+
+pub fn restart_argv() -> amber.webctl.Argv {
+    if std.os.target() is .MacOs {
+        amber.webctl.argv("launchctl", ["kickstart", "-k", "gui/__UID__/$LAUNCHD_LABEL"])
+    } else {
+        amber.webctl.argv("systemctl", ["--user", "restart", SYSTEMD_UNIT_NAME])
+    }
+}
+
+pub fn is_active_argv() -> amber.webctl.Argv {
+    if std.os.target() is .MacOs {
+        amber.webctl.argv("launchctl", ["print", "gui/__UID__/$LAUNCHD_LABEL"])
+    } else {
+        amber.webctl.argv("systemctl", ["--user", "is-active", SYSTEMD_UNIT_NAME])
+    }
+}

@@ -1,0 +1,36 @@
+namespace amber.ctl
+
+test "codex_hook_diagnostic_line_warns_redacted_and_present_is_plain" {
+    let path = "/home/user/.codex/hooks.json"
+    let ok: amber.codex.HookDiagnostic = .Present
+    let present = codex_hook_diagnostic_line(path, ok)
+    assert present.starts_with("codex-hook: SessionStart hook registered")
+    assert !present.contains("⚠")
+    let others: Vec<amber.codex.HookDiagnostic> = [
+        amber.codex.HookDiagnostic.Missing,
+        amber.codex.HookDiagnostic.Invalid,
+        amber.codex.HookDiagnostic.Conflict,
+        amber.codex.HookDiagnostic.Failed,
+    ]
+    for diagnostic in others {
+        let line = codex_hook_diagnostic_line(path, diagnostic)
+        assert line.starts_with("codex-hook: ⚠ ")
+        assert line.contains("hooks.json")
+        assert !line.contains("hook\"")
+    }
+}
+
+priv const RAM_KB: u64 = 32620544
+
+priv fn doctor_lines(old: bool, memory: amber.state.MemoryConfig, physical: Option<u64>, service: Result<(), str>) -> str {
+    std.text.join(memory_doctor_lines(old, memory, physical, service), "\n")
+}
+
+test "doctor_reports_the_pane_limit_or_why_there_is_none" {
+    let memory = amber.state.MemoryConfig.default()
+    assert doctor_lines(false, memory, .Some(RAM_KB), .Ok(())) == "pane limits: 8.0 GiB default"
+    assert doctor_lines(true, memory, .Some(RAM_KB), .Err("amber.service is not running")) == "session_high_mb is no longer used; panes now have a hard limit (amber limit)\npane limits: unavailable (amber.service is not running)"
+    assert doctor_lines(false, memory, .None, .Ok(())) == "pane limits: unavailable (cannot read how much memory this machine has)"
+    memory.pane_limit = false
+    assert doctor_lines(false, memory, .Some(RAM_KB), .Err("anything")) == "pane limits: unavailable (switched off with pane_limit = false)"
+}

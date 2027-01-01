@@ -1,0 +1,263 @@
+/// serde_json's message for a document it refuses, so that `stdin is not valid
+/// JSON: ...` reads the same from both programs. Surrogate escapes are not told
+/// apart from other bad escapes.
+namespace amber.serde_text
+
+priv struct Bad {
+    what: str
+    at: u64
+}
+
+priv fn bad(what: str, at: u64) -> Bad {
+    Bad { what: what.clone(), at }
+}
+
+priv fn byte_at(b: [u8], at: u64) -> u8 {
+    if at < b.len() { b[at] } else { 0u8 }
+}
+
+priv fn space(b: [u8], from: u64) -> u64 {
+    let at = from
+    while at < b.len() && (b[at] == ' ' || b[at] == '\n' || b[at] == '\t' || b[at] == '\r') {
+        at += 1u64
+    }
+    at
+}
+
+priv fn digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn hex(c: u8) -> bool {
+    digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+/// Past the string whose opening quote is at `from`.
+priv fn string(b: [u8], from: u64) -> u64 fails { Bad } {
+    let at = from + 1u64
+    loop {
+        if at >= b.len() {
+            fail bad("EOF while parsing a string", at)
+        }
+        let c = b[at]
+        if c == '"' {
+            return at + 1u64
+        }
+        if c < 32u8 {
+            fail bad("control character (\\u0000-\\u001F) found while parsing a string", at)
+        }
+        if c == '\\' {
+            at += 1u64
+            if at >= b.len() {
+                fail bad("EOF while parsing a string", at)
+            }
+            let e = b[at]
+            if e == 'u' {
+                for _ in 0..4 {
+                    at += 1u64
+                    if at >= b.len() {
+                        fail bad("EOF while parsing a string", at)
+                    }
+                    if !hex(b[at]) {
+                        fail bad("invalid escape", at)
+                    }
+                }
+            } else if !(e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't') {
+                fail bad("invalid escape", at)
+            }
+        }
+        at += 1u64
+    }
+}
+
+priv fn digits(b: [u8], from: u64) -> u64 fails { Bad } {
+    if from >= b.len() {
+        fail bad("EOF while parsing a value", from)
+    }
+    if !digit(b[from]) {
+        fail bad("invalid number", from)
+    }
+    let at = from
+    while digit(byte_at(b, at)) {
+        at += 1u64
+    }
+    at
+}
+
+priv fn number(b: [u8], from: u64) -> u64 fails { Bad } {
+    let at = from
+    if byte_at(b, at) == '-' {
+        at += 1u64
+    }
+    if byte_at(b, at) == '0' {
+        at += 1u64
+        if digit(byte_at(b, at)) {
+            fail bad("invalid number", at)
+        }
+    } else {
+        at = digits(b, at)?
+    }
+    if byte_at(b, at) == '.' {
+        at = digits(b, at + 1u64)?
+    }
+    if byte_at(b, at) == 'e' || byte_at(b, at) == 'E' {
+        at += 1u64
+        if byte_at(b, at) == '+' || byte_at(b, at) == '-' {
+            at += 1u64
+        }
+        at = digits(b, at)?
+    }
+    at
+}
+
+priv fn ident(b: [u8], from: u64, word: str) -> u64 fails { Bad } {
+    let want = std.bytes.of_str(word)
+    for i in 1..want.len() {
+        let at = from + i
+        if at >= b.len() {
+            fail bad("EOF while parsing a value", at)
+        }
+        if b[at] != want[i] {
+            fail bad("expected ident", at)
+        }
+    }
+    from + want.len()
+}
+
+/// Past one value that starts at or after `from`.
+priv fn value(b: [u8], from: u64, depth: u64, once: [str]) -> u64 fails { Bad } {
+    let at = space(b, from)
+    if at >= b.len() {
+        fail bad("EOF while parsing a value", at)
+    }
+    let c = b[at]
+    if c == '"' {
+        return string(b, at)?
+    }
+    if c == '-' || digit(c) {
+        return number(b, at)?
+    }
+    if c == 'n' {
+        return ident(b, at, "null")?
+    }
+    if c == 't' {
+        return ident(b, at, "true")?
+    }
+    if c == 'f' {
+        return ident(b, at, "false")?
+    }
+    if c != '{' && c != '[' {
+        fail bad("expected value", at)
+    }
+    if depth >= 127u64 {
+        fail bad("recursion limit exceeded", at)
+    }
+    let object = c == '{'
+    let end: u8 = if object { '}' } else { ']' }
+    let open_end = if object { "EOF while parsing an object" } else { "EOF while parsing a list" }
+    at = space(b, at + 1u64)
+    if at >= b.len() {
+        fail bad(open_end, at)
+    }
+    if b[at] == end {
+        return at + 1u64
+    }
+    let seen = std.BTreeMap.new<str, bool>()
+    loop {
+        if object {
+            if byte_at(b, at) != '"' {
+                fail bad("key must be a string", at)
+            }
+            let end_of_key = string(b, at)?
+            if depth == 0u64 {
+                if named(b[at..end_of_key], once) is .Some(name) {
+                    if seen.contains(name) {
+                        fail bad("duplicate field `$name`", end_of_key - 1u64)
+                    }
+                    seen.insert(name.clone(), true)
+                }
+            }
+            at = space(b, end_of_key)
+            if at >= b.len() {
+                fail bad(open_end, at)
+            }
+            if b[at] != ':' {
+                fail bad("expected `:`", at)
+            }
+            at += 1u64
+        }
+        at = space(b, value(b, at, depth + 1u64, once)?)
+        if at >= b.len() {
+            fail bad(open_end, at)
+        }
+        if b[at] == end {
+            return at + 1u64
+        }
+        if b[at] != ',' {
+            fail bad(if object { "expected `,` or `}`" } else { "expected `,` or `]`" }, at)
+        }
+        at = space(b, at + 1u64)
+        if at >= b.len() {
+            fail bad("EOF while parsing a value", at)
+        }
+        if b[at] == end {
+            fail bad("trailing comma", at)
+        }
+    }
+}
+
+/// The name of a quoted key, when it is one of `once`.
+priv fn named(quoted: [u8], once: [str]) -> Option<str> {
+    if once.len == 0u64 {
+        return .None
+    }
+    let parsed: Result<str, std.json.Bad> = try std.json.decode_bytes<str>(quoted)
+    let .Ok(name) = move parsed else { return .None }
+    for i in 0..once.len {
+        if once[i] == name {
+            return .Some(name.clone())
+        }
+    }
+    .None
+}
+
+priv fn document(b: [u8], once: [str]) fails { Bad } {
+    let at = space(b, value(b, 0u64, 0u64, once)?)
+    if at < b.len() {
+        fail bad("trailing characters", at)
+    }
+}
+
+/// None when the text is one JSON value.
+pub fn refusal(text: str) -> Option<str> {
+    let none: Vec<str> = []
+    first_fault(text, none.view_of())
+}
+
+/// serde's message when a member of the top object that is named in `once`
+/// comes a second time before any other fault of the syntax.
+pub fn duplicate(text: str, once: [str]) -> Option<str> {
+    match first_fault(text, once) {
+        .Some(why) => if why.starts_with("duplicate field ") { .Some(why) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn first_fault(text: str, once: [str]) -> Option<str> {
+    let b = std.bytes.of_str(text)
+    let checked: Result<(), Bad> = try document(b, once)
+    if move checked is .Err(e) {
+        // serde's column counts the bytes read on the line.
+        let read = std.num.min(e.at + 1u64, b.len())
+        let line: u64 = 1
+        let start: u64 = 0
+        for i in 0..read {
+            if b[i] == '\n' {
+                line += 1u64
+                start = i + 1u64
+            }
+        }
+        return .Some("${e.what} at line $line column ${read - start}")
+    }
+    .None
+}

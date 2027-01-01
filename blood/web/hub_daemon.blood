@@ -1,0 +1,226 @@
+/// One frame from the daemon's shared link.
+namespace amber.web
+
+priv fn tagged(t: str, name: str) -> Obj {
+    let o: Obj = Obj.new()
+    o.text("t", t)
+    o.text("name", name)
+    move o
+}
+
+/// A socket with no terminal and no Pi view open is the control socket.
+pub fn wants_ui_telemetry(c: Client) -> bool {
+    c.open.is_none() && c.pi.is_none()
+}
+
+priv fn telemetry_ids(inner: HubInner) -> Vec<u64> {
+    // Chrome for the control socket only. Pane and Pi sockets ignore these,
+    // but queued there anyway (~20 a second per terminal) they filled the
+    // bounded queue on a slow phone, and the eviction reset its terminal.
+    // Do not widen this back to every client.
+    let ids: Vec<u64> = []
+    for i in 0..inner.clients.len() {
+        if wants_ui_telemetry(inner.clients[i]) {
+            ids.push(inner.clients[i].id)
+        }
+    }
+    ids
+}
+
+priv fn queue_telemetry(mut inner: HubInner, out: Out, now_ns: i64) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let ids: Vec<u64> = telemetry_ids(inner)
+    for i in 0..ids.len() {
+        queue_to(mut inner, ids[i], out, now_ns)
+    }
+}
+
+priv fn queue_pi(mut inner: HubInner, name: str, out: Out, now_ns: i64) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let ids: Vec<u64> = []
+    for i in 0..inner.clients.len() {
+        if inner.clients[i].pi is .Some(pi) {
+            if pi == name {
+                ids.push(inner.clients[i].id)
+            }
+        }
+    }
+    for i in 0..ids.len() {
+        queue_to(mut inner, ids[i], out, now_ns)
+    }
+}
+
+priv fn push_sessions(mut inner: HubInner, now_ns: i64) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    inner.layout = render_layout(inner.file, inner.sessions.view_of())
+    let msg: Out = sessions_msg(inner)
+    queue_all(mut inner, msg, now_ns)
+}
+
+/// Runs on the shared link's read thread, so it only ever queues: no socket
+/// write happens here.
+pub fn Hub.on_frame(h: Hub, frame: amber.proto.Frame) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let now: i64 = h.now_ns()
+    h.inner.with { mut inner => apply_frame(mut inner, frame, now) }
+}
+
+priv fn apply_frame(mut inner: HubInner, frame: amber.proto.Frame, now_ns: i64) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    match frame {
+        // Terminal bytes never arrive on the shared link any more. Broadcast
+        // by name, they would reach other viewers.
+        .Data { session: _, bytes: _ } => {}
+        .Backlog { session, bytes } => {
+            let .Some(ids) = inner.dump_pending.get_cloned(session) else { return }
+            let _ = inner.dump_pending.remove(session)
+            let marker: Out = tagged("backlogReply", session).out()
+            let payload: Out = .Binary { bytes: bytes.clone() }
+            for i in 0..ids.len() {
+                queue_to(mut inner, ids[i], marker, now_ns)
+                queue_to(mut inner, ids[i], payload, now_ns)
+            }
+        }
+        .Control(msg) => apply_control(mut inner, msg, now_ns),
+    }
+}
+
+priv fn apply_control(mut inner: HubInner, msg: amber.proto.ControlMsg, now_ns: i64) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    match msg {
+        .Created { name } => title_created_ack(mut inner, name, now_ns),
+        .TitleSet { name, title } => title_set_ack(mut inner, name, title, now_ns),
+        .Sessions { sessions } => {
+            // Unchanged is the common case of the poll: no identical push,
+            // unless the sidecar changed underneath.
+            if inner.snapshot_received && inner.sessions == sessions && !inner.layout_dirty {
+                return
+            }
+            inner.snapshot_received = true
+            inner.layout_dirty = false
+            inner.sessions = sessions.clone()
+            push_sessions(mut inner, now_ns)
+        }
+        .SessionsChanged { added, removed } => {
+            let kept: Vec<amber.proto.SessionInfo> = []
+            for i in 0..inner.sessions.len() {
+                let stays: bool = !removed.contains(inner.sessions[i].name)
+                for j in 0..added.len() {
+                    if added[j].name == inner.sessions[i].name {
+                        stays = false
+                    }
+                }
+                if stays {
+                    kept.push(inner.sessions[i].clone())
+                }
+            }
+            for j in 0..added.len() {
+                kept.push(added[j].clone())
+            }
+            inner.sessions = move kept
+            push_sessions(mut inner, now_ns)
+        }
+        // Cached for the HTTP route, never pushed at a browser.
+        .Usage { providers } => {
+            let o: Obj = Obj.new()
+            o.put("providers", json_of(std.json.encode(providers.clone())))
+            inner.usage = (move o).json()
+        }
+        .Exit { name, code } => {
+            let out: Out = exit_msg(name, code)
+            let ids: Vec<u64> = []
+            for i in 0..inner.clients.len() {
+                if inner.clients[i].open is .Some(open) {
+                    if open == name {
+                        ids.push(inner.clients[i].id)
+                    }
+                }
+            }
+            for i in 0..ids.len() {
+                queue_to(mut inner, ids[i], out, now_ns)
+            }
+        }
+        .Error { msg: text } => queue_all(mut inner, error_msg(text), now_ns),
+        .PiEvent { name, seq, event } => {
+            let o: Obj = tagged("piEvent", name)
+            o.num("seq", seq)
+            o.put("event", json_of(event))
+            queue_pi(mut inner, name, (move o).out(), now_ns)
+        }
+        .PiBridgeStatus { name, available } => {
+            let o: Obj = tagged("piStatus", name)
+            o.flag("available", available)
+            queue_pi(mut inner, name, (move o).out(), now_ns)
+        }
+        .Activity { name } => queue_telemetry(mut inner, tagged("activity", name).out(), now_ns),
+        .MemoryStat { name, rss_kb, growing } => {
+            let o: Obj = tagged("memory", name)
+            o.num("rss_kb", rss_kb)
+            o.flag("growing", growing)
+            queue_telemetry(mut inner, (move o).out(), now_ns)
+        }
+        .MemoryPressure { level, current_kb, budget_kb, blocked } => {
+            let o: Obj = Obj.new()
+            o.text("t", "memoryPressure")
+            o.text("level", level)
+            o.num("current_kb", current_kb)
+            o.num("budget_kb", budget_kb)
+            o.flag("blocked", blocked)
+            queue_telemetry(mut inner, (move o).out(), now_ns)
+        }
+        .ResourcePressure { level, causes, blocked } => {
+            let o: Obj = Obj.new()
+            o.text("t", "resourcePressure")
+            o.put("level", json_of(std.json.encode(level)))
+            o.put("causes", json_of(std.json.encode(causes.clone())))
+            o.flag("blocked", blocked)
+            queue_telemetry(mut inner, (move o).out(), now_ns)
+        }
+        .MemoryGuard { kind, name, job, limit_kb, suggested_limit_kb, at } => {
+            let o: Obj = Obj.new()
+            o.text("t", "memoryGuard")
+            o.put("kind", json_of(std.json.encode(kind)))
+            o.maybe_text("name", name)
+            if job is .Some(j) {
+                o.put("job", json_of(std.json.encode(j.clone())))
+            } else {
+                o.put("job", amber.json.Value.Null)
+            }
+            o.num("limit_kb", limit_kb)
+            o.num("suggested_limit_kb", suggested_limit_kb)
+            o.num("at", at)
+            queue_telemetry(mut inner, (move o).out(), now_ns)
+        }
+        .ClosedSessions { sessions } => {
+            let rows: Vec<amber.json.Value> = []
+            for i in 0..sessions.len() {
+                let o: Obj = Obj.new()
+                o.text("id", sessions[i].id)
+                o.num("closedAt", sessions[i].closed_at)
+                o.text("name", sessions[i].name)
+                o.text("cwd", sessions[i].cwd)
+                o.text("kind", sessions[i].kind)
+                o.maybe_text("title", sessions[i].title)
+                o.flag("resumable", sessions[i].resumable)
+                rows.push((move o).value())
+            }
+            let o: Obj = Obj.new()
+            o.text("t", "closedSessions")
+            o.put("sessions", amber.json.Value.List { items: move rows })
+            queue_all(mut inner, (move o).out(), now_ns)
+        }
+        .Capabilities { features } => inner.task_manager = features.contains(amber.proto.FEATURE_TASK_MANAGER),
+        .Tasks { request_id, report } => {
+            let .Some(found) = inner.task_requests.get_cloned(request_id) else { return }
+            let request: TaskRequest = found
+            let _ = inner.task_requests.remove(request_id)
+            let o: Obj = Obj.new()
+            o.text("t", "tasks")
+            o.num("id", request.id)
+            o.put("report", json_of(std.json.encode(report.clone())))
+            queue_to(mut inner, request.client, (move o).out(), now_ns)
+        }
+        .TaskActionDone { request_id, reached, error } => {
+            let .Some(found) = inner.task_requests.get_cloned(request_id) else { return }
+            let request: TaskRequest = found
+            let _ = inner.task_requests.remove(request_id)
+            answer_task_action(mut inner, request.client, request.id, reached.to_u64(), error, now_ns)
+        }
+        // Other acks: nothing the UI needs.
+        _ => {}
+    }
+}

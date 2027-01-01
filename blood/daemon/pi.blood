@@ -232,7 +232,7 @@ pub fn install_extension_in(dir: str) -> str needs { std.sys.Fs, std.sys.Process
     try {
         std.sys.Fs.make_dir_all(dir)?
     } catch {
-        std.sys.IoError { kind, path: at } => fail amber.Error { message: "${std.sys.IoError { kind, path: at }}" }
+        std.sys.IoError { kind, path: at } => fail amber.Error { message: amber.os_error_text(std.sys.IoError { kind, path: at }) }
     }
     let path = std.path.join(dir, EXTENSION_FILE)
     let existing: Option<str> = read_existing(path)?
@@ -254,7 +254,7 @@ priv fn read_existing(path: str) -> Option<str> needs { std.sys.Fs } fails { amb
             if kind is .NotFound {
                 return .None
             }
-            fail amber.Error { message: "${std.sys.IoError { kind, path: at }}" }
+            fail amber.Error { message: amber.os_error_text(std.sys.IoError { kind, path: at }) }
         }
         std.Malformed { .. } => fail amber.Error { message: "stream did not contain valid UTF-8" }
     }
@@ -281,7 +281,7 @@ priv fn atomic_write_extension(parent: str, path: str, contents: str) needs { st
         match move opened {
             .Err(e) => {
                 if !(e.kind is .Exists) {
-                    fail amber.Error { message: "${e}" }
+                    fail amber.Error { message: amber.os_error_text(e) }
                 }
             }
             .Ok(fd) => {
@@ -294,7 +294,7 @@ priv fn atomic_write_extension(parent: str, path: str, contents: str) needs { st
                 try {
                     write_synced(move fd, contents)?
                 } catch {
-                    std.sys.IoError { kind, path: at } => fail amber.Error { message: "${std.sys.IoError { kind, path: at }}" }
+                    std.sys.IoError { kind, path: at } => fail amber.Error { message: amber.os_error_text(std.sys.IoError { kind, path: at }) }
                 }
                 amber.platform.replace_file(temporary, path)?
                 done = true

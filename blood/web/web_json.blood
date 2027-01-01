@@ -1,0 +1,55 @@
+//! One session as the browser sees it.
+namespace amber.web
+
+priv fn text(s: str) -> amber.json.Value {
+    .Str { v: s.clone() }
+}
+
+priv fn number<T: std.Show>(n: T) -> amber.json.Value {
+    .Number { text: "$n" }
+}
+
+priv fn flag(b: bool) -> amber.json.Value {
+    .Bool { v: b }
+}
+
+/// The object of one session in `/api/sessions` and the `sessions` push.
+pub fn session_json(s: amber.proto.SessionInfo) -> amber.json.Value {
+    let out = std.BTreeMap.new<str, amber.json.Value>()
+    out.insert("name", text(s.name))
+    out.insert("kind", text(s.kind))
+    out.insert("cwd", text(s.cwd))
+    let run_state: amber.json.Value = match s.run_state {
+        .Some(state) => text(state),
+        .None => .Null,
+    }
+    out.insert("run_state", move run_state)
+    out.insert("alive", flag(s.alive))
+    // The pty's real winsize. The phone renders AT this geometry and never
+    // resizes (spec section 4): a guess would corrupt an alt-screen TUI.
+    out.insert("cols", number(s.cols))
+    out.insert("rows", number(s.rows))
+    out.insert("slot", number(s.slot))
+    // Manual protection from automatic suspension. Always there, so that the
+    // web UI can label protected panes.
+    out.insert("protected", flag(s.protected))
+    out.insert("memory_limit_kb", number(s.memory_limit_kb))
+    out.insert("memory_limit_custom", flag(s.memory_limit_custom))
+    if s.paused is .Some(paused) {
+        // It is written from a typed value, so it always reads back.
+        let read: Result<amber.json.Value, amber.Error> = try amber.json.parse_str(std.json.encode(paused))
+        match move read {
+            .Ok(value) => out.insert("paused", move value),
+            .Err(_) => {}
+        }
+    }
+    // Absent, not null, for an untitled session, as on the daemon's wire.
+    if s.title is .Some(title) {
+        out.insert("title", text(title))
+    }
+    // What tells two panes in the SAME repository apart on the phone.
+    if s.branch is .Some(branch) {
+        out.insert("branch", text(branch))
+    }
+    .Object { members: out }
+}

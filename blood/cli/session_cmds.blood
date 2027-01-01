@@ -1,0 +1,664 @@
+//! The session commands of `amber`: ls, create, kill, freeze, protect, limit,
+//! rename, title and handoff.
+namespace amber.sessions
+
+/// `Error: ...` and exit status 1, as Rust prints a handler's error.
+fn report(ran: Result<(), amber.Error>) -> u8 needs { std.sys.Stdio } {
+    match ran {
+        .Ok(_) => 0u8,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("Error: ${e.message}")
+            1u8
+        }
+    }
+}
+
+fn say(line: str) needs { std.sys.Stdio } {
+    let text = line.clone()
+    text.push("\n")
+    amber.platform.print_out(text)
+}
+
+/// `/home/me/proj` to `~/proj`, so the cwd column stays readable. Exact `$HOME`
+/// becomes `~`; an unrelated path (or an empty `$HOME`) is left alone.
+pub fn shorten_home(path: str, home: str) -> str {
+    if home.is_empty() {
+        return path.clone()
+    }
+    if path == home {
+        return "~"
+    }
+    if path.starts_with(home) {
+        // `home` is a whole prefix, so the cut is between two characters.
+        let rest = path[home.len()..path.len()]
+        if rest.starts_with("/") || rest.starts_with("\\") {
+            let out = "~"
+            out.push(rest)
+            return out
+        }
+    }
+    path.clone()
+}
+
+/// The trailing note on an `amber ls` row, shown only when it says something the
+/// `kind` column does not. A dead session still lists until it is reaped, so
+/// without this a corpse and a live shell print identically.
+pub fn ls_status(s: amber.proto.SessionInfo) -> str {
+    if !s.alive {
+        return "  (exited)"
+    }
+    let notes: Vec<str> = []
+    if s.run_state is .Some(state) && state != s.kind {
+        notes.push(state.clone())
+    }
+    if s.paused is .Some(_) {
+        notes.push("paused")
+    }
+    if s.protected {
+        notes.push("protected")
+    }
+    if notes.is_empty() {
+        return ""
+    }
+    let out = "  ("
+    for i in 0..notes.len() {
+        if i != 0u64 {
+            out.push(", ")
+        }
+        out.push(notes[i])
+    }
+    out.push(")")
+    out
+}
+
+/// Pads as Rust's `{:<w$}` does: `w` counts characters.
+fn pad_right(mut out: str, text: str, w: u64) {
+    out.push(text)
+    let n = 0u64
+    for _ in text.chars() {
+        n += 1u64
+    }
+    for _ in n..w {
+        out.push(" ")
+    }
+}
+
+/// Listing order is by name, which is the order of the bytes.
+fn by_name(sessions: [amber.proto.SessionInfo]) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..sessions.len() {
+        let at = order.len()
+        order.push(i)
+        while at > 0u64 && before(sessions[i].name, sessions[order[at - 1u64]].name) {
+            order[at] = order[at - 1u64]
+            at -= 1u64
+        }
+        order[at] = i
+    }
+    order
+}
+
+fn before(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if a.byte(i) != b.byte(i) {
+            return a.byte(i) < b.byte(i)
+        }
+    }
+    a.len() < b.len()
+}
+
+/// The rows of `amber ls`.
+fn listing(sessions: [amber.proto.SessionInfo], home: str) -> str {
+    let widest_slot = 0u32
+    let name_width = 0u64
+    let cwd_width = 0u64
+    let cwds: Vec<str> = []
+    for i in 0..sessions.len() {
+        if sessions[i].slot > widest_slot {
+            widest_slot = sessions[i].slot
+        }
+        if sessions[i].name.len() > name_width {
+            name_width = sessions[i].name.len()
+        }
+        let cwd = shorten_home(sessions[i].cwd, home)
+        if cwd.len() > cwd_width {
+            cwd_width = cwd.len()
+        }
+        cwds.push(move cwd)
+    }
+    let widest = "$widest_slot"
+    let order = by_name(sessions)
+    let out = ""
+    for k in 0..order.len() {
+        let i = order[k]
+        let slot = sessions[i].slot
+        let number = "$slot"
+        for _ in number.len()..widest.len() {
+            out.push(" ")
+        }
+        out.push(number)
+        out.push("  ")
+        pad_right(mut out, sessions[i].name, name_width)
+        out.push("  ")
+        pad_right(mut out, cwds[i], cwd_width)
+        out.push("  ")
+        out.push(sessions[i].kind)
+        out.push(ls_status(sessions[i]))
+        if sessions[i].title is .Some(title) {
+            out.push("  [")
+            out.push(title)
+            out.push("]")
+        }
+        out.push("\n")
+    }
+    out
+}
+
+fn sessions_of(mut link: Link) -> Vec<amber.proto.SessionInfo> needs { std.sys.Net, std.os.Libc, std.sys.Clock } fails { amber.Error } {
+    let timer = std.time.Timer.start()
+    loop {
+        match move link.next(timer)? {
+            .Sessions { sessions } => return sessions,
+            _ => {}
+        }
+    }
+}
+
+fn ls(socket: str) needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { amber.Error } {
+    let link = open(socket)?
+    defer { link.close() }
+    link.send(amber.proto.ControlMsg.ListSessionsDetailed)?
+    let sessions = sessions_of(mut link)?
+    let home = amber.platform.user_home() ?? ""
+    let rows = listing(sessions.view_of(), home)
+    amber.platform.print_out(rows)
+}
+
+pub fn run_ls(socket: str) -> u8 needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    let ran: Result<(), amber.Error> = try ls(socket)
+    report(ran)
+}
+
+fn list_detailed(socket: str) -> Vec<amber.proto.SessionInfo> needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } fails { amber.Error } {
+    let link = Link.connect(socket)?
+    defer { link.close() }
+    link.send(amber.proto.ControlMsg.ListSessionsDetailed)?
+    sessions_of(mut link)?
+}
+
+/// A CLI name or slot against the daemon's listing. Missing names and missing
+/// slots are both errors.
+fn resolve_existing(socket: str, arg: str) -> str needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } fails { amber.Error } {
+    let sessions = list_detailed(socket)?
+    match amber.attach.resolve_name_or_slot(arg, sessions.view_of()) {
+        .Ok(name) => name.clone(),
+        .Err(message) => fail amber.Error { message: message.clone() },
+    }
+}
+
+/// `amber title` first honors an exact session name even when it is numeric;
+/// only an unknown number falls back to the stable slot.
+fn resolve_title_target(arg: str, sessions: [amber.proto.SessionInfo]) -> str fails { amber.Error } {
+    for i in 0..sessions.len() {
+        if sessions[i].name == arg {
+            return arg.clone()
+        }
+    }
+    if amber.attach.parse_u32(arg) is .Some(slot) {
+        let .Some(i) = amber.attach.pick_by_slot(sessions, slot) else {
+            fail amber.Error { message: "no session with slot $slot (see `amber ls`)" }
+        }
+        return sessions[i].name.clone()
+    }
+    fail amber.Error { message: "no such session: $arg" }
+}
+
+// The daemon sends no reply to Kill, so removal is confirmed by a listing on the
+// same connection: frames are served in order.
+fn kill(socket: str, arg: str) needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { amber.Error } {
+    let name = resolve_existing(socket, arg)?
+    let link = open(socket)?
+    defer { link.close() }
+    link.send(amber.proto.ControlMsg.Kill { name: name.clone() })?
+    link.send(amber.proto.ControlMsg.ListSessions)?
+    let timer = std.time.Timer.start()
+    loop {
+        match move link.next(timer)? {
+            .SessionList { names } => {
+                for i in 0..names.len() {
+                    if names[i] == name {
+                        fail amber.Error { message: "kill failed: session $name still present" }
+                    }
+                }
+                say("killed $name")
+                return
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn run_kill(socket: str, name: str) -> u8 needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    let ran: Result<(), amber.Error> = try kill(socket, name)
+    report(ran)
+}
+
+/// Sends a change that has no acknowledgement, then lists: a refusal comes back
+/// as `Error` before the listing.
+fn change(socket: str, name: str, move message: amber.proto.ControlMsg, verb: str, done: str) needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { amber.Error } {
+    let link = open(socket)?
+    defer { link.close() }
+    link.send(move message)?
+    link.send(amber.proto.ControlMsg.ListSessionsDetailed)?
+    let refused: Option<str> = .None
+    let timer = std.time.Timer.start()
+    loop {
+        match move link.reply(timer, DAEMON_REPLY_TIMEOUT_MS)? {
+            .Message { message: answer } => match move answer {
+                .Error { msg } => refused = .Some(move msg),
+                .Sessions { sessions } => {
+                    if refused is .Some(msg) {
+                        fail amber.Error { message: "$verb failed: $msg" }
+                    }
+                    for i in 0..sessions.len() {
+                        if sessions[i].name == name {
+                            say("$done $name")
+                            return
+                        }
+                    }
+                    fail amber.Error { message: "no such session: $name" }
+                }
+                _ => {}
+            },
+            .Closed => {
+                if refused is .Some(msg) {
+                    fail amber.Error { message: "$verb failed: $msg" }
+                }
+                fail amber.Error { message: EARLY_CLOSE }
+            }
+            .Late => fail amber.Error { message: REPLY_TIMEOUT },
+        }
+    }
+}
+
+fn suspend(socket: str, arg: str, freeze: bool) needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { amber.Error } {
+    let name = resolve_existing(socket, arg)?
+    let sent = name.clone()
+    if freeze {
+        change(socket, name, amber.proto.ControlMsg.Suspend { name: move sent }, "freeze", "froze")?
+    } else {
+        change(socket, name, amber.proto.ControlMsg.Resume { name: move sent }, "unfreeze", "unfroze")?
+    }
+}
+
+pub fn run_suspend(socket: str, name: str, freeze: bool) -> u8 needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    let ran: Result<(), amber.Error> = try suspend(socket, name, freeze)
+    report(ran)
+}
+
+fn protect(socket: str, arg: str, on: bool) needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { amber.Error } {
+    let name = resolve_existing(socket, arg)?
+    let message = amber.proto.ControlMsg.SetProtected { name: name.clone(), protected: on }
+    if on {
+        change(socket, name, move message, "protect", "protected")?
+    } else {
+        change(socket, name, move message, "unprotect", "unprotected")?
+    }
+}
+
+pub fn run_protect(socket: str, name: str, on: bool) -> u8 needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    let ran: Result<(), amber.Error> = try protect(socket, name, on)
+    report(ran)
+}
+
+/// A size as `20G`, `1536M` or a bare MiB count, in MiB. `None` is `auto`.
+pub fn parse_size_mb(text: str) -> Option<u64> fails { amber.Error } {
+    let trimmed = amber.trim_white_space(text)
+    if lower(trimmed) == "auto" {
+        return .None
+    }
+    let end = 0u64
+    while end < trimmed.len() && !is_letter(trimmed.byte(end)) {
+        end += 1u64
+    }
+    let quoted = amber.platform.debug_quoted(text)
+    let .Some(value) = parse_count(amber.trim_white_space(trimmed[0u64..end])) else {
+        fail amber.Error { message: "bad size $quoted: expected like 20G, 1536M or auto" }
+    }
+    let unit = lower(amber.trim_white_space(trimmed[end..trimmed.len()]))
+    let factor: u64 = if unit == "" || unit == "m" {
+        1u64
+    } else if unit == "g" {
+        1024u64
+    } else if unit == "t" {
+        1048576u64
+    } else if unit == "k" {
+        let mb = value / 1024u64
+        return .Some(if mb == 0u64 && value > 0u64 { 1u64 } else { mb })
+    } else {
+        let other = amber.platform.debug_quoted(unit)
+        fail amber.Error { message: "unknown size unit $other in $quoted" }
+    }
+    if value > std.u64.MAX / factor {
+        fail amber.Error { message: "size too large" }
+    }
+    .Some(value * factor)
+}
+
+/// `str::to_ascii_lowercase`.
+fn lower(text: str) -> str {
+    let out = std.bytes.of_str(text)
+    for i in 0..out.len() {
+        if out[i] >= 65u8 && out[i] <= 90u8 {
+            out[i] = out[i] + 32u8
+        }
+    }
+    // Only ASCII letters changed, so it is still UTF-8.
+    std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(move out))
+}
+
+fn is_letter(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+/// Rust's `str::parse::<u64>`: digits with an optional `+`.
+fn parse_count(text: str) -> Option<u64> {
+    let from: u64 = if text.starts_with("+") { 1u64 } else { 0u64 }
+    if text.len() <= from {
+        return .None
+    }
+    let n = 0u64
+    for i in from..text.len() {
+        let b = text.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        let digit = (b - 48u8).to_u64()
+        if n > (std.u64.MAX - digit) / 10u64 {
+            return .None
+        }
+        n = n * 10u64 + digit
+    }
+    .Some(n)
+}
+
+/// What `amber limit` accepts. `None` means the default limit.
+pub fn parse_pane_limit(text: str) -> Option<u64> fails { amber.Error } {
+    if lower(amber.trim_white_space(text)) == "default" {
+        return .None
+    }
+    let read: Result<Option<u64>, amber.Error> = try parse_size_mb(text)
+    let size: Option<u64> = match read {
+        .Ok(size) => size,
+        .Err(_) => {
+            let quoted = amber.platform.debug_quoted(text)
+            fail amber.Error { message: "bad size $quoted: use a size like 12G or 1536M, or \"default\"" }
+        }
+    }
+    if size is .Some(mb) && mb != 0u64 {
+        return .Some(mb)
+    }
+    fail amber.Error { message: "use \"default\" to go back to the automatic limit" }
+}
+
+pub fn render_pane_limit(s: amber.proto.SessionInfo, used_kb: Option<u64>) -> str {
+    let label: str = s.title.clone() ?? s.name.clone()
+    let slot = s.slot
+    if s.memory_limit_kb == 0u64 {
+        return "#$slot $label: limit unavailable"
+    }
+    let origin: str = if s.memory_limit_custom { "custom" } else { "default" }
+    let used = ""
+    if used_kb is .Some(kb) {
+        used.push(", using ")
+        used.push(amber.pane_limit.format_memory(kb))
+    }
+    let limit = amber.pane_limit.format_memory(s.memory_limit_kb)
+    "#$slot $label: $limit ($origin)$used"
+}
+
+/// The next message that `wanted` takes. The probes are asked for, so silence
+/// means an older daemon and is never retried.
+pub fn Link.memory_reply(mut link: Link, timeout_ms: u64, wanted: |amber.proto.ControlMsg| -> bool from { wanted }) -> amber.proto.ControlMsg needs { std.sys.Net, std.os.Libc, std.sys.Clock } fails { amber.Error } {
+    let timer = std.time.Timer.start()
+    loop {
+        match move link.reply(timer, timeout_ms)? {
+            .Message { message } => {
+                if wanted(message) {
+                    return message
+                }
+            }
+            .Closed => fail amber.Error { message: "no reply from the daemon — is it older than this command? restart amber and retry" },
+            .Late => fail amber.Error { message: "timed out waiting for the daemon's reply — is it older than this command? restart amber and retry" },
+        }
+    }
+}
+
+fn fetch_features(mut link: Link, timeout_ms: u64) -> Vec<str> needs { std.sys.Net, std.os.Libc, std.sys.Clock } fails { amber.Error } {
+    link.send(amber.proto.ControlMsg.GetCapabilities)?
+    match move link.memory_reply(timeout_ms, { m => m is .Capabilities { .. } || m is .Error { .. } })? {
+        .Capabilities { features } => features,
+        .Error { msg } => fail amber.Error { message: "daemon refused capability probe: $msg" },
+        _ => fail amber.Error { message: "unexpected reply to capability probe" },
+    }
+}
+
+/// The daemon is asked for its features first: an older one drops the unknown
+/// message without a word, and the change would look accepted.
+fn limit(socket: str, arg: str, move size: Option<str>) needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { amber.Error } {
+    // `.None` leaves the limit alone; `.Some(.None)` is the default limit.
+    let wanted: Option<Option<u64>> = match move size {
+        .Some(text) => .Some(parse_pane_limit(text)?),
+        .None => .None,
+    }
+    let name = resolve_existing(socket, arg)?
+    let link = Link.connect(socket)?
+    defer { link.close() }
+    let features = fetch_features(mut link, 3000u64)?
+    let guarded = false
+    for i in 0..features.len() {
+        if features[i] == amber.proto.FEATURE_MEMORY_GUARD {
+            guarded = true
+        }
+    }
+    if !guarded {
+        fail amber.Error { message: "this daemon has no pane limits yet. Restart amber to use them" }
+    }
+    if wanted is .Some(mb) {
+        link.send(amber.proto.ControlMsg.SetPaneMemoryLimit { name: name.clone(), mb })?
+    }
+    // Frames are served in order, so a refusal arrives before the listing.
+    link.send(amber.proto.ControlMsg.ListSessionsDetailed)?
+    let sessions: Vec<amber.proto.SessionInfo> = match move link.memory_reply(DAEMON_REPLY_TIMEOUT_MS, { m => m is .Sessions { .. } || m is .Error { .. } })? {
+        .Sessions { sessions } => sessions,
+        .Error { msg } => fail amber.Error { message: "limit not changed: $msg" },
+        _ => fail amber.Error { message: "unexpected reply" },
+    }
+    let at: Option<u64> = .None
+    for i in 0..sessions.len() {
+        if sessions[i].name == name {
+            at = .Some(i)
+            break
+        }
+    }
+    let .Some(found) = at else {
+        fail amber.Error { message: "no such session: $name" }
+    }
+    link.send(amber.proto.ControlMsg.GetMemoryDetails)?
+    let answer: Result<amber.proto.ControlMsg, amber.Error> = try link.memory_reply(DAEMON_REPLY_TIMEOUT_MS, { m => m is .MemoryDetails { .. } || m is .Error { .. } })
+    let used: Option<u64> = .None
+    if move answer is .Ok(message) {
+        if move message is .MemoryDetails { report } {
+            for i in 0..report.sessions.len() {
+                if report.sessions[i].name == name {
+                    used = match report.sessions[i].charged_kib {
+                        .Some(kib) => .Some(kib),
+                        .None => report.sessions[i].rss_kib,
+                    }
+                    break
+                }
+            }
+        }
+    }
+    say(render_pane_limit(sessions[found], used))
+}
+
+pub fn run_limit(socket: str, name: str, move size: Option<str>) -> u8 needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    let ran: Result<(), amber.Error> = try limit(socket, name, move size)
+    report(ran)
+}
+
+fn rename(socket: str, from: str, to: str) needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { amber.Error } {
+    let link = open(socket)?
+    defer { link.close() }
+    link.send(amber.proto.ControlMsg.Rename { from: from.clone(), to: to.clone() })?
+    let timer = std.time.Timer.start()
+    // The ack is `Created { name: to }`; any reply but an error counts.
+    match move link.next(timer)? {
+        .Error { msg } => fail amber.Error { message: "rename failed: $msg" },
+        _ => say("renamed $from -> $to"),
+    }
+}
+
+pub fn run_rename(socket: str, from: str, to: str) -> u8 needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    let ran: Result<(), amber.Error> = try rename(socket, from, to)
+    report(ran)
+}
+
+/// The title the daemon stores for a requested one: trimmed, none when blank.
+fn stored_title(requested: Option<str>) -> Option<str> {
+    if requested is .Some(value) {
+        let trimmed = amber.trim_white_space(value)
+        if !trimmed.is_empty() {
+            return .Some(trimmed.clone())
+        }
+    }
+    .None
+}
+
+/// Creates a session and returns the acknowledged name. A title is confirmed by
+/// its own acknowledgement, which an older daemon never sends.
+fn create_session_with_title(socket: str, name: str, cwd: str, kind: str, move title: Option<str>, reply_timeout_ms: u64) -> str needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } fails { amber.Error } {
+    let link = Link.connect(socket)?
+    defer { link.close() }
+    let expected = stored_title(title)
+    let title_bearing = title.is_some()
+    link.send(amber.proto.ControlMsg.Create { name: name.clone(), cwd: cwd.clone(), kind: kind.clone(), title: move title })?
+    let half_done = "session $name was created, but $NO_TITLES"
+    let created = false
+    let timer = std.time.Timer.start()
+    loop {
+        let read: Result<Reply, amber.Error> = try link.reply(timer, reply_timeout_ms)
+        let reply: Reply = match move read {
+            .Ok(reply) => reply,
+            .Err(e) => {
+                if title_bearing && created {
+                    fail amber.Error { message: half_done }
+                }
+                fail e
+            }
+        }
+        match move reply {
+            .Message { message } => match move message {
+                .Created { name: acked } => {
+                    if acked == name {
+                        created = true
+                        if !title_bearing {
+                            return acked
+                        }
+                    }
+                }
+                .Error { msg } => fail amber.Error { message: "create failed: $msg" },
+                .TitleSet { name: acked, title: acked_title } => {
+                    if created && acked == name && acked_title == expected {
+                        return acked
+                    }
+                }
+                _ => {}
+            },
+            .Closed => {
+                if title_bearing && created {
+                    fail amber.Error { message: half_done }
+                }
+                fail amber.Error { message: EARLY_CLOSE }
+            }
+            .Late => {
+                if title_bearing && created {
+                    fail amber.Error { message: half_done }
+                }
+                fail amber.Error { message: REPLY_TIMEOUT }
+            }
+        }
+    }
+}
+
+pub fn run_create(socket: str, name: str, cwd: std.bytes.Bytes, kind: str, move title: Option<str>) -> u8 needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    let dir = std.bytes.Bytes.into_str_lossy(cwd.clone())
+    let made: Result<str, amber.Error> = try create_session_with_title(socket, name, dir, kind, move title, DAEMON_REPLY_TIMEOUT_MS)
+    match made {
+        .Ok(acked) => {
+            say("created $acked")
+            0u8
+        }
+        .Err(e) => report(.Err(amber.Error { message: e.message.clone() })),
+    }
+}
+
+fn set_title(socket: str, arg: str, move title: Option<str>, clear: bool, ack_timeout_ms: u64) needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Stdio } fails { amber.Error } {
+    if clear && title.is_some() {
+        fail amber.Error { message: "title text and --clear cannot be used together" }
+    }
+    if !clear && title.is_none() {
+        fail amber.Error { message: "provide title text or use --clear" }
+    }
+    let sessions = list_detailed(socket)?
+    let name = resolve_title_target(arg, sessions.view_of())?
+    let expected = stored_title(title)
+    let link = Link.connect(socket)?
+    defer { link.close() }
+    link.send(amber.proto.ControlMsg.SetTitle { name: name.clone(), title: move title })?
+    let timer = std.time.Timer.start()
+    loop {
+        // No answer of any kind means a daemon without titles.
+        let read: Result<Reply, amber.Error> = try link.reply(timer, ack_timeout_ms)
+        let reply: Reply = match move read {
+            .Ok(reply) => reply,
+            .Err(_) => fail amber.Error { message: NO_TITLES },
+        }
+        match move reply {
+            .Message { message } => match move message {
+                .Error { msg } => fail amber.Error { message: "title failed: $msg" },
+                .TitleSet { name: acked, title: acked_title } => {
+                    if acked == name && acked_title == expected {
+                        let shown: str = acked_title.clone() ?? "(none)"
+                        say("titled $name: $shown")
+                        return
+                    }
+                }
+                _ => {}
+            },
+            .Closed => fail amber.Error { message: NO_TITLES },
+            .Late => fail amber.Error { message: NO_TITLES },
+        }
+    }
+}
+
+pub fn run_title(socket: str, name: str, move title: Option<str>, clear: bool) -> u8 needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    let ran: Result<(), amber.Error> = try set_title(socket, name, move title, clear, DAEMON_REPLY_TIMEOUT_MS)
+    report(ran)
+}
+
+fn handoff(session_id: str) needs { std.sys.Process, std.sys.Env, std.sys.Stdio } fails { amber.Error } {
+    let text = amber.claude.create_handoff(session_id)?
+    let newline = !text.ends_with("\n")
+    amber.platform.print_out(text)
+    if newline {
+        amber.platform.print_out("\n")
+    }
+}
+
+pub fn run_handoff(session_id: str) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let ran: Result<(), amber.Error> = try handoff(session_id)
+    report(ran)
+}

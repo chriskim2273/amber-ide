@@ -1,0 +1,249 @@
+namespace amber.ctl
+
+priv fn parsed_size(text: str) -> Result<Option<u64>, amber.Error> {
+    try amber.sessions.parse_size_mb(text)
+}
+
+priv fn is_size(text: str, want: Option<u64>) -> bool {
+    match parsed_size(text) {
+        .Ok(got) => got == want,
+        .Err(_) => false,
+    }
+}
+
+test "parses_budget_sizes_in_binary_units" {
+    assert is_size("20G", .Some(20u64 * 1024u64))
+    assert is_size("1536M", .Some(1536u64))
+    assert is_size("20480", .Some(20480u64))
+    assert is_size("512K", .Some(1u64))
+    assert is_size(" 2t ", .Some(2u64 * 1024u64 * 1024u64))
+    assert is_size("auto", .None)
+    assert is_size("AUTO", .None)
+    assert parsed_size("12X").is_err()
+    assert parsed_size("G").is_err()
+    assert parsed_size("-5G").is_err()
+    assert parsed_size("").is_err()
+}
+
+priv fn memory_report_fixture() -> amber.proto.MemoryDetailsReport {
+    let row = amber.proto.MemoryDetail {
+        name: "amber-1-1-0-a",
+        slot: 1,
+        incarnation: .Some(amber.proto.Epoch { value: 7 }),
+        source: amber.proto.MEMORY_SOURCE_CGROUP2.clone(),
+        partial: true,
+        charged_kib: .Some(3072u64),
+        anon_kib: .Some(1024u64),
+        file_kib: .Some(2048u64),
+        kernel_kib: .None,
+        swap_kib: .Some(0u64),
+        rss_kib: .None,
+    }
+    amber.proto.MemoryDetailsReport {
+        source: amber.proto.MEMORY_SOURCE_CGROUP2.clone(),
+        sampled_at_ms: 1_700_000_000_000,
+        partial: true,
+        sessions_total: 2,
+        charged_kib: .Some(3072u64),
+        anon_kib: .Some(1024u64),
+        file_kib: .Some(2048u64),
+        kernel_kib: .None,
+        swap_kib: .Some(0u64),
+        rss_kib: .None,
+        sessions: [move row],
+    }
+}
+
+test "memory_summary_shows_source_counters_age_and_partial_flag" {
+    let text = render_memory_summary(memory_report_fixture(), 1_700_000_005_000u64)
+    assert text.contains("source          : cgroup2")
+    assert text.contains("current (charged): 3 MiB")
+    assert text.contains("anon            : 1 MiB")
+    assert text.contains("kernel          : —")
+    assert text.contains("swap            : 0 MiB")
+    assert text.contains("sessions        : 1 of 2 reported")
+    assert text.contains("sample age      : 5000 ms")
+    assert text.contains("partial sample")
+}
+
+test "memory_details_renders_rows_with_absent_counters" {
+    let text = render_memory_details(memory_report_fixture(), 1_700_000_000_000u64)
+    assert text.contains("amber-1-1-0-a")
+    assert text.contains("cgroup2 partial")
+    let row = ""
+    for line in text.lines() {
+        if line.contains("amber-1-1-0-a") {
+            row = line.clone()
+            break
+        }
+    }
+    assert row.contains("—")
+    assert row.contains(" 0 ")
+}
+
+test "memory_summary_flags_rss_fallback_source" {
+    let report = memory_report_fixture()
+    report.source = amber.proto.MEMORY_SOURCE_PROCESS_TREE_RSS.clone()
+    report.partial = false
+    let at = report.sampled_at_ms
+    let text = render_memory_summary(report, at)
+    assert text.contains("process-tree RSS estimate")
+    assert !text.contains("partial sample")
+}
+
+priv struct Peer {
+    conn: amber.loopback.Conn
+    replies: Vec<Vec<u8>>
+    /// Answer each reply only after a request has arrived.
+    wait_first: bool
+}
+
+priv fn reply(message: amber.proto.ControlMsg) -> Vec<u8> {
+    amber.proto.encode(amber.proto.Frame.Control(message.clone()))
+}
+
+priv fn kind_of(message: amber.proto.ControlMsg) -> str {
+    match message {
+        .GetCapabilities => "GetCapabilities",
+        .GetMemoryDetails => "GetMemoryDetails",
+        _ => "other",
+    }
+}
+
+/// Answers the names of the requests it saw, until the client goes.
+priv fn serve_peer(move peer: Peer) -> str needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let Peer { conn, replies, wait_first } = move peer
+    let seen = ""
+    let next: u64 = 0
+    if !wait_first {
+        for bytes in replies {
+            let _sent = try conn.send_bytes(bytes.view_of())
+            next += 1u64
+        }
+    }
+    let decoder = amber.proto.Decoder.new()
+    // At most 100 reads of 100 ms: a test never waits without a limit.
+    for _ in 0..100 {
+        let buf = std.bytes.Bytes.new()
+        let read: Result<Option<u64>, amber.Error> = try conn.read_chunk(mut buf, 8192u64, 100u64)
+        let .Ok(got) = move read else { break }
+        if got == .Some(0u64) {
+            break
+        }
+        decoder.feed(buf.view_of())
+        loop {
+            let frame: Result<Option<amber.proto.Frame>, amber.Error> = try decoder.next_frame()
+            let .Ok(found) = move frame else { break }
+            let .Some(one) = move found else { break }
+            if move one is .Control(message) {
+                seen.push(kind_of(message))
+                seen.push(";")
+                if next < replies.len() {
+                    let _sent = try conn.send_bytes(replies[next].view_of())
+                    next += 1u64
+                }
+            }
+        }
+    }
+    conn.close()
+    seen
+}
+
+priv struct Probe {
+    error: str
+    charged: Option<u64>
+    seen: str
+}
+
+priv fn probe(move replies: Vec<Vec<u8>>, wait_first: bool, limit_ms: u64) -> Probe needs {
+    std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc, std.sys.Threads,
+} fails { std.sys.IoError } {
+    let (near, far) = std.sys.Unix.pair_nonblocking()?
+    let client = amber.loopback.Conn.from_fd(move near, 5000u64)
+    let job = Peer { conn: amber.loopback.Conn.from_fd(move far, 5000u64), replies: move replies, wait_first }
+    let error = ""
+    let charged: Option<u64> = .None
+    let seen = ""
+    match std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, { move j => serve_peer(move j) }) {
+        .Ok(thread) => {
+            let fetched: Result<amber.proto.MemoryDetailsReport, amber.Error> = try fetch_memory_report(client, limit_ms, limit_ms)
+            match move fetched {
+                .Ok(report) => charged = report.charged_kib,
+                .Err(e) => error = e.message.clone(),
+            }
+            client.close()
+            seen = thread.join()
+        }
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move e
+            let Peer { conn, replies: _, wait_first: _ } = move arg
+            conn.close()
+            client.close()
+            assert false
+        }
+    }
+    Probe { error: move error, charged, seen: move seen }
+}
+
+test "memory_probe_fetches_only_after_advertising_and_fails_legacy_peers" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        // Happy path: the requests come in the solicited order.
+        let features: Vec<str> = ["future-thing", amber.proto.FEATURE_MEMORY_DETAILS.clone()]
+        let happy: Vec<Vec<u8>> = [
+            reply(amber.proto.ControlMsg.Capabilities { features: move features }),
+            reply(amber.proto.ControlMsg.MemoryDetails { report: memory_report_fixture() }),
+        ]
+        let first = probe(move happy, true, 2000u64)?
+        assert first.charged == .Some(3072u64)
+        assert first.seen == "GetCapabilities;GetMemoryDetails;"
+
+        // Legacy peer: takes the probe, never answers.
+        let silent: Vec<Vec<u8>> = []
+        let second = probe(move silent, true, 100u64)?
+        assert second.error.contains("timed out")
+
+        // Feature absent: refused before any data request.
+        let without: Vec<str> = ["capabilities"]
+        let refused: Vec<Vec<u8>> = [reply(amber.proto.ControlMsg.Capabilities { features: move without })]
+        let third = probe(move refused, false, 2000u64)?
+        assert third.error.contains("does not advertise")
+        assert third.seen == "GetCapabilities;"
+    }
+}
+
+test "formats_whole_gibibytes_for_systemctl" {
+    assert format_mb_for_systemctl(20u64 * 1024u64) == "20G"
+    assert format_mb_for_systemctl(1536u64) == "1536M"
+    assert format_mb_for_systemctl(1024u64 * 1024u64) == "1T"
+}
+
+priv fn changes(high: str, max: str) -> str {
+    std.text.join(service_cap_changes(high, max, 20u64 * 1024u64), ",")
+}
+
+test "making_room_for_a_budget_raises_the_hard_limit_and_never_sets_a_soft_one" {
+    let gib: u64 = 1073741824
+    let sixteen = "${16u64 * gib}"
+    assert changes("infinity", sixteen) == "MemoryMax=20G"
+    // Already enough, or no limit at all: nothing is lowered.
+    assert changes("infinity", "${26u64 * gib}") == ""
+    assert changes("infinity", "infinity") == ""
+    // The soft limit older versions set would still hold the budget down.
+    assert changes(sixteen, "infinity") == "MemoryHigh=infinity"
+    assert changes("${28u64 * gib}", sixteen) == "MemoryHigh=infinity,MemoryMax=20G"
+}
+
+test "budget_view_renders_the_clamp_note_only_when_actually_clamped" {
+    let clamped = render_budget(.Some(20480u64), .Some(8388608u64), .Some(8388608u64), 4194304u64, .Some(33554432u64))
+    assert clamped.contains("clamped by the service cap")
+    assert clamped.contains("configured budget : 20480 MiB")
+    assert !clamped.contains("MemoryHigh")
+
+    let headroom = render_budget(.Some(4096u64), .Some(4194304u64), .Some(8388608u64), 4194304u64, .None)
+    assert !headroom.contains("clamped")
+
+    let disabled = render_budget(.None, .None, .None, 0u64, .None)
+    assert disabled.contains("per-pane limit    : off")
+    assert headroom.contains("per-pane limit    : 4 GiB")
+    assert disabled.contains("automatic parking disabled")
+}

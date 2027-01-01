@@ -1,0 +1,16 @@
+namespace amber.assets
+
+test "embedded_assets_are_the_repository_files" {
+    provide { std.sys.Host, Embedded } {
+        let names = ["index.html", "app.js", "style.css", "xterm.js", "xterm-unicode-graphemes.js", "xterm.css"]
+        for i in 0..names.len() {
+            let name: str = names[i].clone()
+            // Tests run in the package directory; the assets are beside it.
+            let file = std.sys.Fs.read("../crates/amber/assets/$name")?
+            let inside = bytes(i.to_u32())
+            assert inside.len() == file.len()
+            assert inside.view_of() == file.view_of()
+        }
+        assert bytes(99u32).is_empty()
+    }
+}

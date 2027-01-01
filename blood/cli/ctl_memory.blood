@@ -1,0 +1,463 @@
+/// `amber ctl budget`, `memory` and `thaw-all`.
+namespace amber.ctl
+
+priv fn digits_value(text: str) -> Option<u64> {
+    // Rust's integer parser takes a leading `+`.
+    let digits: str = (text.strip_prefix("+") ?? text).clone()
+    if digits.is_empty() {
+        return .None
+    }
+    let n: u64 = 0
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let d: u64 = (b - '0').to_u64()
+        if n > (18446744073709551615u64 - d) / 10u64 {
+            return .None
+        }
+        n = n * 10u64 + d
+    }
+    .Some(n)
+}
+
+/// What to change on `amber.service` so that a budget of `wanted_mb` fits,
+/// given its `MemoryHigh` and `MemoryMax` as systemd prints them. Never lowers
+/// the hard limit. A soft limit only stalls the machine, so one that is still
+/// there from an older version goes.
+pub fn service_cap_changes(high: str, max: str, wanted_mb: u64) -> Vec<str> {
+    let changes: Vec<str> = []
+    if digits_value(high).is_some() {
+        changes.push("MemoryHigh=infinity")
+    }
+    if digits_value(max) is .Some(bytes) {
+        if (bytes >> 20u64) < wanted_mb {
+            changes.push("MemoryMax=${format_mb_for_systemctl(wanted_mb)}")
+        }
+    }
+    changes
+}
+
+/// MiB the way systemctl accepts sizes (binary units).
+pub fn format_mb_for_systemctl(mb: u64) -> str {
+    if mb % 1048576u64 == 0u64 && mb > 0u64 {
+        "${mb / 1048576u64}T"
+    } else if mb % 1024u64 == 0u64 && mb > 0u64 {
+        "${mb / 1024u64}G"
+    } else {
+        "${mb}M"
+    }
+}
+
+priv fn fmt_gib(kb: u64) -> str {
+    if kb % 1048576u64 == 0u64 && kb > 0u64 {
+        "${kb / 1048576u64} GiB"
+    } else {
+        "${kb / 1024u64} MiB"
+    }
+}
+
+/// The view both the get path and the set path print.
+pub fn render_budget(
+    configured_mb: Option<u64>,
+    effective_kb: Option<u64>,
+    cgroup_limit_kb: Option<u64>,
+    session_high_kb: u64,
+    physical_kb: Option<u64>,
+) -> str {
+    let lines: Vec<str> = []
+    match configured_mb {
+        .Some(mb) => lines.push("configured budget : $mb MiB"),
+        .None => lines.push("configured budget : auto (half of physical RAM)"),
+    }
+    match effective_kb {
+        .Some(kb) => lines.push("effective budget  : ${fmt_gib(kb)}"),
+        .None => lines.push("effective budget  : none — automatic parking disabled"),
+    }
+    if physical_kb is .Some(kb) {
+        lines.push("physical RAM      : ${fmt_gib(kb)}")
+    }
+    match cgroup_limit_kb {
+        .Some(kb) => lines.push("service cap       : ${fmt_gib(kb)} (systemd's limit on amber.service)"),
+        .None => lines.push("service cap       : none"),
+    }
+    if session_high_kb == 0u64 {
+        lines.push("per-pane limit    : off")
+    } else {
+        lines.push("per-pane limit    : ${fmt_gib(session_high_kb)}")
+    }
+    if effective_kb is .Some(effective) {
+        if cgroup_limit_kb is .Some(limit) {
+            if effective == limit {
+                lines.push("note: the budget is clamped by the service cap; raise it with `amber ctl budget <size> --systemd`")
+            }
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn no_reply() -> str {
+    "is it older than this command? restart amber and retry"
+}
+
+/// Read control messages until `wanted` takes one. Silence and the end of the
+/// stream say that the daemon may be too old: the replies are solicited, so
+/// silence means something and is never retried.
+priv fn read_reply(
+    conn: amber.loopback.Conn,
+    timeout_ms: u64,
+    wanted: |amber.proto.ControlMsg| -> bool,
+) -> amber.proto.ControlMsg needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { amber.Error } {
+    let decoder = amber.proto.Decoder.new()
+    let timer: std.time.Timer = std.time.Timer.start()
+    let late = "timed out waiting for the daemon's reply — ${no_reply()}"
+    loop {
+        if decoder.next_frame()? is .Some(frame) {
+            if move frame is .Control(message) {
+                if wanted(message) {
+                    return message
+                }
+            }
+        }
+        let spent = timer.elapsed_ms()
+        if spent >= timeout_ms {
+            fail amber.Error { message: late.clone() }
+        }
+        let buf = std.bytes.Bytes.new()
+        let .Some(n) = conn.read_chunk(mut buf, 8192u64, timeout_ms - spent)? else {
+            fail amber.Error { message: late.clone() }
+        }
+        if n == 0u64 {
+            fail amber.Error { message: "no reply from the daemon — ${no_reply()}" }
+        }
+        decoder.feed(buf.view_of())
+    }
+}
+
+priv fn is_budget_reply(m: amber.proto.ControlMsg) -> bool {
+    match m {
+        .BudgetApplied { .. } => true,
+        .Error { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn budget_round(
+    conn: amber.loopback.Conn,
+    move request: amber.proto.ControlMsg,
+) -> amber.proto.ControlMsg needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { amber.Error } {
+    send_msg(conn, move request)?
+    read_reply(conn, 5000u64, { m => is_budget_reply(m) })?
+}
+
+/// Properties of `amber.service` as systemd prints them, in the order asked.
+pub fn show_service(properties: [str]) -> Vec<str> needs { std.sys.Process } fails { amber.Error } {
+    let args: Vec<str> = ["--user", "show", "amber.service"]
+    for i in 0..properties.len() {
+        args.push("-p")
+        args.push(properties[i].clone())
+    }
+    let ran: amber.loopback.Ran = match amber.loopback.output("systemctl", args.view_of()) {
+        .Ok(r) => move r,
+        .Err(e) => fail amber.Error { message: "could not run systemctl: ${e.message()}" },
+    }
+    if !ran.success {
+        fail amber.Error { message: "systemctl: ${amber.trim_white_space(ran.stderr)}" }
+    }
+    let out: Vec<str> = []
+    for i in 0..properties.len() {
+        let prefix = "${properties[i]}="
+        let value = ""
+        for line in ran.stdout.lines() {
+            let found: Result<str, std.NotFound> = try line.strip_prefix(prefix)
+            if move found is .Ok(rest) {
+                value = rest.clone()
+                break
+            }
+        }
+        out.push(move value)
+    }
+    out
+}
+
+/// Move the OS-level cap first, so the daemon's live re-derive sees the new
+/// limit rather than clamping the ask to the old one.
+priv fn raise_service_cap(requested: Option<Option<u64>>) needs { std.sys.Process, std.os.Libc, std.sys.Stdio } fails { amber.Error } {
+    let asked: Option<u64> = match requested {
+        .Some(inner) => inner,
+        .None => .None,
+    }
+    let target: u64 = match asked {
+        .Some(mb) => mb,
+        // "auto": the same half of physical the daemon derives.
+        .None => match (requested.is_some(), amber.procinfo.total_memory_kb()) {
+            (true, .Some(kb)) => kb / 2u64 / 1024u64,
+            _ => fail amber.Error { message: "--systemd needs a size, or resolvable physical RAM for 'auto'" },
+        },
+    }
+    let names: Vec<str> = ["MemoryHigh", "MemoryMax"]
+    let now = show_service(names.view_of())?
+    let changes = service_cap_changes(now[0u64], now[1u64], target)
+    if changes.is_empty() {
+        say("amber.service already has room for this budget")
+        return
+    }
+    let args: Vec<str> = ["--user", "set-property", "amber.service"]
+    for change in changes {
+        args.push(change.clone())
+    }
+    let ran: amber.loopback.Ran = match amber.loopback.status("systemctl", args.view_of()) {
+        .Ok(r) => move r,
+        .Err(e) => fail amber.Error { message: "could not run systemctl: ${e.message()}" },
+    }
+    if !ran.success {
+        fail amber.Error { message: "systemctl set-property failed with ${ran.status}" }
+    }
+    say("amber.service: ${std.text.join(changes, ", ")} (now and after a restart)")
+}
+
+priv fn nonzero(n: u64) -> Option<u64> {
+    if n != 0u64 { .Some(n) } else { .None }
+}
+
+priv fn budget(move set: Option<str>, systemd: bool, socket: str) needs {
+    std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc, std.sys.Stdio, std.sys.Process,
+} fails { amber.Error } {
+    // Parse first, so a typo never half-applies anything.
+    let requested: Option<Option<u64>> = match set {
+        .Some(text) => .Some(amber.sessions.parse_size_mb(text)?),
+        .None => .None,
+    }
+    if systemd {
+        if std.os.target() is .Linux {
+            raise_service_cap(requested)?
+        } else {
+            std.sys.Stdio.eprintln("warning: --systemd has no effect off-Linux")
+        }
+    }
+    // A view asks the daemon for its live truth; a set goes through the daemon
+    // so that the settings, the session leaves and the guardian move together.
+    // "auto" is mb=0 on the wire.
+    let setting = set.is_some()
+    let conn = dial(socket)?
+    let request: amber.proto.ControlMsg = match requested {
+        .None => amber.proto.ControlMsg.GetMemoryBudget,
+        .Some(inner) => amber.proto.ControlMsg.SetMemoryBudget { mb: inner ?? 0u64 },
+    }
+    let reply: Result<amber.proto.ControlMsg, amber.Error> = try budget_round(conn, move request)
+    conn.close()
+    let message: amber.proto.ControlMsg = match move reply {
+        .Ok(m) => move m,
+        .Err(e) => fail move e,
+    }
+    match move message {
+        .BudgetApplied { mb, effective_budget_kb, cgroup_limit_kb, session_high_kb } => {
+            if setting {
+                say("budget saved; live immediately (no restart)")
+            }
+            say(render_budget(nonzero(mb), nonzero(effective_budget_kb), nonzero(cgroup_limit_kb), session_high_kb, amber.procinfo.total_memory_kb()))
+        }
+        .Error { msg } => fail amber.Error { message: msg.clone() },
+        _ => {}
+    }
+}
+
+pub fn run_budget(move set: Option<str>, systemd: bool, socket: str) -> u8 needs {
+    std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc, std.sys.Stdio, std.sys.Process,
+} {
+    let done: Result<(), amber.Error> = try budget(move set, systemd, socket)
+    match done {
+        .Ok(_) => 0u8,
+        .Err(e) => fail_line(e.message),
+    }
+}
+
+priv fn is_features(m: amber.proto.ControlMsg) -> bool {
+    match m {
+        .Capabilities { .. } => true,
+        .Error { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn is_details(m: amber.proto.ControlMsg) -> bool {
+    match m {
+        .MemoryDetails { .. } => true,
+        .Error { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn fetch_features(conn: amber.loopback.Conn, timeout_ms: u64) -> Vec<str> needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { amber.Error } {
+    send_msg(conn, amber.proto.ControlMsg.GetCapabilities)?
+    match move read_reply(conn, timeout_ms, { m => is_features(m) })? {
+        .Capabilities { features } => features,
+        .Error { msg } => fail amber.Error { message: "daemon refused capability probe: $msg" },
+        _ => fail amber.Error { message: "unexpected reply to capability probe" },
+    }
+}
+
+/// Probe, then fetch, over one connection: only a reply that advertises
+/// `memory-details` earns the request. Silence (a legacy daemon), a reply
+/// without the feature and `Error` all fail: no invented numbers.
+pub fn fetch_memory_report(
+    conn: amber.loopback.Conn,
+    probe_ms: u64,
+    reply_ms: u64,
+) -> amber.proto.MemoryDetailsReport needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { amber.Error } {
+    let features = fetch_features(conn, probe_ms)?
+    let advertised = false
+    for feature in features {
+        if feature == amber.proto.FEATURE_MEMORY_DETAILS {
+            advertised = true
+        }
+    }
+    if !advertised {
+        fail amber.Error {
+            message: "this daemon does not advertise `${amber.proto.FEATURE_MEMORY_DETAILS}` (legacy daemon?) — restart amber to use `ctl memory`",
+        }
+    }
+    send_msg(conn, amber.proto.ControlMsg.GetMemoryDetails)?
+    match move read_reply(conn, reply_ms, { m => is_details(m) })? {
+        .MemoryDetails { report } => report,
+        .Error { msg } => fail amber.Error { message: msg.clone() },
+        _ => fail amber.Error { message: "unexpected reply to memory-details request" },
+    }
+}
+
+priv fn fmt_kib(value: Option<u64>) -> str {
+    match value {
+        .Some(kib) => fmt_gib(kib),
+        .None => "—",
+    }
+}
+
+/// One line for each total. An absent counter is `—` (unknown), never 0.
+priv fn memory_totals(report: amber.proto.MemoryDetailsReport) -> Vec<str> {
+    [
+        "source          : ${report.source}",
+        "current (charged): ${fmt_kib(report.charged_kib)}",
+        "anon            : ${fmt_kib(report.anon_kib)}",
+        "file            : ${fmt_kib(report.file_kib)}",
+        "kernel          : ${fmt_kib(report.kernel_kib)}",
+        "swap            : ${fmt_kib(report.swap_kib)}",
+        "rss (fallback)  : ${fmt_kib(report.rss_kib)}",
+    ]
+}
+
+pub fn render_memory_summary(report: amber.proto.MemoryDetailsReport, now_ms: u64) -> str {
+    let lines = memory_totals(report)
+    lines.push("sessions        : ${report.sessions.len()} of ${report.sessions_total} reported")
+    lines.push("sample age      : ${std.u64.saturating_sub(now_ms, report.sampled_at_ms)} ms")
+    if report.partial {
+        lines.push("note: partial sample — some counters/sessions unavailable (see --details)")
+    }
+    if report.source == amber.proto.MEMORY_SOURCE_PROCESS_TREE_RSS {
+        lines.push("note: process-tree RSS estimate (no delegated cgroup containment); anon/file/kernel/swap unavailable")
+    }
+    std.text.join(lines, "\n")
+}
+
+// `{:<22}` and `{:>10}`: widths count characters.
+priv fn left(text: str, width: u64) -> str {
+    let out: str = text.clone()
+    for _ in std.num.min(chars_in(text), width)..width {
+        out.push(" ")
+    }
+    out
+}
+
+priv fn right(text: str, width: u64) -> str {
+    let out = ""
+    for _ in std.num.min(chars_in(text), width)..width {
+        out.push(" ")
+    }
+    out.push(text)
+    out
+}
+
+priv fn mib(value: Option<u64>) -> str {
+    match value {
+        .Some(kib) => "${kib / 1024u64}",
+        .None => "—",
+    }
+}
+
+priv fn row_of(name: str, cells: [str], tail: str) -> str {
+    let line = left(name, 22u64)
+    for i in 0..cells.len() {
+        line.push(" ${right(cells[i], 10u64)}")
+    }
+    line.push("  $tail")
+    line
+}
+
+pub fn render_memory_details(report: amber.proto.MemoryDetailsReport, now_ms: u64) -> str {
+    let lines = memory_totals(report)
+    lines.push("sessions        : ${report.sessions.len()} of ${report.sessions_total} reported (sample age ${std.u64.saturating_sub(now_ms, report.sampled_at_ms)} ms)")
+    if report.partial {
+        lines.push("note: partial sample")
+    }
+    lines.push("")
+    let heads: Vec<str> = ["current", "anon", "file", "kernel", "swap", "rss"]
+    lines.push(row_of("session", heads.view_of(), "source/flags"))
+    for row in report.sessions {
+        let cells: Vec<str> = [mib(row.charged_kib), mib(row.anon_kib), mib(row.file_kib), mib(row.kernel_kib), mib(row.swap_kib), mib(row.rss_kib)]
+        let flags: str = if row.partial { "partial" } else { "" }
+        lines.push(row_of(row.name, cells.view_of(), "${row.source} $flags"))
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn memory_report(socket: str) -> amber.proto.MemoryDetailsReport needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc } fails { amber.Error } {
+    let conn = dial(socket)?
+    let report: Result<amber.proto.MemoryDetailsReport, amber.Error> = try fetch_memory_report(conn, 3000u64, 10000u64)
+    conn.close()
+    match move report {
+        .Ok(found) => move found,
+        .Err(e) => fail move e,
+    }
+}
+
+/// `summary` is the default view; the flag only exists to exclude `--details`.
+pub fn run_memory(summary: bool, details: bool, json: bool, socket: str) -> u8 needs {
+    std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc, std.sys.Stdio,
+} {
+    let report: Result<amber.proto.MemoryDetailsReport, amber.Error> = try memory_report(socket)
+    match move report {
+        .Ok(found) => {
+            if json {
+                say(std.json.encode(found))
+            } else if details && !summary {
+                say(render_memory_details(found, amber.memory_details.now_ms()))
+            } else {
+                say(render_memory_summary(found, amber.memory_details.now_ms()))
+            }
+            0u8
+        }
+        .Err(e) => fail_line(e.message),
+    }
+}
+
+priv fn thaw() needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Stdio } fails { amber.Error } {
+    let names: Vec<str> = ["ControlGroup"]
+    let found = show_service(names.view_of())?
+    let thawed: Result<u64, amber.cgroup.Error> = try amber.cgroup.thaw_service("/sys/fs/cgroup", found[0u64])
+    match thawed {
+        .Ok(count) => say("thawed $count pane(s)"),
+        .Err(e) => fail amber.Error { message: "$e" },
+    }
+}
+
+pub fn run_thaw_all() -> u8 needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Stdio } {
+    if !(std.os.target() is .Linux) {
+        say("nothing to thaw on this system")
+        return 0u8
+    }
+    let done: Result<(), amber.Error> = try thaw()
+    match done {
+        .Ok(_) => 0u8,
+        .Err(e) => fail_line(e.message),
+    }
+}

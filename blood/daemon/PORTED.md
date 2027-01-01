@@ -1,14 +1,13 @@
 # The amber daemon in Blood (Phase 3)
 
 `compare-tests.sh` checks that every Rust test of `crates/amber` is a Blood test of the same name, is run by
-`blood-parity/daemon/rust-tests.sh` or `limits.sh`, or has a line below. Matching is by name, not by module, and a test under
+`blood-parity/daemon/rust-tests.sh` or `limits.sh`, or has a line below or in `cli/PORTED.md` or `web/PORTED.md`. Matching is by name, not by module, and a test under
 `@skip` or `@target` does not count. Beside `blood test`:
 
 - `blood-parity/daemon/session.py`: one scripted session against both daemons, every reply and file compared.
-- `blood-parity/daemon/rust-tests.sh <binary>`: the Rust integration tests against the binary. Until Phase 4, 26 of
-  the 133 fail because they use `amber create`, `kill`, `ctl`, `top` or `handoff`; with `AMBER_CLI=<Rust amber>`
-  for those commands all of them pass.
-- `blood-parity/daemon/limits.sh <binary> <Rust amber>`: the Rust tests with real memory limits, pause and parking.
+- `blood-parity/daemon/rust-tests.sh <binary>`: the Rust integration tests against the binary, all commands and
+  `amber web` included (`cli/`, `web/`).
+- `blood-parity/daemon/limits.sh <binary>`: the Rust tests with real memory limits, pause and parking.
 - `check.sh <binary>`: a restore worker that traps, and creates that race.
 - `cgroup_check.sh`: real control groups, in a scope of its own.
 
@@ -77,7 +76,7 @@
 | tests/task_manager | 23 | 1 | 22 | 0 |
 | tests/usage_control | 2 | 2 | 0 | 0 |
 | tests/watch | 3 | 1 | 2 | 0 |
-| tests/web | 34 | 0 | 31 | 3 |
+| tests/web | 34 | 0 | 32 | 2 |
 | tests/web_assets | 7 | 0 | 7 | 0 |
 | tests/wedged_client | 1 | 0 | 1 | 0 |
 | tests/windows_attach | 4 | 0 | 0 | 4 |
@@ -87,28 +86,9 @@
 | transport | 10 | 6 | 0 | 4 |
 | usage | 47 | 47 | 0 | 0 |
 | watchers | 14 | 14 | 0 | 0 |
-| total | 907 | 720 | 145 | 42 |
+| total | 907 | 720 | 146 | 41 |
 
-39 Blood tests in these directories have no Rust test of their name.
-
-## Modules of later phases
-
-- later phase: `attach` `amber attach` (Phase 4)
-- later phase: `browser_host_ctl` `amber ctl browser-host` (Phase 4)
-- later phase: `browser_ops` `amber browser` (Phase 4)
-- later phase: `layout_cas` the layout sidecar, written only by `amber web` (Phase 4)
-- later phase: `layout_file` the layout sidecar, read only by `amber web` (Phase 4)
-- later phase: `main` the CLI subcommands (Phase 4); `run`, `hook` and `__cgroup-exec` are in main.blood with their tests
-- later phase: `mosaic` `amber web` (Phase 4)
-- later phase: `router_ops` `amber ctl router` (Phase 4)
-- later phase: `router_pi` `amber ctl router` (Phase 4)
-- later phase: `routerctl` `amber ctl router` (Phase 4)
-- later phase: `tailscale` `amber ctl web` (Phase 4)
-- later phase: `top` `amber top` (Phase 4)
-- later phase: `web` `amber web` (Phase 4)
-- later phase: `web/upstream` `amber web` (Phase 4)
-- later phase: `web/viewer` `amber web` (Phase 4)
-- later phase: `webctl` `amber ctl web` (Phase 4)
+The modules of the command line and of `amber web` are in `cli/PORTED.md` and `web/PORTED.md`.
 
 ## Checked on the built binary
 
@@ -134,13 +114,7 @@
 - not ported: `tests/claude_supervise.delegated_daemon_inspection_failure_cleans_exact_private_unit_and_root` tests the Rust harness, not amber
 - not ported: `tests/claude_supervise.lean_fake_cli_starts_no_helpers_and_preserves_exact_resume` tests.tsv cannot run it; the supervisor worker ran the Rust test against the Blood binary by hand and it passed (not repeated by the integrator)
 - not ported: `tests/claude_supervise.private_root_validator_rejects_temp_directory_and_unmarked_children` tests the Rust harness, not amber
-- not ported: `tests/ctl.install_script_passes_bash_syntax_check` checks a shell script of the repository, not the binary
-- not ported: `tests/ctl.linux_web_upgrade_restarts_an_already_running_service` checks a shell script of the repository, not the binary
-- not ported: `tests/ctl_web.managed_lifecycle_is_explicitly_unsupported_on_windows` Windows only; no Windows build of the Blood port
-- not ported: `tests/golden_state.golden_app_state` calls the Rust library across the manager, memory history and the web modules (Phase 4). Gap: the manager and memory-history files are not compared with the fixtures by a Blood test
-- not ported: `tests/web.concurrent_token_creation_returns_the_single_established_token` `amber web` (Phase 4)
-- not ported: `tests/web.token_file_is_private_and_stable_until_regenerated` `amber web` (Phase 4)
-- not ported: `tests/web.websocket_focus_refreshes_a_live_session` `amber web` (Phase 4)
+- not ported: `tests/golden_state.golden_app_state` calls the Rust library across the manager, memory history and the web modules. `session.py` compares the manager's files and `web_session.py` the web's. Gap: none of them is compared with the fixtures by a Blood test, and the memory history file is not compared at all
 - not ported: `tests/windows_attach.windows_attach_loop_returns_when_the_real_named_pipe_peer_closes` Windows only; no Windows build of the Blood port
 - not ported: `tests/windows_attach.windows_attach_loop_uses_a_real_named_pipe_for_focus_attach_resize_input_and_detach` Windows only; no Windows build of the Blood port
 - not ported: `tests/windows_attach.windows_console_restore_raii_restores_output_before_input` Windows only; no Windows build of the Blood port
@@ -201,7 +175,8 @@ Panes and state:
 Guards and agents:
 
 - pidfd and mlock calls go through `guard_shim.c`; `run` and `hook` start children with their own fork/execvp.
-- Wording differs for the Hermes plugin enable error and for hook JSON errors; a top-level array is refused.
+- Wording differs for the Hermes plugin enable error, and for hook JSON that is valid but of the wrong shape; a
+  top-level array is refused.
 - The usage poller lists codex rollout files differently.
 
 - `~/.codex/config.toml` is created 0600; Rust used the umask (its rewrite lands with the settings fix of Rust
@@ -209,8 +184,8 @@ Guards and agents:
 
 ## Not checked
 
-- `scripts/memory-replay.py` (the whole desktop under memory pressure), `amber ctl thaw-all` (Phase 4), and
-  the daemon under its real service file.
+- `scripts/memory-replay.py` (the whole desktop under memory pressure) and the daemon under its real service
+  file.
 - A connection after its reader trapped, and the poison sweep, by injection.
 - The memory history file compared byte for byte with the one Rust writes.
 - Zero allocation of the pause guard is shown only by `std.perf.heap_allocs`.

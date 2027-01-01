@@ -1,0 +1,320 @@
+namespace amber.top
+
+fn process(pid: u32, parent: u32, name: str, cpu: Option<u32>) -> amber.tasks.TaskProcess {
+    let p: amber.tasks.TaskProcess = std.Default.default()
+    p.pid = pid
+    p.parent = parent
+    p.start_time = pid.to_u64() * 10u64
+    p.name = name.clone()
+    p.cpu = cpu
+    p
+}
+
+fn pane(name: str, slot: u32, cpu: Option<u32>, move processes: Vec<amber.tasks.TaskProcess>) -> amber.tasks.PaneTasks {
+    let p: amber.tasks.PaneTasks = std.Default.default()
+    p.name = name.clone()
+    p.slot = slot
+    p.cpu = cpu
+    p.memory_kb = .Some(2048u64 * 1024u64)
+    p.process_count = processes.len().to_u32()
+    p.main = if processes.is_empty() { .None } else { .Some(amber.tasks.MainProcess { pid: processes[0u64].pid, is_agent: false }) }
+    p.processes = .Some(move processes)
+    p
+}
+
+fn report(move panes: Vec<amber.tasks.PaneTasks>) -> amber.tasks.TasksReport {
+    let r: amber.tasks.TasksReport = std.Default.default()
+    r.panes = move panes
+    r
+}
+
+fn busy() -> amber.tasks.TasksReport {
+    report([
+        pane("quiet", 1u32, .Some(4u32), [process(10u32, 1u32, "bash", .Some(0u32))]),
+        pane("unknown", 2u32, .None, []),
+        pane("busy", 3u32, .Some(2120u32), [
+            process(30u32, 1u32, "zsh", .Some(0u32)),
+            process(31u32, 30u32, "node", .Some(20u32)),
+            process(32u32, 31u32, "esbuild", .Some(2100u32)),
+        ]),
+    ])
+}
+
+fn opened(pane: str) -> View {
+    let view = View.new()
+    view.open.insert(pane.clone())
+    view
+}
+
+fn joined(lines: Vec<str>) -> str {
+    std.text.join(lines, "\n")
+}
+
+fn screen(report: amber.tasks.TasksReport, view: View) -> str {
+    joined(render(report, view, 200u64, 20u64))
+}
+
+fn press_keys(mut view: View, report: amber.tasks.TasksReport, typed: str) -> Step {
+    key(mut view, report, std.bytes.of_str(typed).view_of())
+}
+
+@derive(Copy)
+struct Asked {
+    pid: u32
+    start_time: u64
+    whole_tree: bool
+    force: bool
+}
+
+fn asked(move step: Step) -> Option<Asked> {
+    match move step {
+        .Ask(r) => {
+            let force = r.action is .ForceEnd
+            assert force || r.action is .End
+            .Some(Asked { pid: r.pid, start_time: r.start_time, whole_tree: r.whole_tree, force })
+        }
+        _ => .None,
+    }
+}
+
+fn words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = line.split(" ")
+    for i in 0..parts.len() {
+        if !parts[i].is_empty() {
+            out.push(parts[i].clone())
+        }
+    }
+    out
+}
+
+test "panes_are_sorted_by_cpu_and_unmeasured_ones_come_last" {
+    let rows = table(busy(), View.new())
+    assert rows.len() == 5u64
+    assert words(rows[2u64]) == ["212%", "2.0", "GiB", "3", "+", "#3", "busy"]
+    assert words(rows[3u64]) == ["0%", "2.0", "GiB", "1", "+", "#1", "quiet"]
+    assert words(rows[4u64])[0u64] == "-"
+    assert rows[0u64].contains("memory -   swap -")
+}
+
+// The text after the last run of two spaces.
+fn program_of(line: str) -> str {
+    let parts = line.split("  ")
+    let last: str = ""
+    for i in 0..parts.len() {
+        let word = amber.trim_white_space(parts[i])
+        if !word.is_empty() {
+            last = move word
+        }
+    }
+    last
+}
+
+fn indent_of(line: str) -> u64 {
+    line.find(program_of(line)) catch { std.NotFound {} => 0u64 }
+}
+
+test "an_opened_pane_shows_who_started_what" {
+    let rows = table(busy(), opened("busy"))
+    assert rows.len() == 8u64
+    assert program_of(rows[3u64]) == "zsh"
+    assert program_of(rows[4u64]) == "node"
+    assert program_of(rows[5u64]) == "esbuild"
+    assert indent_of(rows[3u64]) < indent_of(rows[4u64]) && indent_of(rows[4u64]) < indent_of(rows[5u64])
+}
+
+test "processes_that_name_each_other_as_parent_are_no_endless_loop" {
+    let loops: Vec<amber.tasks.TaskProcess> = [process(1u32, 2u32, "a", .None), process(2u32, 1u32, "b", .None), process(3u32, 3u32, "c", .None)]
+    assert process_lines(loops.view_of(), .Cpu).len() == 1u64
+    assert tree_size(loops.view_of(), 1u32) == 2u64
+}
+
+test "anything_but_yes_ends_nothing" {
+    let r = busy()
+    for answer in ["n", "\r", "\x1b", "q", "\x1b[A"] {
+        let view = opened("busy")
+        assert asked(press_keys(mut view, r, "jje")) is .None
+        assert screen(r, view).contains("End node? node in busy is asked to finish.")
+        assert asked(press_keys(mut view, r, answer)) is .None
+        assert !screen(r, view).contains("End node?")
+        assert asked(press_keys(mut view, r, "y")) is .None // the question is gone
+    }
+}
+
+fn is_asked(got: Option<Asked>, pid: u32, start_time: u64, whole_tree: bool, force: bool) -> bool {
+    if got is .Some(a) {
+        return a.pid == pid && a.start_time == start_time && a.whole_tree == whole_tree && a.force == force
+    }
+    false
+}
+
+test "yes_ends_the_process_that_was_shown_even_if_the_order_changed" {
+    let view = opened("busy")
+    let _ = press_keys(mut view, busy(), "jje")
+    let changed = report([
+        pane("quiet", 1u32, .Some(4u32), [process(10u32, 1u32, "bash", .Some(0u32))]),
+        pane("unknown", 2u32, .None, []),
+        pane("busy", 3u32, .None, [
+            process(33u32, 30u32, "new", .Some(9999u32)),
+            process(30u32, 1u32, "zsh", .Some(0u32)),
+            process(31u32, 30u32, "node", .Some(20u32)),
+            process(32u32, 31u32, "esbuild", .Some(2100u32)),
+        ]),
+    ])
+    // Only a process was inserted: the count and the main process stay.
+    changed.panes[2u64].process_count = 3u32
+    changed.panes[2u64].main = .Some(amber.tasks.MainProcess { pid: 30u32, is_agent: false })
+    assert is_asked(asked(press_keys(mut view, changed, "y")), 31u32, 310u64, false, false)
+
+    let _ = press_keys(mut view, changed, "E")
+    assert screen(changed, view).contains("a: yes, with the 1 it started")
+    assert is_asked(asked(press_keys(mut view, changed, "a")), 31u32, 310u64, true, true)
+}
+
+fn selected_line(report: amber.tasks.TasksReport, view: View) -> str {
+    let lines = render(report, view, 200u64, 20u64)
+    for i in 0..lines.len() {
+        if lines[i].starts_with("> ") {
+            return amber.trim_white_space(lines[i])
+        }
+    }
+    assert false // no line is selected
+    ""
+}
+
+test "the_selection_stays_on_its_line_or_close_to_it" {
+    let view = opened("busy")
+    let _ = press_keys(mut view, busy(), "jj")
+    assert selected_line(busy(), view).ends_with("node")
+    let _ = press_keys(mut view, busy(), "s")
+    assert screen(busy(), view).contains("s sort (by memory)")
+    assert selected_line(busy(), view).ends_with("node")
+    let ended = busy()
+    if ended.panes[2u64].processes is .Some(all) {
+        ended.panes[2u64].processes = .Some([all[0u64].clone_of()])
+    }
+    assert selected_line(ended, view).ends_with("#3 busy") // its pane
+    let _: amber.tasks.PaneTasks = ended.panes.pop() catch { std.NotFound {} => std.Default.default() }
+    assert selected_line(ended, view).ends_with("#2 unknown") // where it was
+    let _ = press_keys(mut view, report([]), "kjjee\r")
+    assert screen(report([]), view).contains("No panes.")
+}
+
+fn amber.tasks.TaskProcess.clone_of(p: amber.tasks.TaskProcess) -> amber.tasks.TaskProcess {
+    process(p.pid, p.parent, p.name, p.cpu)
+}
+
+test "ending_a_pane_needs_a_process" {
+    let view = View.new()
+    let _ = press_keys(mut view, busy(), "e")
+    assert screen(busy(), view).contains("Open a pane with Enter and choose a process.")
+    assert asked(press_keys(mut view, busy(), "y")) is .None
+}
+
+test "the_shell_and_the_agent_have_their_own_words" {
+    let r = busy()
+    let view = opened("busy")
+    view.titles.insert("busy", "My work")
+    let _ = press_keys(mut view, r, "je")
+    assert screen(r, view).contains(
+        "End zsh? zsh in My work is asked to finish. This is the pane's shell. Ending it closes the pane."
+    )
+    r.panes[2u64].main = .Some(amber.tasks.MainProcess { pid: 30u32, is_agent: true })
+    let _ = press_keys(mut view, r, "n")
+    let _ = press_keys(mut view, r, "E")
+    let shown = joined(render(r, view, 400u64, 20u64))
+    assert shown.contains(
+        "Force end zsh? zsh in My work stops at once. Unsaved work is lost. Amber then starts it again with the same conversation. To stop it and free its memory, freeze the pane instead."
+    )
+}
+
+fn no_controls(lines: Vec<str>) -> bool {
+    for i in 0..lines.len() {
+        let line: str = lines[i].clone()
+        let at = 0u64
+        while at < line.len() {
+            let decoded = std.text.decode_char(line, at)
+            if amber.is_control(decoded.c) {
+                return false
+            }
+            at += decoded.len
+        }
+    }
+    true
+}
+
+test "names_cannot_control_the_terminal" {
+    let evil = report([
+        pane("quiet", 1u32, .Some(4u32), [process(10u32, 1u32, "bash", .Some(0u32))]),
+        pane("unknown", 2u32, .None, []),
+        pane("a\x1b[2Jb", 3u32, .Some(2120u32), [
+            process(30u32, 1u32, "zsh", .Some(0u32)),
+            process(31u32, 30u32, "c\x1b[2J\r\n\u{9b}2J", .Some(20u32)),
+            process(32u32, 31u32, "esbuild", .Some(2100u32)),
+        ]),
+    ])
+    let scripted = process(31u32, 30u32, "c\x1b[2J\r\n\u{9b}2J", .Some(20u32))
+    scripted.script = .Some("\x07d")
+    evil.panes[2u64].processes = .Some([
+        process(30u32, 1u32, "zsh", .Some(0u32)),
+        move scripted,
+        process(32u32, 31u32, "esbuild", .Some(2100u32)),
+    ])
+    let view = opened("a\x1b[2Jb")
+    view.titles.insert("quiet", "e\x1b]0;f")
+    let _ = press_keys(mut view, evil, "jje")
+    assert no_controls(render(evil, view, 200u64, 20u64))
+    assert no_controls(table(evil, view))
+}
+
+test "nothing_is_wider_or_higher_than_the_terminal" {
+    let long: str = ""
+    for _ in 0..40u64 {
+        long.push("日本語🚀")
+    }
+    let wide = busy()
+    wide.panes[2u64].processes = .Some([
+        process(30u32, 1u32, "zsh", .Some(0u32)),
+        process(31u32, 30u32, long, .Some(20u32)),
+        process(32u32, 31u32, "esbuild", .Some(2100u32)),
+    ])
+    let view = opened("busy")
+    for typed in ["jj", "e", "n", "\r"] {
+        let _ = press_keys(mut view, wide, typed)
+        for width in [0u64, 1u64, 7u64, 33u64, 80u64] {
+            for height in [0u64, 1u64, 3u64, 8u64, 24u64] {
+                let shown = render(wide, view, width, height)
+                assert shown.len() == height
+                for i in 0..shown.len() {
+                    assert width_of(shown[i]) <= width
+                }
+            }
+        }
+    }
+}
+
+test "a_long_list_follows_the_selection" {
+    let panes: Vec<amber.tasks.PaneTasks> = []
+    for i in 1..=100u32 {
+        panes.push(pane("pane$i", i, .None, []))
+    }
+    let r = report(move panes)
+    let view = View.new()
+    for index in 1..=100u32 {
+        let shown = joined(render(r, view, 80u64, 12u64))
+        assert shown.contains("#$index pane$index\n")
+        let _ = press_keys(mut view, r, "\x1b[B")
+    }
+}
+
+test "ctrl_c_always_quits_and_other_sequences_do_nothing" {
+    let view = opened("busy")
+    assert press_keys(mut view, busy(), "\x03") is .Quit
+    assert press_keys(mut view, busy(), "q") is .Quit
+    // A mouse report and a function key that contain letters used as keys.
+    for typed in ["\x1b[<0;10;5M", "\x1b[15~", "\x1bOP", "\x1b[1;5C"] {
+        assert press_keys(mut view, busy(), typed) is .Stay
+    }
+    let _ = press_keys(mut view, busy(), "jje")
+    assert press_keys(mut view, busy(), "\x03") is .Quit
+}

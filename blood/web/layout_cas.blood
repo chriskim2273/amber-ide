@@ -1,0 +1,608 @@
+//! Compare-and-swap file IO for the app's `ui-layout.json` sidecar (spec
+//! 2026-08-01 section 6).
+//!
+//! Mirrors `app/src/main/layoutIO.ts` exactly (same file, two writers): the
+//! "version" is the file's exact previous content, not a derived digest.
+//! mtime+length collides trivially, and a false version match is exactly the
+//! silent-clobber bug this exists to prevent. The sidecar is a few KB, so
+//! comparing full content costs nothing and cannot false-positive. Rust, Blood
+//! and TypeScript writers share the same bounded, stale-recoverable lock file,
+//! making compare + replace one cross-process critical section.
+//!
+//! Core rule #3: split geometry stays app-owned, not daemon state.
+//!
+//! Only Linux is ported. macOS (`ps -o lstart=`) and Windows (PowerShell) owner
+//! identities of layout_cas.rs are deferred: there every owner is Unknown and
+//! no lock is ever reclaimed, which fails closed.
+namespace amber.layout_cas
+
+/// Read result: both fields `.None` when the sidecar doesn't exist yet.
+@derive(Eq)
+pub struct Loaded {
+    pub text: Option<str>
+    pub version: Option<str>
+}
+
+@derive(Eq)
+pub enum SaveResult {
+    Ok { version: str },
+    /// The on-disk version has moved since the caller last read it. Carries the
+    /// fresh content so the caller can merge without a second read.
+    Conflict { text: Option<str>, version: Option<str> },
+    Error { message: str },
+}
+
+priv const LOCK_WAIT_MS: u64 = 2000
+priv const LOCK_RECORD_MAX_BYTES: u64 = 4096
+priv const LOCK_PROTOCOL: str = "amber-layout-lock-v1"
+priv const EEXIST: i32 = 17
+priv const ENOSYS: i32 = 38
+priv const EOPNOTSUPP: i32 = 95
+
+/// Read the sidecar. Never fails: a missing/unreadable file is `.None`/`.None`,
+/// matching the "no sidecar yet" first-run case.
+pub fn load(root: str) -> Loaded needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let found: Result<Option<str>, amber.layout_file.ReadError> = try amber.layout_file.read_bounded_regular_file(std.path.join(root, amber.layout_file.LAYOUT_FILE))
+    match move found {
+        .Ok(text) => Loaded { version: text.clone(), text: text.clone() },
+        .Err(_) => Loaded { text: .None, version: .None },
+    }
+}
+
+@derive(Eq)
+priv struct LockRecord {
+    pid: u32
+    start: str
+    token: str
+}
+
+@derive(Eq, Copy)
+priv enum OwnerState { Live, Dead, Unknown }
+
+priv struct LockSnapshot {
+    record: Option<LockRecord>
+    text: str
+    metadata: std.sys.Stat
+}
+
+priv struct LayoutLock {
+    path: str
+    record: LockRecord
+    text: str
+    metadata: std.sys.Stat
+}
+
+priv fn same_record(a: Option<LockRecord>, b: Option<LockRecord>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => x.pid == y.pid && x.start == y.start && x.token == y.token,
+            .None => false,
+        },
+        .None => b.is_none(),
+    }
+}
+
+/// Give the lock back. The token and unchanged-record checks prevent an old
+/// owner from removing a successor that reclaimed or replaced this lock.
+priv fn release(lock: LayoutLock) needs { std.sys.Fs, std.os.Libc } {
+    if read_lock(lock.path) is .Some(current) {
+        let ours: Option<LockRecord> = .Some(LockRecord { pid: lock.record.pid, start: lock.record.start.clone(), token: lock.record.token.clone() })
+        if same_record(current.record, ours) && current.text == lock.text && same_lock_metadata(current.metadata, lock.metadata) {
+            remove_file(lock.path)
+        }
+    }
+}
+
+/// `fs::remove_file`, ignoring the failure. `std.sys.Fs.remove` would also take
+/// an empty directory.
+priv fn remove_file(path: str) needs { std.os.Libc } {
+    std.os.unlink_quiet(path)
+}
+
+priv fn format_lock_record(record: LockRecord) -> str {
+    "$LOCK_PROTOCOL\npid=${record.pid}\nstart=${record.start}\ntoken=${record.token}\n"
+}
+
+priv fn is_alnum(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+priv fn valid_lock_field(value: str) -> bool {
+    if value.is_empty() || value.len() > 256 {
+        return false
+    }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if !is_alnum(c) && c != '_' && c != '.' && c != ':' && c != '-' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn all_digits(value: str) -> bool {
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c < '0' || c > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// A PID above zero that fits in a u32. `value` is all digits.
+priv fn parse_pid(value: str) -> Option<u32> {
+    let n: Option<u64> = try std.num.parse_u64(value)
+    match n {
+        .Some(v) => if v > 0 && v <= 4294967295 { .Some((v & 4294967295).to_u32()) } else { .None },
+        .None => .None,
+    }
+}
+
+/// `line.split_once('=')` of a line with exactly one `=`.
+priv fn split_field(line: str) -> Option<(str, str)> {
+    let at = line.len()
+    let seen: u64 = 0
+    for i in 0..line.len() {
+        if line.byte(i) == '=' {
+            if seen == 0 {
+                at = i
+            }
+            seen += 1
+        }
+    }
+    if seen != 1 {
+        return .None
+    }
+    .Some((line[0..at].clone(), line[at + 1..line.len()].clone()))
+}
+
+/// `line.split_once('=')`.
+priv fn split_first(line: str) -> Option<(str, str)> {
+    for i in 0..line.len() {
+        if line.byte(i) == '=' {
+            return .Some((line[0..i].clone(), line[i + 1..line.len()].clone()))
+        }
+    }
+    .None
+}
+
+priv fn parse_lock_record(text: str) -> Option<LockRecord> {
+    if !text.ends_with("\n") {
+        return .None
+    }
+    let body = text[0..text.len() - 1].clone()
+    let lines = body.split("\n")
+    if lines.len() == 0 || lines[0] != LOCK_PROTOCOL {
+        return .None
+    }
+    let pid: Option<u32> = .None
+    let start: Option<str> = .None
+    let token: Option<str> = .None
+    let seen_pid = false
+    let seen_start = false
+    let seen_token = false
+    for i in 1..lines.len() {
+        let .Some((key, value)) = split_field(lines[i]) else {
+            return .None
+        }
+        if value.is_empty() {
+            return .None
+        }
+        if key == "pid" && !seen_pid {
+            seen_pid = true
+            if !all_digits(value) {
+                return .None
+            }
+            pid = parse_pid(value)
+        } else if key == "start" && !seen_start {
+            seen_start = true
+            if valid_lock_field(value) {
+                start = .Some(value.clone())
+            }
+        } else if key == "token" && !seen_token {
+            seen_token = true
+            if valid_lock_field(value) {
+                token = .Some(value.clone())
+            }
+        } else {
+            return .None
+        }
+    }
+    let .Some(p) = pid else {
+        return .None
+    }
+    let .Some(s) = move start else {
+        return .None
+    }
+    let .Some(t) = move token else {
+        return .None
+    }
+    .Some(LockRecord { pid: p, start: s, token: t })
+}
+
+/// Only the complete PID/start identity from the pre-publication protocol. New
+/// writers never expose this shape, so reclaiming it is safe only after the
+/// identified legacy owner is proven dead. A partial write that lacks both
+/// fields is deliberately unreclaimable and fails closed.
+priv fn parse_legacy_owner(text: str) -> Option<LockRecord> {
+    let body = if text.ends_with("\n") { text[0..text.len() - 1].clone() } else { text.clone() }
+    let lines = body.split("\n")
+    if lines.len() == 0 || lines[0] != LOCK_PROTOCOL {
+        return .None
+    }
+    let pid: Option<u32> = .None
+    let start: Option<str> = .None
+    // Duplicate fields are rejected even when byte-identical. Legacy recovery
+    // must never choose a later value from an ambiguous record.
+    let seen_pid = false
+    let seen_start = false
+    let seen_token = false
+    let seen_created = false
+    for i in 1..lines.len() {
+        let .Some((key, value)) = split_first(lines[i]) else {
+            return .None
+        }
+        if key == "pid" && !seen_pid {
+            seen_pid = true
+            if !all_digits(value) {
+                return .None
+            }
+            pid = parse_pid(value)
+        } else if key == "start" && !seen_start {
+            seen_start = true
+            if !valid_lock_field(value) {
+                return .None
+            }
+            start = .Some(value.clone())
+        } else if key == "token" && !seen_token {
+            seen_token = true
+            if !valid_lock_field(value) {
+                return .None
+            }
+        } else if key == "created" && !seen_created {
+            seen_created = true
+            if !valid_lock_field(value) {
+                return .None
+            }
+        } else {
+            return .None
+        }
+    }
+    let .Some(p) = pid else {
+        return .None
+    }
+    let .Some(s) = move start else {
+        return .None
+    }
+    .Some(LockRecord { pid: p, start: s, token: "" })
+}
+
+/// The start time field of `/proc/<pid>/stat`, read after the last `") "`.
+priv fn linux_process_start(text: str) -> Option<str> {
+    let end: Option<u64> = .None
+    for i in 0..text.len() {
+        if text.byte(i) == ')' && i + 1 < text.len() && text.byte(i + 1) == ' ' {
+            end = .Some(i)
+        }
+    }
+    let .Some(at) = end else {
+        return .None
+    }
+    let fields = std.text.split_whitespace(text[at + 2..text.len()])
+    if fields.len() <= 19 {
+        return .None
+    }
+    let start = fields[19].clone()
+    if !all_digits(start) {
+        return .None
+    }
+    .Some("linux:$start")
+}
+
+/// `.Ok(.None)`: no such process. `.Err`: it cannot be told.
+priv fn process_start_identity(pid: u32) -> Result<Option<str>, ()> needs { std.sys.Fs } {
+    let found: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read("/proc/$pid/stat")
+    match move found {
+        .Ok(bytes) => match (try std.text.from_utf8_slice(bytes.view_of())) {
+            .Ok(text) => .Ok(linux_process_start(text)),
+            .Err(_) => .Err(()),
+        },
+        .Err(e) => if e.kind is .NotFound { .Ok(.None) } else { .Err(()) },
+    }
+}
+
+priv fn current_process_start() -> str needs { std.sys.Fs, std.sys.Process } {
+    let pid = std.sys.Process.pid()
+    match process_start_identity(pid) {
+        .Ok(.Some(start)) => start.clone(),
+        _ => "unknown:$pid",
+    }
+}
+
+priv fn owner_state(record: LockRecord) -> OwnerState needs { std.sys.Fs } {
+    let identity = match process_start_identity(record.pid) {
+        .Ok(found) => found,
+        .Err(_) => return .Unknown,
+    }
+    if record.start == "unknown" || record.start.starts_with("unknown:") {
+        return .Unknown
+    }
+    match identity {
+        .None => .Dead,
+        .Some(found) => if found == record.start { .Live } else { .Dead },
+    }
+}
+
+priv fn same_lock_metadata(left: std.sys.Stat, right: std.sys.Stat) -> bool {
+    left.len == right.len && left.modified.ns == right.modified.ns && left.dev == right.dev && left.inode == right.inode && left.inode_hi == right.inode_hi && left.changed.ns == right.changed.ns
+}
+
+priv fn lstat_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let found: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(path)
+    match move found {
+        .Ok(st) => .Some(st),
+        .Err(_) => .None,
+    }
+}
+
+priv fn stat_of(fd: std.os.Fd) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let found: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_fd(fd)
+    match move found {
+        .Ok(st) => .Some(st),
+        .Err(_) => .None,
+    }
+}
+
+/// The lock file as it stands, or `.None` when there is none or it cannot be
+/// trusted. Rust tells the two apart; no caller does.
+priv fn read_lock(path: str) -> Option<LockSnapshot> needs { std.sys.Fs, std.os.Libc } {
+    let .Some(initial) = lstat_of(path) else {
+        return .None
+    }
+    if !(initial.kind is .File) || initial.len > LOCK_RECORD_MAX_BYTES {
+        return .None
+    }
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_os(std.path.OsPath.from_str(path), .ReadNonBlockNoFollow)
+    let fd = match move opened {
+        .Ok(found) => found,
+        .Err(_) => return .None,
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let .Some(first) = stat_of(fd) else {
+        return .None
+    }
+    if !(first.kind is .File) || !same_lock_metadata(first, initial) {
+        return .None
+    }
+    // Read at most MAX+1 bytes. A same-user writer can append while this
+    // inspection runs; reading to the end would turn that race into an
+    // unbounded allocation before the size check can reject it.
+    let bytes: Vec<u8> = Vec.filled(LOCK_RECORD_MAX_BYTES + 1, 0)
+    let length: u64 = 0
+    while length <= LOCK_RECORD_MAX_BYTES {
+        let read: Result<u64, std.os.Errno> = try fd.read(mut bytes.items.slice_mut(length, LOCK_RECORD_MAX_BYTES + 1))
+        let count = match read {
+            .Ok(n) => n,
+            .Err(_) => return .None,
+        }
+        if count == 0 {
+            break
+        }
+        length += count
+    }
+    if length > LOCK_RECORD_MAX_BYTES {
+        return .None
+    }
+    let .Some(after) = stat_of(fd) else {
+        return .None
+    }
+    let .Some(path_after) = lstat_of(path) else {
+        return .None
+    }
+    if path_after.kind is .Symlink || !same_lock_metadata(first, after) || !same_lock_metadata(after, path_after) || length != first.len {
+        return .None
+    }
+    let text = match (try std.text.from_utf8_slice(bytes.view_of()[0..length])) {
+        .Ok(t) => t,
+        .Err(_) => return .None,
+    }
+    .Some(LockSnapshot { record: parse_lock_record(text), text: text.clone(), metadata: path_after })
+}
+
+priv fn remove_lock_if_unchanged(path: str, expected: LockSnapshot) needs { std.sys.Fs, std.os.Libc } {
+    let .Some(current) = read_lock(path) else {
+        return
+    }
+    if !same_record(current.record, expected.record) || current.text != expected.text || !same_lock_metadata(current.metadata, expected.metadata) {
+        return
+    }
+    remove_file(path)
+}
+
+priv fn push_hex16(mut out: str, value: u64) {
+    let digits = "0123456789abcdef"
+    for i in 0..16 {
+        let nibble = (value >> ((15 - i) * 4)) & 15
+        out.push(digits[nibble..nibble + 1])
+    }
+}
+
+/// A token source is enough here: uniqueness comes from exclusive creation and
+/// the record's start identity; the token only makes release ownership explicit.
+priv fn random_token() -> str needs { std.sys.Process, std.sys.Clock } {
+    let pid = std.sys.Process.pid()
+    let count = std.sync.next_unique_id()
+    let nanos = std.num.max(std.time.wall_ns(), 0).to_u64()
+    let out = ""
+    push_hex16(mut out, pid.to_u64())
+    push_hex16(mut out, count ^ nanos)
+    out
+}
+
+/// `create_new` with mode 0600, write and fsync. The file is removed again on a
+/// failure after it was created.
+priv fn write_new_synced(path: str, bytes: [u8]) needs { std.sys.Fs, std.os.Libc } fails { amber.Error } {
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)
+    let fd = match move opened {
+        .Ok(found) => found,
+        .Err(e) => fail amber.Error { message: "${e}" },
+    }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    errdefer { remove_file(path) }
+    try {
+        std.sys.Fs.write_all(fd, bytes)?
+    } catch {
+        std.sys.IoError { kind, path: at } => {
+            let e = std.sys.IoError { kind, path: at }
+            fail amber.Error { message: "${e}" }
+        }
+    }
+    std.os.sync(fd) catch {
+        std.os.Errno { code } => fail amber.Error { message: "cannot sync $path: errno $code" }
+    }
+}
+
+/// Make the directory entry durable; best effort.
+priv fn sync_directory(path: str) needs { std.sys.Fs } {
+    // Best effort, as in Rust: the rename already happened.
+    let synced: Result<(), std.sys.IoError> = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))
+    let _ = synced
+}
+
+priv fn acquire_lock_with_wait(root: str, wait_ms: u64) -> LayoutLock needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { amber.Error } {
+    let path = std.path.join(root, "${amber.layout_file.LAYOUT_FILE}.lock")
+    let started = std.time.Timer.start()
+    let pid = std.sys.Process.pid()
+    let start = current_process_start()
+    let token = random_token()
+    let record = LockRecord { pid, start: start.clone(), token: token.clone() }
+    let text = format_lock_record(record)
+    let temporary = std.path.join(root, "${amber.layout_file.LAYOUT_FILE}.lock.$pid.$token.tmp")
+    loop {
+        // Prepare and fsync the complete record before exposing the final
+        // pathname. A hard link is the no-replace publication primitive shared
+        // with Node's `fs.promises.link`: readers see either no lock or all
+        // owner fields, never a create-then-write partial file.
+        let bytes = std.bytes.of_str(text)
+        write_new_synced(temporary, bytes.view_of())?
+        let linked: Result<(), std.os.Errno> = try std.os.link(temporary, path)
+        remove_file(temporary)
+        match linked {
+            .Ok(_) => {
+                // The final pathname now references the fsynced complete inode.
+                // A crash before the cleanup left only an orphan temp next to a
+                // valid lock.
+                let .Some(metadata) = lstat_of(path) else {
+                    fail amber.Error { message: "cannot stat $path" }
+                }
+                sync_directory(root)
+                return LayoutLock { path: path.clone(), record: LockRecord { pid, start: start.clone(), token: token.clone() }, text: text.clone(), metadata }
+            }
+            .Err(e) => {
+                if e.code == ENOSYS || e.code == EOPNOTSUPP {
+                    fail amber.Error { message: "LAYOUT_LOCK_UNSUPPORTED" }
+                }
+                if e.code != EEXIST {
+                    let code = e.code
+                    fail amber.Error { message: "cannot link $path: errno $code" }
+                }
+            }
+        }
+        if read_lock(path) is .Some(current) {
+            // New locks are complete records. A malformed final file can only
+            // be from the legacy create-then-write protocol; reclaim it only
+            // when its complete legacy PID/start identity is demonstrably dead.
+            let owner: Option<LockRecord> = match current.record {
+                .Some(r) => .Some(LockRecord { pid: r.pid, start: r.start.clone(), token: r.token.clone() }),
+                .None => parse_legacy_owner(current.text),
+            }
+            if owner is .Some(found) {
+                if owner_state(found) == .Dead {
+                    remove_lock_if_unchanged(path, current)
+                    continue
+                }
+            }
+        }
+        let elapsed = started.elapsed_ms()
+        if elapsed >= wait_ms {
+            fail amber.Error { message: "layout write lock timeout" }
+        }
+        std.time.sleep(std.time.millis(1))
+    }
+}
+
+priv fn save_error(message: str) -> SaveResult {
+    .Error { message: message.clone() }
+}
+
+/// Write `text` beside the sidecar and rename it over.
+priv fn replace(root: str, path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { amber.Error } {
+    let pid = std.sys.Process.pid()
+    let seq = std.sync.next_unique_id()
+    let tmp = std.path.join(root, "${amber.layout_file.LAYOUT_FILE}.$pid.$seq.tmp")
+    errdefer { remove_file(tmp) }
+    write_new_synced(tmp, bytes)?
+    if lstat_of(path) is .Some(st) {
+        if st.kind is .Symlink {
+            fail amber.Error { message: "LAYOUT_SYMLINK" }
+        }
+    }
+    try {
+        std.sys.Fs.rename(tmp, path)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
+    } catch {
+        std.sys.IoError { kind, path: at } => {
+            let e = std.sys.IoError { kind, path: at }
+            fail amber.Error { message: "${e}" }
+        }
+    }
+}
+
+/// The compare and the replace, under the lock.
+priv fn swap(root: str, text: str, expected_version: Option<str>) -> SaveResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let path = std.path.join(root, amber.layout_file.LAYOUT_FILE)
+    let found: Result<Option<str>, amber.layout_file.ReadError> = try amber.layout_file.read_bounded_regular_file(path)
+    let current = match move found {
+        .Ok(value) => value,
+        .Err(e) => return save_error(e.code()),
+    }
+    if current != expected_version {
+        return .Conflict { version: current.clone(), text: current.clone() }
+    }
+    let bytes = std.bytes.of_str(text)
+    match (try replace(root, path, bytes.view_of())) {
+        .Ok(_) => .Ok { version: text.clone() },
+        .Err(e) => save_error(e.message),
+    }
+}
+
+/// Cross-process CAS write. Node, Rust and Blood writers share the same
+/// short-lived lock file, so the content check and atomic replace are one
+/// critical section.
+///
+/// A trap between the lock and its release would leave a lock of a live
+/// process behind, so nothing in here may index or slice untrusted text.
+pub fn save(root: str, text: str, expected_version: Option<str>) -> SaveResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    if text.len() > amber.layout_file.LAYOUT_FILE_MAX_BYTES {
+        return save_error("LAYOUT_FILE_LIMIT")
+    }
+    let made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(root)
+    match move made {
+        .Ok(_) => {}
+        .Err(e) => return save_error("${e}"),
+    }
+    let taken: Result<LayoutLock, amber.Error> = try acquire_lock_with_wait(root, LOCK_WAIT_MS)
+    let lock = match move taken {
+        .Ok(found) => found,
+        .Err(e) => {
+            if e.message == "layout write lock timeout" {
+                return save_error("LAYOUT_LOCK_TIMEOUT")
+            }
+            return save_error(e.message)
+        }
+    }
+    let result = swap(root, text, expected_version)
+    release(lock)
+    result
+}

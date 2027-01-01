@@ -1,0 +1,40 @@
+// The `amber web` parts of web.rs that need no thread: this is the boundary to
+// the network, so nothing a client sends may trap in any of these files.
+namespace amber.web
+
+/// Compare two secrets without an early exit that depends on their contents.
+/// The length is compared first (it is not secret: both the token and the
+/// cookie session id have a fixed one).
+pub fn ct_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let diff: u8 = 0
+    for i in 0..a.len() {
+        diff = diff | (a[i] ^ b[i])
+    }
+    diff == 0
+}
+
+/// Unpadded base64url (RFC 4648 section 5): tokens and cookie session ids are
+/// made here and compared as strings.
+pub fn base64url(bytes: [u8]) -> str {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let out = ""
+    let i: u64 = 0
+    while i < bytes.len() {
+        let left = bytes.len() - i
+        let b0 = bytes[i].to_u32()
+        let b1: u32 = if left > 1 { bytes[i + 1].to_u32() } else { 0 }
+        let b2: u32 = if left > 2 { bytes[i + 2].to_u32() } else { 0 }
+        let n = (b0 << 16) | (b1 << 8) | b2
+        let idx = [(n >> 18) & 63, (n >> 12) & 63, (n >> 6) & 63, n & 63]
+        let take: u64 = if left >= 3 { 4 } else { left + 1 }
+        for k in 0..take {
+            let j = idx[k].to_u64()
+            out.push(alphabet[j..j + 1])
+        }
+        i += 3
+    }
+    out
+}

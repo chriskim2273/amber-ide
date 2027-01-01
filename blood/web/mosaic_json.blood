@@ -1,0 +1,679 @@
+//! How serde_json reads the sidecar into `LayoutFile`. The text is read once
+//! into a tree that keeps repeated keys, and that marks (`Bad`) what serde
+//! refuses only when a field is actually read: a lone surrogate, a number out
+//! of range, nesting past its limit. Fields nobody reads are only checked for
+//! syntax.
+namespace amber.mosaic
+
+/// serde_json refuses the 128th open array or object.
+priv const MAX_NEST: u64 = 127
+
+priv enum J {
+    Null,
+    Bool { v: bool },
+    Number { text: str },
+    Str { v: str },
+    List { items: Vec<J> },
+    Object { members: Vec<Member> },
+    Bad,
+}
+
+priv struct Member {
+    key: Option<str>
+    value: J
+}
+
+/// The text is not JSON.
+@derive(Copy)
+priv struct Syntax {}
+
+priv fn peek(b: [u8], at: u64) -> u8 {
+    if at < b.len() { b[at] } else { 0 }
+}
+
+priv fn skip_space(b: [u8], mut at: u64) {
+    while at < b.len() {
+        let c = b[at]
+        if c != ' ' && c != '\n' && c != '\t' && c != '\r' {
+            return
+        }
+        at += 1
+    }
+}
+
+priv fn is_hex(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+/// Past one string, `at` on its opening quote.
+priv fn scan_string(b: [u8], mut at: u64) fails { Syntax } {
+    if peek(b, at) != '"' {
+        fail Syntax {}
+    }
+    at += 1
+    loop {
+        if at >= b.len() {
+            fail Syntax {}
+        }
+        let c = b[at]
+        at += 1
+        if c == '"' {
+            return
+        }
+        if c < 32 {
+            fail Syntax {}
+        }
+        if c != '\\' {
+            continue
+        }
+        let e = peek(b, at)
+        at += 1
+        if e == 'u' {
+            for _ in 0..4 {
+                if !is_hex(peek(b, at)) {
+                    fail Syntax {}
+                }
+                at += 1
+            }
+        } else if e != '"' && e != '\\' && e != '/' && e != 'b' && e != 'f' && e != 'n' && e != 'r' && e != 't' {
+            fail Syntax {}
+        }
+    }
+}
+
+priv fn scan_digits(b: [u8], mut at: u64) fails { Syntax } {
+    if !is_digit(peek(b, at)) {
+        fail Syntax {}
+    }
+    while is_digit(peek(b, at)) {
+        at += 1
+    }
+}
+
+priv fn scan_number(b: [u8], mut at: u64) fails { Syntax } {
+    if peek(b, at) == '-' {
+        at += 1
+    }
+    if peek(b, at) == '0' {
+        at += 1
+        if is_digit(peek(b, at)) {
+            fail Syntax {}
+        }
+    } else {
+        scan_digits(b, mut at)?
+    }
+    if peek(b, at) == '.' {
+        at += 1
+        scan_digits(b, mut at)?
+    }
+    if peek(b, at) == 'e' || peek(b, at) == 'E' {
+        at += 1
+        if peek(b, at) == '+' || peek(b, at) == '-' {
+            at += 1
+        }
+        scan_digits(b, mut at)?
+    }
+}
+
+priv fn scan_word(b: [u8], mut at: u64, word: str) fails { Syntax } {
+    for i in 0..word.len() {
+        if peek(b, at) != word.byte(i) {
+            fail Syntax {}
+        }
+        at += 1
+    }
+}
+
+/// Past one value of any depth, without building it: what serde does with a
+/// field it ignores.
+priv fn skip_value(b: [u8], mut at: u64) fails { Syntax } {
+    // The closers still owed.
+    let open: Vec<u8> = []
+    loop {
+        skip_space(b, mut at)
+        let c = peek(b, at)
+        if c == '{' || c == '[' {
+            at += 1
+            skip_space(b, mut at)
+            let closer: u8 = if c == '{' { '}' } else { ']' }
+            if peek(b, at) == closer {
+                at += 1
+            } else {
+                open.push(closer)
+                if c == '{' {
+                    scan_key(b, mut at)?
+                }
+                continue
+            }
+        } else if c == '"' {
+            scan_string(b, mut at)?
+        } else if c == '-' || is_digit(c) {
+            scan_number(b, mut at)?
+        } else if c == 't' {
+            scan_word(b, mut at, "true")?
+        } else if c == 'f' {
+            scan_word(b, mut at, "false")?
+        } else if c == 'n' {
+            scan_word(b, mut at, "null")?
+        } else {
+            fail Syntax {}
+        }
+        // A value ended: close what ends with it.
+        loop {
+            if open.len() == 0 {
+                return
+            }
+            let closer = open[open.len() - 1]
+            skip_space(b, mut at)
+            let next = peek(b, at)
+            at += 1
+            if next == ',' {
+                if closer == '}' {
+                    skip_space(b, mut at)
+                    scan_key(b, mut at)?
+                }
+                break
+            }
+            if next != closer {
+                fail Syntax {}
+            }
+            let closed: Option<u8> = try open.pop()
+            if closed is .None {
+                fail Syntax {}
+            }
+        }
+    }
+}
+
+priv fn scan_key(b: [u8], mut at: u64) fails { Syntax } {
+    scan_string(b, mut at)?
+    skip_space(b, mut at)
+    if peek(b, at) != ':' {
+        fail Syntax {}
+    }
+    at += 1
+}
+
+/// The string or number in `b`, as serde_json reads it into a `Value`.
+priv fn scalar(b: [u8]) -> J {
+    match (try amber.json.parse(b)) {
+        .Ok(found) => match found {
+            .Str { v } => .Str { v: v.clone() },
+            .Number { text } => .Number { text: text.clone() },
+            _ => .Bad,
+        },
+        .Err(_) => .Bad,
+    }
+}
+
+priv fn read_key(b: [u8], mut at: u64) -> Option<str> fails { Syntax } {
+    let from = at
+    scan_string(b, mut at)?
+    let key = match scalar(b[from..at]) {
+        .Str { v } => .Some(v.clone()),
+        _ => .None,
+    }
+    skip_space(b, mut at)
+    if peek(b, at) != ':' {
+        fail Syntax {}
+    }
+    at += 1
+    key
+}
+
+priv fn read_value(b: [u8], mut at: u64, depth: u64) -> J fails { Syntax } {
+    skip_space(b, mut at)
+    let c = peek(b, at)
+    let from = at
+    if c == '"' {
+        scan_string(b, mut at)?
+        return scalar(b[from..at])
+    }
+    if c == '-' || is_digit(c) {
+        scan_number(b, mut at)?
+        return scalar(b[from..at])
+    }
+    if c == 't' {
+        scan_word(b, mut at, "true")?
+        return .Bool { v: true }
+    }
+    if c == 'f' {
+        scan_word(b, mut at, "false")?
+        return .Bool { v: false }
+    }
+    if c == 'n' {
+        scan_word(b, mut at, "null")?
+        return .Null
+    }
+    if c != '{' && c != '[' {
+        fail Syntax {}
+    }
+    if depth >= MAX_NEST {
+        skip_value(b, mut at)?
+        return .Bad
+    }
+    at += 1
+    skip_space(b, mut at)
+    if c == '[' {
+        let items: Vec<J> = []
+        if peek(b, at) == ']' {
+            at += 1
+            return .List { items: items }
+        }
+        loop {
+            let item = read_value(b, mut at, depth + 1)?
+            items.push(move item)
+            skip_space(b, mut at)
+            let next = peek(b, at)
+            at += 1
+            if next == ']' {
+                break
+            }
+            if next != ',' {
+                fail Syntax {}
+            }
+        }
+        return .List { items: items }
+    }
+    let members: Vec<Member> = []
+    if peek(b, at) == '}' {
+        at += 1
+        return .Object { members: members }
+    }
+    loop {
+        skip_space(b, mut at)
+        let key = read_key(b, mut at)?
+        let value = read_value(b, mut at, depth + 1)?
+        members.push(Member { key: move key, value: move value })
+        skip_space(b, mut at)
+        let next = peek(b, at)
+        at += 1
+        if next == '}' {
+            break
+        }
+        if next != ',' {
+            fail Syntax {}
+        }
+    }
+    .Object { members: members }
+}
+
+// ---- the typed reading ------------------------------------------------------
+
+/// A value of the wrong shape, or one serde cannot read.
+@derive(Copy)
+priv struct Shape {}
+
+/// The values of a struct's fields, in the order of `names`: from an object
+/// (a repeated field is refused, an unknown one ignored) or from an array (by
+/// position, which serde also accepts).
+priv fn fields(value: J, names: [str]) -> Vec<Option<u64>> fails { Shape } {
+    let found: Vec<Option<u64>> = []
+    for _ in names {
+        found.push(.None)
+    }
+    match value {
+        .Object { members } => {
+            for i in 0..members.len() {
+                let .Some(key) = members[i].key.clone() else {
+                    fail Shape {}
+                }
+                for f in 0..names.len() {
+                    if names[f] == key {
+                        if found[f].is_some() {
+                            fail Shape {}
+                        }
+                        found[f] = .Some(i)
+                    }
+                }
+            }
+        }
+        .List { items } => {
+            if items.len() > names.len() {
+                fail Shape {}
+            }
+            for i in 0..items.len() {
+                found[i] = .Some(i)
+            }
+        }
+        _ => fail Shape {},
+    }
+    found
+}
+
+priv fn at_index(value: J, i: u64) -> J {
+    match value {
+        .Object { members } => if i < members.len() { members[i].value.clone() } else { .Bad },
+        .List { items } => if i < items.len() { items[i].clone() } else { .Bad },
+        _ => .Bad,
+    }
+}
+
+priv fn as_u32(value: J) -> u32 fails { Shape } {
+    match value {
+        .Number { text } => {
+            let parsed: Option<u64> = try std.num.parse_u64(text)
+            let .Some(n) = parsed else {
+                fail Shape {}
+            }
+            if n > 4294967295 {
+                fail Shape {}
+            }
+            (n & 4294967295).to_u32()
+        }
+        _ => fail Shape {},
+    }
+}
+
+priv fn as_string(value: J) -> str fails { Shape } {
+    match value {
+        .Str { v } => v.clone(),
+        _ => fail Shape {},
+    }
+}
+
+priv fn as_optional_string(value: J) -> Option<str> fails { Shape } {
+    match value {
+        .Null => .None,
+        .Str { v } => .Some(v.clone()),
+        _ => fail Shape {},
+    }
+}
+
+priv fn as_ratio(value: J) -> f32 fails { Shape } {
+    match value {
+        .Number { text } => match (try std.num.parse_f64(text)) {
+            .Ok(n) => n.to_f32(),
+            .Err(_) => fail Shape {},
+        },
+        _ => fail Shape {},
+    }
+}
+
+/// The members of a map, each key read. A repeated key keeps the last value,
+/// but every value must read.
+priv fn map_members(value: J) -> Vec<(str, J)> fails { Shape } {
+    match value {
+        .Object { members } => {
+            let out: Vec<(str, J)> = []
+            for i in 0..members.len() {
+                let .Some(key) = members[i].key.clone() else {
+                    fail Shape {}
+                }
+                out.push((key, members[i].value.clone()))
+            }
+            out
+        }
+        _ => fail Shape {},
+    }
+}
+
+priv fn leaf_of(parts: J, from_list: bool) -> Node fails { Shape } {
+    let pane: Option<u64> = .None
+    match parts {
+        .Object { members } => {
+            for i in 0..members.len() {
+                let .Some(key) = members[i].key.clone() else {
+                    fail Shape {}
+                }
+                if key == "paneId" {
+                    if pane.is_some() {
+                        fail Shape {}
+                    }
+                    pane = .Some(i)
+                }
+            }
+        }
+        .List { items } => {
+            // The tag is the first element.
+            if items.len() != 2 {
+                fail Shape {}
+            }
+            pane = .Some(1)
+        }
+        _ => fail Shape {},
+    }
+    let .Some(at) = pane else {
+        fail Shape {}
+    }
+    .Leaf { pane_id: as_string(at_index(parts, at))? }
+}
+
+priv fn split_of(parts: J) -> Node fails { Shape } {
+    let names = ["dir", "ratio", "a", "b"]
+    let found: Vec<Option<u64>> = [.None, .None, .None, .None]
+    match parts {
+        .Object { members } => {
+            for i in 0..members.len() {
+                let .Some(key) = members[i].key.clone() else {
+                    fail Shape {}
+                }
+                for f in 0..4 {
+                    if names[f] == key {
+                        if found[f].is_some() {
+                            fail Shape {}
+                        }
+                        found[f] = .Some(i)
+                    }
+                }
+            }
+        }
+        .List { items } => {
+            if items.len() != 5 {
+                fail Shape {}
+            }
+            for f in 0..4 {
+                found[f] = .Some(f + 1)
+            }
+        }
+        _ => fail Shape {},
+    }
+    let .Some(dir) = found[0] else {
+        fail Shape {}
+    }
+    let .Some(ratio) = found[1] else {
+        fail Shape {}
+    }
+    let .Some(a) = found[2] else {
+        fail Shape {}
+    }
+    let .Some(b) = found[3] else {
+        fail Shape {}
+    }
+    let first = as_node(at_index(parts, a))?
+    let second = as_node(at_index(parts, b))?
+    .Split { dir: as_string(at_index(parts, dir))?, ratio: as_ratio(at_index(parts, ratio))?, a: Box.new(move first), b: Box.new(move second) }
+}
+
+/// The tag names a variant. serde_json does not take its position here.
+priv fn variant_of(tag: J) -> bool fails { Shape } {
+    let .Str { v } = tag else {
+        fail Shape {}
+    }
+    if v == "leaf" {
+        return false
+    }
+    if v == "split" {
+        return true
+    }
+    fail Shape {}
+}
+
+/// A node of the split tree, an internally tagged enum.
+priv fn as_node(value: J) -> Node fails { Shape } {
+    let split = false
+    let from_list = false
+    match value {
+        .Object { members } => {
+            let tag: Option<u64> = .None
+            for i in 0..members.len() {
+                let .Some(key) = members[i].key.clone() else {
+                    fail Shape {}
+                }
+                if key == "kind" {
+                    if tag.is_some() {
+                        fail Shape {}
+                    }
+                    tag = .Some(i)
+                }
+                if contains_bad(members[i].value) {
+                    fail Shape {}
+                }
+            }
+            let .Some(at) = tag else {
+                fail Shape {}
+            }
+            split = variant_of(members[at].value)?
+        }
+        .List { items } => {
+            if items.len() == 0 {
+                fail Shape {}
+            }
+            for i in 0..items.len() {
+                if contains_bad(items[i]) {
+                    fail Shape {}
+                }
+            }
+            split = variant_of(items[0])?
+            from_list = true
+        }
+        _ => fail Shape {},
+    }
+    if split {
+        split_of(value)?
+    } else {
+        leaf_of(value, from_list)?
+    }
+}
+
+/// serde buffers a whole node before it reads it, so that what it refuses
+/// counts even in a field nobody reads. Depth is bounded by `MAX_NEST`.
+priv fn contains_bad(value: J) -> bool {
+    match value {
+        .Bad => true,
+        .List { items } => {
+            for i in 0..items.len() {
+                if contains_bad(items[i]) {
+                    return true
+                }
+            }
+            false
+        }
+        .Object { members } => {
+            for i in 0..members.len() {
+                if members[i].key.is_none() || contains_bad(members[i].value) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+priv fn as_tab(value: J) -> TabLayout fails { Shape } {
+    let found = fields(value, ["tree", "label"])?
+    let tab = TabLayout { tree: .None, label: .None }
+    if found[0] is .Some(at) {
+        let tree = at_index(value, at)
+        if !(tree is .Null) {
+            tab.tree = .Some(as_node(tree)?)
+        }
+    }
+    if found[1] is .Some(at) {
+        tab.label = as_optional_string(at_index(value, at))?
+    }
+    tab
+}
+
+priv fn as_tab_order(value: J) -> Option<Vec<u32>> fails { Shape } {
+    match value {
+        .Null => .None,
+        .List { items } => {
+            let out: Vec<u32> = []
+            for i in 0..items.len() {
+                out.push(as_u32(items[i])?)
+            }
+            .Some(out)
+        }
+        _ => fail Shape {},
+    }
+}
+
+priv fn as_workspace(value: J) -> WsLayout fails { Shape } {
+    let found = fields(value, ["activeTab", "tabs", "label", "tabOrder"])?
+    let ws = WsLayout { active_tab: 1, tabs: Map.new<str, TabLayout>(), label: .None, tab_order: .None }
+    if found[0] is .Some(at) {
+        ws.active_tab = as_u32(at_index(value, at))?
+    }
+    if found[1] is .Some(at) {
+        let members = map_members(at_index(value, at))?
+        for i in 0..members.len() {
+            let tab = as_tab(members[i].1)?
+            ws.tabs.insert(members[i].0.clone(), move tab)
+        }
+    }
+    if found[2] is .Some(at) {
+        ws.label = as_optional_string(at_index(value, at))?
+    }
+    if found[3] is .Some(at) {
+        ws.tab_order = as_tab_order(at_index(value, at))?
+    }
+    ws
+}
+
+priv fn as_layout(value: J) -> LayoutFile fails { Shape } {
+    let found = fields(value, ["version", "activeWorkspace", "workspaces", "frozen"])?
+    // `version` defaults to 0, which nothing accepts.
+    let layout = LayoutFile { version: 0, active_workspace: 1, workspaces: Map.new<str, WsLayout>(), frozen: Map.new<str, FrozenEntry>() }
+    if found[0] is .Some(at) {
+        layout.version = as_u32(at_index(value, at))?
+    }
+    if found[1] is .Some(at) {
+        layout.active_workspace = as_u32(at_index(value, at))?
+    }
+    if found[2] is .Some(at) {
+        let members = map_members(at_index(value, at))?
+        for i in 0..members.len() {
+            let ws = as_workspace(members[i].1)?
+            layout.workspaces.insert(members[i].0.clone(), move ws)
+        }
+    }
+    if found[3] is .Some(at) {
+        let members = map_members(at_index(value, at))?
+        for i in 0..members.len() {
+            let entry = members[i].1.clone()
+            let inner = fields(entry, ["note"])?
+            let frozen = FrozenEntry { note: .None }
+            if inner[0] is .Some(n) {
+                frozen.note = as_optional_string(at_index(entry, n))?
+            }
+            layout.frozen.insert(members[i].0.clone(), move frozen)
+        }
+    }
+    layout
+}
+
+/// `serde_json::from_str::<LayoutFile>`. `.None` when serde would fail. The
+/// text must be UTF-8.
+pub fn parse_layout(text: str) -> Option<LayoutFile> {
+    let b = std.bytes.of_str(text)
+    let at: u64 = 0
+    let read: Result<J, Syntax> = try read_value(b.view_of(), mut at, 0)
+    let value = match move read {
+        .Ok(found) => found,
+        .Err(_) => return .None,
+    }
+    skip_space(b.view_of(), mut at)
+    if at != b.len() {
+        return .None
+    }
+    match (try as_layout(value)) {
+        .Ok(layout) => .Some(layout),
+        .Err(_) => .None,
+    }
+}

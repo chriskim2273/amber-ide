@@ -1,0 +1,757 @@
+/// `web.rs`'s tests of hub state. No daemon is attached, so writes are dropped:
+/// these assert on what a decision is made from.
+namespace amber.web
+
+pub fn hub_session(name: str, kind: str) -> amber.proto.SessionInfo {
+    amber.proto.SessionInfo {
+        name: name.clone(),
+        cwd: "/tmp",
+        kind: kind.clone(),
+        alive: true,
+        title: .None,
+        branch: .None,
+        updated: 0,
+        run_state: .None,
+        claude_id: .None,
+        cols: 80,
+        rows: 24,
+        slot: 1,
+        protected: false,
+        memory_limit_kb: 0,
+        memory_limit_custom: false,
+        paused: .None,
+    }
+}
+
+pub fn hub_one(name: str, kind: str) -> Vec<amber.proto.SessionInfo> {
+    let out: Vec<amber.proto.SessionInfo> = []
+    out.push(hub_session(name, kind))
+    out
+}
+
+/// A hub whose session list the test controls.
+pub fn hub_borrowing(sessions: Vec<amber.proto.SessionInfo>) -> std.sync.Shared<Hub> needs { std.sys.Clock } {
+    let hub: std.sync.Shared<Hub> = Hub.new("/nonexistent/d.sock", "/nonexistent")
+    hub.with { h => h.inner.with({ mut inner => inner.sessions = sessions.clone() }) }
+    hub
+}
+
+/// One registered browser, as the test sees it.
+pub struct Tab {
+    pub id: u64
+    pub outbox: std.sync.Shared<Outbox>
+}
+
+pub fn Tab.open(hub: std.sync.Shared<Hub>) -> Tab needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let added: Added = hub.with { h => h.add_client() }
+    let Added { id, outbox } = move added
+    Tab { id, outbox: move outbox }
+}
+
+pub fn Tab.close(move t: Tab) {
+    let Tab { id: _, outbox } = move t
+    Outbox.release(move outbox)
+}
+
+pub fn Tab.take(t: Tab) -> Option<Out> {
+    t.outbox.with { o =>
+        match o.take() {
+            .Frame { out } => .Some(move out),
+            .Pong { data } => .Some(Out.Binary { bytes: data.clone() }),
+            .Nothing => .None,
+            .End => .None,
+        }
+    }
+}
+
+/// The next queued frame.
+pub fn Tab.receive(t: Tab) -> Out needs { std.sys.Clock } {
+    let waited: u64 = 0u64
+    loop {
+        if t.take() is .Some(out) {
+            return out.duplicate()
+        }
+        assert waited < 5000u64 // "browser client queue starved"
+        std.time.sleep(std.time.millis(5))
+        waited += 5u64
+    }
+    .Text { text: "".clone() }
+}
+
+pub fn Tab.text(t: Tab) -> str needs { std.sys.Clock } {
+    match t.receive() {
+        .Text { text } => text.clone(),
+        .Binary { bytes: _ } => {
+            assert false // "expected text"
+            "".clone()
+        }
+    }
+}
+
+pub fn Tab.quiet(t: Tab) -> bool {
+    t.take().is_none()
+}
+
+/// Takes the two pushes every fresh browser gets while no daemon is linked.
+pub fn Tab.greeted(t: Tab) needs { std.sys.Clock } {
+    let _sessions = t.receive()
+    let _unreachable = t.receive()
+}
+
+/// Empties the queue, releasing each reservation as the writer does.
+pub fn Tab.drain(t: Tab, hub: std.sync.Shared<Hub>) {
+    loop {
+        let found: Option<Out> = t.take()
+        let .Some(out) = move found else { return }
+        hub.with { h => h.note_out_sent(t.id, out.charge()) }
+    }
+}
+
+/// One browser message. A viewer it registers gets no thread here.
+pub fn hub_say(hub: std.sync.Shared<Hub>, id: u64, text: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.os.Libc } {
+    let opened: Option<amber.web.viewer.Spec> = hub.with { h => h.handle_browser(id, text) }
+    if move opened is .Some(spec) {
+        amber.web.viewer.Spec.release(move spec)
+    }
+}
+
+pub fn hub_frame(hub: std.sync.Shared<Hub>, move msg: amber.proto.ControlMsg) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let frame: amber.proto.Frame = .Control(move msg)
+    hub.with { h => h.on_frame(frame) }
+}
+
+/// A JSON text with its keys sorted, for comparing.
+pub fn hub_canon(text: str) -> str {
+    json_of(text).to_compact()
+}
+
+priv fn hub_set_grid(hub: std.sync.Shared<Hub>, name: str, cols: u16, rows: u16) {
+    hub.with { h =>
+        h.inner.with { mut inner =>
+            if session_index(inner, name) is .Some(at) {
+                inner.sessions[at].cols = cols
+                inner.sessions[at].rows = rows
+            }
+        }
+    }
+}
+
+priv fn hub_grid(hub: std.sync.Shared<Hub>, name: str) -> Option<Grid> {
+    hub.with { h =>
+        h.inner.with { inner =>
+            if session_index(inner, name) is .Some(at) {
+                .Some(Grid { cols: inner.sessions[at].cols, rows: inner.sessions[at].rows })
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn hub_borrow_count(hub: std.sync.Shared<Hub>) -> u64 {
+    hub.with { h => h.inner.with({ inner => inner.borrows.len() }) }
+}
+
+priv fn hub_set_views(hub: std.sync.Shared<Hub>, id: u64, move open: Option<str>, move pi: Option<str>) {
+    hub.with { h =>
+        h.inner.with { mut inner =>
+            if client_index(inner, id) is .Some(at) {
+                inner.clients[at].open = open.clone()
+                inner.clients[at].pi = pi.clone()
+            }
+        }
+    }
+}
+
+priv fn hub_has_client(hub: std.sync.Shared<Hub>, id: u64) -> bool {
+    hub.with { h => h.inner.with({ inner => client_index(inner, id).is_some() }) }
+}
+
+priv fn hub_total_bytes(hub: std.sync.Shared<Hub>) -> u64 {
+    hub.with { h => h.inner.with({ inner => inner.total_queued_bytes }) }
+}
+
+priv fn hub_remove(hub: std.sync.Shared<Hub>, id: u64) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    hub.with { h => h.remove_client(id) }
+}
+
+priv fn hub_paste_target(hub: std.sync.Shared<Hub>, name: str) -> bool {
+    hub.with { h => h.image_paste_target(name) }
+}
+
+priv fn hub_usage(hub: std.sync.Shared<Hub>) -> str {
+    hub.with { h => h.usage_json() }
+}
+
+priv fn hub_status(hub: std.sync.Shared<Hub>, port: u16) -> str needs { std.sys.Clock } {
+    hub.with { h => h.status_json(port) }
+}
+
+test "ui_telemetry_stays_on_the_control_socket" {
+    provide { std.sys.Host, std.os.Libc } {
+        let hub = hub_borrowing([])
+        let control = Tab.open(hub)
+        let pane = Tab.open(hub)
+        let pi = Tab.open(hub)
+        hub_set_views(hub, pane.id, .Some("amber-1-1-0-a"), .None)
+        hub_set_views(hub, pi.id, .None, .Some("amber-1-1-0-p"))
+        let wanted: Vec<bool> = hub.with { h =>
+            h.inner.with { inner =>
+                let out: Vec<bool> = []
+                for i in 0..inner.clients.len() {
+                    out.push(wants_ui_telemetry(inner.clients[i]))
+                }
+                out
+            }
+        }
+        assert wanted == [true, false, false]
+        control.close()
+        pane.close()
+        pi.close()
+        Hub.release(move hub)
+    }
+}
+
+test "ui_telemetry_frames_do_not_reach_pane_or_pi_sockets" {
+    provide { std.sys.Host, std.os.Libc } {
+        let hub = hub_borrowing([])
+        let control = Tab.open(hub)
+        let pane = Tab.open(hub)
+        let pi = Tab.open(hub)
+        control.greeted()
+        pane.greeted()
+        pi.greeted()
+        hub_set_views(hub, pane.id, .Some("amber-1-1-0-a"), .None)
+        hub_set_views(hub, pi.id, .None, .Some("amber-1-1-0-p"))
+
+        hub_frame(hub, .Activity { name: "amber-1-1-0-a" })
+        hub_frame(hub, .MemoryStat { name: "amber-1-1-0-a", rss_kb: 512000u64, growing: false })
+        hub_frame(hub, .MemoryPressure { level: "warning", current_kb: 22940536u64, budget_kb: 29360128u64, blocked: false })
+        hub_frame(hub, .ResourcePressure { level: .Normal, causes: [], blocked: false })
+        hub_frame(hub, .MemoryGuard {
+            kind: .JobKilled,
+            name: .Some("amber-1-1-0-a"),
+            job: .Some(amber.proto.JobInfo { label: "node", rss_kb: 5u64, certain: false }),
+            limit_kb: 8u64,
+            suggested_limit_kb: 16u64,
+            at: 1u64,
+        })
+
+        let kinds: Vec<str> = []
+        let last: str = ""
+        loop {
+            let found: Option<Out> = control.take()
+            let .Some(out) = move found else { break }
+            if out is .Text { text } {
+                last = text.clone()
+                if json_of(text).get("t") is .Some(t) {
+                    kinds.push(t.as_str() ?? "")
+                }
+            }
+        }
+        assert kinds == ["activity", "memory", "memoryPressure", "resourcePressure", "memoryGuard"]
+        assert hub_canon(last) == hub_canon(r#"{"t":"memoryGuard","kind":"job-killed","name":"amber-1-1-0-a","job":{"label":"node","rss_kb":5,"certain":false},"limit_kb":8,"suggested_limit_kb":16,"at":1}"#)
+        assert pane.quiet() // "pane socket took chrome telemetry"
+        assert pi.quiet() // "pi socket took chrome telemetry"
+        control.close()
+        pane.close()
+        pi.close()
+        Hub.release(move hub)
+    }
+}
+
+test "image_paste_target_accepts_all_live_terminal_kinds" {
+    provide { std.sys.Host } {
+        let rows: [(str, str)] = [
+            ("amber-1-1-5-codex", "codex"),
+            ("amber-1-1-6-opencode", "opencode"),
+            ("amber-1-1-7-hermes", "hermes"),
+            ("amber-1-1-0-claude", "claude"),
+            ("amber-1-1-1-pi", "pi"),
+            ("amber-1-1-2-muse", "muse"),
+            ("amber-1-1-3-shell", "shell"),
+            ("amber-1-1-4-grok", "grok"),
+        ]
+        let sessions: Vec<amber.proto.SessionInfo> = []
+        let dead = hub_session("dead", "shell")
+        dead.alive = false
+        sessions.push(move dead)
+        for i in 0..rows.len() {
+            sessions.push(hub_session(rows[i].0, rows[i].1))
+        }
+        let hub = hub_borrowing(sessions)
+        for i in 0..rows.len() {
+            assert hub_paste_target(hub, rows[i].0)
+        }
+        assert !hub_paste_target(hub, "dead")
+        assert !hub_paste_target(hub, "amber-1-1-9-ghost")
+        assert !hub_paste_target(hub, "")
+        Hub.release(move hub)
+    }
+}
+
+test "title_ack_routes_only_to_the_correlated_browser_request" {
+    provide { std.sys.Host, std.os.Libc } {
+        let hub = hub_borrowing(hub_one("amber-1-1-0-title", "shell"))
+        let requester = Tab.open(hub)
+        let other = Tab.open(hub)
+        requester.greeted()
+        other.greeted()
+
+        hub_say(hub, requester.id, r#"{"t":"set-title","name":"amber-1-1-0-title","title":"  Build  "}"#)
+        hub_frame(hub, .TitleSet { name: "amber-1-1-0-title", title: .Some("Build") })
+
+        assert hub_canon(requester.text()) == hub_canon(r#"{"t":"titleSet","name":"amber-1-1-0-title","title":"Build"}"#)
+        assert other.quiet() // "title ack leaked to another browser client"
+        requester.close()
+        other.close()
+        Hub.release(move hub)
+    }
+}
+
+test "title_bearing_create_forwards_created_then_title_ack" {
+    provide { std.sys.Host, std.os.Libc } {
+        let hub = hub_borrowing([])
+        let requester = Tab.open(hub)
+        requester.greeted()
+        hub_say(hub, requester.id, r#"{"t":"create","name":"amber-1-1-0-created","cwd":"/tmp","kind":"shell","title":"Build"}"#)
+
+        hub_frame(hub, .Created { name: "amber-1-1-0-created" })
+        hub_frame(hub, .TitleSet { name: "amber-1-1-0-created", title: .Some("Build") })
+
+        assert hub_canon(requester.text()) == hub_canon(r#"{"t":"created","name":"amber-1-1-0-created"}"#)
+        assert hub_canon(requester.text()) == hub_canon(r#"{"t":"titleSet","name":"amber-1-1-0-created","title":"Build"}"#)
+        requester.close()
+        Hub.release(move hub)
+    }
+}
+
+test "a_refused_limit_is_not_reported_as_a_missing_session" {
+    provide { std.sys.Host, std.os.Libc } {
+        let hub = hub_borrowing(hub_one("amber-1-1-0-a", "shell"))
+        let tab = Tab.open(hub)
+        tab.drain(hub)
+        let cases: [(str, str)] = [
+            ("amber-1-1-0-a", "a limit must be between 512 MiB and 1 TiB"),
+            ("amber-1-1-0-gone", "no such session"),
+        ]
+        for i in 0..cases.len() {
+            let name: str = cases[i].0.clone()
+            let answer: str = cases[i].1.clone()
+            hub_say(hub, tab.id, "{\"t\":\"set-memory-limit\",\"name\":\"$name\",\"mb\":100}")
+            assert hub_canon(tab.text()) == hub_canon("{\"t\":\"error\",\"msg\":\"$answer\"}")
+        }
+        tab.close()
+        Hub.release(move hub)
+    }
+}
+
+test "prior_is_captured_on_open_never_on_resize" {
+    provide { std.sys.Host, std.os.Libc } {
+        // The session list refreshes on a 1 s poll and the browser debounces
+        // resizes at 300 ms: capturing on the first RESIZE could record the
+        // phone's own grid, and the restore would change nothing.
+        let hub = hub_borrowing(hub_one("amber-1-1-0-a", "claude"))
+        let tab = Tab.open(hub)
+        hub_say(hub, tab.id, r#"{"t":"open","name":"amber-1-1-0-a"}"#)
+        hub_set_grid(hub, "amber-1-1-0-a", 46u16, 40u16)
+        hub_say(hub, tab.id, r#"{"t":"resize","name":"amber-1-1-0-a","cols":48,"rows":41}"#)
+
+        let borrow: Option<Borrow> = hub.with { h => h.inner.with({ inner => inner.borrows.get_cloned("amber-1-1-0-a") }) }
+        assert borrow.is_some()
+        if borrow is .Some(b) {
+            assert b.cols == 80u16 && b.rows == 24u16 // "prior must be the grid at OPEN"
+            assert b.set == .Some(Grid { cols: 48u16, rows: 41u16 })
+        }
+        tab.close()
+        Hub.release(move hub)
+    }
+}
+
+test "release_restores_the_prior_grid" {
+    provide { std.sys.Host, std.os.Libc } {
+        let hub = hub_borrowing(hub_one("amber-1-1-0-a", "claude"))
+        let tab = Tab.open(hub)
+        hub_say(hub, tab.id, r#"{"t":"open","name":"amber-1-1-0-a"}"#)
+        hub_say(hub, tab.id, r#"{"t":"resize","name":"amber-1-1-0-a","cols":46,"rows":40}"#)
+        hub_set_grid(hub, "amber-1-1-0-a", 46u16, 40u16)
+
+        hub_say(hub, tab.id, r#"{"t":"release"}"#)
+        assert hub_borrow_count(hub) == 0u64 // "borrow must be dropped"
+        // With no daemon the restore frame is dropped, so this asserts the
+        // decision; the suppression test below proves the decision itself.
+        assert hub_grid(hub, "amber-1-1-0-a") == .Some(Grid { cols: 46u16, rows: 40u16 })
+        tab.close()
+        Hub.release(move hub)
+    }
+}
+
+test "release_is_suppressed_when_the_desktop_refit_since" {
+    provide { std.sys.Host, std.os.Libc } {
+        // Last writer wins: a restore never clobbers a newer desktop fit.
+        let hub = hub_borrowing(hub_one("amber-1-1-0-a", "claude"))
+        let tab = Tab.open(hub)
+        hub_say(hub, tab.id, r#"{"t":"open","name":"amber-1-1-0-a"}"#)
+        hub_say(hub, tab.id, r#"{"t":"resize","name":"amber-1-1-0-a","cols":46,"rows":40}"#)
+        hub_set_grid(hub, "amber-1-1-0-a", 200u16, 60u16)
+
+        hub_say(hub, tab.id, r#"{"t":"release"}"#)
+        assert hub_borrow_count(hub) == 0u64
+        assert hub_grid(hub, "amber-1-1-0-a") == .Some(Grid { cols: 200u16, rows: 60u16 }) // "desktop geometry kept"
+        tab.close()
+        Hub.release(move hub)
+    }
+}
+
+test "a_socket_close_releases_the_borrow" {
+    provide { std.sys.Host, std.os.Libc } {
+        // A phone that leaves Wi-Fi never sends `release`.
+        let hub = hub_borrowing(hub_one("amber-1-1-0-a", "claude"))
+        let tab = Tab.open(hub)
+        hub_say(hub, tab.id, r#"{"t":"open","name":"amber-1-1-0-a"}"#)
+        hub_say(hub, tab.id, r#"{"t":"resize","name":"amber-1-1-0-a","cols":46,"rows":40}"#)
+        assert hub_borrow_count(hub) == 1u64
+
+        hub_remove(hub, tab.id)
+        assert hub_borrow_count(hub) == 0u64
+        tab.close()
+        Hub.release(move hub)
+    }
+}
+
+priv fn hub_reserved(hub: std.sync.Shared<Hub>) -> (u64, u64, bool) {
+    hub.with { h =>
+        h.inner.with { inner =>
+            (inner.clients[0u64].queued_bytes, inner.clients[0u64].queued_msgs, inner.clients[0u64].queued_since_ns.is_some())
+        }
+    }
+}
+
+priv fn hub_queue(hub: std.sync.Shared<Hub>, id: u64, bytes: u64, byte: u8) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let payload: Vec<u8> = Vec.filled(bytes, byte)
+    let out: Out = .Binary { bytes: move payload }
+    hub.with { h =>
+        let now: i64 = h.now_ns()
+        h.inner.with { mut inner => queue_to(mut inner, id, out, now) }
+    }
+}
+
+test "queued_bytes_return_to_zero" {
+    provide { std.sys.Host, std.os.Libc } {
+        let hub = hub_borrowing(hub_one("a", "shell"))
+        let tab = Tab.open(hub)
+        tab.drain(hub)
+        let (bytes, msgs, since) = hub_reserved(hub)
+        assert bytes == 0u64 && msgs == 0u64 && !since
+        assert hub_total_bytes(hub) == 0u64
+
+        hub_queue(hub, tab.id, 100u64, 7u8)
+        let (bytes, msgs, since) = hub_reserved(hub)
+        assert bytes == 100u64 + OUT_OVERHEAD && msgs == 1u64 && since
+        assert hub_total_bytes(hub) == 100u64 + OUT_OVERHEAD
+
+        let sent: Out = tab.receive()
+        hub.with { h => h.note_out_sent(tab.id, sent.charge()) }
+        let (bytes, msgs, since) = hub_reserved(hub)
+        assert bytes == 0u64 // "reservation leaked after send"
+        assert msgs == 0u64 && !since
+        assert hub_total_bytes(hub) == 0u64 // "global reservation leaked after send"
+        tab.close()
+        Hub.release(move hub)
+    }
+}
+
+test "slow_viewer_cannot_block_controls" {
+    provide { std.sys.Host, std.os.Libc } {
+        let hub = hub_borrowing(hub_one("amber-1-1-0-a", "claude"))
+        let slow = Tab.open(hub)
+        let fast = Tab.open(hub)
+        slow.drain(hub)
+        fast.drain(hub)
+        // The slow client holds a grid borrow, as after `open` and `resize`.
+        hub_set_views(hub, slow.id, .Some("amber-1-1-0-a"), .None)
+        hub.with { h =>
+            h.inner.with { mut inner =>
+                inner.borrows.insert("amber-1-1-0-a", Borrow { client: slow.id, cols: 80u16, rows: 24u16, set: .Some(Grid { cols: 46u16, rows: 40u16 }) })
+            }
+        }
+        // A lone maximum-size frame is admitted onto the empty queue; the next
+        // byte of backlog then evicts ONLY the slow client.
+        hub_queue(hub, slow.id, CLIENT_QUEUE_MAX_BYTES, 0u8)
+        assert hub_has_client(hub, slow.id) // "lone frame must be admitted"
+        hub_queue(hub, slow.id, 1u64, 1u8)
+        assert !hub_has_client(hub, slow.id) // "wedged client not evicted"
+        assert hub_has_client(hub, fast.id) // "healthy client was evicted too"
+        assert hub_borrow_count(hub) == 0u64 // "evicted client's borrow leaked"
+        assert hub_total_bytes(hub) == 0u64 // "evicted reservation not released"
+
+        hub_frame(hub, .Sessions { sessions: hub_one("amber-1-1-0-a", "claude") })
+        let saw_sessions: bool = false
+        loop {
+            let found: Option<Out> = fast.take()
+            let .Some(out) = move found else { break }
+            if out is .Text { text } {
+                if text.contains("\"t\":\"sessions\"") {
+                    saw_sessions = true
+                }
+            }
+        }
+        assert saw_sessions // "control push never reached the healthy client"
+        slow.close()
+        fast.close()
+        Hub.release(move hub)
+    }
+}
+
+priv fn hub_left(hub: std.sync.Shared<Hub>) -> (u64, u64, u64) {
+    hub.with { h => h.inner.with({ inner => (inner.borrows.len(), inner.viewers.len(), inner.total_queued_bytes) }) }
+}
+
+test "disconnect_frees_borrow_once_and_cancels_the_viewer" {
+    provide { std.sys.Host, std.os.Libc } {
+        let hub = hub_borrowing(hub_one("amber-1-1-0-a", "claude"))
+        let tab = Tab.open(hub)
+        // A viewer as `open` registers it, with no thread, and its borrow.
+        let made: amber.web.viewer.Made = amber.web.viewer.new_viewer(tab.id, "amber-1-1-0-a", 7u64, .None, 0i64)
+        let amber.web.viewer.Made { handle, spec } = move made
+        let cancel_watch: Vec<amber.web.viewer.Spec> = Vec.new_linear<amber.web.viewer.Spec>()
+        cancel_watch.push_linear(move spec)
+        let carried: Vec<amber.web.viewer.Handle> = Vec.new_linear<amber.web.viewer.Handle>()
+        carried.push_linear(move handle)
+        hub.with { h =>
+            h.inner.with { mut inner =>
+                let taken: Result<amber.web.viewer.Handle, std.NotFound> = try carried.pop()
+                match move taken {
+                    .Ok(found) => inner.viewers.push_linear(Viewer { client: tab.id, handle: move found }),
+                    .Err(_) => {}
+                }
+                inner.borrows.insert("amber-1-1-0-a", Borrow { client: tab.id, cols: 80u16, rows: 24u16, set: .Some(Grid { cols: 46u16, rows: 40u16 }) })
+            }
+        }
+        carried.drain_with { move extra => amber.web.viewer.Handle.release(move extra) }
+        hub_set_views(hub, tab.id, .Some("amber-1-1-0-a"), .None)
+
+        hub_remove(hub, tab.id)
+        let (borrows, viewers, bytes) = hub_left(hub)
+        assert borrows == 0u64 // "borrow not freed on disconnect"
+        assert viewers == 0u64 // "viewer registration leaked on disconnect"
+        assert bytes == 0u64 // "queue reservation leaked on disconnect"
+        assert amber.web.viewer.Spec.is_cancelled(cancel_watch[0u64])
+        // Exactly once: a second removal finds nothing and changes nothing.
+        hub_remove(hub, tab.id)
+        let (borrows, viewers, bytes) = hub_left(hub)
+        assert borrows == 0u64 && viewers == 0u64 && bytes == 0u64
+        cancel_watch.drain_with { move extra => amber.web.viewer.Spec.release(move extra) }
+        tab.close()
+        Hub.release(move hub)
+    }
+}
+
+test "opening_another_session_releases_the_first" {
+    provide { std.sys.Host, std.os.Libc } {
+        let sessions: Vec<amber.proto.SessionInfo> = hub_one("amber-1-1-0-a", "claude")
+        sessions.push(hub_session("amber-1-1-1-b", "shell"))
+        let hub = hub_borrowing(sessions)
+        let tab = Tab.open(hub)
+        hub_say(hub, tab.id, r#"{"t":"open","name":"amber-1-1-0-a"}"#)
+        hub_say(hub, tab.id, r#"{"t":"resize","name":"amber-1-1-0-a","cols":46,"rows":40}"#)
+        hub_say(hub, tab.id, r#"{"t":"open","name":"amber-1-1-1-b"}"#)
+
+        let held: (bool, bool) = hub.with { h => h.inner.with({ inner => (inner.borrows.contains("amber-1-1-0-a"), inner.borrows.contains("amber-1-1-1-b")) }) }
+        assert !held.0 // "first borrow released"
+        assert held.1 // "second recorded"
+        tab.close()
+        Hub.release(move hub)
+    }
+}
+
+test "another_clients_release_cannot_take_a_borrow" {
+    provide { std.sys.Host, std.os.Libc } {
+        let hub = hub_borrowing(hub_one("amber-1-1-0-a", "claude"))
+        let a = Tab.open(hub)
+        let b = Tab.open(hub)
+        hub_say(hub, a.id, r#"{"t":"open","name":"amber-1-1-0-a"}"#)
+        hub_say(hub, a.id, r#"{"t":"resize","name":"amber-1-1-0-a","cols":46,"rows":40}"#)
+
+        hub_say(hub, b.id, r#"{"t":"release"}"#)
+        assert hub_borrow_count(hub) == 1u64 // "not client b's to release"
+        a.close()
+        b.close()
+        Hub.release(move hub)
+    }
+}
+
+test "pi_commands_require_the_same_clients_semantic_open" {
+    provide { std.sys.Host, std.os.Libc } {
+        let hub = hub_borrowing(hub_one("pi", "pi"))
+        let tab = Tab.open(hub)
+        tab.greeted()
+
+        hub_say(hub, tab.id, r#"{"t":"piPrompt","name":"pi","message":"hi","delivery":"now"}"#)
+        assert tab.text().contains("does not match")
+
+        hub_say(hub, tab.id, r#"{"t":"piOpen","name":"pi"}"#)
+        let views: (Option<str>, Option<str>) = hub.with { h =>
+            h.inner.with { inner => (inner.clients[0u64].pi.clone(), inner.clients[0u64].open.clone()) }
+        }
+        assert views.0 == .Some("pi")
+        assert views.1.is_none() // "semantic Pi open attached the PTY"
+        tab.close()
+        Hub.release(move hub)
+    }
+}
+
+test "status_json_lists_open_sessions_per_client" {
+    provide { std.sys.Host, std.os.Libc } {
+        let hub = hub_borrowing([])
+        let tab = Tab.open(hub)
+        hub_set_views(hub, tab.id, .Some("amber-1-1-0-ab"), .None)
+
+        let v: amber.json.Value = json_of(hub_status(hub, 7717u16))
+        assert (v.get("port") ?? amber.json.Value.Null).as_u64() == .Some(7717u64)
+        let clients: amber.json.Value = v.get("clients") ?? amber.json.Value.Null
+        assert clients is .List { items: _ }
+        if clients is .List { items } {
+            assert items.len() == 1u64
+            let first: amber.json.Value = items[0u64].clone()
+            assert (first.get("id") ?? amber.json.Value.Null).as_u64() == .Some(tab.id)
+            assert (first.get("open") ?? amber.json.Value.Null).as_str() == .Some("amber-1-1-0-ab")
+            // The field is there so the payload keeps its shape.
+            assert (first.get("borrow") ?? amber.json.Value.Bool { v: false }) is .Null
+        }
+        assert (v.get("uptime_secs") ?? amber.json.Value.Null) is .Number { text: _ }
+        assert (v.get("sessions") ?? amber.json.Value.Null) is .Number { text: _ }
+        tab.close()
+        Hub.release(move hub)
+    }
+}
+
+test "status_json_never_carries_a_secret" {
+    provide { std.sys.Host } {
+        let hub = hub_borrowing([])
+        let body: str = hub_status(hub, 7717u16)
+        // The desktop dialog polls this every 3 s.
+        assert !body.contains("t=")
+        assert !body.contains("token")
+        Hub.release(move hub)
+    }
+}
+
+test "pi_events_are_routed_only_to_the_matching_semantic_socket" {
+    provide { std.sys.Host, std.os.Libc } {
+        let hub = hub_borrowing([])
+        let a = Tab.open(hub)
+        let b = Tab.open(hub)
+        a.greeted()
+        b.greeted()
+        hub_set_views(hub, a.id, .None, .Some("pi-a"))
+        hub_set_views(hub, b.id, .None, .Some("pi-b"))
+
+        hub_frame(hub, .PiEvent { name: "pi-a", seq: 3u64, event: r#"{"kind":"agent_start"}"# })
+
+        let json: amber.json.Value = json_of(a.text())
+        assert (json.get("t") ?? amber.json.Value.Null).as_str() == .Some("piEvent")
+        assert (json.get("name") ?? amber.json.Value.Null).as_str() == .Some("pi-a")
+        assert b.quiet() // "event leaked to another Pi pane"
+        a.close()
+        b.close()
+        Hub.release(move hub)
+    }
+}
+
+test "memory_pressure_reaches_control_sockets_only" {
+    provide { std.sys.Host, std.os.Libc } {
+        let hub = hub_borrowing([])
+        let a = Tab.open(hub)
+        let b = Tab.open(hub)
+        let pane = Tab.open(hub)
+        a.greeted()
+        b.greeted()
+        pane.greeted()
+        hub_set_views(hub, pane.id, .Some("amber-1-1-0-a"), .None)
+
+        hub_frame(hub, .MemoryPressure { level: "critical", current_kb: 7000000u64, budget_kb: 8000000u64, blocked: false })
+
+        let wanted: str = hub_canon(r#"{"t":"memoryPressure","level":"critical","current_kb":7000000,"budget_kb":8000000,"blocked":false}"#)
+        assert hub_canon(a.text()) == wanted
+        assert hub_canon(b.text()) == wanted
+        assert pane.quiet() // "pane socket took memory pressure"
+        a.close()
+        b.close()
+        pane.close()
+        Hub.release(move hub)
+    }
+}
+
+test "resource_pressure_reaches_control_sockets_only" {
+    provide { std.sys.Host, std.os.Libc } {
+        let hub = hub_borrowing([])
+        let a = Tab.open(hub)
+        let b = Tab.open(hub)
+        let pane = Tab.open(hub)
+        a.greeted()
+        b.greeted()
+        pane.greeted()
+        hub_set_views(hub, pane.id, .Some("amber-1-1-0-a"), .None)
+
+        hub_frame(hub, .ResourcePressure { level: .Critical, causes: [.Cpu], blocked: false })
+
+        let wanted: str = hub_canon(r#"{"t":"resourcePressure","level":"critical","causes":["cpu"],"blocked":false}"#)
+        assert hub_canon(a.text()) == wanted
+        assert hub_canon(b.text()) == wanted
+        assert pane.quiet() // "pane socket took resource pressure"
+        a.close()
+        b.close()
+        pane.close()
+        Hub.release(move hub)
+    }
+}
+
+test "usage_json_is_an_empty_list_before_the_first_reply" {
+    provide { std.sys.Host } {
+        let hub = hub_borrowing([])
+        assert hub_usage(hub) == r#"{"providers":[]}"#
+        Hub.release(move hub)
+    }
+}
+
+test "a_usage_frame_is_cached_for_the_route" {
+    provide { std.sys.Host, std.os.Libc } {
+        let hub = hub_borrowing([])
+        let gauges: Vec<amber.proto.Gauge> = [amber.proto.Gauge {
+            kind: "session",
+            label: "5h window",
+            percent: 12.0,
+            resets_at: .Some(1788328800i64),
+            stale: false,
+        }]
+        hub_frame(hub, .Usage { providers: [amber.proto.ProviderUsage {
+            provider: "codex",
+            plan: .Some("pro"),
+            gauges: move gauges,
+            updated: 5u64,
+            state: "ok",
+            detail: .None,
+        }] })
+        let body: str = hub_usage(hub)
+        assert body.contains("\"codex\"")
+        assert body.contains("\"pro\"")
+        assert body.contains("\"percent\":12.0")
+        Hub.release(move hub)
+    }
+}
+
+test "a_usage_frame_pushes_nothing_at_browsers" {
+    provide { std.sys.Host, std.os.Libc } {
+        // Quota rides an HTTP route, not the session-truth path.
+        let hub = hub_borrowing(hub_one("a", "shell"))
+        let tab = Tab.open(hub)
+        tab.drain(hub)
+        hub_set_views(hub, tab.id, .Some("a"), .None)
+        hub_frame(hub, .Usage { providers: [] })
+        assert tab.quiet() // "a Usage frame must not reach a browser"
+        assert hub.with({ h => h.inner.with({ inner => inner.usage.clone() }) }) == r#"{"providers":[]}"#
+        tab.close()
+        Hub.release(move hub)
+    }
+}

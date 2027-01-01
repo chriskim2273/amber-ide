@@ -1,0 +1,184 @@
+/// `amber top`'s window. The terminal is put back on every way out.
+namespace amber.top
+
+const ASK_EVERY_MS: u64 = 2000u64
+/// Ask again when the daemon hasn't answered.
+const ANSWER_WITHIN_MS: u64 = 6000u64
+const ACTION_WITHIN_MS: u64 = 10000u64
+
+/// A screen of its own, so that what was there before comes back.
+const SCREEN_ENTER: str = "\x1b[?1049h\x1b[?25l"
+const SCREEN_LEAVE: str = "\x1b[?25h\x1b[?1049l"
+
+fn draw(lines: Vec<str>) needs { amber.tty.Sys } fails { amber.Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for index in 0..lines.len() {
+        out.push_str("\x1b[")
+        out.push_u64(index + 1u64)
+        out.push_str(";1H\x1b[2K")
+        out.push_str(lines[index])
+    }
+    amber.tty.write_all(1i32, out.view_of())?
+}
+
+struct Daemon {
+    fd: i32
+    decoder: amber.proto.Decoder
+    last_id: u64
+}
+
+fn Daemon.send(d: Daemon, move message: amber.proto.ControlMsg) needs { amber.tty.Sys } fails { amber.Error } {
+    let bytes = amber.proto.encode(amber.proto.Frame.Control(move message))
+    amber.tty.write_all(d.fd, bytes.view_of())?
+}
+
+fn Daemon.ask(mut d: Daemon, view: View) -> u64 needs { amber.tty.Sys } fails { amber.Error } {
+    d.last_id += 1u64
+    let open: Vec<str> = []
+    for pane in view.open.items_view() {
+        open.push(pane.clone())
+    }
+    open.sort()
+    d.send(amber.proto.ControlMsg.ListSessionsDetailed)?
+    let request_id = d.last_id
+    d.send(amber.proto.ControlMsg.GetTasks { request_id, open: move open, history: false })?
+    d.last_id
+}
+
+/// When something was started, on the window's own clock.
+@derive(Copy)
+struct Waiting {
+    id: u64
+    sent_ms: u64
+}
+
+/// Shows the window until `q`, the end of input or a signal. `fd` is the
+/// connection to the daemon.
+pub fn window(fd: i32) needs { amber.tty.Sys, std.sys.Clock } fails { amber.Error } {
+    let handled = amber.tty.Sys.signals(1i32)
+    if handled != 0i32 {
+        fail amber.tty.error_of(handled)
+    }
+    amber.tty.Sys.arm(std.bytes.of_str(SCREEN_LEAVE).view_of())
+    let raw = amber.tty.Sys.raw()
+    if raw != 0i32 {
+        amber.tty.Sys.arm([])
+        fail amber.tty.error_of(raw)
+    }
+    let ran: Result<(), amber.Error> = try frames(fd)
+    // A signal that ends the window may meet a terminal that takes nothing:
+    // the C side writes with a limit.
+    if amber.tty.Sys.quit() != 0i32 {
+        amber.tty.Sys.restore()
+        return
+    }
+    let _ = amber.tty.Sys.write(1i32, std.bytes.of_str(SCREEN_LEAVE).view_of())
+    amber.tty.Sys.arm([])
+    amber.tty.Sys.cooked()
+    ran?
+}
+
+fn frames(fd: i32) needs { amber.tty.Sys, std.sys.Clock } fails { amber.Error } {
+    amber.tty.write_all(1i32, std.bytes.of_str(SCREEN_ENTER).view_of())?
+    let clock = std.time.Timer.start()
+    let daemon = Daemon { fd, decoder: amber.proto.Decoder.new(), last_id: 0u64 }
+    let view = View.new()
+    view.message = .Some("Asking the daemon.")
+    let report = amber.tasks.TasksReport { sampled_at_ms: 0u64, source: "", machine: std.Default.default(), panes: [], outside: [] }
+    let asked = daemon.ask(view)?
+    let ask_at = clock.elapsed_ms() + ANSWER_WITHIN_MS
+    let action: Option<Waiting> = .None
+    let buf: Vec<u8> = Vec.filled<u8>(65536, 0u8)
+
+    while amber.tty.Sys.quit() == 0i32 {
+        if action is .Some(waiting) {
+            if clock.elapsed_ms().saturating_sub(waiting.sent_ms) > ACTION_WITHIN_MS {
+                action = .None
+                view.message = .Some("Amber didn't answer. Check whether it worked.")
+            }
+        }
+        if clock.elapsed_ms() >= ask_at {
+            asked = daemon.ask(view)?
+            ask_at = clock.elapsed_ms() + ANSWER_WITHIN_MS
+        }
+        let (width, height) = amber.tty.current_size()
+        draw(render(report, view, width.to_u64(), height.to_u64()))?
+
+        let _ = amber.tty.Sys.take_winch()
+        let wait = std.num.min(ask_at.saturating_sub(clock.elapsed_ms()), ASK_EVERY_MS)
+        let ready = amber.tty.Sys.wait(0i32, daemon.fd, wait.to_i32() + 1i32)
+        if ready < 0i32 {
+            fail amber.tty.error_of(ready)
+        }
+
+        if (ready & 1i32) != 0i32 {
+            let count = amber.tty.read_some(0i32, mut buf)?
+            let step: Step = if count == 0u64 { .Quit } else { key(mut view, report, buf.view_of()[0u64..count]) }
+            match step {
+                .Quit => return,
+                .Stay => {}
+                .Refresh => ask_at = clock.elapsed_ms(),
+                .Ask(request) => {
+                    daemon.last_id += 1u64
+                    let request_id = daemon.last_id
+                    daemon.send(amber.proto.ControlMsg.TaskAction {
+                        request_id,
+                        pane: request.pane.clone(),
+                        pid: request.pid,
+                        start_time: request.start_time,
+                        whole_tree: request.whole_tree,
+                        action: request.action,
+                    })?
+                    action = .Some(Waiting { id: request_id, sent_ms: clock.elapsed_ms() })
+                }
+            }
+        }
+        if (ready & 2i32) == 0i32 {
+            continue
+        }
+        let count = amber.tty.read_some(daemon.fd, mut buf)?
+        if count == 0u64 {
+            fail amber.Error { message: "the daemon closed the connection" }
+        }
+        daemon.decoder.feed(buf.view_of()[0u64..count])
+        loop {
+            let .Some(frame) = daemon.decoder.next_frame()? else { break }
+            let .Control(message) = move frame else { continue }
+            match move message {
+                .Tasks { request_id, report: fresh } => {
+                    if request_id == asked {
+                        if report.sampled_at_ms == 0u64 {
+                            view.message = .None
+                        }
+                        report = move fresh
+                        ask_at = clock.elapsed_ms() + ASK_EVERY_MS
+                    }
+                }
+                .Sessions { sessions } => view.titles = titles_of(sessions.view_of()),
+                .TaskActionDone { request_id, error, .. } => {
+                    if action is .Some(waiting) {
+                        if waiting.id == request_id {
+                            action = .None
+                            view.message = .Some(match error {
+                                .Some(text) => text.clone(),
+                                .None => "Done.",
+                            })
+                            ask_at = clock.elapsed_ms()
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+pub fn titles_of(sessions: [amber.proto.SessionInfo]) -> Map<str, str> {
+    let titles: Map<str, str> = Map.new<str, str>()
+    for i in 0..sessions.len() {
+        if sessions[i].title is .Some(title) {
+            titles.insert(sessions[i].name.clone(), title.clone())
+        }
+    }
+    titles
+}

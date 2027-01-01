@@ -1,0 +1,638 @@
+/// The resident Electron browser host: its registration, the explicit-stop
+/// inhibit, readiness, and starting it.
+namespace amber.browser_host_ctl
+
+pub const LAUNCHER_FILE: str = "browser-host-launcher.json"
+pub const INHIBIT_FILE: str = "browser-host-inhibit"
+pub const TOKEN_MAX_BYTES: u64 = 128
+priv const LAUNCHER_MAX_BYTES: u64 = 16384
+
+pub struct LauncherRecord {
+    pub version: u32
+    pub executable: str
+    pub args: Vec<str>
+    pub install_generation: str
+    pub platform: str
+    pub owner_uid: Option<u32>
+}
+
+/// A failure and, where another one led to it, that one: `to_string()` of the
+/// Rust error is `message` alone, while `amber` prints both.
+pub struct LaunchError {
+    pub message: str
+    pub cause: Option<str>
+}
+
+pub fn LaunchError.report(e: LaunchError) -> str {
+    match e.cause {
+        .Some(cause) => "${e.message}\n\nCaused by:\n    $cause",
+        .None => e.message.clone(),
+    }
+}
+
+priv fn error(message: str) -> LaunchError {
+    LaunchError { message: message.clone(), cause: .None }
+}
+
+priv fn caused(message: str, cause: str) -> LaunchError {
+    LaunchError { message: message.clone(), cause: .Some(cause.clone()) }
+}
+
+@derive(Copy, Eq)
+pub enum HostState {
+    Ready
+    Stopped
+    Inhibited
+    Unregistered
+    Unsupported
+}
+
+/// The name in `--json`.
+pub fn HostState.label(s: HostState) -> str {
+    match s {
+        .Ready => "ready",
+        .Stopped => "stopped",
+        .Inhibited => "inhibited",
+        .Unregistered => "unregistered",
+        .Unsupported => "unsupported",
+    }
+}
+
+/// The name in the text output (Rust's `{:?}`).
+pub fn HostState.name(s: HostState) -> str {
+    match s {
+        .Ready => "Ready",
+        .Stopped => "Stopped",
+        .Inhibited => "Inhibited",
+        .Unregistered => "Unregistered",
+        .Unsupported => "Unsupported",
+    }
+}
+
+pub struct HostStatus {
+    pub state: HostState
+    pub ready: bool
+    pub inhibited: bool
+    pub registered: bool
+    pub detail: Option<str>
+}
+
+/// The members in the order the Rust struct declares them.
+pub fn HostStatus.to_json(s: HostStatus) -> str {
+    let detail: str = match s.detail {
+        .Some(d) => ",\"detail\":${amber.loopback.json_str(d)}",
+        .None => "",
+    }
+    "{\"state\":\"${s.state.label()}\",\"ready\":${s.ready},\"inhibited\":${s.inhibited},\"registered\":${s.registered}$detail}"
+}
+
+pub fn platform_name() -> str {
+    match std.os.target() {
+        .MacOs => "darwin",
+        .Linux => "linux",
+        _ => "unsupported",
+    }
+}
+
+pub fn current_uid() -> Option<u32> {
+    std.os.current_euid()
+}
+
+priv fn same_owner(uid: u32) -> bool {
+    match current_uid() {
+        .Some(me) => me == uid,
+        .None => false,
+    }
+}
+
+priv fn permissions(st: std.sys.CStat) -> u32 {
+    std.sys.stat_mode(st).to_u32() & 0o777u32
+}
+
+priv fn file_type(st: std.sys.CStat) -> u32 {
+    std.sys.stat_mode(st).to_u32() & 0o170000u32
+}
+
+priv const TYPE_DIR: u32 = 0o040000
+priv const TYPE_FILE: u32 = 0o100000
+priv const TYPE_LINK: u32 = 0o120000
+priv const TYPE_SOCKET: u32 = 0o140000
+
+priv fn lstat(path: str) -> Result<std.sys.CStat, std.os.Errno> needs { std.os.Libc } {
+    amber.loopback.stat_raw(path, false)
+}
+
+pub fn private_directory(path: str) -> bool needs { std.os.Libc } {
+    let .Ok(st) = lstat(path) else { return false }
+    file_type(st) == TYPE_DIR && same_owner(std.sys.stat_uid(st)) && permissions(st) == 0o700u32
+}
+
+pub fn private_file(path: str) -> bool needs { std.os.Libc } {
+    let .Ok(st) = lstat(path) else { return false }
+    file_type(st) == TYPE_FILE && same_owner(std.sys.stat_uid(st)) && (permissions(st) & 0o077u32) == 0u32
+}
+
+priv fn size_of(st: std.sys.CStat) -> u64 {
+    let n: i64 = std.sys.stat_size(st)
+    if n < 0i64 { 0u64 } else { n.to_u64() }
+}
+
+/// The same file, unchanged: what has to hold between the checks around a read.
+priv fn unchanged(a: std.sys.CStat, b: std.sys.CStat) -> bool {
+    let at = std.sys.stat_mtime(a)
+    let bt = std.sys.stat_mtime(b)
+    file_type(a) == TYPE_FILE && file_type(b) == TYPE_FILE && std.sys.stat_dev(a) == std.sys.stat_dev(b) && std.sys.stat_ino(a) == std.sys.stat_ino(b) && size_of(a) == size_of(b) && at.sec == bt.sec && at.nsec == bt.nsec
+}
+
+/// Why a bounded read was refused, in the words of the Rust error.
+priv enum Refusal {
+    Unsafe
+    Changed
+    Oversized
+    Io { message: str }
+}
+
+priv fn Refusal.text(r: Refusal) -> str {
+    match r {
+        .Unsafe => "bounded local file is unsafe",
+        .Changed => "bounded local file changed",
+        .Oversized => "bounded local file is oversized",
+        .Io { message } => message.clone(),
+    }
+}
+
+/// A regular file of at most `max` bytes that does not change while it is read.
+/// Never follows a link and never waits on a pipe. `accept` judges the status
+/// before and after the open.
+priv fn read_bounded(path: str, max: u64, accept: |std.sys.CStat| -> bool) -> Vec<u8> needs { std.sys.Fs, std.os.Libc } fails { Refusal } {
+    let before: std.sys.CStat = match lstat(path) {
+        .Ok(st) => st,
+        .Err(e) => fail .Io { message: amber.loopback.errno_message(e.code) },
+    }
+    if file_type(before) != TYPE_FILE || !accept(before) || size_of(before) > max {
+        fail .Unsafe
+    }
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_os(std.path.OsPath.from_str(path), .ReadNonBlockNoFollow)
+    let fd: std.os.Fd = match move opened {
+        .Ok(f) => move f,
+        .Err(e) => fail .Io { message: amber.loopback.os_message(e) },
+    }
+    let read: Result<Vec<u8>, Refusal> = try read_checked(fd, path, before, max, accept)
+    std.sys.Fs.close_quiet(move fd)
+    match move read {
+        .Ok(bytes) => move bytes,
+        .Err(why) => fail move why,
+    }
+}
+
+priv fn stat_of_fd(fd: std.os.Fd) -> std.sys.CStat needs { std.os.Libc } fails { Refusal } {
+    let found: Result<std.sys.CStat, std.os.Errno> = try fd.fstat()
+    match found {
+        .Ok(st) => st,
+        .Err(e) => fail .Io { message: amber.loopback.errno_message(e.code) },
+    }
+}
+
+priv fn read_checked(fd: std.os.Fd, path: str, before: std.sys.CStat, max: u64, accept: |std.sys.CStat| -> bool) -> Vec<u8> needs { std.sys.Fs, std.os.Libc } fails { Refusal } {
+    let opened = stat_of_fd(fd)?
+    if file_type(opened) != TYPE_FILE || !accept(opened) || std.sys.stat_dev(opened) != std.sys.stat_dev(before) || std.sys.stat_ino(opened) != std.sys.stat_ino(before) || size_of(opened) > max || (permissions(opened) & 0o077u32) != (permissions(before) & 0o077u32) {
+        fail .Changed
+    }
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() <= max {
+        let got: Result<u64, std.sys.IoError> = try std.sys.Fs.read_some(fd, mut bytes)
+        match got {
+            .Ok(n) => if n == 0u64 {
+                break
+            },
+            .Err(e) => fail .Io { message: amber.loopback.os_message(e) },
+        }
+    }
+    if bytes.len() > max {
+        fail .Oversized
+    }
+    let after = stat_of_fd(fd)?
+    let named: std.sys.CStat = match lstat(path) {
+        .Ok(st) => st,
+        .Err(e) => fail .Io { message: amber.loopback.errno_message(e.code) },
+    }
+    if !unchanged(opened, after) || !unchanged(after, named) || !accept(after) || !accept(named) || bytes.len() != size_of(after) {
+        fail .Changed
+    }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+priv fn own_private(st: std.sys.CStat) -> bool {
+    same_owner(std.sys.stat_uid(st)) && (permissions(st) & 0o077u32) == 0u32
+}
+
+/// The token of the host: 43 base64url characters in a private file, with at
+/// most one line end.
+pub fn read_token(path: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    let read: Result<Vec<u8>, Refusal> = try read_bounded(path, TOKEN_MAX_BYTES, { st => own_private(st) })
+    let .Ok(bytes) = move read else { return .None }
+    let end = bytes.len()
+    if end > 0u64 && bytes[end - 1u64] == '\n' {
+        end -= 1u64
+        if end > 0u64 && bytes[end - 1u64] == '\r' {
+            end -= 1u64
+        }
+    }
+    if end != 43u64 {
+        return .None
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..end {
+        let b = bytes[i]
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok {
+            return .None
+        }
+        out.push_byte(b)
+    }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+pub fn token(root: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    read_token(std.path.join(root, "browser-host-token"))
+}
+
+pub fn socket_path(move explicit: Option<str>) -> str needs { std.sys.Env } {
+    if move explicit is .Some(path) {
+        return path
+    }
+    if std.sys.Env.var("AMBER_BROWSER_HOST_SOCKET") is .Some(path) {
+        return path.clone()
+    }
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(runtime) {
+        if !runtime.is_empty() {
+            return std.path.join(std.path.join(runtime, "amber-ide"), "browser-host.sock")
+        }
+    }
+    let fallback: str = match current_uid() {
+        .Some(uid) => "amber-ide-$uid",
+        .None => "amber-ide-unsupported",
+    }
+    let tmp: str = match std.sys.Env.var("TMPDIR") {
+        .Some(dir) => dir.clone(),
+        .None => "/tmp",
+    }
+    std.path.join(std.path.join(tmp, fallback), "browser-host.sock")
+}
+
+/// Whether the host answers the token on its socket.
+pub fn socket_ready(root: str, socket: str) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let token_path = std.path.join(root, "browser-host-token")
+    let parent: Option<str> = match try std.path.parent(socket) {
+        .Ok(dir) => .Some(dir.clone()),
+        .Err(_) => .None,
+    }
+    let .Some(socket_parent) = move parent else { return false }
+    if !private_directory(root) || !private_directory(socket_parent) || !private_file(token_path) {
+        return false
+    }
+    let .Ok(endpoint) = lstat(socket) else { return false }
+    if file_type(endpoint) != TYPE_SOCKET || !same_owner(std.sys.stat_uid(endpoint)) {
+        return false
+    }
+    let .Some(secret) = read_token(token_path) else { return false }
+    let opened: Result<amber.loopback.Conn, amber.Error> = try amber.loopback.Conn.open_unix(socket, 250u64)
+    let .Ok(conn) = move opened else { return false }
+    let answered: Result<bool, amber.Error> = try hello(conn, secret)
+    conn.close()
+    match answered {
+        .Ok(ok) => ok,
+        .Err(_) => false,
+    }
+}
+
+priv fn hello(conn: amber.loopback.Conn, secret: str) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { amber.Error } {
+    // The token is base64url, so the body needs no escaping beyond JSON's own.
+    let body = "{\"token\":${amber.loopback.json_str(secret)}}"
+    let frame = std.bytes.Bytes.new()
+    frame.push_u32_be(body.len().to_u32())
+    frame.push_str(body)
+    conn.send_bytes(frame.view_of())?
+    let prefix = conn.read_exact(4u64)?
+    let length: u64 = 0
+    for b in prefix {
+        length = length * 256u64 + b.to_u64()
+    }
+    if length == 0u64 || length > 1024u64 {
+        return false
+    }
+    let reply = conn.read_exact(length)?
+    let value = amber.json.parse(reply.view_of())?
+    match value.get("ok") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+/// `path` with every link resolved. The kernel's name for an open descriptor is
+/// that; there is no `realpath` in Blood's std.
+priv fn canonicalize(path: str) -> Result<str, str> needs { std.sys.Fs, std.os.Libc } {
+    // O_PATH | O_CLOEXEC: opens anything without reading it.
+    let opened: Result<i32, std.os.Errno> = try std.os.Libc.open(path, 0o2000000i32 | 0o10000000i32, 0u32)
+    let raw: i32 = match opened {
+        .Ok(n) => n,
+        .Err(e) => return .Err(amber.loopback.errno_message(e.code)),
+    }
+    let target = amber.procinfo.read_link("/proc/self/fd/$raw")
+    std.sys.Fs.close_quiet(std.os.from_raw(raw))
+    match move target {
+        .Some(bytes) => .Ok(std.text.from_utf8_lossy(bytes.view_of())),
+        .None => .Err("cannot resolve the path"),
+    }
+}
+
+priv fn validate_executable_path(path: str) needs { std.os.Libc } fails { LaunchError } {
+    let .Some(uid) = current_uid() else { fail error("registered app must be owned by the current user or trusted root") }
+    let st: std.sys.CStat = match amber.loopback.stat_raw(path, true) {
+        .Ok(found) => found,
+        .Err(e) => fail error(amber.loopback.errno_message(e.code)),
+    }
+    let mode = permissions(st)
+    if file_type(st) != TYPE_FILE || (mode & 0o111u32) == 0u32 || (mode & 0o022u32) != 0u32 {
+        fail error("registered app must be a regular executable and not group/world-writable")
+    }
+    let owner = std.sys.stat_uid(st)
+    if owner != uid && owner != 0u32 {
+        fail error("registered app must be owned by the current user or trusted root")
+    }
+    let directory: str = path.clone()
+    loop {
+        let parent: Option<str> = match try std.path.parent(directory) {
+            .Ok(dir) => .Some(dir.clone()),
+            .Err(_) => .None,
+        }
+        let .Some(next) = move parent else { break }
+        if next == directory || next.is_empty() {
+            break
+        }
+        directory = move next
+        let value: std.sys.CStat = match lstat(directory) {
+            .Ok(found) => found,
+            .Err(e) => fail error(amber.loopback.errno_message(e.code)),
+        }
+        let held = std.sys.stat_uid(value)
+        if file_type(value) != TYPE_DIR || (held != uid && held != 0u32) {
+            fail error("registered app has an unsafe parent directory")
+        }
+        let bits = permissions(value)
+        if (bits & 0o022u32) != 0u32 {
+            fail error("registered app has a group/world-writable parent directory")
+        }
+        if held == uid && bits == 0o700u32 {
+            break
+        }
+    }
+    let bundled = path.contains(".app/Contents/MacOS/")
+    if platform_name() == "darwin" && !bundled {
+        fail error("registered macOS app must be inside an app bundle")
+    }
+    if platform_name() == "linux" && bundled {
+        fail error("registered Linux app has a macOS bundle path")
+    }
+}
+
+priv const INVALID: str = "browser host launcher registration is invalid"
+
+priv fn number_u32(v: amber.json.Value) -> Option<u32> {
+    match v.as_u64() {
+        .Some(n) => if n <= 4294967295u64 { .Some(n.to_u32()) } else { .None },
+        .None => .None,
+    }
+}
+
+/// serde's reading with `deny_unknown_fields`: every member known, of the right
+/// type, and all but `ownerUid` present.
+priv fn record_of(value: amber.json.Value) -> Result<LauncherRecord, str> {
+    if !(value is .Object { .. }) {
+        return .Err("expected an object")
+    }
+    let unknown: Option<str> = .None
+    if value is .Object { members } {
+        members.for_each { key, _ =>
+            if !(key == "version" || key == "executable" || key == "args" || key == "installGeneration" || key == "platform" || key == "ownerUid") {
+                unknown = .Some(key.clone())
+            }
+        }
+    }
+    if unknown is .Some(name) {
+        return .Err("unknown field `$name`")
+    }
+    let version: Option<u32> = match value.get("version") {
+        .Some(v) => number_u32(v),
+        .None => .None,
+    }
+    let .Some(number) = version else { return .Err("missing or invalid field `version`") }
+    let executable: Option<str> = match value.get("executable") {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+    let .Some(program) = move executable else { return .Err("missing or invalid field `executable`") }
+    let generation: Option<str> = match value.get("installGeneration") {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+    let .Some(install) = move generation else { return .Err("missing or invalid field `installGeneration`") }
+    let platform: Option<str> = match value.get("platform") {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+    let .Some(system) = move platform else { return .Err("missing or invalid field `platform`") }
+    let args: Vec<str> = []
+    let .Some(list) = value.get("args") else { return .Err("missing field `args`") }
+    if !(list is .List { .. }) {
+        return .Err("invalid field `args`")
+    }
+    if list is .List { items } {
+        for item in items {
+            let .Some(arg) = item.as_str() else { return .Err("invalid field `args`") }
+            args.push(arg.clone())
+        }
+    }
+    let owner: Option<u32> = .None
+    if value.get("ownerUid") is .Some(v) {
+        if !(v is .Null) {
+            let .Some(uid) = number_u32(v) else { return .Err("invalid field `ownerUid`") }
+            owner = .Some(uid)
+        }
+    }
+    .Ok(LauncherRecord { version: number, executable: move program, args: move args, install_generation: move install, platform: move system, owner_uid: owner })
+}
+
+pub fn load_launcher(root: str) -> LauncherRecord needs { std.sys.Fs, std.os.Libc } fails { LaunchError } {
+    if platform_name() == "unsupported" {
+        fail error("BROWSER_HOST_UNSUPPORTED: browser host launching is not supported on Windows")
+    }
+    if !private_directory(root) {
+        fail error("browser host state directory must be current-user owned mode 0700 and not a symlink")
+    }
+    let path = std.path.join(root, LAUNCHER_FILE)
+    let st: std.sys.CStat = match lstat(path) {
+        .Ok(found) => found,
+        .Err(e) => fail caused("browser host is not registered; open Amber once or install the desktop app", amber.loopback.errno_message(e.code)),
+    }
+    if file_type(st) != TYPE_FILE {
+        fail error("browser host launcher registration is not a regular file")
+    }
+    if !own_private(st) {
+        fail error("browser host launcher registration has unsafe ownership or permissions")
+    }
+    if size_of(st) > LAUNCHER_MAX_BYTES {
+        fail error("browser host launcher registration is oversized")
+    }
+    let read: Result<Vec<u8>, Refusal> = try read_bounded(path, LAUNCHER_MAX_BYTES, { _ => true })
+    let bytes: Vec<u8> = match move read {
+        .Ok(found) => move found,
+        .Err(why) => fail error(why.text()),
+    }
+    let parsed: Result<amber.json.Value, amber.Error> = try amber.json.parse(bytes.view_of())
+    let text = std.text.from_utf8_lossy(bytes.view_of())
+    let value: amber.json.Value = match move parsed {
+        .Ok(v) => move v,
+        .Err(e) => fail caused(INVALID, amber.serde_text.refusal(text) ?? e.message.clone()),
+    }
+    let names: Vec<str> = ["version", "executable", "args", "installGeneration", "platform", "ownerUid"]
+    if amber.serde_text.duplicate(text, names.view_of()) is .Some(why) {
+        fail caused(INVALID, why)
+    }
+    let record: LauncherRecord = match record_of(value) {
+        .Ok(r) => move r,
+        .Err(why) => fail caused(INVALID, why),
+    }
+    let args_ok = record.args.len() == 1u64 && record.args[0] == "--browser-host"
+    if record.version != 1u32 || record.platform != platform_name() || !args_ok || record.install_generation.is_empty() || record.install_generation.len() > 128u64 {
+        fail error(INVALID)
+    }
+    let owned: bool = match record.owner_uid {
+        .Some(uid) => same_owner(uid),
+        .None => false,
+    }
+    if !owned {
+        fail error("browser host launcher registration belongs to another user or lacks owner identity")
+    }
+    if !record.executable.starts_with("/") || record.executable.len() > 4096u64 {
+        fail error("registered app path is invalid")
+    }
+    let canonical: str = match canonicalize(record.executable) {
+        .Ok(found) => found.clone(),
+        .Err(why) => fail caused("registered app is missing; open Amber once or reinstall the desktop app", why),
+    }
+    // `PathBuf` comparison ignores a trailing or doubled separator and `.`.
+    if !amber.platform.same_path(canonical, record.executable) || record.executable.contains("/.mount_") {
+        fail error("registered app path is stale or ephemeral; open the installed Amber app once")
+    }
+    validate_executable_path(canonical)?
+    record
+}
+
+pub fn status(root: str, socket: str) -> HostStatus needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc } {
+    if platform_name() == "unsupported" {
+        return HostStatus { state: .Unsupported, ready: false, inhibited: false, registered: false, detail: .Some("BROWSER_HOST_UNSUPPORTED") }
+    }
+    let inhibited = amber.loopback.exists(std.path.join(root, INHIBIT_FILE))
+    let registration: Result<LauncherRecord, LaunchError> = try load_launcher(root)
+    let registered = registration.is_ok()
+    let ready = socket_ready(root, socket)
+    let state: HostState = .Stopped
+    let detail: Option<str> = .None
+    if inhibited {
+        state = .Inhibited
+        detail = .Some("browser host was explicitly stopped; run `amber ctl browser-host enable` or open Amber normally")
+    } else if ready {
+        state = .Ready
+    } else if !registered {
+        state = .Unregistered
+        if move registration is .Err(e) {
+            detail = .Some(e.message.clone())
+        }
+    }
+    HostStatus { state, ready, inhibited, registered, detail: move detail }
+}
+
+pub fn enable(root: str) needs { std.sys.Fs, std.os.Libc } fails { amber.Error } {
+    enable_for_platform(root, platform_name())?
+}
+
+pub fn enable_for_platform(root: str, platform: str) needs { std.sys.Fs, std.os.Libc } fails { amber.Error } {
+    if platform == "unsupported" {
+        fail amber.Error { message: "BROWSER_HOST_UNSUPPORTED: browser host launching is not supported on Windows" }
+    }
+    if !private_directory(root) {
+        fail amber.Error { message: "browser host state directory must be current-user owned mode 0700 and not a symlink" }
+    }
+    let inhibit = std.path.join(root, INHIBIT_FILE)
+    let .Ok(st) = lstat(inhibit) else { return }
+    if file_type(st) == TYPE_DIR {
+        fail amber.Error { message: "Is a directory (os error 21)" }
+    }
+    try {
+        std.sys.Fs.remove(inhibit)?
+        let dir = std.sys.Fs.open_os(std.path.OsPath.from_str(root), .Read)?
+        defer { std.sys.Fs.close_quiet(move dir) }
+        std.sys.Fs.sync(dir, .Stable)?
+    } catch {
+        std.sys.IoError { kind, path } => fail amber.Error { message: amber.loopback.os_message(std.sys.IoError { kind, path }) }
+    }
+}
+
+priv fn spawn_error(code: i32) -> str needs { amber.host.Native } {
+    let out: Vec<u8> = Vec.filled<u8>(256, 0u8)
+    let n = amber.host.Native.error_text(code, mut out)
+    let length = std.num.min(std.num.max(n, 0i32).to_u64(), out.len())
+    std.text.from_utf8_lossy(out[0u64..length])
+}
+
+/// Start the app and let it go. A failed exec is reported, and a thread waits
+/// for the child: `amber web` runs for weeks, and a child nobody waits for
+/// stays behind as a dead process.
+pub fn spawn_registered(record: LauncherRecord) needs { amber.host.Native } fails { LaunchError } {
+    let argv = std.bytes.Bytes.new()
+    argv.push_str(record.executable)
+    argv.push_byte(0u8)
+    for arg in record.args {
+        argv.push_str(arg)
+        argv.push_byte(0u8)
+    }
+    let code = amber.host.Native.spawn_detached(argv.view_of())
+    if code != 0i32 {
+        fail caused("could not launch the registered Amber desktop app", spawn_error(code))
+    }
+}
+
+pub fn ensure_with(
+    root: str,
+    socket: str,
+    timeout_ms: u64,
+    launch: |LauncherRecord| -> Result<(), LaunchError> from { launch },
+) needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc } fails { LaunchError } {
+    if amber.loopback.exists(std.path.join(root, INHIBIT_FILE)) {
+        fail error("BROWSER_HOST_INHIBITED: browser host was explicitly stopped; run `amber ctl browser-host enable` or open Amber normally")
+    }
+    if socket_ready(root, socket) {
+        return
+    }
+    let record = load_launcher(root)?
+    let launched: Result<(), LaunchError> = launch(record)
+    if move launched is .Err(e) {
+        fail move e
+    }
+    let timer: std.time.Timer = std.time.Timer.start()
+    while timer.elapsed_ms() < timeout_ms {
+        if socket_ready(root, socket) {
+            return
+        }
+        std.time.sleep(std.time.millis(50i64))
+    }
+    fail error("BROWSER_HOST_UNAVAILABLE: Amber launched but the browser host did not become ready; open Amber and retry")
+}
+
+pub fn ensure(root: str, socket: str, timeout_ms: u64) needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc, amber.host.Native } fails { LaunchError } {
+    ensure_with(root, socket, timeout_ms, { record =>
+        let started: Result<(), LaunchError> = try spawn_registered(record)
+        started
+    })?
+}

@@ -7,7 +7,7 @@ Package {
     // (build.sh). A Blood executable would end at the first trap of any thread.
     ffi: Ffi {
         symbols: ["amber_*", "blood_pty_*", "chmod", "getxattr", "kill", "setxattr"]
-        linux: Link { c_sources: ["host/shim.c", "pty/pty.c", "daemon/guard_shim.c", "daemon/run_shim.c"], c_flags: ["-std=c11", "-D_GNU_SOURCE", "-Wall", "-Wextra"] }
-        macos: Link { c_sources: ["host/shim.c", "pty/pty.c", "daemon/guard_shim.c", "daemon/run_shim.c"], c_flags: ["-std=c11", "-Wall", "-Wextra"] }
+        linux: Link { c_sources: ["host/shim.c", "pty/pty.c", "daemon/guard_shim.c", "daemon/run_shim.c", "cli/tty_shim.c", "cli/ctl_shim.c", "host/assets.c"], include_dirs: ["host"], c_flags: ["-std=c11", "-D_GNU_SOURCE", "-Wall", "-Wextra"] }
+        macos: Link { c_sources: ["host/shim.c", "pty/pty.c", "daemon/guard_shim.c", "daemon/run_shim.c", "cli/tty_shim.c", "cli/ctl_shim.c", "host/assets.c"], include_dirs: ["host"], c_flags: ["-std=c11", "-Wall", "-Wextra"] }
     }
 }

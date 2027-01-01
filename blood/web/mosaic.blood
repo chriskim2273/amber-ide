@@ -1,0 +1,538 @@
+//! Reads the desktop app's `ui-layout.json` sidecar and turns it into
+//! render-ready mosaic JSON for `amber web`. Read-only: this module never
+//! writes the sidecar.
+//!
+//! Only Unix is ported; the Windows file stamp of mosaic.rs is deferred.
+namespace amber.mosaic
+
+/// A node of the app's binary split tree. Mirrors `app/src/renderer/layout.ts`.
+/// The sidecar writes it internally tagged: `{"kind":"leaf","paneId":...}`.
+pub enum Node {
+    Leaf { pane_id: str },
+    Split { dir: str, ratio: f32, a: Box<Node>, b: Box<Node> },
+}
+
+pub struct FrozenEntry {
+    pub note: Option<str>
+}
+
+pub struct TabLayout {
+    pub tree: Option<Node>
+    pub label: Option<str>
+}
+
+pub struct WsLayout {
+    pub active_tab: u32
+    pub tabs: Map<str, TabLayout>
+    pub label: Option<str>
+    pub tab_order: Option<Vec<u32>>
+}
+
+/// The subset of the sidecar the mosaic needs.
+///
+/// `browsers`, `editors`, `fontSize` and `recentFiles` are deliberately NOT
+/// read: the mosaic renders no app-local panes, and `recentFiles` is a list of
+/// arbitrary host paths with no business crossing the web boundary.
+///
+/// `version` may be 1 or 2. Other or missing versions degrade to an empty
+/// layout rather than guessing.
+pub struct LayoutFile {
+    pub version: u32
+    pub active_workspace: u32
+    pub workspaces: Map<str, WsLayout>
+    pub frozen: Map<str, FrozenEntry>
+}
+
+/// The empty layout of `layoutFile.ts` `emptyLayout()`.
+pub fn LayoutFile.empty() -> LayoutFile {
+    LayoutFile { version: 1, active_workspace: 1, workspaces: Map.new<str, WsLayout>(), frozen: Map.new<str, FrozenEntry>() }
+}
+
+priv fn bounded_string(value: str) -> bool {
+    value.len() <= amber.layout_file.LAYOUT_MAX_STRING_BYTES
+}
+
+priv fn bounded_optional(value: Option<str>) -> bool {
+    match value {
+        .Some(s) => bounded_string(s),
+        .None => true,
+    }
+}
+
+/// Validate the parsed subset before any tree pruning or JSON projection.
+///
+/// The byte cap protects the file ingress; these structural caps protect the
+/// allocations and recursive work represented by a valid-sized file. It is
+/// separate from the reading so that `render` uses it too.
+pub fn validate_layout(layout: LayoutFile) -> bool {
+    if !(layout.version == 1 || layout.version == 2) || layout.workspaces.len() > amber.layout_file.LAYOUT_MAX_WORKSPACES || layout.frozen.len() > amber.layout_file.LAYOUT_MAX_MAP_ENTRIES {
+        return false
+    }
+    let nodes: u64 = 0
+    for ws_id in layout.workspaces.keys_view() {
+        let .Some(workspace) = layout.workspaces.get_view(ws_id) else {
+            return false
+        }
+        if !bounded_string(ws_id) || workspace.tabs.len() > amber.layout_file.LAYOUT_MAX_TABS_PER_WORKSPACE || !bounded_optional(workspace.label) {
+            return false
+        }
+        if workspace.tab_order is .Some(order) {
+            if order.len() > amber.layout_file.LAYOUT_MAX_TABS_PER_WORKSPACE {
+                return false
+            }
+        }
+        for tab_id in workspace.tabs.keys_view() {
+            let .Some(tab) = workspace.tabs.get_view(tab_id) else {
+                return false
+            }
+            if !bounded_string(tab_id) || !bounded_optional(tab.label) {
+                return false
+            }
+            if tab.tree is .Some(tree) {
+                if !validate_tree(tree, 1, mut nodes) {
+                    return false
+                }
+            }
+        }
+    }
+    for pane_id in layout.frozen.keys_view() {
+        let .Some(frozen) = layout.frozen.get_view(pane_id) else {
+            return false
+        }
+        if !bounded_string(pane_id) || !bounded_optional(frozen.note) {
+            return false
+        }
+    }
+    true
+}
+
+/// The recursion stops at the depth limit.
+priv fn validate_tree(node: Node, depth: u64, mut count: u64) -> bool {
+    if depth > amber.layout_file.LAYOUT_MAX_TREE_DEPTH {
+        return false
+    }
+    count += 1
+    if count > amber.layout_file.LAYOUT_MAX_TREE_NODES {
+        return false
+    }
+    match node {
+        .Leaf { pane_id } => bounded_string(pane_id),
+        .Split { dir, ratio, a, b } => {
+            // A comparison with NaN is false, and an infinity is out of range.
+            if !(dir == "h" || dir == "v") || !(ratio >= 0.0 && ratio <= 1.0) {
+                return false
+            }
+            validate_tree(a.view(), depth + 1, mut count) && validate_tree(b.view(), depth + 1, mut count)
+        }
+    }
+}
+
+/// Read `<root>/ui-layout.json`. A missing, unreadable or malformed sidecar is
+/// NOT an error: it degrades to empty, which renders as the equal-splits
+/// fallback the desktop app itself uses. Core rule #3: grouping must be
+/// reconstructable from session names alone.
+pub fn load(root: str) -> LayoutFile needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let read: Result<Option<str>, amber.layout_file.ReadError> = try amber.layout_file.read_bounded_regular_file(std.path.join(root, amber.layout_file.LAYOUT_FILE))
+    let text = match move read {
+        .Ok(found) => found,
+        .Err(_) => return LayoutFile.empty(),
+    }
+    let .Some(raw) = move text else {
+        return LayoutFile.empty()
+    }
+    let .Some(layout) = parse_layout(raw) else {
+        return LayoutFile.empty()
+    }
+    if !validate_layout(layout) {
+        return LayoutFile.empty()
+    }
+    layout
+}
+
+@derive(Copy, Eq)
+priv struct LayoutStamp {
+    len: u64
+    modified: i64
+    symlink: bool
+    regular: bool
+    dev: u64
+    ino: u64
+    ino_hi: u64
+}
+
+priv fn layout_stamp(path: str) -> Option<LayoutStamp> needs { std.sys.Fs } {
+    let found: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(path)
+    match move found {
+        .Ok(st) => .Some(LayoutStamp {
+            len: st.len,
+            modified: st.modified.ns,
+            symlink: st.kind is .Symlink,
+            regular: st.kind is .File,
+            dev: st.dev,
+            ino: st.inode,
+            ino_hi: st.inode_hi,
+        }),
+        .Err(_) => .None,
+    }
+}
+
+/// Poll-side cache for malformed or oversized sidecars. The shared loader still
+/// performs the authoritative descriptor checks whenever this stamp changes; an
+/// unchanged hostile file is not reparsed every second.
+pub struct LayoutCache {
+    priv stamp: Option<LayoutStamp>
+    priv layout: LayoutFile
+}
+
+pub fn LayoutCache.new() -> LayoutCache {
+    LayoutCache { stamp: .None, layout: LayoutFile.empty() }
+}
+
+pub fn LayoutCache.load(mut c: LayoutCache, root: str) -> LayoutFile needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let path = std.path.join(root, amber.layout_file.LAYOUT_FILE)
+    let stamp = layout_stamp(path)
+    if c.stamp == stamp {
+        return c.layout.clone()
+    }
+    let layout = load(root)
+    let settled = layout_stamp(path)
+    // An atomic writer can replace the path between the stamp and the
+    // descriptor read. Retry once when that happens, so that a fallback made
+    // from the old inode is not cached forever; bounded against a writer that
+    // keeps changing the file.
+    if settled != stamp {
+        layout = load(root)
+        settled = layout_stamp(path)
+    }
+    c.stamp = settled
+    c.layout = layout.clone()
+    layout
+}
+
+/// Digits-only `u32` parse. The plain parser accepts a leading `+`, which the
+/// JS grammar this mirrors (`^amber-(\d+)-...`) does not.
+priv fn num(s: str) -> Option<u32> {
+    if s.is_empty() {
+        return .None
+    }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+    }
+    u32_of(s)
+}
+
+/// `str::parse::<u32>`.
+priv fn u32_of(s: str) -> Option<u32> {
+    let parsed: Option<u64> = try std.num.parse_u64(s)
+    match parsed {
+        .Some(n) => if n <= 4294967295 { .Some((n & 4294967295).to_u32()) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn is_alnum(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+/// `amber-<ws>-<tab>-<ord>-<id>` to `(ws, tab, ord)`. Mirrors
+/// `app/src/shared/names.ts` exactly: a `browser-*`/`editor-*` id or a
+/// bare-`amber` `s<n>` name gives `.None`.
+pub fn parse_pane_name(name: str) -> Option<(u32, u32, u32)> {
+    if !name.starts_with("amber-") {
+        return .None
+    }
+    let rest = name[6..name.len()].clone()
+    let parts = rest.split("-")
+    if parts.len() != 4 {
+        return .None
+    }
+    let .Some(ws) = num(parts[0]) else {
+        return .None
+    }
+    let .Some(tab) = num(parts[1]) else {
+        return .None
+    }
+    let .Some(ord) = num(parts[2]) else {
+        return .None
+    }
+    let id = parts[3].clone()
+    if id.is_empty() {
+        return .None
+    }
+    for i in 0..id.len() {
+        if !is_alnum(id.byte(i)) {
+            return .None
+        }
+    }
+    .Some((ws, tab, ord))
+}
+
+/// Prune all non-live leaves in one walk; a split that loses one child is
+/// replaced by its surviving child. Only trees that passed `validate_layout`
+/// come here, so the recursion is bounded.
+priv fn prune_tree(n: Node, live: Set<str>) -> Option<Node> {
+    match n {
+        .Leaf { pane_id } => if live.contains(pane_id) { .Some(.Leaf { pane_id: pane_id.clone() }) } else { .None },
+        .Split { dir, ratio, a, b } => {
+            let x = prune_tree(a.view(), live)
+            let y = prune_tree(b.view(), live)
+            match move x {
+                .Some(first) => match move y {
+                    .Some(second) => .Some(.Split { dir: dir.clone(), ratio, a: Box.new(move first), b: Box.new(move second) }),
+                    .None => .Some(first),
+                },
+                .None => y,
+            }
+        }
+    }
+}
+
+priv fn leaves(n: Node, mut out: Set<str>) {
+    match n {
+        .Leaf { pane_id } => {
+            let _ = out.insert(pane_id.clone())
+        }
+        .Split { a, b, .. } => {
+            leaves(a.view(), mut out)
+            leaves(b.view(), mut out)
+        }
+    }
+}
+
+priv fn string_value(s: str) -> amber.json.Value {
+    .Str { v: s.clone() }
+}
+
+priv fn number_value(n: u32) -> amber.json.Value {
+    .Number { text: "$n" }
+}
+
+priv fn label_value(label: Option<str>) -> amber.json.Value {
+    match label {
+        .Some(s) => string_value(s),
+        .None => .Null,
+    }
+}
+
+priv fn leaf_value(pane_id: str) -> amber.json.Value {
+    let o = std.BTreeMap.new<str, amber.json.Value>()
+    o.insert("kind", string_value("leaf"))
+    o.insert("paneId", string_value(pane_id))
+    .Object { members: o }
+}
+
+priv fn split_value(dir: str, ratio: f32, move a: amber.json.Value, move b: amber.json.Value) -> amber.json.Value {
+    let o = std.BTreeMap.new<str, amber.json.Value>()
+    o.insert("a", move a)
+    o.insert("b", move b)
+    o.insert("dir", string_value(dir))
+    o.insert("kind", string_value("split"))
+    o.insert("ratio", .Number { text: std.json.encode(ratio.to_f64()) })
+    .Object { members: o }
+}
+
+priv fn node_value(n: Node) -> amber.json.Value {
+    match n {
+        .Leaf { pane_id } => leaf_value(pane_id),
+        .Split { dir, ratio, a, b } => split_value(dir, ratio, node_value(a.view()), node_value(b.view())),
+    }
+}
+
+/// The ids a map's keys name.
+priv fn numeric_ids(keys: [str], mut out: Vec<u32>) {
+    for key in keys {
+        if u32_of(key) is .Some(n) {
+            out.push(n)
+        }
+    }
+}
+
+priv fn sorted_unique(ids: Vec<u32>) -> Vec<u32> {
+    let all = ids.clone()
+    all.sort()
+    let out: Vec<u32> = []
+    for i in 0..all.len() {
+        if i == 0 || all[i] != all[i - 1] {
+            out.push(all[i])
+        }
+    }
+    out
+}
+
+/// `tabOrder` is the app's display order; anything it omits follows in numeric
+/// order (the app's own fallback).
+priv fn ordered(tabs: Vec<u32>, order: [u32]) -> Vec<u32> {
+    let known = Set.new<u32>()
+    for t in tabs {
+        let _ = known.insert(t)
+    }
+    let out: Vec<u32> = []
+    let placed = Set.new<u32>()
+    for t in order {
+        if known.contains(t) && placed.insert(t) {
+            out.push(t)
+        }
+    }
+    for t in tabs {
+        if !placed.contains(t) {
+            out.push(t)
+        }
+    }
+    out
+}
+
+/// One tab's tree: the sidecar's, pruned to the live sessions, plus the daemon
+/// sessions it never recorded. `names` are those of this tab, sorted.
+///
+/// A leaf the sidecar never recorded is appended by the desktop app's own rule
+/// (`reconcile` in `layout.ts`: `{dir:'h', ratio:0.66, a: tree, b: leaf}`), so
+/// that a reboot-restored or just-created pane does not look different there.
+priv fn tab_tree(recorded: Option<view TabLayout>, live: Set<str>, names: Vec<str>) -> Option<amber.json.Value> {
+    let placed = Set.new<str>()
+    let tree: Option<amber.json.Value> = .None
+    if recorded is .Some(tab) {
+        if tab.tree is .Some(root) {
+            if prune_tree(root, live) is .Some(kept) {
+                leaves(kept, mut placed)
+                tree = .Some(node_value(kept))
+            }
+        }
+    }
+    for name in names {
+        if !placed.contains(name) {
+            let leaf = leaf_value(name)
+            tree = match move tree {
+                .Some(t) => .Some(split_value("h", 0.66, move t, move leaf)),
+                .None => .Some(leaf),
+            }
+        }
+    }
+    tree
+}
+
+priv fn tab_key(ws: u32, tab: u32) -> str {
+    "$ws.$tab"
+}
+
+/// Build the render-ready mosaic for the browser.
+///
+/// The prune rule is a property of the daemon's session list (drop any leaf
+/// that is not a live daemon session), never a list of known id prefixes. That
+/// is why a future app-local pane kind needs no change here.
+pub fn render(f: LayoutFile, sessions: [amber.proto.SessionInfo]) -> amber.json.Value {
+    // The fallback holds even for a caller that bypasses `load`.
+    if !validate_layout(f) {
+        return render_valid(LayoutFile.empty(), sessions)
+    }
+    render_valid(f, sessions)
+}
+
+priv fn render_valid(f: LayoutFile, sessions: [amber.proto.SessionInfo]) -> amber.json.Value {
+    // Every daemon session whose name parses as a pane, grouped by (ws, tab).
+    let by_tab = Map.new<str, Vec<str>>()
+    let pane_ws: Vec<u32> = []
+    let pane_tabs = Map.new<u32, Vec<u32>>()
+    let live = Set.new<str>()
+    for i in 0..sessions.len() {
+        let name = sessions[i].name.clone()
+        let .Some((ws, tab, _ord)) = parse_pane_name(name) else {
+            continue
+        }
+        let key = tab_key(ws, tab)
+        let names = by_tab.remove(key) ?? Vec.new<str>()
+        if names.len() == 0 {
+            let tabs = pane_tabs.remove(ws) ?? Vec.new<u32>()
+            tabs.push(tab)
+            pane_tabs.insert(ws, move tabs)
+            pane_ws.push(ws)
+        }
+        names.push(name.clone())
+        by_tab.insert(move key, move names)
+        let _ = live.insert(move name)
+    }
+
+    // Every (ws, tab) mentioned by either source.
+    let ws_ids: Vec<u32> = pane_ws.clone()
+    numeric_ids(f.workspaces.keys_view(), mut ws_ids)
+
+    let out_ws: Vec<amber.json.Value> = []
+    for ws in sorted_unique(ws_ids) {
+        let recorded = f.workspaces.get_view("$ws")
+        let tab_ids: Vec<u32> = []
+        if recorded is .Some(w) {
+            numeric_ids(w.tabs.keys_view(), mut tab_ids)
+        }
+        if pane_tabs.get_view(ws) is .Some(tabs) {
+            for i in 0..tabs.len() {
+                tab_ids.push(tabs[i])
+            }
+        }
+        let tabs = sorted_unique(tab_ids)
+        if recorded is .Some(w) {
+            if w.tab_order is .Some(order) {
+                tabs = ordered(tabs, order)
+            }
+        }
+
+        let out_tabs: Vec<amber.json.Value> = []
+        for tab in tabs {
+            let layout: Option<view TabLayout> = match recorded {
+                .Some(w) => w.tabs.get_view("$tab"),
+                .None => .None,
+            }
+            // Deterministic order for appended panes (sessions arrive
+            // unordered).
+            let names = by_tab.remove(tab_key(ws, tab)) ?? Vec.new<str>()
+            names.sort()
+            let .Some(tree) = tab_tree(layout, live, names) else {
+                continue
+            }
+            let label: Option<str> = match layout {
+                .Some(t) => t.label.clone(),
+                .None => .None,
+            }
+            let o = std.BTreeMap.new<str, amber.json.Value>()
+            o.insert("label", label_value(label))
+            o.insert("tab", number_value(tab))
+            o.insert("tree", move tree)
+            out_tabs.push(.Object { members: o })
+        }
+
+        if out_tabs.len() == 0 {
+            continue
+        }
+        let label: Option<str> = .None
+        let active: u32 = 0
+        if recorded is .Some(w) {
+            label = w.label.clone()
+            active = w.active_tab
+        }
+        let o = std.BTreeMap.new<str, amber.json.Value>()
+        o.insert("activeTab", number_value(active))
+        o.insert("label", label_value(label))
+        o.insert("tabs", .List { items: out_tabs })
+        o.insert("ws", number_value(ws))
+        out_ws.push(.Object { members: o })
+    }
+
+    // Names only, never the `note` strings: a note is arbitrary user text with
+    // the same "no reason to cross the web boundary" argument as `recentFiles`.
+    let frozen: Vec<str> = []
+    for name in f.frozen.keys_view() {
+        frozen.push(name.clone())
+    }
+    frozen.sort()
+    let names: Vec<amber.json.Value> = []
+    for name in frozen {
+        names.push(string_value(name))
+    }
+
+    let o = std.BTreeMap.new<str, amber.json.Value>()
+    o.insert("activeWorkspace", number_value(f.active_workspace))
+    o.insert("frozen", .List { items: names })
+    o.insert("workspaces", .List { items: out_ws })
+    .Object { members: o }
+}

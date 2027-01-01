@@ -1,0 +1,393 @@
+/// Plain HTTP on 127.0.0.1 and short-lived programs, shared by the ctl commands
+/// and the router surface of `amber web`.
+namespace amber.loopback
+
+/// Rust reads a reply without a bound. A broken server must not use up memory.
+priv const MAX_REPLY: u64 = 33554432
+
+/// A connection to 127.0.0.1. Every read and write has its own deadline, as a
+/// socket timeout does.
+pub linear struct Conn {
+    priv fd: std.os.Fd
+    priv timeout_ms: u64
+}
+
+pub fn Conn.open(port: u16, timeout_ms: u64) -> Conn needs { std.sys.Net } fails { amber.Error } {
+    let address = std.sys.SocketAddr.localhost(port)
+    let dialled: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(address, .None)
+    match move dialled {
+        .Ok(fd) => {
+            let set: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(fd, true)
+            if set is .Err(e) {
+                std.sys.Net.close_quiet(move fd)
+                fail amber.Error { message: os_message(e) }
+            }
+            Conn { fd: move fd, timeout_ms }
+        }
+        .Err(e) => fail amber.Error { message: os_message(e) },
+    }
+}
+
+/// A Unix socket, with the same deadlines.
+pub fn Conn.open_unix(path: str, timeout_ms: u64) -> Conn needs { std.sys.Unix, std.sys.Net } fails { amber.Error } {
+    let dialled: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.connect(path)
+    match move dialled {
+        .Ok(fd) => {
+            let set: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(fd, true)
+            if set is .Err(e) {
+                std.sys.Net.close_quiet(move fd)
+                fail amber.Error { message: os_message(e) }
+            }
+            Conn { fd: move fd, timeout_ms }
+        }
+        .Err(e) => fail amber.Error {
+            // Rust refuses a path that does not fit the address before it asks
+            // the system.
+            message: if path.len() >= 108u64 { "path must be shorter than SUN_LEN" } else { os_message(e) },
+        },
+    }
+}
+
+pub fn Conn.send_bytes(c: Conn, bytes: [u8]) needs { std.sys.Net, std.os.Libc, std.sys.Clock } fails { amber.Error } {
+    let copy = std.bytes.Bytes.with_capacity(bytes.len)
+    copy.push_bytes(bytes)
+    amber.daemon.write_bounded(c.fd.borrow().raw_fd(), copy, c.timeout_ms)?
+}
+
+/// `read_exact`: fails when the peer stops first or stays silent too long. The
+/// caller bounds `len` before it asks.
+pub fn Conn.read_exact(c: Conn, len: u64) -> Vec<u8> needs { std.sys.Net, std.os.Libc } fails { amber.Error } {
+    let raw = c.fd.borrow().raw_fd()
+    let got = std.bytes.Bytes.new()
+    while got.len() < len {
+        let read: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(c.fd, mut got, len - got.len())
+        match read {
+            .Ok(n) => if n == 0u64 {
+                fail amber.Error { message: "failed to fill whole buffer" }
+            },
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) {
+                    fail amber.Error { message: os_message(e) }
+                }
+                if !wait_readable(raw, c.timeout_ms) {
+                    fail amber.Error { message: "Resource temporarily unavailable (os error 11)" }
+                }
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move got)
+}
+
+pub fn Conn.close(move c: Conn) needs { std.sys.Net } {
+    let Conn { fd, timeout_ms: _ } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn Conn.send(c: Conn, text: str) needs { std.sys.Net, std.os.Libc, std.sys.Clock } fails { amber.Error } {
+    let bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(text))
+    amber.daemon.write_bounded(c.fd.borrow().raw_fd(), bytes, c.timeout_ms)?
+}
+
+/// Everything up to the end of the stream, which has to be UTF-8.
+pub fn Conn.read_all(c: Conn) -> str needs { std.sys.Net, std.os.Libc } fails { amber.Error } {
+    let raw = c.fd.borrow().raw_fd()
+    let reply = std.bytes.Bytes.new()
+    loop {
+        let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(c.fd, mut reply, 65536u64)
+        match got {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break
+                }
+                if reply.len() > MAX_REPLY {
+                    fail amber.Error { message: "the reply is too large" }
+                }
+            }
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) {
+                    fail amber.Error { message: os_message(e) }
+                }
+                if !wait_readable(raw, c.timeout_ms) {
+                    fail amber.Error { message: "Resource temporarily unavailable (os error 11)" }
+                }
+            }
+        }
+    }
+    reply.to_str() catch {
+        std.Malformed { .. } => fail amber.Error { message: "stream did not contain valid UTF-8" }
+    }
+}
+
+priv fn wait_readable(raw: i32, timeout_ms: u64) -> bool needs { std.os.Libc } {
+    let bound: i32 = if timeout_ms > 2_000_000_000u64 { -1i32 } else { timeout_ms.to_i32() }
+    // 0 is the timeout. An interrupted wait is looked at again by the next read.
+    std.os.term_poll(raw, std.os.POLLIN, bound) != 0i32
+}
+
+/// An OS error as Rust words it where the number is known.
+pub fn os_message(e: std.sys.IoError) -> str {
+    amber.os_error_text(e)
+}
+
+/// The second white-space separated word of a reply: its status code.
+pub fn status_of(reply: str) -> Option<u16> {
+    let words: u64 = 0
+    let start: u64 = 0
+    let inside = false
+    let i: u64 = 0
+    let end = reply.len()
+    while i <= end {
+        let space = i == end || is_blank(reply.byte(i))
+        if !space && !inside {
+            inside = true
+            start = i
+        } else if space && inside {
+            inside = false
+            words += 1u64
+            if words == 2u64 {
+                return code_of(reply[start..i])
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn is_blank(b: u8) -> bool {
+    b == ' ' || (b >= 9u8 && b <= 13u8)
+}
+
+priv fn code_of(word: str) -> Option<u16> {
+    // Rust's integer parser takes a leading `+`.
+    let digits: str = (word.strip_prefix("+") ?? word).clone()
+    if digits.is_empty() {
+        return .None
+    }
+    let n: u64 = 0
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        n = n * 10u64 + (b - '0').to_u64()
+        if n > 65535u64 {
+            return .None
+        }
+    }
+    .Some(n.to_u16())
+}
+
+/// `raw.split("\r\n\r\n").nth(1)`: what stands between the first and second
+/// empty line.
+pub fn body_of(reply: str) -> Option<str> {
+    let parts = reply.split("\r\n\r\n")
+    let second: Option<str> = parts.get_cloned(1u64)
+    second
+}
+
+/// What a program that ran to its end left behind.
+pub struct Ran {
+    pub success: bool
+    /// `ExitStatus` as Rust prints it.
+    pub status: str
+    pub stdout: str
+    pub stderr: str
+}
+
+pub enum RunError {
+    /// The program is not on PATH.
+    NotFound
+    Failed { message: str }
+}
+
+pub fn RunError.message(e: RunError) -> str {
+    match e {
+        .NotFound => "No such file or directory (os error 2)",
+        .Failed { message } => message.clone(),
+    }
+}
+
+/// `Command::output`: no input, both streams captured.
+pub fn output(program: str, args: [str]) -> Result<Ran, RunError> needs { std.sys.Process } {
+    let command = std.sys.command(program)
+    for i in 0..args.len() {
+        command.args.push(args[i].clone())
+    }
+    let ran: Result<std.sys.BytesOutput, std.sys.IoError> = try std.sys.run_bytes(command, 0)
+    match move ran {
+        .Ok(out) => .Ok(Ran {
+            success: succeeded(out.status),
+            status: status_text(out.status),
+            stdout: std.text.from_utf8_lossy(out.stdout.view_of()),
+            stderr: std.text.from_utf8_lossy(out.stderr.view_of()),
+        }),
+        .Err(e) => .Err(run_error(e)),
+    }
+}
+
+/// `Command::status`: the program shares our terminal.
+pub fn status(program: str, args: [str]) -> Result<Ran, RunError> needs { std.sys.Process } {
+    let command = std.sys.command(program)
+    for i in 0..args.len() {
+        command.args.push(args[i].clone())
+    }
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Inherit
+    options.stdout = .Inherit
+    options.stderr = .Inherit
+    let started: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(command, options)
+    match move started {
+        .Ok(child) => {
+            let waited: Result<std.sys.Exit, std.sys.IoError> = try child.wait()
+            match move waited {
+                .Ok(exit) => .Ok(Ran { success: succeeded(exit), status: status_text(exit), stdout: "", stderr: "" }),
+                .Err(e) => .Err(.Failed { message: os_message(e) }),
+            }
+        }
+        .Err(e) => .Err(run_error(e)),
+    }
+}
+
+priv fn run_error(e: std.sys.IoError) -> RunError {
+    match e.kind {
+        .NotFound => .NotFound,
+        _ => .Failed { message: os_message(e) },
+    }
+}
+
+priv fn succeeded(status: std.sys.Exit) -> bool {
+    match status {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+priv fn status_text(status: std.sys.Exit) -> str {
+    match status {
+        .Code { code } => "exit status: $code",
+        .Signal { number } => "signal: $number${signal_name(number)}",
+        .Unknown => "unknown exit status",
+    }
+}
+
+priv fn signal_name(number: u8) -> str {
+    match number {
+        1u8 => " (SIGHUP)",
+        2u8 => " (SIGINT)",
+        9u8 => " (SIGKILL)",
+        15u8 => " (SIGTERM)",
+        _ => "",
+    }
+}
+
+/// `serde_json` string literal.
+pub fn json_str(s: str) -> str {
+    amber.json.string(s).to_compact()
+}
+
+/// `std::env::current_exe`.
+pub fn current_exe() -> str needs { std.os.Libc } fails { amber.Error } {
+    let .Some(target) = amber.procinfo.read_link("/proc/self/exe") else {
+        fail amber.Error { message: "cannot read the current executable path" }
+    }
+    std.text.from_utf8_lossy(target.view_of())
+}
+
+/// Create or truncate `path` with its parent directory, as the unit writers do:
+/// `create_dir_all` and `fs::write`.
+pub fn write_with_parent(path: str, text: str) needs { std.sys.Fs } fails { amber.Error } {
+    try {
+        let parent: Option<str> = match try std.path.parent(path) {
+            .Ok(dir) => .Some(dir.clone()),
+            .Err(_) => .None,
+        }
+        if parent is .Some(dir) {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        let bytes = std.bytes.of_str(text)
+        amber.platform.write_file(path, bytes.view_of())?
+    } catch {
+        std.sys.IoError { kind, path: at } => fail amber.Error { message: os_message(std.sys.IoError { kind, path: at }) }
+    }
+}
+
+/// Whether anything stands at `path`, following links.
+pub fn exists(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok()
+}
+
+/// `fs::create_dir_all`.
+pub fn make_dirs(path: str) needs { std.sys.Fs } fails { amber.Error } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        std.sys.IoError { kind, path: at } => fail amber.Error { message: os_message(std.sys.IoError { kind, path: at }) }
+    }
+}
+
+/// `lstat` (or `stat` when `follow`) with the owner, which `std.sys.Stat` lacks.
+pub fn stat_raw(path: str, follow: bool) -> Result<std.sys.CStat, std.os.Errno> needs { std.os.Libc } {
+    // The directory is only used for a relative path, and is not owned.
+    let cwd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    let bytes: [u8] = path
+    let flags: i32 = if follow { 0i32 } else { std.os.AT_SYMLINK_NOFOLLOW }
+    let found: Result<std.sys.CStat, std.os.Errno> = try cwd.fstatat_bytes(bytes, flags)
+    let _ = cwd.into_raw()
+    found
+}
+
+/// An OS error number as Rust words it, for the ones a path can give.
+pub fn errno_message(code: i32) -> str {
+    match code {
+        2i32 => "No such file or directory (os error 2)",
+        13i32 => "Permission denied (os error 13)",
+        20i32 => "Not a directory (os error 20)",
+        40i32 => "Too many levels of symbolic links (os error 40)",
+        _ => "os error $code",
+    }
+}
+
+/// An already connected socket that is read without blocking.
+pub fn Conn.from_fd(move fd: std.os.Fd, timeout_ms: u64) -> Conn {
+    Conn { fd: move fd, timeout_ms }
+}
+
+/// One read of at most `max` bytes. `None` when nothing came in `wait_ms`, 0 at
+/// the end of the stream.
+pub fn Conn.read_chunk(c: Conn, mut into: std.bytes.Bytes, max: u64, wait_ms: u64) -> Option<u64> needs { std.sys.Net, std.os.Libc } fails { amber.Error } {
+    let raw = c.fd.borrow().raw_fd()
+    let waited: bool = false
+    loop {
+        let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(c.fd, mut into, max)
+        match got {
+            .Ok(n) => return .Some(n),
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) {
+                    fail amber.Error { message: os_message(e) }
+                }
+                if waited || !wait_readable(raw, wait_ms) {
+                    return .None
+                }
+                waited = true
+            }
+        }
+    }
+}
+
+test "unix_socket_errors_read_as_rust_writes_them" {
+    assert os_message(std.sys.io_of(104i32, "")) == "Connection reset by peer (os error 104)"
+    provide { std.sys.Host, std.os.Libc } {
+        let long = "/tmp/"
+        for _i in 0..120u64 {
+            long.push("x")
+        }
+        let opened: Result<Conn, amber.Error> = try Conn.open_unix(long, 100u64)
+        match move opened {
+            .Ok(made) => {
+                made.close()
+                assert false
+            }
+            .Err(e) => assert e.message == "path must be shorter than SUN_LEN",
+        }
+    }
+}

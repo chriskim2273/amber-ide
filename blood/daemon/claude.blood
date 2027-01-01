@@ -139,7 +139,7 @@ pub fn settings_path(root: str, session_name: str) -> str {
 }
 
 priv fn io_error(e: std.sys.IoError) -> amber.Error {
-    amber.Error { message: "${e}" }
+    amber.Error { message: amber.os_error_text(e) }
 }
 
 /// `{"hooks":[{"type":"command","command":<hook_command>}]}`.

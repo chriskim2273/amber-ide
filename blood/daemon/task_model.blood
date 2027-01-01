@@ -4,53 +4,26 @@ namespace amber.task_model
 /// Five minutes at one point every five seconds.
 const HISTORY_POINTS: u64 = 60
 
-fn is_agent(comm: str) -> bool {
-    for i in 0..amber.manager.AGENT_PROCESS_NAMES.len {
-        if comm == amber.manager.AGENT_PROCESS_NAMES[i] {
-            return true
-        }
-    }
-    amber.muse.is_muse_process(comm)
-}
-
-/// The agent `amber run` started (`pane_jobs::supervised_agent`), by position.
-/// `amber run` itself lives outside the workload. A process whose parent is
-/// elsewhere for any other reason lost its parent: it's a job, not the agent.
-/// TODO(port): call `amber.pane_jobs` once it has this function.
+/// Where in `members` the agent is that `amber run` started
+/// (`pane_jobs::supervised_agent`, which reads another record of a process).
 fn supervised_agent(session_pid: u32, members: [amber.proc_facts.ProcSample]) -> Option<u64> {
-    let child: Option<u64> = .None
+    let jobs: Vec<amber.pane_jobs.JobProcess> = Vec.with_capacity(members.len)
     for i in 0..members.len {
-        if members[i].pid == session_pid {
-            return .None
-        }
-        if child.is_none() && members[i].ppid == session_pid {
-            child = .Some(i)
-        }
-    }
-    let .Some(at) = child else { return .None }
-    if is_agent(members[at].name) {
-        return .Some(at)
-    }
-    // Some agents are installed as a small script that starts the real one.
-    let table: Vec<amber.procinfo.ProcEntry> = Vec.with_capacity(members.len)
-    for i in 0..members.len {
-        table.push(amber.procinfo.ProcEntry {
+        jobs.push(amber.pane_jobs.JobProcess {
             pid: members[i].pid,
             ppid: members[i].ppid,
+            start_time: 0u64,
             comm: members[i].name.clone(),
             rss_kb: members[i].rss_kb,
         })
     }
-    let index = amber.procinfo.ProcessIndex.new(table.view_of())
-    let nearest = index.nearest_matching_descendant(members[at].pid) { comm => is_agent(comm) }
-    if nearest is .Some((agent, _)) {
-        for i in 0..members.len {
-            if members[i].pid == agent {
-                return .Some(i)
-            }
+    let .Some(agent) = amber.pane_jobs.supervised_agent(session_pid, jobs.view_of()) else { return .None }
+    for i in 0..members.len {
+        if members[i].pid == agent.pid {
+            return .Some(i)
         }
     }
-    .Some(at)
+    .None
 }
 
 /// The shell or the agent a pane exists for. `amber run` isn't one of the

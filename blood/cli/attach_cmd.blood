@@ -1,0 +1,300 @@
+/// `amber attach [name|slot]` and bare `amber`.
+namespace amber.attach
+
+const DAEMON_REPLY_TIMEOUT_MS: u64 = 5000u64
+
+// A pty master is not involved: standard input is the user's terminal.
+fn fail_line(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Error: $message")
+    1u8
+}
+
+/// A connection for questions and answers, with Rust's five seconds per reply.
+struct Asking {
+    fd: i32
+    decoder: amber.proto.Decoder
+    timer: std.time.Timer
+}
+
+/// `connect_daemon` of main.rs.
+fn Asking.connect(socket: str) -> Asking needs { amber.tty.Sys, std.sys.Clock } fails { amber.Error } {
+    let connected: Result<i32, amber.Error> = try amber.tty.connect(socket)
+    match connected {
+        .Ok(fd) => Asking { fd, decoder: amber.proto.Decoder.new(), timer: std.time.Timer.start() },
+        .Err(e) => fail amber.Error {
+            message: "cannot reach the amber daemon at $socket (${e.message}) — is it running? start it with `amber daemon` or the systemd/launchd service",
+        },
+    }
+}
+
+fn Asking.send(a: Asking, move message: amber.proto.ControlMsg) needs { amber.tty.Sys } fails { amber.Error } {
+    let bytes = amber.proto.encode(amber.proto.Frame.Control(move message))
+    amber.tty.write_all(a.fd, bytes.view_of())?
+}
+
+/// The next control message; frames of another kind are skipped.
+fn Asking.next(mut a: Asking) -> amber.proto.ControlMsg needs { amber.tty.Sys, std.sys.Clock } fails { amber.Error } {
+    let buf: Vec<u8> = Vec.filled<u8>(8192, 0u8)
+    loop {
+        if a.decoder.next_frame()? is .Some(frame) {
+            if move frame is .Control(message) {
+                return message
+            }
+            continue
+        }
+        let spent = a.timer.elapsed_ms()
+        if spent >= DAEMON_REPLY_TIMEOUT_MS {
+            fail amber.Error { message: "timed out waiting for the daemon's reply" }
+        }
+        let ready = amber.tty.Sys.wait(a.fd, -1i32, (DAEMON_REPLY_TIMEOUT_MS - spent).to_i32())
+        if ready < 0i32 {
+            fail amber.tty.error_of(ready)
+        }
+        if (ready & 1i32) == 0i32 {
+            continue
+        }
+        let n = amber.tty.read_some(a.fd, mut buf)?
+        if n == 0u64 {
+            fail amber.Error { message: "daemon closed the connection before replying" }
+        }
+        a.decoder.feed(buf.view_of()[0u64..n])
+    }
+}
+
+fn Asking.close(a: Asking) needs { amber.tty.Sys } {
+    amber.tty.Sys.close(a.fd)
+}
+
+fn Asking.sessions(mut a: Asking) -> Vec<amber.proto.SessionInfo> needs { amber.tty.Sys, std.sys.Clock } fails { amber.Error } {
+    a.send(amber.proto.ControlMsg.ListSessionsDetailed)?
+    loop {
+        match move a.next()? {
+            .Sessions { sessions } => return sessions,
+            _ => {}
+        }
+    }
+}
+
+/// The target session and whether it is a shell. An unknown name is left for
+/// the daemon to refuse, and taken to be a shell.
+fn resolve_target(socket: str, move name: Option<str>) -> (str, bool) needs { amber.tty.Sys, std.sys.Clock } fails { amber.Error } {
+    let asking = Asking.connect(socket)?
+    defer { asking.close() }
+    let sessions = asking.sessions()?
+    match move name {
+        .Some(n) => {
+            // A number is a slot; amber's names are never bare numbers.
+            if parse_u32(n) is .Some(slot) {
+                let .Some(i) = pick_by_slot(sessions.view_of(), slot) else {
+                    fail amber.Error { message: "no session with slot $slot (see `amber ls`)" }
+                }
+                return (sessions[i].name.clone(), sessions[i].kind == "shell")
+            }
+            let is_shell = true
+            for i in 0..sessions.len() {
+                if sessions[i].name == n {
+                    is_shell = sessions[i].kind == "shell"
+                    break
+                }
+            }
+            (n, is_shell)
+        }
+        .None => {
+            let .Some(i) = pick_newest(sessions.view_of()) else {
+                fail amber.Error { message: "no live sessions to attach" }
+            }
+            (sessions[i].name.clone(), sessions[i].kind == "shell")
+        }
+    }
+}
+
+// An empty AMBER_SESSION counts as unset.
+fn refused_nesting(force: bool) -> bool needs { std.sys.Env, std.sys.Stdio } {
+    let session: Option<str> = match std.sys.Env.var("AMBER_SESSION") {
+        .Some(s) => if s.is_empty() { .None } else { .Some(s.clone()) },
+        .None => .None,
+    }
+    if nest_refusal(session, force) is .Some(message) {
+        std.sys.Stdio.eprintln("[amber] $message")
+        return true
+    }
+    false
+}
+
+fn chosen_prefix(no_prefix: bool) -> Option<u8> needs { std.sys.Env, std.sys.Stdio } {
+    let resolved = resolve_prefix(no_prefix, std.sys.Env.var("AMBER_PREFIX"))
+    if resolved.warning is .Some(warning) {
+        std.sys.Stdio.eprintln("[amber] $warning")
+    }
+    resolved.prefix
+}
+
+/// Whether `AMBER_ALLOW_NEST` is set.
+fn nest_allowed() -> bool needs { std.sys.Env } {
+    let value: Result<Option<str>, std.Malformed> = try std.sys.Env.var_strict("AMBER_ALLOW_NEST")
+    match value {
+        .Ok(found) => found is .Some(_),
+        // Set, to something that is not UTF-8.
+        .Err(_) => true,
+    }
+}
+
+/// `amber attach`. Answers the exit status.
+pub fn run_attach(socket: str, move name: Option<str>, no_prefix: bool, no_status: bool, force: bool) -> u8 needs {
+    amber.tty.Sys, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+} {
+    // Two stacked raw clients would fight over the detach prefix.
+    let forced = force || nest_allowed()
+    if refused_nesting(forced) {
+        return 1u8
+    }
+    let prefix = chosen_prefix(no_prefix)
+    let target: Result<(str, bool), amber.Error> = try resolve_target(socket, move name)
+    match target {
+        // The bar is for shells only: a full-screen program (an agent) lives on
+        // the alternate screen, which this client can't see from its history.
+        .Ok(found) => attach(socket, found.0, prefix, !no_status && found.1),
+        .Err(e) => fail_line(e.message),
+    }
+}
+
+/// `amber` without a command: a new shell session here, then attach to it, as
+/// typing `tmux` does.
+pub fn run_new(socket: str) -> u8 needs {
+    amber.tty.Sys, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs,
+} {
+    let forced = nest_allowed()
+    if refused_nesting(forced) {
+        return 1u8
+    }
+    let made: Result<str, amber.Error> = try create_next(socket)
+    let name = match made {
+        .Ok(n) => n.clone(),
+        .Err(e) => return fail_line(e.message),
+    }
+    let prefix = chosen_prefix(false)
+    attach(socket, name, prefix, true)
+}
+
+fn create_next(socket: str) -> str needs { amber.tty.Sys, std.sys.Clock, std.sys.Fs } fails { amber.Error } {
+    let listing = Asking.connect(socket)?
+    defer { listing.close() }
+    listing.send(amber.proto.ControlMsg.ListSessions)?
+    let existing: Vec<str> = []
+    loop {
+        if move listing.next()? is .SessionList { names } {
+            existing = names.clone()
+            break
+        }
+    }
+    let name = next_session_name(existing.view_of())
+    let here: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(".")
+    let cwd = match move here {
+        .Ok(dir) => dir,
+        .Err(_) => ".",
+    }
+    let creating = Asking.connect(socket)?
+    defer { creating.close() }
+    let wanted = name.clone()
+    creating.send(amber.proto.ControlMsg.Create { name: wanted, cwd: move cwd, kind: "shell", title: .None })?
+    loop {
+        match move creating.next()? {
+            .Created { name: acked } => {
+                if acked == name {
+                    return name
+                }
+            }
+            .Error { msg } => fail amber.Error { message: "create failed: $msg" },
+            _ => {}
+        }
+    }
+}
+
+/// Attaches `name` and passes the terminal through until input ends, the
+/// socket closes or the session's child exits.
+pub fn attach(socket: str, name: str, prefix: Option<u8>, want_bar: bool) -> u8 needs {
+    amber.tty.Sys, std.sys.Stdio,
+} {
+    let connected: Result<i32, amber.Error> = try amber.tty.connect(socket)
+    let sock = match connected {
+        .Ok(fd) => fd,
+        .Err(e) => return fail_line("cannot reach the amber daemon at $socket (${e.message}) — is it running?"),
+    }
+    defer { amber.tty.Sys.close(sock) }
+    let handled = amber.tty.Sys.signals(0i32)
+    if handled != 0i32 {
+        return fail_line(amber.tty.error_of(handled).message)
+    }
+    let is_tty = amber.tty.Sys.isatty(0i32) != 0i32
+    // Decoration only on a real terminal; the title always, the bar when the
+    // caller allows it.
+    let ui = if is_tty {
+        let hint: Option<str> = match prefix {
+            .Some(p) => .Some(prefix_key_name(p)),
+            .None => .None,
+        }
+        StatusUi { title: true, bar: want_bar, hint: move hint }
+    } else {
+        StatusUi.none()
+    }
+    // Before raw mode, on standard error, so it never mixes with the replay.
+    if is_tty {
+        match prefix {
+            .Some(p) => std.sys.Stdio.eprintln("[amber] attached to $name — ${prefix_key_name(p)} d to detach"),
+            .None => std.sys.Stdio.eprintln("[amber] attached to $name — close the terminal to detach"),
+        }
+        let raw = amber.tty.Sys.raw()
+        if raw != 0i32 {
+            return fail_line(amber.tty.error_of(raw).message)
+        }
+    }
+    let ended: Result<ClientEnd, amber.Error> = try pump(sock, name, prefix, ui)
+    // The decoration goes first, on every way out, then raw mode.
+    teardown(ui)
+    amber.tty.Sys.arm([])
+    amber.tty.Sys.cooked()
+    match ended {
+        .Err(e) => fail_line(e.message),
+        .Ok(end) => match end {
+            .StdinEof => 0u8,
+            .Detached => {
+                std.sys.Stdio.eprintln("[amber] detached from $name")
+                0u8
+            }
+            .SocketClosed => {
+                std.sys.Stdio.eprintln("[amber] daemon closed the connection")
+                0u8
+            }
+            .SessionExit(code) => {
+                std.sys.Stdio.eprintln("[amber] session $name ended (exit code $code)")
+                0u8
+            }
+            // Refused (no such session): a typo must not look like success.
+            .Rejected(msg) => {
+                std.sys.Stdio.eprintln("[amber] $msg")
+                1u8
+            }
+        },
+    }
+}
+
+/// The loop on the real terminal. Keeps the C side's copy of what undoes the
+/// decoration up to date, for a signal or a trap.
+fn pump(sock: i32, name: str, prefix: Option<u8>, ui: StatusUi) -> ClientEnd needs { amber.tty.Sys } fails { amber.Error } {
+    let (_, rows) = amber.tty.current_size()
+    let undo = restore_bytes(ui, rows)
+    amber.tty.Sys.arm(undo.view_of())
+    let own = StatusUi { title: ui.title, bar: ui.bar, hint: ui.hint.clone() }
+    let c = Client.start(sock, 0i32, Output.to(1i32), name, prefix, move own)?
+    loop {
+        let winch = amber.tty.Sys.take_winch() != 0i32
+        let end = c.turn(winch)?
+        if end is .Some(found) {
+            return found
+        }
+        if winch {
+            let fresh = restore_bytes(c.ui, c.rows)
+            amber.tty.Sys.arm(fresh.view_of())
+        }
+    }
+}

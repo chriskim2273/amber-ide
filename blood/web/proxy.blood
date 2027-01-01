@@ -1,0 +1,295 @@
+/// `/api/router/*`, `/api/browser/*` and the clipboard image upload.
+namespace amber.web
+
+priv fn router_err(fd: i32, err: amber.router_ops.OpsError) needs { std.sys.Net, std.os.Libc } fails { amber.Error } {
+    let status: str = match err.status {
+        400u16 => "400 Bad Request",
+        404u16 => "404 Not Found",
+        501u16 => "501 Not Implemented",
+        502u16 => "502 Bad Gateway",
+        503u16 => "503 Service Unavailable",
+        _ => if err.status >= 500u16 { "500 Internal Server Error" } else { "400 Bad Request" },
+    }
+    let o: Obj = Obj.new()
+    o.flag("ok", false)
+    o.text("error", err.message)
+    respond_json(fd, status, (move o).json())?
+}
+
+/// Behind the same cookie as `/api/sessions`. The router's bearer token is
+/// loaded here and never sent to the browser; keys only on the reveal GET.
+pub fn router_route(fd: i32, req: Request, path: str, query: str, served: Served) needs {
+    std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.os.Libc,
+} fails { amber.Error } {
+    let port: u16 = amber.routerctl.DEFAULT_PORT
+    match path {
+        "/api/router/status" => respond_json(fd, "200 OK", amber.router_ops.status_json(served.root, port))?,
+        "/api/router/slots" => {
+            let done: Result<str, amber.router_ops.OpsError> = if req.method == "GET" {
+                try amber.router_ops.slots_json(served.root, port)
+            } else {
+                let text: Result<str, std.Malformed> = try std.text.from_utf8(req.body)
+                let body: str = match move text {
+                    .Ok(t) => move t,
+                    .Err(_) => "",
+                }
+                try amber.router_ops.set_slots(served.root, port, body)
+            }
+            match move done {
+                .Ok(out) => respond_json(fd, "200 OK", out)?,
+                .Err(e) => router_err(fd, e)?,
+            }
+        }
+        "/api/router/key" => {
+            let name: str = amber.router_ops.query_param(query, "name") ?? ""
+            let done: Result<str, amber.router_ops.OpsError> = try amber.router_ops.reveal_key(served.root, port, name)
+            match move done {
+                .Ok(key) => {
+                    let o: Obj = Obj.new()
+                    o.text("api_key", key)
+                    respond_json(fd, "200 OK", (move o).json())?
+                }
+                .Err(e) => router_err(fd, e)?,
+            }
+        }
+        "/api/router/log" => respond_text(fd, "200 OK", "text/plain; charset=utf-8", amber.router_ops.log_tail())?,
+        _ => {
+            let action: str = match body_json(req) {
+                .Some(v) => member_text(v, "action") ?? "",
+                .None => "",
+            }
+            let done: Result<(), amber.router_ops.OpsError> = try amber.router_ops.run_action(served.root, port, action)
+            match move done {
+                .Ok(_) => {
+                    let o: Obj = Obj.new()
+                    o.flag("ok", true)
+                    respond_json(fd, "200 OK", (move o).json())?
+                }
+                .Err(e) => router_err(fd, e)?,
+            }
+        }
+    }
+}
+
+// ---- the browser host ---------------------------------------------------------
+
+priv fn browser_err(fd: i32, err: amber.browser_ops.OpsError) needs { std.sys.Net, std.os.Libc } fails { amber.Error } {
+    let status: str = match err.status {
+        400u16 => "400 Bad Request",
+        401u16 => "401 Unauthorized",
+        502u16 => "502 Bad Gateway",
+        503u16 => "503 Service Unavailable",
+        _ => if err.status >= 500u16 { "500 Internal Server Error" } else { "400 Bad Request" },
+    }
+    let (_, body) = amber.browser_ops.json_err(err)
+    respond_json(fd, status, body)?
+}
+
+priv fn request_id(hub: std.sync.Shared<Hub>) -> str {
+    let id: u64 = hub.with { h => h.next_id.fetch_add(1u64, .Relaxed) }
+    "web-$id"
+}
+
+priv fn member_or_null(v: amber.json.Value, key: str) -> amber.json.Value {
+    match v.get(key) {
+        .Some(found) => found.clone(),
+        .None => amber.json.Value.Null,
+    }
+}
+
+priv fn envelope(request_id: str, kind: str) -> Obj {
+    let o: Obj = Obj.new()
+    o.put("version", amber.json.Value.Number { text: "1" })
+    o.text("requestId", request_id)
+    o.text("kind", kind)
+    move o
+}
+
+priv fn context_request(request_id: str, context: amber.json.Value) -> amber.json.Value {
+    let o: Obj = envelope(request_id, "context")
+    o.put("workspace", member_or_null(context, "workspace"))
+    o.put("tab", member_or_null(context, "tab"))
+    o.put("collapsed", member_or_null(context, "collapsed"))
+    (move o).value()
+}
+
+priv fn pointer_text(root: amber.json.Value, first: str, second: str) -> Option<str> {
+    let .Some(result) = root.get("result") else { return .None }
+    let .Some(inner) = result.get(first) else { return .None }
+    if second.is_empty() {
+        return inner.as_str()
+    }
+    let .Some(leaf) = inner.get(second) else { return .None }
+    leaf.as_str()
+}
+
+priv fn result_generation(root: amber.json.Value) -> u64 {
+    let .Some(result) = root.get("result") else { return 0u64 }
+    let .Some(found) = result.get("generation") else { return 0u64 }
+    found.as_u64() ?? 0u64
+}
+
+pub fn browser_route(fd: i32, req: Request, path: str, query: str, hub: std.sync.Shared<Hub>, served: Served) needs {
+    std.sys.Unix, std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc, amber.host.Native,
+} fails { amber.Error } {
+    let body: amber.json.Value = body_json(req) ?? amber.json.Value.Null
+    let requests: Vec<amber.json.Value> = []
+    match path {
+        "/api/browser/context" => requests.push(context_request(request_id(hub), body)),
+        "/api/browser/command" => {
+            let id: str = request_id(hub)
+            let wrapped: bool = body.get("command").is_some()
+            let command: amber.json.Value = if wrapped { member_or_null(body, "command") } else { body.clone() }
+            if wrapped {
+                let context: amber.json.Value = member_or_null(body, "context")
+                match context {
+                    .Null => {}
+                    _ => requests.push(context_request("$id-ctx", context)),
+                }
+            }
+            let o: Obj = envelope(id, "command")
+            o.put("command", move command)
+            requests.push((move o).value())
+        }
+        "/api/browser/recovery" => {
+            let o: Obj = envelope(request_id(hub), "recovery")
+            o.put("recovery", body.clone())
+            requests.push((move o).value())
+        }
+        "/api/browser/snapshot" => requests.push(envelope(request_id(hub), "snapshot").value()),
+        "/api/browser/import" => {
+            let o: Obj = envelope(request_id(hub), "import")
+            o.put("mode", member_or_null(body, "mode"))
+            o.put("text", member_or_null(body, "text"))
+            requests.push((move o).value())
+        }
+        _ => {
+            let o: Obj = envelope(request_id(hub), "frame")
+            o.text("id", amber.router_ops.query_param(query, "id") ?? "")
+            requests.push((move o).value())
+        }
+    }
+    let sent: Result<amber.browser_ops.UiReply, amber.browser_ops.OpsError> = try amber.browser_ops.send(served.root, requests.view_of())
+    match move sent {
+        .Ok(reply) => {
+            if path == "/api/browser/frame" {
+                if reply.attachment is .Some(bytes) {
+                    let media: str = pointer_text(reply.value, "mediaType", "") ?? "image/png"
+                    let screenshot: str = pointer_text(reply.value, "observation", "screenshotId") ?? ""
+                    let incarnation: str = pointer_text(reply.value, "pageIncarnation", "") ?? ""
+                    let generation: u64 = result_generation(reply.value)
+                    let extra: [str; 3] = [
+                        "X-Amber-Screenshot-Id: $screenshot",
+                        "X-Amber-Generation: $generation",
+                        "X-Amber-Page-Incarnation: $incarnation",
+                    ]
+                    respond(fd, "200 OK", media, extra, bytes.view_of())?
+                    return
+                }
+            }
+            respond_json(fd, "200 OK", amber.browser_ops.json_ok(reply))?
+        }
+        .Err(e) => browser_err(fd, e)?,
+    }
+}
+
+// ---- remote clipboard image paste --------------------------------------------
+
+priv fn upload_error(fd: i32, status: str, msg: str) needs { std.sys.Net, std.os.Libc } fails { amber.Error } {
+    let o: Obj = Obj.new()
+    o.flag("ok", false)
+    o.text("error", msg)
+    respond_json(fd, status, (move o).json())?
+}
+
+/// Rust's `str::parse::<usize>`: an optional `+`, then digits.
+priv fn content_length(text: str) -> Option<u64> {
+    let first: u64 = if text.starts_with("+") { 1u64 } else { 0u64 }
+    if first >= text.len() {
+        return .None
+    }
+    let value: u64 = 0u64
+    for i in first..text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        let digit: u64 = (c - '0').to_u64()
+        if value > (std.u64.MAX - digit) / 10u64 {
+            return .None
+        }
+        value = value * 10u64 + digit
+    }
+    .Some(value)
+}
+
+/// `POST /api/clipboard-image?name=<session>`. Auth, origin, session and
+/// length all come from the head, so every refusal fires BEFORE the multi-MiB
+/// body is read: a phone must not upload 16 MiB to learn its cookie expired.
+pub fn clipboard_image(fd: i32, move head: Head, body_prefix: [u8], hub: std.sync.Shared<Hub>, auth: std.sync.Shared<Auth>, peer: str) needs {
+    std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc,
+} fails { amber.Error } {
+    let Head { method, path, headers, body_start: _ } = move head
+    let probe: Request = Request { method: move method, path: move path, headers: move headers, body: [] }
+    if !authorized(auth, peer, probe) {
+        respond_empty(fd, "401 Unauthorized")?
+        return
+    }
+    if !same_origin(probe) {
+        respond_empty(fd, "403 Forbidden")?
+        return
+    }
+    let name: str = amber.router_ops.query_param(query_of(probe.path), "name") ?? ""
+    if !hub.with({ h => h.image_paste_target(name) }) {
+        upload_error(fd, "404 Not Found", "no such image-paste session")?
+        return
+    }
+    let declared: Option<u64> = match probe.header("content-length") {
+        .Some(v) => content_length(v),
+        .None => .None,
+    }
+    let length: u64 = declared ?? 0u64
+    if length == 0u64 {
+        upload_error(fd, "400 Bad Request", "missing or invalid Content-Length")?
+        return
+    }
+    if length > MAX_CLIPBOARD_IMAGE_BYTES {
+        upload_error(fd, "413 Payload Too Large", "image exceeds the 16 MiB limit")?
+        return
+    }
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(length)
+    let have: u64 = std.num.min(length, body_prefix.len())
+    for i in 0..have {
+        body.push_byte(body_prefix[i])
+    }
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+    while body.len() < length {
+        chunk.clear()
+        let want: u64 = std.num.min(8192u64, length.saturating_sub(body.len()))
+        if recv_some(fd, mut chunk, want, HTTP_READ_TIMEOUT_MS)? == 0u64 {
+            upload_error(fd, "400 Bad Request", "connection closed before the image arrived")?
+            return
+        }
+        body.push_bytes(chunk.view_of())
+    }
+    let .Some(ext) = image_ext_for_magic(body.view_of()) else {
+        upload_error(fd, "400 Bad Request", "unsupported image type; use PNG, JPEG, GIF or WebP")?
+        return
+    }
+    let dir: str = clipboard_image_dir()
+    sweep_clipboard_images(dir)
+    if count_clipboard_images(dir) >= CLIPBOARD_IMAGE_MAX_FILES {
+        upload_error(fd, "429 Too Many Requests", "too many pending clipboard images; try again later")?
+        return
+    }
+    let stored: Result<str, amber.Error> = try write_clipboard_image_in(dir, ext, body.view_of())
+    match move stored {
+        .Ok(file) => {
+            let o: Obj = Obj.new()
+            o.flag("ok", true)
+            o.text("path", file)
+            respond_json(fd, "200 OK", (move o).json())?
+        }
+        .Err(e) => upload_error(fd, "500 Internal Server Error", "could not store the image: ${e.message}")?,
+    }
+}

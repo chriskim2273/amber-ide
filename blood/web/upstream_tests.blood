@@ -1,0 +1,312 @@
+namespace amber.web.upstream
+
+/// A sink whose write blocks until the test releases it (or it is shut down),
+/// so backpressure is deterministic: the writer is provably in flight on a known
+/// frame while the test queues more. With `fails` every write fails at once.
+pub struct Stall {
+    pub released: std.sync.Atomic<bool>
+    pub shut: std.sync.Atomic<bool>
+    pub entered: std.sync.Atomic<u64>
+    pub shutdowns: std.sync.Atomic<u64>
+    pub failures: std.sync.Atomic<u64>
+    pub fails: bool
+    pub written: std.sync.Mutex<Vec<u8>>
+}
+
+struct Job {
+    state: std.sync.Shared<State>
+    stall: std.sync.Shared<Stall>
+}
+
+/// A queue with its writer running into a `Stall`.
+pub struct Link {
+    pub handle: Handle
+    pub stall: std.sync.Shared<Stall>
+    threads: Vec<std.sys.Thread<()>>
+}
+
+priv fn stall_write(s: Stall, bytes: [u8]) -> Option<str> needs { std.sys.Clock } {
+    let _ = s.entered.fetch_add(1u64, .SeqCst)
+    if s.fails {
+        return .Some("sink always fails")
+    }
+    let waited: u64 = 0u64
+    while !s.released.load(.SeqCst) && !s.shut.load(.SeqCst) {
+        std.time.sleep(std.time.millis(2))
+        waited += 2u64
+        assert waited < 20000u64 // "the test never released the sink"
+    }
+    if s.shut.load(.SeqCst) && !s.released.load(.SeqCst) {
+        return .Some("stall sink shut down")
+    }
+    s.written.with { mut w =>
+        for i in 0..bytes.len() {
+            w.push(bytes[i])
+        }
+    }
+    .None
+}
+
+priv fn run_job(move job: Job) needs { std.sys.Clock, std.sys.Stdio } {
+    let Job { state, stall } = move job
+    state.with { s =>
+        stall.with { k =>
+            run_writer(
+                s,
+                { |bytes, _timeout| stall_write(k, bytes) },
+                { =>
+                    k.shut.store(true, .SeqCst)
+                    let _ = k.shutdowns.fetch_add(1u64, .SeqCst)
+                },
+                { =>
+                    let _ = k.failures.fetch_add(1u64, .SeqCst)
+                },
+            )
+        }
+    }
+    State.release(move state)
+    release_stall(move stall)
+}
+
+priv fn release_stall(move stall: std.sync.Shared<Stall>) {
+    stall.release_with { move v =>
+        let Stall { released: _, shut: _, entered: _, shutdowns: _, failures: _, fails: _, written } = move v
+        let _ = written.into_inner()
+    }
+}
+
+pub fn Link.spawn(generation: u64, limits: Limits, fails: bool) -> Link needs { std.sys.Clock, std.sys.Threads, std.sys.Stdio } {
+    let handle: Handle = Handle.new(generation, limits)
+    let stall: std.sync.Shared<Stall> = std.sync.Shared.new(Stall {
+        released: std.sync.Atomic.new(false),
+        shut: std.sync.Atomic.new(false),
+        entered: std.sync.Atomic.new(0u64),
+        shutdowns: std.sync.Atomic.new(0u64),
+        failures: std.sync.Atomic.new(0u64),
+        fails,
+        written: std.sync.Mutex.new(Vec.new<u8>()),
+    })
+    let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    let job: Job = Job { state: handle.state(), stall: stall.share() }
+    match std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, { move j => run_job(move j) }) {
+        .Ok(thread) => threads.push_linear(move thread),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move e
+            assert false // "could not start the writer"
+            let Job { state, stall: held } = move arg
+            State.release(move state)
+            release_stall(move held)
+        }
+    }
+    Link { handle: move handle, stall: move stall, threads: move threads }
+}
+
+pub fn Link.release_writes(l: Link) {
+    l.stall.with { s => s.released.store(true, .SeqCst) }
+}
+
+pub fn Link.wait_entered(l: Link, n: u64) needs { std.sys.Clock } {
+    let waited: u64 = 0u64
+    while l.stall.with({ s => s.entered.load(.SeqCst) }) < n {
+        assert waited < 5000u64 // "the writer never entered the write"
+        std.time.sleep(std.time.millis(5))
+        waited += 5u64
+    }
+}
+
+pub fn Link.written(l: Link) -> Vec<u8> {
+    l.stall.with { s => s.written.with({ w => w.clone() }) }
+}
+
+pub fn Link.entered(l: Link) -> u64 {
+    l.stall.with { s => s.entered.load(.SeqCst) }
+}
+
+pub fn Link.shutdowns(l: Link) -> u64 {
+    l.stall.with { s => s.shutdowns.load(.SeqCst) }
+}
+
+pub fn Link.failures(l: Link) -> u64 {
+    l.stall.with { s => s.failures.load(.SeqCst) }
+}
+
+pub fn Link.await_done(l: Link) needs { std.sys.Clock } {
+    let waited: u64 = 0u64
+    while !l.handle.is_done() {
+        assert waited < 5000u64 // "the writer never exited"
+        std.time.sleep(std.time.millis(5))
+        waited += 5u64
+    }
+}
+
+/// Ends the writer, waits for it and gives everything back.
+pub fn Link.finish(move l: Link) needs { std.sys.Clock } {
+    l.handle.disconnect()
+    l.release_writes()
+    l.await_done()
+    let Link { handle, stall, threads } = move l
+    threads.drain_with { move t => t.join() }
+    Handle.release(move handle)
+    release_stall(move stall)
+}
+
+priv fn pause(ms: i64) needs { std.sys.Clock } {
+    std.time.sleep(std.time.millis(ms))
+}
+
+priv fn limits(max_msgs: u64, max_bytes: u64, max_age_ms: u64) -> Limits {
+    Limits { max_msgs, max_bytes, max_age_ms, write_timeout_ms: 200u64 }
+}
+
+priv fn data(text: str) -> amber.proto.Frame {
+    let bytes: Vec<u8> = []
+    let view = std.bytes.of_str(text).view_of()
+    for i in 0..view.len() {
+        bytes.push(view[i])
+    }
+    .Data { session: "amber-1-1-0-a", bytes: move bytes }
+}
+
+priv fn charge(frame: amber.proto.Frame) -> u64 {
+    amber.proto.encode(frame).len() + FRAME_OVERHEAD
+}
+
+priv fn drained() -> Stats {
+    Stats { msgs: 0u64, bytes: 0u64, oldest_age_ms: .None }
+}
+
+test "ordered_frames_drain_and_accounting_returns_to_zero" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let link = Link.spawn(1u64, limits(8u64, 1048576u64, 30000u64), false)
+        let frames: Vec<amber.proto.Frame> = [data("a"), data("bb"), data("ccc")]
+        let total: u64 = 0u64
+        for i in 0..frames.len() {
+            assert link.handle.try_send(frames[i]).is_none()
+            total += charge(frames[i])
+        }
+        link.wait_entered(1u64)
+        // The frame in flight counts against the totals until its write ends.
+        let stats = link.handle.stats()
+        assert stats.msgs == 3u64
+        assert stats.bytes == total // "in-flight frame must stay charged"
+        assert stats.oldest_age_ms.is_some()
+
+        link.release_writes()
+        let waited: u64 = 0u64
+        while link.handle.stats().msgs != 0u64 {
+            assert waited < 5000u64 // "timed out waiting for the queue to drain"
+            pause(5)
+            waited += 5u64
+        }
+        assert link.handle.stats() == drained() // "queued_bytes_return_to_zero"
+        let expected: Vec<u8> = []
+        for i in 0..frames.len() {
+            let encoded = amber.proto.encode(frames[i])
+            for j in 0..encoded.len() {
+                expected.push(encoded[j])
+            }
+        }
+        assert link.written() == expected // "frames must stay in order"
+
+        link.handle.disconnect()
+        link.await_done()
+        assert link.failures() == 1u64
+        link.finish()
+    }
+}
+
+test "byte_overload_closes_link_and_never_resends_queued_input" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let first = data("first")
+        let second = data("second")
+        let third = data("third")
+        let budget: u64 = charge(first) + charge(second)
+        let link = Link.spawn(1u64, limits(64u64, budget, 30000u64), false)
+        assert link.handle.try_send(first).is_none()
+        link.wait_entered(1u64)
+        assert link.handle.try_send(second).is_none()
+        // Exceeding the byte bound must reject explicitly, not drop silently.
+        assert link.handle.try_send(third) == .Some(SendError.Overloaded)
+        assert link.handle.is_closed()
+        assert link.handle.try_send(third) == .Some(SendError.Closed)
+
+        link.release_writes()
+        link.await_done()
+        // Only the frame in flight may complete; queued input is discarded.
+        assert link.written() == amber.proto.encode(first)
+        assert link.shutdowns() == 1u64
+        assert link.failures() == 1u64
+        assert link.handle.stats() == drained() // "overload must release every reservation"
+        link.finish()
+    }
+}
+
+test "writer_failure_discards_queue_and_fires_hook_once" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let link = Link.spawn(1u64, limits(8u64, 1048576u64, 30000u64), true)
+        let watch: amber.proto.Frame = .Control(amber.proto.ControlMsg.WatchSessions)
+        // The writer may fail the first one before the second is queued.
+        let _ = link.handle.try_send(watch)
+        let _ = link.handle.try_send(data("input-that-must-not-replay"))
+
+        link.await_done()
+        assert link.entered() == 1u64 // "second frame is never attempted"
+        assert link.shutdowns() == 1u64
+        assert link.failures() == 1u64
+        assert link.handle.is_closed()
+        assert link.handle.try_send(data("late")) == .Some(SendError.Closed)
+        assert link.handle.stats() == drained()
+        link.finish()
+    }
+}
+
+test "queued_frame_past_its_lifetime_fails_link_instead_of_sending_late" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let link = Link.spawn(1u64, limits(8u64, 1048576u64, 50u64), false)
+        let first = data("first")
+        assert link.handle.try_send(first).is_none()
+        link.wait_entered(1u64)
+        assert link.handle.try_send(data("stale-input")).is_none()
+        // The writer can't move until released, so the second frame ages in the
+        // queue; releasing it afterwards must not send it.
+        pause(150)
+
+        link.release_writes()
+        link.await_done()
+        assert link.written() == amber.proto.encode(first)
+        assert link.failures() == 1u64
+        assert link.handle.stats() == drained()
+        link.finish()
+    }
+}
+
+test "idle_disconnect_wakes_writer_and_shuts_sink_down" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let link = Link.spawn(1u64, limits(8u64, 1048576u64, 30000u64), false)
+        assert !link.handle.is_done()
+        link.handle.disconnect()
+        link.handle.disconnect()
+        link.await_done()
+        assert link.shutdowns() == 1u64
+        assert link.failures() == 1u64
+        assert link.handle.try_send(data("x")) == .Some(SendError.Closed)
+        link.finish()
+    }
+}
+
+test "single_oversize_frame_progresses_on_empty_queue_only" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let bytes: Vec<u8> = Vec.filled(4096u64, 120u8)
+        let big: amber.proto.Frame = .Data { session: "amber-1-1-0-a", bytes: move bytes }
+        let link = Link.spawn(1u64, limits(8u64, 128u64, 30000u64), false)
+        // A lone oversize frame must be admitted onto an empty queue.
+        assert link.handle.try_send(big).is_none()
+        link.wait_entered(1u64)
+        // Anything behind it overloads instead of piling up.
+        assert link.handle.try_send(data("behind")) == .Some(SendError.Overloaded)
+        link.release_writes()
+        link.await_done()
+        assert link.written() == amber.proto.encode(big)
+        link.finish()
+    }
+}

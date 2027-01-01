@@ -1,0 +1,78 @@
+namespace amber.web
+
+priv fn json_session(name: str, kind: str) -> amber.proto.SessionInfo {
+    amber.proto.SessionInfo {
+        name: name.clone(),
+        cwd: "/tmp",
+        kind: kind.clone(),
+        alive: true,
+        title: .None,
+        branch: .None,
+        updated: 0,
+        run_state: .None,
+        claude_id: .None,
+        cols: 80,
+        rows: 24,
+        slot: 1,
+        protected: false,
+        memory_limit_kb: 0,
+        memory_limit_custom: false,
+        paused: .None,
+    }
+}
+
+/// The compact text of one key, `absent` when there is none.
+priv fn json_field(v: amber.json.Value, key: str) -> str {
+    match v.get(key) {
+        .Some(found) => found.to_compact(),
+        .None => "absent",
+    }
+}
+
+priv fn json_canonical(text: str) -> str {
+    let parsed: Result<amber.json.Value, amber.Error> = try amber.json.parse_str(text)
+    match move parsed {
+        .Ok(v) => v.to_compact(),
+        .Err(_) => "not json",
+    }
+}
+
+test "session_json_omits_unset_title_and_emits_set_title" {
+    let plain = session_json(json_session("amber-1-1-0-a", "shell"))
+    assert json_field(plain, "title") == "absent"
+    let titled = json_session("amber-1-1-0-a", "shell")
+    titled.title = .Some("Build monitor")
+    assert json_field(session_json(titled), "title") == "\"Build monitor\""
+}
+
+test "session_json_emits_the_limit_and_the_pause" {
+    let plain = session_json(json_session("amber-1-1-0-a", "pi"))
+    assert json_field(plain, "memory_limit_kb") == "0"
+    assert json_field(plain, "memory_limit_custom") == "false"
+    assert json_field(plain, "paused") == "absent"
+    let paused = json_session("amber-1-1-0-a", "pi")
+    paused.memory_limit_kb = 8 << 20
+    paused.memory_limit_custom = true
+    paused.paused = .Some(amber.proto.PauseInfo {
+        since: 1,
+        grew_kb: 2,
+        over_ms: 3,
+        current_kb: 4,
+        biggest: .Some(amber.proto.JobInfo { label: "node", rss_kb: 5, certain: true }),
+        can_freeze: true,
+        auto_resume: false,
+    })
+    let json = session_json(paused)
+    assert json_field(json, "memory_limit_kb") == "8388608"
+    assert json_field(json, "memory_limit_custom") == "true"
+    assert json_field(json, "paused") == json_canonical(r#"{"since": 1, "grew_kb": 2, "over_ms": 3, "current_kb": 4,
+        "biggest": { "label": "node", "rss_kb": 5, "certain": true },
+        "can_freeze": true, "auto_resume": false}"#)
+}
+
+test "session_json_emits_protection_for_the_web_ui" {
+    let guarded = json_session("amber-1-1-0-a", "pi")
+    guarded.protected = true
+    assert json_field(session_json(guarded), "protected") == "true"
+    assert json_field(session_json(json_session("amber-1-1-0-b", "pi")), "protected") == "false"
+}

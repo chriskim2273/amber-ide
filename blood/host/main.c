@@ -17,6 +17,7 @@ int32_t amber_main(const uint8_t *args, size_t len);
 #ifdef AMBER_SELFTEST
 int32_t amber_selftest(const uint8_t *args, size_t len);
 #endif
+void amber_tty_restore(void);
 int32_t blood_last_trap_code(void);
 const char *blood_last_trap_msg(void);
 
@@ -113,8 +114,11 @@ int main(int argc, char **argv) {
     uint8_t *args = pack(argc, argv, first, &len);
     int32_t rc = entry(args, len);
     free(args);
+    amber_tty_restore();
     if (rc <= 0) {
         const char *msg = blood_last_trap_msg();
+        // cli/print.blood has said why already.
+        if (msg && strstr(msg, "amber.platform.stdout_failed ")) return 101;
         fprintf(stderr, "amber: trapped: code %d: %s\n", (int)blood_last_trap_code(), msg ? msg : "");
         return 101;
     }

@@ -1,0 +1,313 @@
+namespace amber.layout_cas
+
+priv fn temp_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.test.TempDir.with_prefix("amber-cas")?
+    std.test.TempDir.keep(move dir)
+}
+
+priv fn write_str(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(text)
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn write(path: str, byte: u8, len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes: Vec<u8> = Vec.filled(len, byte)
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn sidecar(root: str) -> str {
+    std.path.join(root, amber.layout_file.LAYOUT_FILE)
+}
+
+priv fn lock_path(root: str) -> str {
+    std.path.join(root, "ui-layout.json.lock")
+}
+
+priv fn ok(version: str) -> SaveResult {
+    .Ok { version: version.clone() }
+}
+
+priv fn conflict(text: str) -> SaveResult {
+    .Conflict { text: .Some(text.clone()), version: .Some(text.clone()) }
+}
+
+priv fn record(pid: u32, start: str, token: str) -> Option<LockRecord> {
+    .Some(LockRecord { pid, start: start.clone(), token: token.clone() })
+}
+
+/// `.None`: the lock was taken (and given back); else the error text.
+priv fn lock_error(root: str, wait_ms: u64) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let taken: Result<LayoutLock, amber.Error> = try acquire_lock_with_wait(root, wait_ms)
+    match move taken {
+        .Ok(lock) => {
+            release(lock)
+            .None
+        }
+        .Err(e) => .Some(e.message.clone()),
+    }
+}
+
+priv fn save_text(root: str, text: str, expected: Option<str>) -> SaveResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    save(root, text, expected)
+}
+
+test "load_returns_none_none_when_the_sidecar_is_absent" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp_dir()?
+        assert load(dir) == Loaded { text: .None, version: .None }
+    }
+}
+
+test "load_returns_text_and_version_equal_to_it" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp_dir()?
+        write_str(sidecar(dir), "hello")?
+        let l = load(dir)
+        assert l.text == .Some("hello")
+        assert l.version == .Some("hello")
+    }
+}
+
+test "save_writes_when_expected_matches_including_the_absent_case" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp_dir()?
+        assert save(dir, "v1", .None) == ok("v1")
+        assert std.sys.Fs.read_text(sidecar(dir))? == "v1"
+    }
+}
+
+test "save_round_trips_load_then_edit_then_save" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp_dir()?
+        let _ = save(dir, "v1", .None)
+        let loaded = load(dir)
+        assert save(dir, "v2", loaded.version) == ok("v2")
+    }
+}
+
+test "save_rejects_a_stale_version_without_touching_the_file" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp_dir()?
+        let _ = save(dir, "v1", .None)
+        // Still claims "no file existed".
+        assert save(dir, "stale-write", .None) == conflict("v1")
+        assert std.sys.Fs.read_text(sidecar(dir))? == "v1"
+    }
+}
+
+/// The genuine interleaving: two writers of the SAME version at once. One must
+/// be rejected without clobbering the other's content.
+priv fn racing_save(root: str, text: str, barrier: std.sync.Barrier) -> SaveResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let _ = barrier.wait()
+    save_text(root, text, .Some("v0"))
+}
+
+test "simultaneous_writers_with_the_same_version_cannot_both_commit" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = temp_dir()?
+        let _ = save(dir, "v0", .None)
+        let barrier = std.sync.Barrier.new(3)
+        scope {
+            let a = fork { racing_save(dir, "from-a", barrier) }
+            let b = fork { racing_save(dir, "from-b", barrier) }
+            let _ = barrier.wait()
+            let first = std.tasks.Task.join_ok(move a)
+            let second = std.tasks.Task.join_ok(move b)
+            let committed: u64 = 0
+            let refused: u64 = 0
+            for result in [first, second] {
+                match result {
+                    .Ok { .. } => { committed += 1 }
+                    .Conflict { .. } => { refused += 1 }
+                    .Error { .. } => assert false, // "save failed"
+                }
+            }
+            assert committed == 1
+            assert refused == 1
+        }
+    }
+}
+
+test "a_stale_writer_is_rejected_after_a_concurrent_write_lands" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp_dir()?
+        let _ = save(dir, "v0", .None)
+        let reader_a = load(dir)
+        let reader_b = load(dir)
+        assert reader_a == reader_b
+
+        assert save(dir, "v1-from-b", reader_b.version) == ok("v1-from-b")
+        assert save(dir, "v1-from-a", reader_a.version) == conflict("v1-from-b")
+        assert std.sys.Fs.read_text(sidecar(dir))? == "v1-from-b"
+    }
+}
+
+test "save_creates_the_root_dir_on_first_write" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp_dir()?
+        let nested = std.path.join(dir, "nested")
+        assert save(nested, "{}", .None) == ok("{}")
+    }
+}
+
+test "load_accepts_the_eight_mib_boundary_but_cas_never_returns_oversized_text" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp_dir()?
+        write(sidecar(dir), 'x', amber.layout_file.LAYOUT_FILE_MAX_BYTES)?
+        let first = load(dir)
+        match first.text {
+            .Some(text) => assert text.len() == amber.layout_file.LAYOUT_FILE_MAX_BYTES,
+            .None => assert false, // "expected text"
+        }
+
+        write(sidecar(dir), 'y', amber.layout_file.LAYOUT_FILE_MAX_BYTES + 1)?
+        let loaded = load(dir)
+        assert loaded.text == .None
+        assert loaded.version == .None
+        assert save(dir, "replacement", .None) == SaveResult.Error { message: "LAYOUT_FILE_LIMIT" }
+    }
+}
+
+test "accepts_reordered_complete_records_but_rejects_duplicate_or_unknown_fields" {
+    assert parse_lock_record("amber-layout-lock-v1\ntoken=token\nstart=linux:123\npid=42\n") == record(42, "linux:123", "token")
+    assert parse_lock_record("amber-layout-lock-v1\npid=42\npid=42\nstart=linux:123\ntoken=token\n").is_none()
+    assert parse_lock_record("amber-layout-lock-v1\npid=42\nstart=linux:123\nstart=linux:124\ntoken=token\n").is_none()
+    assert parse_lock_record("amber-layout-lock-v1\npid=42\nstart=linux:123\ntoken=token\ntoken=other\n").is_none()
+    assert parse_lock_record("amber-layout-lock-v1\npid=42\nstart=linux:123\ntoken=token\ncreated=1\n").is_none()
+    assert parse_lock_record("amber-layout-lock-v1\npid=4294967296\nstart=linux:123\ntoken=token\n").is_none()
+    assert parse_lock_record("amber-layout-lock-v1\npid=+42\nstart=linux:123\ntoken=token\n").is_none()
+    assert parse_lock_record("amber-layout-lock-v1\npid=bad\npid=42\nstart=linux:123\ntoken=token\n").is_none()
+}
+
+test "legacy_parser_rejects_duplicate_fields_even_when_values_match" {
+    assert parse_legacy_owner("amber-layout-lock-v1\npid=4294967000\nstart=linux:missing\ntoken=one\ntoken=one\ncreated=1\ncreated=1\n").is_none()
+}
+
+test "legacy_parser_accepts_reordered_single_created_field" {
+    assert parse_legacy_owner("amber-layout-lock-v1\ncreated=1\nstart=linux:missing\npid=4294967000\ntoken=legacy\n") == record(4294967000, "linux:missing", "")
+}
+
+test "does_not_reclaim_a_duplicate_legacy_identity_by_the_later_dead_value" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp_dir()?
+        let pid = std.sys.Process.pid()
+        let start = current_process_start()
+        let duplicate = "amber-layout-lock-v1\npid=$pid\nstart=$start\npid=4294967000\nstart=linux:missing\n"
+        write_str(lock_path(dir), duplicate)?
+        assert lock_error(dir, 40) == .Some("layout write lock timeout")
+        assert std.sys.Fs.read_text(lock_path(dir))? == duplicate
+    }
+}
+
+test "does_not_reclaim_an_old_lock_when_its_pid_start_identity_is_live" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp_dir()?
+        let path = lock_path(dir)
+        let start = current_process_start()
+        let mine = LockRecord { pid: std.sys.Process.pid(), start: start.clone(), token: "old-but-live" }
+        write_str(path, format_lock_record(mine))?
+        let command = std.sys.command("touch")
+        command.args.push("-d")
+        command.args.push("@1")
+        command.args.push(path.clone())
+        let _ = std.sys.Process.run(command)?
+        assert std.sys.Fs.lstat(path)?.modified.ns == 1000000000
+
+        assert lock_error(dir, 40) == .Some("layout write lock timeout")
+        let text = std.sys.Fs.read_text(path)?
+        assert parse_lock_record(text) == record(std.sys.Process.pid(), start, "old-but-live")
+    }
+}
+
+test "publishes_a_complete_lock_and_ignores_an_orphaned_prepublication_temp" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp_dir()?
+        write_str(std.path.join(dir, "ui-layout.json.lock.orphan.tmp"), "amber-layout-lock-v1\npid=\n")?
+        let taken: Result<LayoutLock, amber.Error> = try acquire_lock_with_wait(dir, 200)
+        match move taken {
+            .Ok(lock) => {
+                let published = std.sys.Fs.read_text(lock_path(dir))?
+                assert parse_lock_record(published).is_some()
+                release(lock)
+            }
+            .Err(_) => assert false, // "no lock"
+        }
+    }
+}
+
+test "reclaims_a_malformed_legacy_lock_only_when_its_identity_is_dead" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp_dir()?
+        write_str(lock_path(dir), "amber-layout-lock-v1\npid=4294967000\nstart=linux:missing\n")?
+        assert lock_error(dir, 200) == .None
+    }
+}
+
+test "does_not_reclaim_a_malformed_legacy_lock_while_its_identity_is_live" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp_dir()?
+        let pid = std.sys.Process.pid()
+        let start = current_process_start()
+        let partial = "amber-layout-lock-v1\npid=$pid\nstart=$start\n"
+        write_str(lock_path(dir), partial)?
+        assert lock_error(dir, 40) == .Some("layout write lock timeout")
+        assert std.sys.Fs.read_text(lock_path(dir))? == partial
+    }
+}
+
+test "fails_closed_on_an_unidentifiable_partial_legacy_lock" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp_dir()?
+        write_str(lock_path(dir), "amber-layout-lock-v1\npid=")?
+        assert lock_error(dir, 40) == .Some("layout write lock timeout")
+        assert std.sys.Fs.read_text(lock_path(dir))? == "amber-layout-lock-v1\npid="
+    }
+}
+
+test "does_not_reclaim_a_lock_with_unknown_process_identity" {
+    provide { std.sys.Host, std.os.Libc } {
+        let owner = LockRecord { pid: std.sys.Process.pid(), start: "unknown:owner", token: "unknown-owner" }
+        assert owner_state(owner) == .Unknown
+    }
+}
+
+test "reclaims_a_lock_when_the_pid_start_identity_is_not_the_owner" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp_dir()?
+        let stale = LockRecord { pid: std.sys.Process.pid(), start: "linux:0", token: "dead-owner" }
+        write_str(lock_path(dir), format_lock_record(stale))?
+        assert lock_error(dir, 200) == .None
+        assert !(try std.sys.Fs.lstat(lock_path(dir))).is_ok()
+    }
+}
+
+test "an_old_owner_cannot_release_a_successor_lock" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp_dir()?
+        let path = lock_path(dir)
+        let taken: Result<LayoutLock, amber.Error> = try acquire_lock_with_wait(dir, 200)
+        match move taken {
+            .Ok(old) => {
+                std.sys.Fs.remove(path)?
+                let successor = LockRecord { pid: std.sys.Process.pid(), start: current_process_start(), token: "successor-token" }
+                let successor_text = format_lock_record(successor)
+                write_str(path, successor_text)?
+                release(old)
+                assert std.sys.Fs.read_text(path)? == successor_text
+                std.sys.Fs.remove(path)?
+            }
+            .Err(_) => assert false, // "no lock"
+        }
+    }
+}
+
+test "cas_rejects_a_symlink_current_file_instead_of_following_or_replacing_it" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp_dir()?
+        let target = std.path.join(dir, "target")
+        write_str(target, "keep")?
+        std.os.symlink(target, sidecar(dir))?
+        assert save(dir, "overwrite", .Some("keep")) == SaveResult.Error { message: "LAYOUT_SYMLINK" }
+        assert std.sys.Fs.read_text(target)? == "keep"
+    }
+}
