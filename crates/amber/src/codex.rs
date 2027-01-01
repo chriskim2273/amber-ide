@@ -103,16 +103,62 @@ pub fn trust_cwd_in(config: &Path, cwd: &Path) {
     let escaped = key.replace('\\', "\\\\").replace('"', "\\\"");
     let header = format!("[projects.\"{escaped}\"]");
 
-    let original = std::fs::read_to_string(config).unwrap_or_default();
+    // Only a missing file counts as empty. Treating any other read error that
+    // way would replace the user's whole configuration with our one table.
+    let original = match std::fs::read_to_string(config) {
+        Ok(text) => text,
+        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            eprintln!(
+                "amber: cannot read {} ({e}); skipping folder-trust pre-accept",
+                config.display()
+            );
+            return;
+        }
+    };
     if let Some(updated) = merge_project_trust(&original, &header) {
-        if let Some(parent) = config.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let tmp = config.with_extension("toml.amber-tmp");
-        if std::fs::write(&tmp, updated.as_bytes()).is_ok() {
-            let _ = std::fs::rename(&tmp, config);
-        }
+        replace_user_config(config, updated.as_bytes());
     }
+}
+
+/// Replace a settings file that belongs to the user, all at once. The file
+/// keeps its mode (it may be private: these files can hold credentials), a new
+/// one is owner-only, and a symlink stays a symlink: its target is replaced.
+/// A symlink to nothing is left alone.
+pub(crate) fn replace_user_config(config: &Path, bytes: &[u8]) {
+    if let Err(e) = try_replace_user_config(config, bytes) {
+        eprintln!("amber: could not update {}: {e}; leaving it unchanged", config.display());
+    }
+}
+
+fn try_replace_user_config(config: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let target = match std::fs::symlink_metadata(config) {
+        Ok(meta) if meta.file_type().is_symlink() => std::fs::canonicalize(config)?,
+        Ok(_) => config.to_path_buf(),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if let Some(parent) = config.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            config.to_path_buf()
+        }
+        Err(e) => return Err(e),
+    };
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(&target).map_or(0o600, |meta| meta.permissions().mode() & 0o777)
+    };
+    #[cfg(not(unix))]
+    let mode = 0o600;
+    let file_name = target
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("the path has no file name"))?
+        .to_string_lossy();
+    let tmp = write_tmp_file(&target, &file_name, bytes, mode)
+        .map_err(|_| std::io::Error::other("the temporary file could not be written"))?;
+    rename_replace(&tmp, &target).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 /// Insert or update a `[projects."<cwd>"] trust_level = "trusted"` table.
@@ -1824,6 +1870,46 @@ mod tests {
         assert!(text.contains("model = \"gpt-5\""));
         assert!(text.contains(&toml_project_header(&abs)));
         assert!(text.contains("trust_level = \"trusted\""));
+    }
+
+    #[test]
+    fn trust_leaves_a_config_it_cannot_read_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let original = b"model = \"gpt\"\n# caf\xe9\n";
+        fs::write(&config, original).unwrap();
+        trust_cwd_in(&config, dir.path());
+        assert_eq!(fs::read(&config).unwrap(), original);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trust_keeps_the_mode_and_the_symlink_of_the_config() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.toml");
+        let link = dir.path().join("config.toml");
+        fs::write(&real, "model = \"gpt\"\n").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
+        symlink("real.toml", &link).unwrap();
+        trust_cwd_in(&link, dir.path());
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        let text = fs::read_to_string(&real).unwrap();
+        assert!(text.starts_with("model = \"gpt\"\n") && text.contains("trust_level"), "{text}");
+        assert_eq!(fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trust_leaves_a_dangling_symlink_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("config.toml");
+        std::os::unix::fs::symlink("missing.toml", &link).unwrap();
+        trust_cwd_in(&link, dir.path());
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("missing.toml"));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

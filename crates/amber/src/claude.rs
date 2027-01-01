@@ -435,22 +435,32 @@ pub(crate) fn is_amber_executable_name(name: &str) -> bool {
 }
 
 fn add_global_hook_in(config: &Path, hook_command: &str) {
-    // Absent or unparseable file -> start fresh (created below). A file that
-    // parses to valid JSON of the WRONG shape must be left untouched: warn and
-    // continue rather than clobbering the user's settings.
-    let parsed = std::fs::read_to_string(config)
-        .ok()
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    // Absent or empty file -> start fresh (created below). Anything else that
+    // is not a JSON object (a comment or a trailing comma is enough) must be
+    // left untouched: warn and continue rather than clobbering the user's
+    // settings.
+    let parsed = match std::fs::read_to_string(config) {
+        Ok(text) if text.trim().is_empty() => Ok(serde_json::json!({})),
+        Ok(text) => serde_json::from_str::<serde_json::Value>(&text).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::json!({})),
+        Err(e) => Err(e.to_string()),
+    };
     let mut root = match parsed {
-        Some(v) if v.is_object() => v,
-        Some(_) => {
+        Ok(v) if v.is_object() => v,
+        Ok(_) => {
             eprintln!(
                 "amber: {} has a non-object root; skipping global SessionStart hook install",
                 config.display()
             );
             return;
         }
-        None => serde_json::json!({}),
+        Err(e) => {
+            eprintln!(
+                "amber: cannot read {} as JSON ({e}); skipping global SessionStart hook install",
+                config.display()
+            );
+            return;
+        }
     };
 
     let obj = root.as_object_mut().expect("root is an object here");
@@ -518,14 +528,8 @@ fn add_global_hook_in(config: &Path, hook_command: &str) {
         arr.push(serde_json::json!({ "hooks": [ { "type": "command", "command": hook_command } ] }));
     }
 
-    if let Some(dir) = config.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
     if let Ok(out) = serde_json::to_string_pretty(&root) {
-        let tmp = config.with_extension("json.amber-tmp");
-        if std::fs::write(&tmp, out).is_ok() {
-            let _ = std::fs::rename(&tmp, config);
-        }
+        crate::codex::replace_user_config(config, out.as_bytes());
     }
 }
 
@@ -566,10 +570,7 @@ fn trust_cwd_in(config: &Path, cwd: &Path) {
     }
     entry["hasTrustDialogAccepted"] = serde_json::Value::Bool(true);
     if let Ok(out) = serde_json::to_string(&root) {
-        let tmp = config.with_extension("json.amber-tmp");
-        if std::fs::write(&tmp, &out).is_ok() {
-            let _ = std::fs::rename(&tmp, config);
-        }
+        crate::codex::replace_user_config(config, out.as_bytes());
     }
 }
 
@@ -1229,6 +1230,73 @@ mod tests {
             v["hooks"]["SessionStart"][0]["hooks"][0]["command"],
             serde_json::json!("/x/amber hook")
         );
+    }
+
+    #[test]
+    fn global_hook_leaves_a_config_it_cannot_parse_untouched() {
+        let dir = tempdir().unwrap();
+        let config = dir.path().join("settings.json");
+        let broken: [&[u8]; 4] = [
+            b"{\n  // my note\n  \"model\": \"opus\"\n}\n",
+            b"{ \"model\": \"opus\", }",
+            b"{ \"model\": \"op",
+            b"{ \"model\": \"\xff\" }",
+        ];
+        for original in broken {
+            std::fs::write(&config, original).unwrap();
+            add_global_hook_in(&config, "/x/amber hook");
+            assert_eq!(std::fs::read(&config).unwrap(), original);
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn global_hook_fills_an_empty_config() {
+        let dir = tempdir().unwrap();
+        let config = dir.path().join("settings.json");
+        std::fs::write(&config, " \n").unwrap();
+        add_global_hook_in(&config, "/x/amber hook");
+        assert!(std::fs::read_to_string(&config).unwrap().contains("/x/amber hook"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rewriting_a_config_keeps_its_mode_and_its_symlink() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        for mode in [0o600, 0o640, 0o664] {
+            let dir = tempdir().unwrap();
+            let dotfiles = dir.path().join("dotfiles");
+            std::fs::create_dir(&dotfiles).unwrap();
+            for name in ["settings.json", ".claude.json"] {
+                let real = dotfiles.join(name);
+                std::fs::write(&real, r#"{"keep":1}"#).unwrap();
+                std::fs::set_permissions(&real, std::fs::Permissions::from_mode(mode)).unwrap();
+                let link = dir.path().join(name);
+                symlink(Path::new("dotfiles").join(name), &link).unwrap();
+                if name == "settings.json" {
+                    add_global_hook_in(&link, "/x/amber hook");
+                } else {
+                    trust_cwd_in(&link, Path::new("/home/u/proj"));
+                }
+                assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+                let text = std::fs::read_to_string(&real).unwrap();
+                assert!(text.contains("keep"), "{text}");
+                assert!(text.contains("amber hook") || text.contains("hasTrustDialogAccepted"), "{text}");
+                let now = std::fs::metadata(&real).unwrap().permissions().mode() & 0o777;
+                assert_eq!(now, mode, "{name}: {now:o}");
+            }
+            assert_eq!(std::fs::read_dir(&dotfiles).unwrap().count(), 2);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn global_hook_creates_a_private_config() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let config = dir.path().join(".claude").join("settings.json");
+        add_global_hook_in(&config, "/x/amber hook");
+        assert_eq!(std::fs::metadata(&config).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
     #[test]
