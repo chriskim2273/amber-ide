@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """faults.py [name...]: build Rust daemons with one fault each, from a copy of the
 sources, and show that session.py fails every one of them."""
-import os, shutil, subprocess, sys, tempfile
+import os, shutil, subprocess, sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -40,7 +40,9 @@ FAULTS = {
 
 
 def main(wanted):
-    target = Path(os.environ.get('CARGO_TARGET_DIR') or Path(tempfile.gettempdir()) / 'amber-daemon-tests-target')
+    cache = os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache'
+    # Not under /tmp: another user could prepare a folder of a known name there.
+    target = Path(os.environ.get('CARGO_TARGET_DIR') or Path(cache) / 'amber-daemon-tests-target')
     # Its own build directory: the faulty builds must not replace anyone's amber.
     tree, out, target = target / 'fault-tree', target / 'faults', target / 'fault-target'
     out.mkdir(parents=True, exist_ok=True)

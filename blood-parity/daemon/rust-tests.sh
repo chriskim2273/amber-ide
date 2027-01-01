@@ -9,7 +9,8 @@ here="$(cd "$(dirname "$0")" && pwd)"
 repo="${AMBER_REPO:-$(cd "$here/../.." && pwd)}"
 binary="$(realpath "$1")"
 filter="${2:-}"
-target="${CARGO_TARGET_DIR:-${TMPDIR:-/tmp}/amber-daemon-tests-target}"
+# Not under /tmp: another user could prepare a folder of a known name there.
+target="${CARGO_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/amber-daemon-tests-target}"
 tree="$target/daemon-tree"
 work="$(mktemp -d "${TMPDIR:-/tmp}/amber-rust-tests.XXXXXX")"
 trap '[ -n "${LOGS:-}" ] && cp "$work"/*.log "$LOGS"/ ; rm -rf "$work"' EXIT
