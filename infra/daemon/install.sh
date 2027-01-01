@@ -24,15 +24,29 @@ log() { printf 'amber-install: %s\n' "$*"; }
 
 # 1. Build the release binary and place it on PATH.
 build_and_install_bin() {
-    log "building release binary (cargo build --release)"
-    (cd "$REPO_ROOT" && cargo build --release --bin amber --bin amber-router)
+    local amber router
+    case "$(uname -s) $(uname -m)" in
+        "Linux x86_64")
+            # The same files that are packaged: amber is the Blood program.
+            log "building the release binaries (scripts/dist.sh)"
+            AMBER_DIST_DIR="$REPO_ROOT/dist" bash "$REPO_ROOT/scripts/dist.sh"
+            amber="$REPO_ROOT/dist/amber-linux-x86_64"
+            router="$REPO_ROOT/dist/amber-router-linux-x86_64"
+            ;;
+        *)
+            log "building release binary (cargo build --release)"
+            (cd "$REPO_ROOT" && cargo build --release --bin amber --bin amber-router)
+            amber="$REPO_ROOT/target/release/amber"
+            router="$REPO_ROOT/target/release/amber-router"
+            ;;
+    esac
     mkdir -p "$BIN_DIR"
-    install -m 0755 "$REPO_ROOT/target/release/amber" "$AMBER_BIN"
+    install -m 0755 "$amber" "$AMBER_BIN"
     log "installed $AMBER_BIN"
     # The router must land BESIDE amber: `routerctl::sibling_binary` looks for
     # it there, and `amber ctl router enable` refuses to write a unit without
     # it. Installing amber alone leaves the router permanently un-enableable.
-    install -m 0755 "$REPO_ROOT/target/release/amber-router" "$BIN_DIR/amber-router"
+    install -m 0755 "$router" "$BIN_DIR/amber-router"
     log "installed $BIN_DIR/amber-router"
     "$AMBER_BIN" ctl install-codex-skill
     case ":$PATH:" in

@@ -3,7 +3,7 @@
 # run against any daemon binary. tests.tsv says which ones and how. The tree is
 # copied and changed outside the repository; tests run inside sandbox.sh.
 # AMBER_CLI=<amber binary> serves every command but daemon, run and hook
-# (dispatch.sh).
+# (dispatch.sh). AMBER_TEST_FILES="web web_assets" runs only those test files.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="${AMBER_REPO:-$(cd "$here/../.." && pwd)}"
@@ -19,7 +19,7 @@ mkdir -p "$work/bin" "$work/home" "$work/run"
 python3 -I "$here/prepare.py" "$repo" "$tree"
 
 # One test program per file that has something to run.
-names=$(awk -F'\t' '!/^#/ && $3 != "no" && $3 != "limits" {print $1}' "$here/tests.tsv" | sort -u)
+names=${AMBER_TEST_FILES:-$(awk -F'\t' '!/^#/ && $3 != "no" && $3 != "limits" {print $1}' "$here/tests.tsv" | sort -u)}
 args=()
 for n in $names; do args+=(--test "$n"); done
 (cd "$tree" && CARGO_TARGET_DIR="$target" cargo build --offline --locked -j4 -p amber "${args[@]}" \

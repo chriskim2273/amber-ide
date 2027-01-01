@@ -200,8 +200,8 @@ daemon's own locks ends the process, and systemd restarts it.
    with `blood-parity`.
 
 **Not proven:** macOS and arm64; `amber-core` in the static build, since nothing
-calls it yet; power loss on a real disk (simulated only). None of these checks
-run in CI yet (Phase 7).
+calls it yet; power loss on a real disk (simulated only). CI runs most of
+these checks since Phase 7.
 
 ## Phase 3 — the daemon (2027-01-01)
 
@@ -285,7 +285,7 @@ Memory stays level over 4,000 connections and 400 panes created and closed.
 **Not proven:** macOS, Windows and arm64; the daemon under its real service file;
 `scripts/memory-replay.py`. One of about sixty runs of `session.py` during the
 review showed two differences whose log was not kept; 47 repeats of that seed
-showed none. None of these checks run in CI yet (Phase 7).
+showed none. CI runs most of these checks since Phase 7.
 
 After the settings fix of Rust (commit 58b2c92, its own branch) is merged,
 `claude.blood` and `codex.blood` must follow it.
@@ -403,3 +403,49 @@ of the design lists the smaller ones.
 - **The desktop app stays TypeScript.** The conversion is done with the daemon, the commands and the web server.
 - **macOS and Windows keep the Rust program**, and so does the router everywhere. Blood replaces Rust on Linux x86_64
   only, so Phase 7 deletes no Rust source: `crates/` stays, and CI builds and tests both.
+
+## Phase 7 — packages and CI (2027-01-01)
+
+**Packages.** On Linux, `scripts/dist.sh` builds `amber` with `blood/build.sh --static` and only `amber-router` with
+cargo. It checks the tools first, deletes the previous program first, always builds for a generic CPU, and refuses a
+program with AVX instructions. There is no fallback to Rust: when the Blood build fails, nothing is packaged.
+`infra/daemon/install.sh` (and so `amber ctl install`) installs the same two files on Linux x86_64. macOS, Windows and
+Linux on other processors are built with cargo as before.
+
+**CI.** The job `blood (linux)` installs the pinned toolchain (`scripts/install-blood.sh`, SHA-256 checked), runs the
+Blood tests and lints, builds the packaged programs, and runs the comparisons with Rust and 136 Rust integration tests
+against the packaged program. "Web terminal continuity" also runs the web tests against it. Left out, and still to be run
+by hand before a release: `limits.sh` and `daemon/cgroup_check.sh` (they need control groups from systemd), `faults.py`
+and `web_faults.py` (15 minutes; they test the comparisons), `stress.sh` and `bench.py`.
+
+**Checked:**
+
+- The whole new job passed in an Ubuntu 24.04 container, 9 minutes, without a network after the downloads: 1312 Blood
+  tests, 2 skipped; no differences in the comparisons; 136 of 136 Rust tests. The step that changes an AppArmor setting
+  can't run in a container.
+- The AppImage holds the same `amber` that `dist.sh` built: static, no AVX instructions, also with `BLOOD_CPU` set by the
+  caller. A build in the worktree is identical, byte for byte, to the program all checks of the last section ran on.
+- The packaged app, unpacked, in the sandbox with a stand-in for systemd: the first run installs and starts the daemon,
+  a pane opens and answers; web and router can be switched on; after a daemon restart the history is there once.
+- `amber ctl install` in the sandbox: installs the packaged program over an older one, and its daemon works.
+- The static program runs in Debian 9, Ubuntu 16.04, Alpine 3.12 and CentOS 7 containers like the Rust one, and on
+  emulated processors without AVX. A build with Blood's default ends there with an illegal instruction.
+- `dist.test.sh`, `install.test.sh` and `install-blood.test.sh` fail when the rules above are broken on purpose.
+- Speed, generic Blood against the static Rust release (medians): output 379 against 173 MB/s with 1.3 against 3.3 s of
+  processor time; echo 2.3 against 2.4 ms; 50 panes restored in 88 against 94 ms; 8 against 157 threads; about the same
+  memory in use. The address space is larger (130 against 35 MB), which matters only under `ulimit -v`.
+- An AVX2 build gains nothing in these measurements, so the generic one costs nothing.
+
+**Good to know:**
+
+1. The first build downloads Blood's `toml` package from GitHub (pinned by `blood/package.lock`). Without a network, run
+   `blood pkg fetch` before.
+2. The program contains the path of `cli/ctl_shim.c` on the machine that built it, so only builds from the same folder
+   are identical byte for byte.
+3. On GitHub, `main` is red for other reasons (the jobs app, rust, macOS and Windows fail, and `web-workflows.py` hangs).
+   The draft pull request 3 (`fix/ci-checks`) repairs part of it. It merges with this branch without a conflict.
+
+**Not proven:** a run on GitHub itself; a real old processor or kernel (emulated only); the service under real systemd
+from a package; the `.AppImage` started through its own mount (the unpacked copy was started).
+
+Next: Phase 8, installing it on this machine. That needs the owner's approval.

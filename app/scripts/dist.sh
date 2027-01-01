@@ -3,10 +3,10 @@
 # into the app resources, then build + package with electron-builder.
 #
 # The bundled binary is the SAME artifact the daemon's own scripts/dist.sh
-# produces — fully static (musl, zero deps) on Linux, universal (x86_64 + arm64)
-# on macOS — NOT a host glibc-dynamic build. This is what ships inside the app
-# bundle and gets installed to the user's machine, so it must run on any
-# distro/arch of that OS. See docs/superpowers/specs/2026-07-13-amber-ide-app-design.md §6/§9.
+# produces — fully static (musl, zero deps) on Linux, where it is the Blood
+# program, universal (x86_64 + arm64) on macOS — NOT a host glibc-dynamic build.
+# This is what ships inside the app bundle and gets installed to the user's
+# machine, so it must run on any distro/arch of that OS. See docs/superpowers/specs/2026-07-13-amber-ide-app-design.md §6/§9.
 set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -18,20 +18,24 @@ fi
 
 os="$(uname -s)"
 
+# After a failed build, `npm run package` must not find the previous programs.
+rm -f "$APP_DIR"/resources/bin/{amber,amber-router}{,.exe} "$APP_DIR/resources/bin/amberd.exe"
+
 echo "==> building distributable amber binary (scripts/dist.sh)"
 case "$os" in
     Linux)
         if ! rustup target list --installed 2>/dev/null | grep -q '^x86_64-unknown-linux-musl$'; then
             cat >&2 <<'EOF'
-error: the static-musl Rust target is required to bundle a distributable amber.
-       The app must ship a fully static binary, not a host glibc build (a glibc
+error: the static-musl Rust target is required to bundle a distributable amber-router.
+       The app must ship fully static binaries, not host glibc builds (a glibc
        binary would only run on the build host's libc — the original packaging bug).
 
        Install it with:
          rustup target add x86_64-unknown-linux-musl
 
        (scripts/dist.sh will add the target too, but we check up front so this
-       fails with a clear message instead of deep inside the build.)
+       fails with a clear message instead of deep inside the build. It checks
+       the tools of amber's own Blood build itself.)
 EOF
             exit 1
         fi

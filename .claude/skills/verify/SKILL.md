@@ -8,7 +8,7 @@ description: Drive amber daemon + Electron GUI live on this box (headless xvfb +
 ## Daemon
 
 - Installed binary: `~/.local/bin/amber`, systemd user unit `amber` (`systemctl --user {stop,start,restart,is-active} amber`).
-- Deploy a new build: `cargo build --release -p amber && systemctl --user stop amber && install -m755 target/release/amber ~/.local/bin/amber && systemctl --user start amber`.
+- Deploy a new build: `scripts/dist.sh && systemctl --user stop amber && install -m755 dist/amber-linux-x86_64 ~/.local/bin/amber && systemctl --user start amber` (on Linux this is the Blood program; `target/release/amber` is the Rust one).
 - State store: `~/.local/state/amber-ide/` (`sessions/*.json`, `scrollback/*.bin`, `config.toml` — snapshot interval 10s). Session survival check: `amber ls` before/after restart; scrollback `.bin` mtimes prove the snapshot timer runs.
 - Daemon logs: `journalctl --user -u amber --since "5 minutes ago"`.
 - Poison-restore test: plant a `sessions/<name>.json` whose `scrollback/<name>.bin` is a DIRECTORY → restart → journal shows "restore skipped session <name>", others restore. Clean up both files after.

@@ -73,9 +73,9 @@ Keep terminals mounted through transient upstream disconnects, keep activity and
    every fire (ids rotate on resume/clear/compaction). Claude is resolved via
    the **login shell** and cached in config — never the daemon's own PATH (the
    original bug).
-8. **Languages:** **Rust** for the daemon and all infra binaries (one
-   dependency-free `amber` binary, static musl on Linux / universal on macOS /
-   native MSVC on Windows);
+8. **Languages:** one dependency-free `amber` binary: **Blood** on Linux x86_64
+   (static musl), **Rust** on macOS (universal) and Windows (native MSVC).
+   **Rust** for the router everywhere;
    **TypeScript strict** for the Electron app. No native Node addons.
 
 ## Out of scope — do not build
@@ -86,8 +86,11 @@ connection manager; AI chat UI; themes/settings beyond minimal.
 
 ## Stack
 
-- **Daemon/CLI:** Rust, Cargo workspace (`amber-core` lib + `amber` bin),
-  `portable-pty`, `clap`, `nix`, `signal-hook`. No external runtime deps.
+- **Daemon/CLI on Linux x86_64:** Blood 0.0.29 (`blood/`), pinned by
+  `scripts/install-blood.sh`. No external runtime deps.
+- **Daemon/CLI elsewhere, and the router:** Rust, Cargo workspace (`amber-core`
+  lib + `amber` bin), `portable-pty`, `clap`, `nix`, `signal-hook`. No external
+  runtime deps.
 - **App:** Electron (current stable) + electron-vite, TypeScript strict, React
   (chrome only), xterm.js + webgl addon, vitest.
 - **Protocol:** length-prefixed binary frames over platform-local IPC (Unix
@@ -96,6 +99,9 @@ connection manager; AI chat UI; themes/settings beyond minimal.
 
 ## Repo layout
 
+- `blood/` — the daemon, CLI and web server that ship on Linux x86_64. A change
+  to them in `crates/` needs the same change here; `blood-parity/` compares both.
+  Log and rules: `docs/blood-conversion.md`.
 - `crates/amber-core/` — `ring` (scrollback), `proto` (wire codec), `state`
   (atomic store + config). Pure/testable.
 - `crates/amber/` — `pty` (owned child + fan-out), `manager` (save/restore),
@@ -107,6 +113,8 @@ connection manager; AI chat UI; themes/settings beyond minimal.
 - `docs/superpowers/specs/` — the design spec.
 
 ## Build status
+
+- [x] Blood replaces Rust on Linux x86_64 (2027-01-01, branch `convert/blood`, not released) — the daemon, the commands and `amber web` are ported to Blood with the same wire, disk, output and HTTP formats, so either program can take over the other's state. macOS, Windows and the router stay on Rust, and the desktop app stays TypeScript. `scripts/dist.sh` packages only the Blood program on Linux and never falls back to Rust. **A change to `crates/amber` or `crates/amber-core` must be made in `blood/` too**; CI compares both. Blood's default build needs AVX2, so what ships is built with `BLOOD_CPU=generic`. Evidence, rules and gaps per phase: `docs/blood-conversion.md`. **Not verified:** GitHub's own runners, a real phone, and the program under this machine's real service.
 
 - [x] Two ways past the web login closed; a huge `retry-after` no longer breaks the router (2027-01-01, not released) — **Anyone on the local network could open terminals without logging in** when `amber-web-lan-proxy` runs (port 7718): it drops Tailscale's headers by name, but `amber web` trimmed Unicode spaces off header names, so `U+0085` in front of a name hid it from the proxy and not from the login. Both now refuse a header name that isn't a plain RFC 9110 one; **never repair a header name**, and either fix alone is enough. The second way: `amber web` treats a loopback request with Tailscale's headers as logged in. It never looked at `Host`, so a web page whose own name was pointed at 127.0.0.1 could send those headers and read sessions, the layout and the router's provider keys (terminals stayed closed). `serve_identity_ok` now also needs `Host` to be the same `*.ts.net` name as `X-Forwarded-Host`; **`Host` is the only one of these headers that a page can't set**. Tailscale Serve passes on the browser's `Host` (read in its source: 1.80, 1.90 and the installed 1.104.5), **except to a `unix:` target**. In the router, a 429 whose `retry-after` no clock can hold crashed the request under the health lock, and every chat and `/stats` after it, until a reload; it now counts as a missing one (`KeyHealth::cool_down`). Live in a sandbox, installed version against this one: terminals opened through the proxy with disguised names, now the connection is closed, and a phone with its link still gets in; in real Chrome the page got 200, now 401. Gates: Rust 1463 tests, clippy, the LAN proxy tests. **Not verified:** a login through the real Tailscale Serve, the DNS step of such an attack, macOS and Windows. **Known, not fixed:** a stream that starts with a byte order mark ends without a try at the next provider.
 

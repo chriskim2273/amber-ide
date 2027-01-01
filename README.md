@@ -30,11 +30,11 @@ happens to the app or the machine.
 
 ## How it works
 
-The app is a disposable window. The real work happens in a long-lived Rust
+The app is a disposable window. The real work happens in a long-lived
 daemon (`amber`) that owns everything.
 
 - **The `amber` daemon is the single source of truth.** It owns the ptys
-  directly (`portable-pty`), holds session names, cwds, scrollback, and
+  directly, holds session names, cwds, scrollback, and
   supervises processes. The Electron app is just a client — it holds zero
   authoritative state. Kill the app and the daemon (plus every session) keeps
   running; reopen and reattach.
@@ -259,9 +259,12 @@ single xterm.js emulator.
 
 ## Stack
 
-- **Daemon/CLI:** Rust — static musl `amber` on Linux, universal `amber` on
-  macOS, and native MSVC `amber.exe` plus windowless `amberd.exe` on Windows.
-  `portable-pty`, `clap`, `nix`, `signal-hook`.
+- **Daemon/CLI on Linux (x86_64):** [Blood](https://github.com/anomalyco/blood)
+  — one static musl `amber`, ported from the Rust program and tested against it.
+- **Daemon/CLI elsewhere:** Rust — universal `amber` on macOS, and native MSVC
+  `amber.exe` plus windowless `amberd.exe` on Windows. `portable-pty`, `clap`,
+  `nix`, `signal-hook`.
+- **Router (`amber-router`):** Rust on every platform.
 - **App:** Electron + electron-vite, TypeScript strict, React (chrome only),
   xterm.js + WebGL addon.
 - **Protocol:** length-prefixed binary frames over platform-local IPC (Unix
@@ -270,6 +273,8 @@ single xterm.js emulator.
 
 ## Repo layout
 
+- `blood/` — the Linux daemon, CLI and web server in Blood; `blood/build.sh`
+  builds it. `blood-parity/` compares it with the Rust program.
 - `crates/amber-core/` — ring buffer (scrollback), wire codec, atomic state store.
 - `crates/amber/` — pty ownership, save/restore manager, socket daemon, attach
   client, Claude supervision, CLI.
@@ -302,20 +307,28 @@ the app and choose **Open** to get past Gatekeeper.
 
 ### Prerequisites
 
-**1. Rust (stable)** — for the daemon/CLI. Install via [rustup](https://rustup.rs):
+**1. Rust (stable)** — for the router, and for the daemon/CLI on macOS and
+Windows. Install via [rustup](https://rustup.rs):
 
 ```bash
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 rustup component add clippy          # CI runs clippy -D warnings
 ```
 
-The workspace tracks the **stable** toolchain (edition 2021). Static release
-builds also need the musl target + linker (Linux only):
+The workspace tracks the **stable** toolchain (edition 2021).
+
+On **Linux x86_64** the daemon/CLI is the Blood program. Its build, and every
+release build, also needs the pinned Blood toolchain, Clang 16 or newer, and the
+musl target + compiler:
 
 ```bash
+./scripts/install-blood.sh           # into ~/.blood; add ~/.blood/bin to PATH
 rustup target add x86_64-unknown-linux-musl
-sudo apt install musl-tools          # provides musl-gcc  (Debian/Ubuntu)
+sudo apt install clang musl-tools binutils   # (Debian/Ubuntu)
 ```
+
+The first build downloads one Blood package from GitHub (pinned by
+`blood/package.lock`).
 
 **2. Node.js (LTS) + npm** — for the Electron app. CI uses `lts/*`. Recommended
 via [nvm](https://github.com/nvm-sh/nvm):
@@ -345,7 +358,11 @@ Clone, then build each half:
 git clone https://github.com/chriskim2273/amber-ide.git
 cd amber-ide
 
-# Daemon + CLI (Rust)
+# Daemon + CLI for Linux x86_64 (Blood), written to blood/amber
+blood/build.sh --static
+(cd blood && blood test --all-reaching)
+
+# Daemon + CLI for macOS and Windows, and the router (Rust)
 cargo build --workspace
 cargo test  --workspace
 
@@ -363,7 +380,9 @@ Mirror what CI checks — all must be green:
 ```bash
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test  --workspace
-cd app && npm run typecheck && npx vitest run
+(cd app && npm run typecheck && npx vitest run)
+# Linux x86_64; the other steps are in the "blood (linux)" job of ci.yml
+(cd blood && blood check && blood lint && blood test --all-reaching)
 ```
 
 Work in a git worktree, use conventional commits, and follow the working

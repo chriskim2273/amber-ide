@@ -71,8 +71,9 @@ Keep terminals mounted through transient upstream disconnects, keep activity and
    every fire (ids rotate on resume/clear/compaction). Codex is resolved via
    the **login shell** and cached in config — never the daemon's own PATH (the
    original bug).
-8. **Languages:** **Rust** for the daemon and all infra binaries (one
-   dependency-free `amber` binary, static musl on Linux / universal on macOS);
+8. **Languages:** one dependency-free `amber` binary: **Blood** on Linux x86_64
+   (static musl), **Rust** on macOS (universal). **Rust** for the router
+   everywhere;
    **TypeScript strict** for the Electron app. No native Node addons.
 9. **Pi graphical-view exception:** a supervised `kind:"pi"` pane may replace
    its renderer-side terminal attachment with Amber's optional semantic chat
@@ -93,8 +94,11 @@ exception is core rule 9); themes/settings beyond minimal.
 
 ## Stack
 
-- **Daemon/CLI:** Rust, Cargo workspace (`amber-core` lib + `amber` bin),
-  `portable-pty`, `clap`, `nix`, `signal-hook`. No external runtime deps.
+- **Daemon/CLI on Linux x86_64:** Blood 0.0.29 (`blood/`), pinned by
+  `scripts/install-blood.sh`. No external runtime deps.
+- **Daemon/CLI elsewhere, and the router:** Rust, Cargo workspace (`amber-core`
+  lib + `amber` bin), `portable-pty`, `clap`, `nix`, `signal-hook`. No external
+  runtime deps.
 - **App:** Electron (current stable) + electron-vite, TypeScript strict, React
   (chrome only), xterm.js + webgl addon, vitest.
 - **Protocol:** length-prefixed binary frames over a unix socket
@@ -102,6 +106,9 @@ exception is core rule 9); themes/settings beyond minimal.
 
 ## Repo layout
 
+- `blood/` — the daemon, CLI and web server that ship on Linux x86_64. A change
+  to them in `crates/` needs the same change here; `blood-parity/` compares both.
+  Log and rules: `docs/blood-conversion.md`.
 - `crates/amber-core/` — `ring` (scrollback), `proto` (wire codec), `state`
   (atomic store + config). Pure/testable.
 - `crates/amber/` — `pty` (owned child + fan-out), `manager` (save/restore),

@@ -22,6 +22,32 @@ jobs:
       - run: 'cargo test -p amber --lib web::tests::'
       - run: cargo test -p amber --test web
       - run: cargo test -p amber --test web_assets
+      # On Linux x86_64 the program that ships is the Blood one. The same tests
+      # run against it. web::tests:: is inside the Rust library, so its Blood
+      # counterparts run instead. The browser tests below use no amber program.
+      - name: Install what Blood and the sandbox need
+        run: sudo apt-get update && sudo apt-get install -y clang musl-tools bubblewrap
+      # Ubuntu 24.04 denies bwrap its user namespace through AppArmor.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.blood
+            ~/.cache/blood/v1/pkgs
+          key: blood-${{ runner.os }}-${{ hashFiles('scripts/install-blood.sh', 'blood/package.lock') }}
+      - name: Install Blood
+        run: |
+          ./scripts/install-blood.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Fetch the Blood packages (pinned by package.lock)
+        run: blood pkg fetch
+        working-directory: blood
+      - name: Web server unit tests (Blood)
+        run: blood test web/*_tests.blood
+        working-directory: blood
+      - run: ./blood/build.sh --static
+      - name: Web server tests of the Rust build, against the Blood program
+        run: AMBER_TEST_FILES="web web_assets" ./blood-parity/daemon/rust-tests.sh blood/amber
       - run: npm ci
         working-directory: app
       - run: npx vitest run src/renderer/rerenderRegression.test.ts src/renderer/pressureBannerLatch.test.ts src/web/amber.test.ts
@@ -33,6 +59,82 @@ jobs:
       - run: python3 app/test/web-banner-layout.py
       - run: python3 app/test/web-touch-scroll.py
       - run: python3 app/test/web-workflows.py
+
+  blood:
+    # The Blood port ships on Linux x86_64 only; see docs/blood-conversion.md.
+    # Left out: limits.sh and daemon/cgroup_check.sh need control groups from
+    # systemd, faults.py and web_faults.py test the comparison itself and take
+    # about 15 minutes, stress.sh and bench.py are for a developer's machine.
+    name: blood (linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      BLOOD_JOBS: 4
+      CARGO_BUILD_JOBS: 4
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            blood-parity
+      - name: Install what Blood and the sandbox need
+        run: sudo apt-get update && sudo apt-get install -y clang musl-tools bubblewrap
+      # Ubuntu 24.04 denies bwrap its user namespace through AppArmor.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: ./scripts/install-blood.test.sh
+      - run: ./scripts/dist.test.sh
+      - run: ./infra/daemon/install.test.sh
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.blood
+            ~/.cache/blood/v1/pkgs
+          key: blood-${{ runner.os }}-${{ hashFiles('scripts/install-blood.sh', 'blood/package.lock') }}
+      - name: Install Blood
+        run: |
+          ./scripts/install-blood.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Fetch the Blood packages (pinned by package.lock)
+        run: blood pkg fetch
+        working-directory: blood
+
+      - run: blood check
+        working-directory: blood
+      - run: blood lint
+        working-directory: blood
+      - run: blood test --all-reaching
+        working-directory: blood
+      - name: Every Rust test is ported, run against the program, or listed
+        run: |
+          ./blood/core/compare-tests.sh
+          ./blood/daemon/compare-tests.sh
+      - name: C entry and trap boundary
+        run: ./blood/host/check.sh
+
+      # From here on, the static program as it ships. dist.sh refuses one that
+      # needs a newer CPU.
+      - name: Build the Linux programs that are packaged
+        run: |
+          ./scripts/dist.sh
+          cp dist/amber-linux-x86_64 blood/amber
+      - run: ./blood/daemon/check.sh blood/amber
+      - run: ./blood/fixtures/cli/run.sh --compare blood/amber
+      - name: Fetch the crates that the comparisons build offline
+        run: |
+          cargo fetch --locked
+          cargo fetch --locked --manifest-path blood-parity/Cargo.toml
+      - name: amber-core, Rust and Blood
+        run: ./blood-parity/run.sh
+      - name: Build the Rust program to compare with
+        run: cargo build --locked -p amber
+      - run: ./blood-parity/daemon/session.py target/debug/amber blood/amber
+      - run: ./blood-parity/daemon/web_session.py target/debug/amber blood/amber
+      - run: ./blood-parity/daemon/tty_session.py target/debug/amber blood/amber
+      - run: ./blood-parity/daemon/settings_session.py target/debug/amber blood/amber
+      - name: Integration tests of the Rust build, against the Blood program
+        run: ./blood-parity/daemon/rust-tests.sh blood/amber
 
   script-tests:
     # Offline unit tests for the bench harnesses and tool-launch probe.

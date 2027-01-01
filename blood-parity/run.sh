@@ -13,7 +13,8 @@ mkdir "$work/home"
 target="${CARGO_TARGET_DIR:-$here/target}"
 clean() {
     env -i PATH="$PATH" HOME="$work/home" LANG=C.UTF-8 CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
-        RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_TARGET_DIR="$target" BLOOD_JOBS=4 "$@"
+        RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_TARGET_DIR="$target" BLOOD_JOBS=4 \
+        BLOOD_PKG_CACHE="${BLOOD_PKG_CACHE:-$HOME/.cache/blood/v1/pkgs}" "$@"
 }
 echo "seed $seed"
 
