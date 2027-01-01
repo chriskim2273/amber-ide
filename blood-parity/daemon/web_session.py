@@ -998,17 +998,23 @@ def http_routes(s):
                    common + ['X-Forwarded-Host: ' + host.encode().decode('latin-1')])
             s.http('host header %d' % i, 'GET', '/api/bootstrap',
                    common + ['Host: ' + host.encode().decode('latin-1')], host=False)
-        base = {'Tailscale-User-Login': 'alice@example', 'X-Forwarded-Proto': 'https',
+            s.http('both %d' % i, 'GET', '/api/bootstrap',
+                   common + [h + host.encode().decode('latin-1') for h in ('Host: ', 'X-Forwarded-Host: ')], host=False)
+            s.http('other host %d' % i, 'GET', '/api/bootstrap', common + [
+                'X-Forwarded-Host: box.tail1.ts.net', 'Host: ' + host.encode().decode('latin-1')], host=False)
+        base = {'Host': 'box.tail1.ts.net', 'Tailscale-User-Login': 'alice@example', 'X-Forwarded-Proto': 'https',
                 'X-Forwarded-Host': 'box.tail1.ts.net'}
         for i, change in enumerate([{}, {'Tailscale-User-Login': None}, {'Tailscale-User-Login': '  '},
                                     {'X-Forwarded-Proto': None}, {'X-Forwarded-Proto': 'HTTPS'},
-                                    {'X-Forwarded-Proto': 'https,http'}, {'X-Forwarded-Host': None}]):
+                                    {'X-Forwarded-Proto': 'https,http'}, {'X-Forwarded-Host': None},
+                                    {'Host': None}, {'Host': HOSTPORT}, {'Host': 'evil.example'}]):
             headers = ['%s: %s' % (k, v) for k, v in dict(base, **change).items() if v is not None]
             for route in ['/api/bootstrap', '/ws']:
-                s.http('serve %d %s' % (i, route), 'GET', route, headers + ['Sec-WebSocket-Key: ' + WS_KEY])
+                s.http('serve %d %s' % (i, route), 'GET', route, headers + ['Sec-WebSocket-Key: ' + WS_KEY],
+                       host=False)
         full = ['%s: %s' % kv for kv in base.items()]
-        s.http('no such route over Serve', 'GET', '/api/nothing', full)
-        s.http('wrong token over Serve', 'POST', '/api/auth', full, body='wrong')
+        s.http('no such route over Serve', 'GET', '/api/nothing', full, host=False)
+        s.http('wrong token over Serve', 'POST', '/api/auth', full, body='wrong', host=False)
     with s.step('origins'):
         origins = [None, 'http://' + HOSTPORT, 'https://' + HOSTPORT, HOSTPORT, 'HTTP://' + HOSTPORT.upper(),
                    'http://box.ts.net', 'http://BOX.TS.NET', 'http://evil.example', 'null', '', 'http://' + HOSTPORT + '/',
@@ -1046,6 +1052,9 @@ def http_routes(s):
             ('long body that fits', (auth + 'Content-Length: 30000\r\n\r\n').encode() + b'a' * 30000),
             ('a thousand headers', b'GET /nope HTTP/1.1\r\n' + b'a: b\r\n' * 1000 + b'\r\n'),
         ]
+        names = [' X', 'X ', '\tX', 'X\t', 'X\n', 'X y', '', '(X)', 'X"', 'X/y', 'X@', '[X]', 'X{}', 'X\x00', 'X\x7f',
+                 '\x85X', '\xa0X', 'X\u2003', '\u3000X', '\ufeffX', '\xf6', "!#$%&'*+-.^_`|~09aZ"]
+        cases += [('header name %r' % n, ('GET /nope HTTP/1.1\r\nA: b\r\n%s: c\r\n\r\n' % n).encode()) for n in names]
         for name, request in cases:
             s.raw_http(name, request, shut=True)
         request = ('GET /api/bootstrap HTTP/1.1\r\nHost: x\r\nCookie: %s\r\n\r\n' % s.cookie).encode()
@@ -1086,7 +1095,8 @@ def http_routes(s):
         s.http('the right one is refused too', 'POST', '/api/auth', body=s.token)
         s.http('cookies still work', 'GET', '/api/bootstrap', cookie=s.cookie)
         s.http('Serve still works', 'GET', '/api/bootstrap',
-               ['Tailscale-User-Login: a@b', 'X-Forwarded-Proto: https', 'X-Forwarded-Host: a.ts.net'])
+               ['Host: a.ts.net', 'Tailscale-User-Login: a@b', 'X-Forwarded-Proto: https',
+                'X-Forwarded-Host: a.ts.net'], host=False)
 
 
 PNG = b'\x89PNG\r\n\x1a\n'
@@ -2339,7 +2349,8 @@ def gateway(s):
             s.record('image directory', os.path.dirname(file))
             os.unlink(file)
         s.http('Serve beside the gateway', 'GET', '/api/bootstrap',
-               ['Tailscale-User-Login: a@b', 'X-Forwarded-Proto: https', 'X-Forwarded-Host: a.ts.net'])
+               ['Host: a.ts.net', 'Tailscale-User-Login: a@b', 'X-Forwarded-Proto: https',
+                'X-Forwarded-Host: a.ts.net'], host=False)
     with s.step('the end', sync=False):
         s.stop_web()
         s.run_web('new token at the end', ['--new-token', '--print-url', '--root', str(STATE)])

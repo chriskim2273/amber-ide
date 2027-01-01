@@ -47,8 +47,13 @@ test "gateway_requires_private_and_valid_configuration" {
     }
 }
 
+/// Serve passes on the Host the browser asked for.
 priv fn auth_serve_req(extra: str) -> Request {
-    let bytes = std.bytes.of_str("GET /api/sessions HTTP/1.1\r\nHost: 127.0.0.1:7717\r\n$extra\r\n")
+    auth_serve_req_to("Host: teapot-dev.tail3d57b4.ts.net\r\n", extra)
+}
+
+priv fn auth_serve_req_to(host: str, extra: str) -> Request {
+    let bytes = std.bytes.of_str("GET /api/sessions HTTP/1.1\r\n$host$extra\r\n")
     let parsed: Result<Option<Request>, amber.Error> = try parse_request(bytes.view_of())
     match move parsed {
         .Ok(.Some(found)) => found.clone(),
@@ -83,6 +88,27 @@ test "serve_identity_ok_rejects_funnel_lan_and_spoofs" {
 
     let empty = auth_serve_req("X-Forwarded-Proto: https\r\nX-Forwarded-Host: teapot-dev.tail3d57b4.ts.net\r\nTailscale-User-Login:   \r\n")
     assert !serve_identity_ok(loopback, empty)
+}
+
+/// A web page whose name is pointed at 127.0.0.1 may set every header here
+/// except `Host`, which the browser fills in itself.
+test "serve_identity_ok_needs_the_tailnet_name_in_host" {
+    let loopback = "127.0.0.1"
+    for host in [
+        "evil.example",
+        "evil.example:7717",
+        "127.0.0.1:7717",
+        "localhost:7717",
+        "other.tail3d57b4.ts.net",
+        "teapot-dev.tail3d57b4.ts.net.evil.example",
+    ] {
+        assert !serve_identity_ok(loopback, auth_serve_req_to("Host: $host\r\n", AUTH_REAL_HOP)) // "$host"
+    }
+    assert !serve_identity_ok(loopback, auth_serve_req_to("", AUTH_REAL_HOP))
+
+    let name = "teapot-dev.tail3d57b4.ts.net:8443"
+    let port = auth_serve_req_to("Host: $name\r\n", "X-Forwarded-Proto: https\r\nX-Forwarded-Host: $name\r\nTailscale-User-Login: alice@github\r\n")
+    assert serve_identity_ok(loopback, port)
 }
 
 test "load_token_reads_but_never_creates" {

@@ -450,6 +450,10 @@ pub fn Auth.authorized(a: Auth, peer: str, req: Request) -> bool {
 /// Serve strips any client `Tailscale-User-*` and adds its own. Funnel and
 /// tagged devices get no login header: those still use the fragment token. The
 /// peer must be loopback because only Serve talks to us on 127.0.0.1.
+///
+/// `Host` must be the tailnet name too. Serve passes on the browser's own, and
+/// it is the one header here that a web page can't set: a page whose name was
+/// pointed at 127.0.0.1 can send all the others.
 pub fn serve_identity_ok(peer: str, req: Request) -> bool {
     if !is_loopback(peer) {
         return false
@@ -466,12 +470,13 @@ pub fn serve_identity_ok(peer: str, req: Request) -> bool {
         }
         .None => return false,
     }
+    let .Some(host) = req.header("host") else { return false }
+    if !ts_net_host(host) {
+        return false
+    }
     match req.header("x-forwarded-host") {
-        .Some(host) => ts_net_host(host),
-        .None => match req.header("host") {
-            .Some(host) => ts_net_host(host),
-            .None => false,
-        },
+        .Some(forwarded) => forwarded == host,
+        .None => true,
     }
 }
 

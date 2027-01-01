@@ -127,13 +127,33 @@ priv fn utf8_refusal(text: [u8]) -> str {
     "invalid utf-8 sequence of 1 bytes from index $at"
 }
 
-/// `line.split_once(':')`.
+/// A byte that RFC 9110 allows in a header name.
+priv fn in_header_name(c: u8) -> bool {
+    if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+        return true
+    }
+    match c {
+        '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' => true,
+        _ => false,
+    }
+}
+
+/// `line.split_once(':')`, with a name that is plain as it stands. Never repair
+/// a name: a proxy in front of us may have read it differently and let a header
+/// through that it should have dropped.
 priv fn header_of(line: str) -> Option<Header> {
     for i in 0..line.len() {
-        if line.byte(i) == ':' {
-            let name = line[0..i].clone()
+        let c = line.byte(i)
+        if c == ':' {
+            if i == 0 {
+                return .None
+            }
             let value = line[i + 1..line.len()].clone()
-            return .Some(Header { name: std.text.ascii_lower_str(amber.trim_white_space(name)), value: amber.trim_white_space(value) })
+            let name = line[0..i].clone()
+            return .Some(Header { name: std.text.ascii_lower_str(name), value: amber.trim_white_space(value) })
+        }
+        if !in_header_name(c) {
+            return .None
         }
     }
     .None

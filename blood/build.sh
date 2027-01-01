@@ -3,7 +3,9 @@
 #
 # The program is the Blood package as a static library, linked under host/main.c.
 # Default: release, dynamic glibc, stripped, written to ./amber (ignored by git).
-# --static builds a static x86_64 musl binary. --selftest is for host/check.sh.
+# --static builds the static x86_64 musl binary that is shipped. It runs on any
+# x86-64; Blood's own default needs AVX2 and would end with an illegal instruction
+# on older and on low-end CPUs. BLOOD_CPU overrides. --selftest is for host/check.sh.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -46,6 +48,7 @@ if [ "$static" = 1 ]; then
         cc=musl-gcc
     fi
     target=(--target x86_64-linux-musl)
+    export BLOOD_CPU="${BLOOD_CPU:-generic}"
     link=(-static)
 fi
 

@@ -62,6 +62,34 @@ test "parse_request_rejects_oversize_and_malformed" {
     assert http_refused(garbage.view_of())
 }
 
+/// A proxy that strips a header by name must see the same name as we do:
+/// trimming one it reads as something else would let the header through.
+test "parse_request_rejects_a_header_name_that_is_not_plain" {
+    for name in [
+        "\u{85}Tailscale-User-Login",
+        "\u{3000}Tailscale-User-Login",
+        "Tailscale-User-Login\u{a0}",
+        " Tailscale-User-Login",
+        "Tailscale-User-Login ",
+        "\tHost",
+        "Ho st",
+        "H\u{f6}st",
+        "Host\n",
+        "(Host)",
+        "",
+    ] {
+        let bytes = std.bytes.of_str("GET / HTTP/1.1\r\nA: b\r\n$name: x\r\n\r\n")
+        assert http_refused(bytes.view_of()) // "$name"
+    }
+    let odd = "!#$$%&'*+-.^_`|~09aZ"
+    let bytes = std.bytes.of_str("GET / HTTP/1.1\r\n$odd: x\r\n\r\n")
+    let parsed: Result<Option<Request>, amber.Error> = try parse_request(bytes.view_of())
+    match move parsed {
+        .Ok(.Some(req)) => assert req.header("!#$$%&'*+-.^_`|~09az") == .Some("x"),
+        _ => assert false, // "refused"
+    }
+}
+
 test "parse_head_reads_headers_without_the_body" {
     let partial = std.bytes.of_str("POST /x HT")
     let none: Result<Option<Head>, amber.Error> = try parse_head(partial.view_of())

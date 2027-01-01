@@ -391,7 +391,7 @@ pub fn create_handoff(id: str) -> str needs { std.sys.Process, std.sys.Env } fai
 /// records the resume id. Setting `projects.<cwd>.hasTrustDialogAccepted=true`
 /// in `~/.claude.json` is exactly what accepting the dialog does. Best-effort:
 /// any failure leaves claude to prompt as usual.
-pub fn ensure_cwd_trusted(cwd: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+pub fn ensure_cwd_trusted(cwd: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Process } {
     if amber.platform.user_home() is .Some(home) {
         trust_cwd_in(std.path.join(home, ".claude.json"), cwd)
     }
@@ -401,7 +401,7 @@ pub fn ensure_cwd_trusted(cwd: str) needs { std.sys.Env, std.sys.Fs, std.sys.Std
 /// `~/.claude/settings.json`, so a claude the user starts by hand inside an
 /// amber shell also records its resume id (the per-session `--settings` hook
 /// only covers amber-launched claude). Idempotent and merge-preserving.
-pub fn ensure_global_claude_hook(hook_command: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+pub fn ensure_global_claude_hook(hook_command: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Process } {
     if amber.platform.user_home() is .Some(home) {
         add_global_hook_in(std.path.join(std.path.join(home, ".claude"), "settings.json"), hook_command)
     }
@@ -480,19 +480,6 @@ priv fn read_if_text(path: str) -> Option<str> needs { std.sys.Fs } {
     read
 }
 
-/// Write beside `config` and rename over it; every failure leaves the old file.
-priv fn replace_config(config: str, text: str) needs { std.sys.Fs } {
-    let named: Option<str> = try {
-        .Some(std.path.with_extension(config, "json.amber-tmp")?)
-    } catch {
-        std.NotFound { .. } => .None,
-    }
-    let .Some(tmp) = named else { return }
-    if (try amber.platform.write_file(tmp, text)).is_ok() {
-        let _renamed = (try std.sys.Fs.rename(tmp, config)).is_ok()
-    }
-}
-
 /// The object `key` of `members`, taken out of it; a new one when there is
 /// none, and `None` when it is something else.
 priv fn take_object(mut members: std.BTreeMap<str, amber.json.Value>, key: str) -> Option<std.BTreeMap<str, amber.json.Value>> {
@@ -547,27 +534,33 @@ priv fn prune_group(move group: amber.json.Value, mut pruned: bool) -> Option<am
     }
 }
 
-priv fn add_global_hook_in(config: str, hook_command: str) needs { std.sys.Fs, std.sys.Stdio } {
-    // Absent or unparseable file -> start fresh (created below). A file that
-    // parses to valid JSON of the WRONG shape must be left untouched: warn and
-    // continue rather than clobbering the user's settings.
-    let parsed: Option<amber.json.Value> = match read_if_text(config) {
-        .Some(text) => {
-            let value: Result<amber.json.Value, amber.Error> = try amber.json.parse_str(text)
-            match move value {
-                .Ok(v) => .Some(v),
-                .Err(_) => .None,
-            }
-        }
-        .None => .None,
+/// The settings in `config`: an empty object for a missing or a blank file.
+priv fn settings_of(config: str) -> amber.json.Value needs { std.sys.Fs } fails { amber.Error } {
+    let text = amber.codex.read_user_config(config)?
+    if amber.trim_white_space(text).is_empty() {
+        return .Object { members: std.BTreeMap.new<str, amber.json.Value>() }
     }
+    amber.json.parse_str(text) catch {
+        amber.Error { message } => fail amber.Error { message: amber.serde_text.refusal(text) ?? message },
+    }
+}
+
+priv fn add_global_hook_in(config: str, hook_command: str) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Process } {
+    // Absent or empty file -> start fresh (created below). Anything else that
+    // is not a JSON object (a comment or a trailing comma is enough) must be
+    // left untouched: warn and continue rather than clobbering the user's
+    // settings.
+    let parsed: Result<amber.json.Value, amber.Error> = try settings_of(config)
     let root = match move parsed {
-        .Some(.Object { members }) => members,
-        .Some(_) => {
+        .Ok(.Object { members }) => members,
+        .Ok(_) => {
             std.sys.Stdio.eprintln("amber: $config has a non-object root; skipping global SessionStart hook install")
             return
         }
-        .None => std.BTreeMap.new<str, amber.json.Value>(),
+        .Err(e) => {
+            std.sys.Stdio.eprintln("amber: cannot read $config as JSON ($e); skipping global SessionStart hook install")
+            return
+        }
     }
 
     let .Some(hooks) = take_object(mut root, "hooks") else {
@@ -613,17 +606,13 @@ priv fn add_global_hook_in(config: str, hook_command: str) needs { std.sys.Fs, s
         kept.push(hook_group(hook_command))
     }
 
-    if std.path.parent_view(config) is .Some(dir) {
-        // A failure shows as the write failing.
-        let _made = (try std.sys.Fs.make_dir_all(dir.to_owned())).is_ok()
-    }
     hooks.insert("SessionStart", .List { items: kept })
     root.insert("hooks", .Object { members: hooks })
     let document: amber.json.Value = .Object { members: root }
-    replace_config(config, document.to_pretty())
+    amber.codex.replace_user_config(config, document.to_pretty())
 }
 
-priv fn trust_cwd_in(config: str, cwd: str) needs { std.sys.Fs, std.sys.Stdio } {
+priv fn trust_cwd_in(config: str, cwd: str) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Process } {
     let .Some(text) = read_if_text(config) else { return }
     let value: Result<amber.json.Value, amber.Error> = try amber.json.parse_str(text)
     let .Ok(parsed) = move value else { return }
@@ -653,5 +642,5 @@ priv fn trust_cwd_in(config: str, cwd: str) needs { std.sys.Fs, std.sys.Stdio } 
     projects.insert(cwd.clone(), .Object { members: entry })
     root.insert("projects", .Object { members: projects })
     let document: amber.json.Value = .Object { members: root }
-    replace_config(config, document.to_compact())
+    amber.codex.replace_user_config(config, document.to_compact())
 }

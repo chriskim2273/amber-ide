@@ -635,7 +635,7 @@ test "hook_install_failure_journals_category_only_and_success_records_nothing" {
 }
 
 test "trust_appends_project_table" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let dir = temp()?
         let config = std.path.join(dir, "config.toml")
         put(config, "model = \"gpt-5\"\n")?
@@ -652,7 +652,7 @@ test "trust_appends_project_table" {
 }
 
 test "trust_is_idempotent_when_already_trusted" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let dir = temp()?
         let config = std.path.join(dir, "config.toml")
         let cwd = std.path.join(dir, "proj")
@@ -668,7 +668,7 @@ test "trust_is_idempotent_when_already_trusted" {
 }
 
 test "trust_upgrades_existing_project_table" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let dir = temp()?
         let config = std.path.join(dir, "config.toml")
         let cwd = std.path.join(dir, "proj")
@@ -695,12 +695,55 @@ test "embedded launcher is the Rust constant" {
 }
 
 test "trust leaves a config that is not UTF-8" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let dir = temp()?
         let config = std.path.join(dir, "config.toml")
         let bytes: Vec<u8> = [109, 255, 10]
         put_bytes(config, bytes.view_of())?
         trust_cwd_in(config, dir)
         assert std.sys.Fs.read(config)?.view_of() == bytes.view_of()
+    }
+}
+
+test "trust_leaves_a_config_it_cannot_read_untouched" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp()?
+        let config = std.path.join(dir, "config.toml")
+        let original: Vec<u8> = std.bytes.of_str("model = \"gpt\"\n# caf")
+        original.push(233)
+        original.push(10)
+        put_bytes(config, original.view_of())?
+        trust_cwd_in(config, dir)
+        assert std.sys.Fs.read(config)?.view_of() == original.view_of()
+        assert names_in(dir)?.len() == 1
+    }
+}
+
+test "trust_keeps_the_mode_and_the_symlink_of_the_config" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp()?
+        let real = std.path.join(dir, "real.toml")
+        let at = std.path.join(dir, "config.toml")
+        put(real, "model = \"gpt\"\n")?
+        chmod("600", real)?
+        link("real.toml", at)?
+        trust_cwd_in(at, dir)
+        assert std.sys.Fs.lstat(at)?.kind is .Symlink
+        let text = text_of(real)?
+        assert text.starts_with("model = \"gpt\"\n")
+        assert text.contains("trust_level")
+        assert mode_of(real)? == 384
+        assert names_in(dir)?.len() == 2
+    }
+}
+
+test "trust_leaves_a_dangling_symlink_alone" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp()?
+        let at = std.path.join(dir, "config.toml")
+        link("missing.toml", at)?
+        trust_cwd_in(at, dir)
+        assert std.sys.Fs.lstat(at)?.kind is .Symlink
+        assert names_in(dir)?.len() == 1
     }
 }

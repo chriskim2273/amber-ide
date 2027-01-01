@@ -15,6 +15,7 @@ user's amber, agent or systemd state, and every process dies with the run.
     ./web_session.py <amber A> <amber B> [seed]        # about 70 s
     ./tty_session.py <amber A> <amber B> [seed]        # about 40 s
     ./web_faults.py [fault...]                         # about 10 min
+    ./settings_session.py <amber A> <amber B>          # about 25 s
 
 `session.py` starts both daemons under the same paths, plays one script to each
 over raw sockets (fake shell and fake agents: `fake.py`), and compares, after
@@ -41,6 +42,11 @@ random moments; no session may be lost and the lists must agree (`stress.py`).
 
 `faults.py` builds eight Rust daemons with one fault each and shows that
 `session.py` fails them all. A fault whose text is gone stops it.
+
+`settings_session.py` starts both daemons on 29 kinds of odd settings files
+(Claude's and Codex's: broken, private, linked, unreadable, ...) and compares the
+files and the messages. It also fails when a file that could not be read has
+changed, even if both programs did the same.
 
 ## `amber web`: web_session.py
 

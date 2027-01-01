@@ -406,7 +406,7 @@ test "resolve_is_none_when_the_startup_files_end_the_shell" {
 }
 
 test "trust_cwd_sets_flag_and_preserves_other_config" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let config = std.path.join(temp_dir()?, ".claude.json")
         put(config, "{\"numStartups\":5,\"projects\":{\"/existing\":{\"hasTrustDialogAccepted\":true}}}")?
         trust_cwd_in(config, "/home/u/proj")
@@ -419,7 +419,7 @@ test "trust_cwd_sets_flag_and_preserves_other_config" {
 }
 
 test "add_global_hook_prunes_amber_hooks_whose_binary_is_gone" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         // A dev build run from a git worktree leaves a dangling hook once the
         // worktree is deleted; installing must clean those up.
         let dir = temp_dir()?
@@ -440,7 +440,7 @@ test "add_global_hook_prunes_amber_hooks_whose_binary_is_gone" {
 }
 
 test "add_global_hook_saves_the_cleanup_when_the_current_hook_is_already_installed" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let dir = temp_dir()?
         let config = std.path.join(dir, "settings.json")
         let gone = std.path.join(dir, "worktree/dist/amber-linux-x86_64")
@@ -472,7 +472,7 @@ test "dangling_hook_recognizes_quoted_windows_cli_path" {
 }
 
 test "add_global_hook_keeps_amber_hooks_whose_binary_still_exists" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         // Only MISSING binaries are pruned — a second, live amber install is the
         // user's business.
         let dir = temp_dir()?
@@ -487,7 +487,7 @@ test "add_global_hook_keeps_amber_hooks_whose_binary_still_exists" {
 }
 
 test "global_hook_merges_preserves_and_is_idempotent" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let config = std.path.join(temp_dir()?, "settings.json")
         put(config, "{\"theme\":\"dark\",\"hooks\":{\"SessionStart\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"other\"}]}]}}")?
         add_global_hook_in(config, "/x/amber hook")
@@ -504,7 +504,7 @@ test "global_hook_merges_preserves_and_is_idempotent" {
 }
 
 test "global_hook_creates_missing_config" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let config = std.path.join(temp_dir()?, "nested/settings.json")
         add_global_hook_in(config, "/x/amber hook")
         assert commands(json_of(config)?) == ["/x/amber hook"]
@@ -512,7 +512,7 @@ test "global_hook_creates_missing_config" {
 }
 
 test "trust_cwd_missing_config_is_a_noop" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let config = std.path.join(temp_dir()?, "absent.json")
         trust_cwd_in(config, "/x")
         assert !std.sys.Fs.exists(config)?
@@ -520,7 +520,7 @@ test "trust_cwd_missing_config_is_a_noop" {
 }
 
 test "global_hook_leaves_array_root_untouched" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let config = std.path.join(temp_dir()?, "settings.json")
         let original = "[1,2,3]"
         put(config, original)?
@@ -531,7 +531,7 @@ test "global_hook_leaves_array_root_untouched" {
 }
 
 test "global_hook_leaves_array_hooks_untouched" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let config = std.path.join(temp_dir()?, "settings.json")
         let original = "{\"theme\":\"dark\",\"hooks\":[]}"
         put(config, original)?
@@ -542,7 +542,7 @@ test "global_hook_leaves_array_hooks_untouched" {
 }
 
 test "global_hook_leaves_object_sessionstart_untouched" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let config = std.path.join(temp_dir()?, "settings.json")
         let original = "{\"hooks\":{\"SessionStart\":{\"oops\":true}}}"
         put(config, original)?
@@ -553,7 +553,7 @@ test "global_hook_leaves_object_sessionstart_untouched" {
 }
 
 test "trust_cwd_leaves_string_projects_untouched" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let config = std.path.join(temp_dir()?, ".claude.json")
         let original = "{\"numStartups\":5,\"projects\":\"not-an-object\"}"
         put(config, original)?
@@ -564,7 +564,7 @@ test "trust_cwd_leaves_string_projects_untouched" {
 }
 
 test "trust_cwd_leaves_array_root_untouched" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let config = std.path.join(temp_dir()?, ".claude.json")
         let original = "[1,2,3]"
         put(config, original)?
@@ -605,4 +605,80 @@ test "handoff_argv_is_read_only_and_non_persistent" {
         "--no-session-persistence", "--safe-mode", "--tools", "",
         "--output-format", "json", HANDOFF_PROMPT.clone(),
     ]
+}
+
+test "global_hook_leaves_a_config_it_cannot_parse_untouched" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp_dir()?
+        let config = std.path.join(dir, "settings.json")
+        let not_text: Vec<u8> = std.bytes.of_str("{ \"model\": \"")
+        not_text.push(255)
+        not_text.push_bytes(std.bytes.of_str("\" }").view_of())
+        let broken: Vec<Vec<u8>> = [
+            std.bytes.of_str("{\n  // my note\n  \"model\": \"opus\"\n}\n"),
+            std.bytes.of_str("{ \"model\": \"opus\", }"),
+            std.bytes.of_str("{ \"model\": \"op"),
+            not_text,
+        ]
+        for original in broken {
+            std.sys.Fs.write(config, original.clone())?
+            add_global_hook_in(config, "/x/amber hook")
+            assert std.sys.Fs.read(config)?.view_of() == original.view_of()
+            assert std.sys.Fs.list(dir)?.len() == 1
+        }
+    }
+}
+
+test "global_hook_fills_an_empty_config" {
+    provide { std.sys.Host, std.os.Libc } {
+        let config = std.path.join(temp_dir()?, "settings.json")
+        put(config, " \n")?
+        add_global_hook_in(config, "/x/amber hook")
+        assert commands(json_of(config)?) == ["/x/amber hook"]
+    }
+}
+
+priv fn chmod(mode: str, path: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("chmod")
+    cmd.args = [mode.clone(), path.clone()]
+    let _ = std.sys.Process.run(cmd)?
+}
+
+test "rewriting_a_config_keeps_its_mode_and_its_symlink" {
+    provide { std.sys.Host, std.os.Libc } {
+        let modes: Vec<(str, u32)> = [("600", 384u32), ("640", 416u32), ("664", 436u32)]
+        for (octal, mode) in modes {
+            let dir = temp_dir()?
+            let dotfiles = std.path.join(dir, "dotfiles")
+            std.sys.Fs.make_dir_all(dotfiles)?
+            for name in ["settings.json", ".claude.json"] {
+                let real = std.path.join(dotfiles, name)
+                put(real, "{\"keep\":1}")?
+                chmod(octal, real)?
+                let at = std.path.join(dir, name)
+                let ln = std.sys.command("ln")
+                ln.args = ["-s", "dotfiles/$name", at.clone()]
+                let _ = std.sys.Process.run(ln)?
+                if name == "settings.json" {
+                    add_global_hook_in(at, "/x/amber hook")
+                } else {
+                    trust_cwd_in(at, "/home/u/proj")
+                }
+                assert std.sys.Fs.lstat(at)?.kind is .Symlink
+                let text = text_of(real)
+                assert text.contains("keep")
+                assert text.contains("amber hook") || text.contains("hasTrustDialogAccepted")
+                assert (std.sys.Fs.lstat(real)?.mode.to_u32() & 511) == mode
+            }
+            assert std.sys.Fs.list(dotfiles)?.len() == 2
+        }
+    }
+}
+
+test "global_hook_creates_a_private_config" {
+    provide { std.sys.Host, std.os.Libc } {
+        let config = std.path.join(temp_dir()?, ".claude/settings.json")
+        add_global_hook_in(config, "/x/amber hook")
+        assert (std.sys.Fs.lstat(config)?.mode.to_u32() & 511) == 384
+    }
 }

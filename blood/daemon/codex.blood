@@ -92,7 +92,7 @@ pub fn hooks_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
 /// `[projects."<cwd>"] trust_level = "trusted"` in `$CODEX_HOME/config.toml` is
 /// what accepting the dialog does. Best-effort: any failure leaves codex to
 /// prompt as usual.
-pub fn ensure_cwd_trusted(cwd: str) needs { std.sys.Env, std.sys.Fs } {
+pub fn ensure_cwd_trusted(cwd: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Process } {
     if codex_home() is .Some(home) {
         trust_cwd_in(std.path.join(home, "config.toml"), cwd)
     }
@@ -103,22 +103,8 @@ priv fn parent_of(path: str) -> str {
     parent.clone()
 }
 
-/// `Path::with_extension`.
-priv fn with_extension(path: str, extension: str) -> str {
-    let .Some(name) = amber.platform.file_name_of(path) else { return path.clone() }
-    let stem = name.len()
-    for i in 1..name.len() {
-        if name.byte(i) == '.' {
-            stem = i
-        }
-    }
-    let file = "${name[0..stem]}.$extension"
-    let parent = parent_of(path)
-    if parent.is_empty() { file } else { std.path.join(parent, file) }
-}
-
 /// Testable core of `ensure_cwd_trusted`.
-pub fn trust_cwd_in(config: str, cwd: str) needs { std.sys.Fs } {
+pub fn trust_cwd_in(config: str, cwd: str) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Process } {
     let resolved: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(cwd)
     let key: str = match move resolved {
         .Ok(abs) => abs.clone(),
@@ -128,26 +114,83 @@ pub fn trust_cwd_in(config: str, cwd: str) needs { std.sys.Fs } {
     let escaped = key.replace("\\", "\\\\").replace("\"", "\\\"")
     let header = "[projects.\"$escaped\"]"
 
-    // A missing file is empty. Anything else that cannot be read is left
-    // alone: rewriting it would lose the user's configuration.
-    let original: str = std.sys.Fs.read_text(config) catch {
-        std.sys.IoError { kind, .. } => {
-            if !(kind is .NotFound) {
-                return
-            }
-            ""
+    // Only a missing file counts as empty. Treating any other read error that
+    // way would replace the user's whole configuration with our one table.
+    let read: Result<str, amber.Error> = try read_user_config(config)
+    let original = match move read {
+        .Ok(text) => text,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("amber: cannot read $config ($e); skipping folder-trust pre-accept")
+            return
         }
-        std.Malformed { .. } => return,
     }
     let .Some(updated) = merge_project_trust(original, header) else { return }
-    let parent = parent_of(config)
-    if !parent.is_empty() {
-        let _maked = (try std.sys.Fs.make_dir_all(parent)).is_ok()
+    replace_user_config(config, updated)
+}
+
+/// The text of a settings file that belongs to the user: empty when there is no
+/// file, and a failure for anything else that cannot be read.
+pub fn read_user_config(config: str) -> str needs { std.sys.Fs } fails { amber.Error } {
+    std.sys.Fs.read_text(config) catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .NotFound {
+                return ""
+            }
+            fail amber.Error { message: amber.os_error_text(std.sys.IoError { kind, path }) }
+        }
+        std.Malformed { .. } => fail amber.Error { message: "stream did not contain valid UTF-8" },
     }
-    let tmp = with_extension(config, "toml.amber-tmp")
-    let written: Result<(), std.sys.IoError> = try std.sys.write_text(tmp, updated)
-    if written.is_ok() {
-        let _renamed = (try std.sys.Fs.rename(tmp, config)).is_ok()
+}
+
+/// Replace a settings file that belongs to the user, all at once. The file
+/// keeps its mode (it may be private: these files can hold credentials), a new
+/// one is owner-only, and a symlink stays a symlink: its target is replaced.
+/// A symlink to nothing is left alone.
+pub fn replace_user_config(config: str, text: str) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Process } {
+    let replaced: Result<(), amber.Error> = try try_replace_user_config(config, text)
+    if move replaced is .Err(e) {
+        std.sys.Stdio.eprintln("amber: could not update $config: $e; leaving it unchanged")
+    }
+}
+
+priv fn try_replace_user_config(config: str, text: str) needs { std.sys.Fs, std.os.Libc, std.sys.Process } fails { amber.Error } {
+    try {
+        let target = config.clone()
+        let mode: u32 = 384
+        let looked: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(config)
+        match move looked {
+            .Ok(meta) => {
+                if meta.kind is .Symlink {
+                    target = std.sys.Fs.resolve(config)?
+                    mode = std.sys.Fs.lstat(target)?.mode.to_u32() & 511
+                } else {
+                    mode = meta.mode.to_u32() & 511
+                }
+            }
+            .Err(e) => {
+                if !(e.kind is .NotFound) {
+                    fail e
+                }
+                let parent = parent_of(config)
+                if !parent.is_empty() {
+                    std.sys.Fs.make_dir_all(parent)?
+                }
+            }
+        }
+        let .Some(file_name) = amber.platform.file_name_of(target) else {
+            fail amber.Error { message: "the path has no file name" }
+        }
+        let .Some(tmp) = write_tmp_file(target, file_name, std.bytes.of_str(text).view_of(), mode) else {
+            fail amber.Error { message: "the temporary file could not be written" }
+        }
+        let renamed: Result<(), std.sys.IoError> = try std.sys.Fs.rename(tmp, target)
+        if move renamed is .Err(e) {
+            let _removed = (try std.sys.Fs.remove(tmp)).is_ok()
+            fail e
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail amber.Error { message: amber.os_error_text(std.sys.IoError { kind, path }) },
+        amber.Error { message } => fail amber.Error { message },
     }
 }
 

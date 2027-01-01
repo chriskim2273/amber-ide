@@ -173,7 +173,7 @@ JSON lines on stdout: `{"timestamp","level","fields":{"message",...},"target"}`.
 attempts, status; non-streaming only), `request failed` (WARN). A committed stream logs nothing.
 
 ## 9. Faults of the Rust router (the owner decides: copy, or fix in both)
-1. `retry-after: 18446744073709551615` on a 429 panics under the health lock: that request, then every chat and
+1. Fixed 2027-01-01: `retry-after: 18446744073709551615` on a 429 panics under the health lock: that request, then every chat and
   `/stats`, get a closed connection until reload; the same answer poisons it again (seen).
 2. A UTF-8 BOM at the start of a stream panics in `eventsource-stream`: no failover, connection closed (seen).
 3. Also: multi-line SSE data corrupted, compressed answers lose their header, admin PUT answers body errors before auth,

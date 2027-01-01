@@ -52,7 +52,7 @@ def reason(text, r, b):
             return "float rounding"
     if r[0] == "A" and b[0] in "RS":
         return next(shapes(json.loads(text), body(r)), None)
-    if r[0] == "R" and b[0] == "A" and re.search(r"[:\[,]\s*-0\s*[,}\]]", text):
+    if r[0] in "RS" and b[0] == "A" and re.search(r"[:\[,]\s*-0\s*[,}\]]", text):
         return "-0 for an integer"
     return None
 

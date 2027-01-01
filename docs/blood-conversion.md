@@ -328,8 +328,8 @@ appears once after a restart of the daemon and of the web server. Rust and Blood
 - a byte order mark in `router.toml` hid the slots from Pi;
 - variables that are not UTF-8 counted as unset, and several error texts and usage lines differed.
 
-The reviewers also found a weakness in the login of `amber web` that the Rust program has as well. It is
-unchanged here: the owner decides, and both programs get the same fix.
+The reviewers also found a weakness in the login of `amber web` that the Rust program had as well. Both are
+fixed since 2027-01-01, see "Fixes taken over from Rust".
 
 **The comparison scripts.** On a busy machine `web_session.py` found differences that were only timing: Rust
 compared with itself differed in 3 of 10 runs. Eight places now wait for what they judge, or leave out what
@@ -348,6 +348,28 @@ ported yet".
 tailscale or curl behind the commands (stubs only).
 
 Next: Phase 5, the decision about the router.
+
+## Fixes taken over from Rust (2027-01-01)
+
+Three faults were found during the port and fixed in Rust first. Blood has the same code and the same tests:
+
+- **Settings files of the user** (`replace_user_config`, `settings_of`): a Claude or Codex settings file that can't
+  be read is left alone, and a rewritten one keeps its mode and its symbolic link. `settings_session.py` compares
+  29 kinds of files.
+- **Login of `amber web`** (`serve_identity_ok`): `Host` must be the tailnet name as well.
+- **Header names** (`header_of`): a name that is not a plain one is refused instead of trimmed, so that a proxy and
+  `amber web` always read the same name.
+
+`web_session.py` has the cases for the last two, and `web_faults.py` plants both faults again.
+
+All checks of Phase 4 were repeated for both builds: 1312 Blood tests passed, 2 skipped; 136 of 136 Rust tests against
+the Blood program; no differences in the three comparisons; all planted faults noticed. Live in the sandbox: a page on a
+foreign name in real Chrome gets 401 from Blood (200 from the program before the fix), disguised header names through
+the LAN proxy get no answer, and a phone with its link still logs in, lists sessions and opens a terminal.
+
+Two corrections to the checks: `blood-parity/run.sh` now recognises the listed difference for `-0` (Rust skips such a
+message, the script expected an error), and `build.sh --static` builds for any x86-64. Blood's default needs AVX2, which
+the Rust program never did.
 
 ## Phase 5 — the router stays on Rust (2027-01-01)
 
@@ -372,6 +394,12 @@ is no longer "early". `docs/blood-router-design.md` has the router's complete be
 **What follows for Phase 7.** The router needs cargo in the build, and a few helpers of the `amber` crate (state
 folder, secret files, random bytes, base64url). They move into the router's crate before `crates/amber` can go.
 
-**Found on the way, in the Rust router:** a 429 answer with an enormous `retry-after` breaks it until it is reloaded, and
-a stream that starts with a byte order mark is cut without trying the next provider. Both were seen, neither is fixed.
-Section 9 of the design lists the smaller ones.
+**Found on the way, in the Rust router:** a 429 answer with an enormous `retry-after` broke it until it was reloaded
+(fixed), and a stream that starts with a byte order mark is cut without trying the next provider (not fixed). Section 9
+of the design lists the smaller ones.
+
+## Decisions for the last phases (the owner, 2027-01-01)
+
+- **The desktop app stays TypeScript.** The conversion is done with the daemon, the commands and the web server.
+- **macOS and Windows keep the Rust program**, and so does the router everywhere. Blood replaces Rust on Linux x86_64
+  only, so Phase 7 deletes no Rust source: `crates/` stays, and CI builds and tests both.

@@ -26,6 +26,13 @@ faults.FAULTS = {
         'AttachResume { epoch: 0, offset: cursor.offset }', 'web_session.py'),
     'wrong-cache-header': (WEB,
         '"public, max-age=31536000, immutable"', '"public, max-age=31536000"', 'web_session.py'),
+    'host-not-checked': (WEB,
+        '    ts_net_host(host) && req.header("x-forwarded-host").is_none_or(|h| Some(h) == host)',
+        '    ts_net_host(req.header("x-forwarded-host").or(host))',
+        'web_session.py'),
+    'header-name-repaired': (WEB,
+        "line.split_once(':').filter(|(k, _)| is_header_name(k))",
+        "line.split_once(':').map(|(k, v)| (k.trim(), v)).filter(|(k, _)| is_header_name(k))", 'web_session.py'),
     'terminal-not-restored': (ATTACH,
         '        let _ = termios::tcsetattr(&stdin, SetArg::TCSANOW, &self.original);',
         '        let mut left = self.original.clone();\n'
