@@ -1,0 +1,6 @@
+Package {
+    name: "amber"
+    version: "0.1.0"
+    entry: "amber.main"
+    toolchain: "0.0.29"
+}
