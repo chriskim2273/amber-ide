@@ -1,0 +1,11 @@
+{
+  "append_recovery_event": {
+    "ok": {
+      "at": 1700000001,
+      "detail": "1",
+      "event": "e",
+      "level": "info",
+      "sequence": 1
+    }
+  }
+}

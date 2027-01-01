@@ -1,0 +1,20 @@
+{
+  "updated": 1700000000,
+  "failures": 3,
+  "sessions": {
+    "amber-1-1-0-a": 1699999990
+  },
+  "components": {
+    "amber-1-1-0-a": {
+      "metadata": 1700000000,
+      "history": 1699999990,
+      "recording": 1699999980,
+      "error": "history: made-up write error"
+    }
+  },
+  "health_write_failures": 2,
+  "last_pass_failed_sessions": [
+    "amber-1-1-1-b",
+    "amber-1-1-0-a"
+  ]
+}

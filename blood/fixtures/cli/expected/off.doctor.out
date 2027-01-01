@@ -1,0 +1,13 @@
+muse:   not found via your login shell (muse panes will fall back to a shell)
+grok:   not found via your login shell (grok panes will fall back to a shell)
+codex:  not found via your login shell (codex panes will fall back to a shell)
+codex-hook: ⚠ no SessionStart hook registered; Codex resume ids will not be recorded until the daemon installs it (<TMP>/home/.codex/hooks.json)
+opencode: not found via your login shell (opencode panes will fall back to a shell)
+hermes: not found via your login shell (hermes panes will fall back to a shell)
+pi:     not found via your login shell (pi panes will fall back to a shell)
+snapshot: no snapshot has completed yet (no readable snapshot-health.json)
+snapshot: (stored session records; on-disk advisory only — may not reflect a running daemon)
+snapshot: volume: <SIZE> available (<N> inodes free)
+snapshot: next: once the daemon is running, `amber ctl snapshot-now` records the first health file
+pane limits: unavailable (systemctl: )
+claude: NOT FOUND via your login shell — install it or add it to PATH

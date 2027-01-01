@@ -1,0 +1,8 @@
+Build + install the amber binary and boot unit (systemd user unit on Linux, launchd agent on macOS) by running the repo's install script
+
+Usage: amber ctl install [OPTIONS]
+
+Options:
+      --dry-run  Resolve and print what would run, without running it
+      --web      Also install the `amber web` boot unit (mobile web UI on 127.0.0.1:7717). Opt-in: it opens a local port
+  -h, --help     Print help

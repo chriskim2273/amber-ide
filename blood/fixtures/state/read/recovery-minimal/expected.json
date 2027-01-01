@@ -1,0 +1,13 @@
+{
+  "list_recovery_events(0)": {
+    "ok": [
+      {
+        "at": 1,
+        "detail": "",
+        "event": "x",
+        "level": "whatever",
+        "sequence": 0
+      }
+    ]
+  }
+}

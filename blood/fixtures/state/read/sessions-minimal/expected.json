@@ -1,0 +1,30 @@
+{
+  "list_sessions": [
+    {
+      "cwd": "/srv/demo/project",
+      "kind": "claude",
+      "name": "old",
+      "protected": false,
+      "resume_as_claude": false,
+      "resume_as_codex": false,
+      "resume_as_muse": false,
+      "run_state": null,
+      "slot": 0,
+      "updated": 1
+    }
+  ],
+  "read_session": {
+    "ok": {
+      "cwd": "/srv/demo/project",
+      "kind": "claude",
+      "name": "old",
+      "protected": false,
+      "resume_as_claude": false,
+      "resume_as_codex": false,
+      "resume_as_muse": false,
+      "run_state": null,
+      "slot": 0,
+      "updated": 1
+    }
+  }
+}

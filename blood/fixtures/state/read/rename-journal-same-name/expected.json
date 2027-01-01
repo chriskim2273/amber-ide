@@ -1,0 +1,22 @@
+{
+  "journal_left": true,
+  "recover_pending_rename": {
+    "error": "invalid pending rename journal"
+  },
+  "sessions": [
+    {
+      "cwd": "/srv/demo/project",
+      "kind": "claude",
+      "memory_limit_mb": 4096,
+      "name": "amber-1-1-0-move",
+      "protected": true,
+      "resume_as_claude": true,
+      "resume_as_codex": true,
+      "resume_as_muse": true,
+      "run_state": "suspended",
+      "slot": 4,
+      "title": "Title \"quoted\" \\ é 漢 🦀",
+      "updated": 1700000000
+    }
+  ]
+}

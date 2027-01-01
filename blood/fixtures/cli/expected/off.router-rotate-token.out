@@ -1,0 +1,1 @@
+router token rotated, but the service could not be restarted — a running router still accepts the OLD token; restart it yourself

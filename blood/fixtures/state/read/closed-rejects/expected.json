@@ -1,0 +1,26 @@
+{
+  "cwd of 4097 bytes": {
+    "error": "closed session cwd is empty, too long, or contains a control character"
+  },
+  "id of 15": {
+    "error": "closed session id is not 16-64 lowercase hex characters"
+  },
+  "id of 65": {
+    "error": "closed session id is not 16-64 lowercase hex characters"
+  },
+  "name of 201 bytes": {
+    "error": "closed session name is empty, too long, or contains a control or slash"
+  },
+  "name with backslash": {
+    "error": "closed session name is empty, too long, or contains a control or slash"
+  },
+  "session_file with NUL": {
+    "error": "closed session file is empty, too long, or contains a control character"
+  },
+  "session_id with newline": {
+    "error": "closed session id is empty, too long, or contains a control or slash"
+  },
+  "title of 121 bytes": {
+    "error": "closed session title is too long or contains a control character"
+  }
+}

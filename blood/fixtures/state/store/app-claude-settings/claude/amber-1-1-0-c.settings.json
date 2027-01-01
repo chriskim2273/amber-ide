@@ -1,0 +1,14 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "command": "/opt/demo/bin/amber hook",
+            "type": "command"
+          }
+        ]
+      }
+    ]
+  }
+}

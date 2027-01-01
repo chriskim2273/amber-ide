@@ -1,0 +1,10 @@
+Protect a session from automatic suspension and from being paused when memory runs low. A manual freeze and the pane's memory limit still apply
+
+Usage: amber protect [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  Session to protect: a name, or the slot number `amber ls` prints
+
+Options:
+      --socket <SOCKET>  
+  -h, --help             Print help

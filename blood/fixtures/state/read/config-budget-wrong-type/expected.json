@@ -1,0 +1,8 @@
+{
+  "load_config": {
+    "error": "TOML parse error at line 4, column 13\n  |\n4 | budget_mb = \"8G\"\n  |             ^^^^\ninvalid type: string \"8G\", expected u64\n"
+  },
+  "pressure_was_normalized": null,
+  "sets_unused_soft_limit": false,
+  "unusable_memory_settings": []
+}

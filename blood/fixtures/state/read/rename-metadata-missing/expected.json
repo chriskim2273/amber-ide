@@ -1,0 +1,7 @@
+{
+  "journal_left": true,
+  "recover_pending_rename": {
+    "error": "pending rename has no session metadata"
+  },
+  "sessions": []
+}

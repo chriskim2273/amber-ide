@@ -1,0 +1,22 @@
+{
+  "list_closed": {
+    "ok": []
+  },
+  "list_recovery_events": {
+    "ok": []
+  },
+  "list_sessions": [],
+  "read_claude": {
+    "ok": null
+  },
+  "read_scrollback": {
+    "ok": null
+  },
+  "read_session": {
+    "ok": null
+  },
+  "read_snapshot_health": null,
+  "recover_pending_rename": {
+    "ok": true
+  }
+}

@@ -1,0 +1,10 @@
+Symmetric to `install`: stop + disable + remove the boot unit (systemd user unit on Linux, launchd agent on macOS). Keeps the installed binary and the state store by default; opt into removing them with the flags. Idempotent — running it twice is not an error
+
+Usage: amber ctl uninstall [OPTIONS]
+
+Options:
+      --dry-run       Resolve and print what would run, without running it
+      --purge-binary  Also remove the installed binary copy (`~/.local/bin/amber`)
+      --purge-state   Also remove the state store (sessions snapshot); destroys history
+      --web           Also remove the `amber web` boot unit
+  -h, --help          Print help

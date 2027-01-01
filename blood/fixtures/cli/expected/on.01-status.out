@@ -1,0 +1,5 @@
+daemon: up (<TMP>/run/amber-ide/amberd.sock) — 0 session(s)
+snapshot: no snapshot has completed yet (no readable snapshot-health.json)
+snapshot: (live session names from the daemon; counters from the on-disk advisory file)
+snapshot: volume: <SIZE> available (<N> inodes free)
+snapshot: next: once the daemon is running, `amber ctl snapshot-now` records the first health file

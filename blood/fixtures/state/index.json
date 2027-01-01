@@ -1,0 +1,571 @@
+{
+  "about": "Golden on-disk state. store/<case>/ is a state directory as written; read/<case>/ is input/ plus expected.json (and after/ where reading changes the directory). In expected.json, <root> stands for the state directory. Only file bytes are recorded: empty directories and mode bits are not (see atomic-write.md).",
+  "cases": [
+    {
+      "description": "restore with no sessions removes the clean-shutdown marker and journals it (the event time normalised to 1700000000)",
+      "group": "app",
+      "path": "read/app-clean-shutdown-consumed"
+    },
+    {
+      "description": "no ui-layout.json",
+      "group": "app",
+      "path": "read/app-layout-absent"
+    },
+    {
+      "description": "one unknown node kind makes the whole file read as empty",
+      "group": "app",
+      "path": "read/app-layout-bad-node"
+    },
+    {
+      "description": "save with a stale version returns the current text and writes nothing",
+      "group": "app",
+      "path": "read/app-layout-conflict"
+    },
+    {
+      "description": "truncated JSON: read as empty, text still served to the editor",
+      "group": "app",
+      "path": "read/app-layout-corrupt"
+    },
+    {
+      "description": "a ui-layout.json.lock left by a process that no longer exists is reclaimed",
+      "group": "app",
+      "path": "read/app-layout-lock-stale"
+    },
+    {
+      "description": "a lock that names no owner is never stolen: timeout after 2 s",
+      "group": "app",
+      "path": "read/app-layout-lock-unreadable"
+    },
+    {
+      "description": "no version: read as empty",
+      "group": "app",
+      "path": "read/app-layout-no-version"
+    },
+    {
+      "description": "not UTF-8: read as absent",
+      "group": "app",
+      "path": "read/app-layout-not-utf8"
+    },
+    {
+      "description": "save with the current version replaces the file",
+      "group": "app",
+      "path": "read/app-layout-replace"
+    },
+    {
+      "description": "version 3: read as empty",
+      "group": "app",
+      "path": "read/app-layout-unknown-version"
+    },
+    {
+      "description": "version 1 with every defaulted field missing",
+      "group": "app",
+      "path": "read/app-layout-v1-defaults"
+    },
+    {
+      "description": "every field the daemon reads; app-only and unknown fields are ignored",
+      "group": "app",
+      "path": "read/app-layout-v2"
+    },
+    {
+      "description": "a last line cut short by a crash is ended before the next record",
+      "group": "app",
+      "path": "read/app-memory-history-cut-line"
+    },
+    {
+      "description": "a day file of 16 MiB is renamed to <day>.<nnn>.jsonl, numbered after the highest part (the test makes the big file itself)",
+      "group": "app",
+      "path": "read/app-memory-history-full-day"
+    },
+    {
+      "description": "appending on 2026-12-24 keeps 14 days (2026-12-11 on), numbered parts included, and leaves other files",
+      "group": "app",
+      "path": "read/app-memory-history-prune"
+    },
+    {
+      "description": "hook reports that are refused; no recording is written",
+      "group": "app",
+      "path": "read/app-record-session-refused"
+    },
+    {
+      "description": "a blank file reads as no token and is replaced by a minted one",
+      "group": "app",
+      "path": "read/app-token-blank"
+    },
+    {
+      "description": "a token others can read is refused by load_or_create (mode 0644)",
+      "group": "app",
+      "path": "read/app-token-not-private"
+    },
+    {
+      "description": "bytes that are not UTF-8 read as no token and are replaced",
+      "group": "app",
+      "path": "read/app-token-not-utf8"
+    },
+    {
+      "description": "surrounding whitespace is ignored and the file is not rewritten",
+      "group": "app",
+      "path": "read/app-token-whitespace"
+    },
+    {
+      "description": "agent recordings: minimal, unknown fields, corrupt, absent",
+      "group": "store",
+      "path": "read/claude"
+    },
+    {
+      "description": "minimal rows load; rows that fail validation are skipped one by one",
+      "group": "store",
+      "path": "read/closed-bad-rows"
+    },
+    {
+      "description": "a blank file is an empty list",
+      "group": "store",
+      "path": "read/closed-blank"
+    },
+    {
+      "description": "a file that is not a JSON array is an error and is not overwritten",
+      "group": "store",
+      "path": "read/closed-corrupt"
+    },
+    {
+      "description": "archive_closed errors for records it refuses; nothing is written",
+      "group": "store",
+      "path": "read/closed-rejects"
+    },
+    {
+      "description": "no config.toml: defaults",
+      "group": "store",
+      "path": "read/config-absent"
+    },
+    {
+      "description": "a wrong type for budget_mb is an error",
+      "group": "store",
+      "path": "read/config-budget-wrong-type"
+    },
+    {
+      "description": "an empty file lacks required keys: error",
+      "group": "store",
+      "path": "read/config-empty"
+    },
+    {
+      "description": "a wrong type for enabled is an error",
+      "group": "store",
+      "path": "read/config-enabled-wrong-type"
+    },
+    {
+      "description": "invalid TOML is an error",
+      "group": "store",
+      "path": "read/config-invalid-toml"
+    },
+    {
+      "description": "clear_above_pct is kept at least 5 above pause_below_pct",
+      "group": "store",
+      "path": "read/config-memory-crossed"
+    },
+    {
+      "description": "empty [memory] and [pressure] tables",
+      "group": "store",
+      "path": "read/config-memory-empty"
+    },
+    {
+      "description": "values that parse but would harm panes are replaced by normalized()",
+      "group": "store",
+      "path": "read/config-memory-out-of-range"
+    },
+    {
+      "description": "[memory] with one key",
+      "group": "store",
+      "path": "read/config-memory-partial"
+    },
+    {
+      "description": "guard values of the wrong type or size count as missing",
+      "group": "store",
+      "path": "read/config-memory-wrong-types"
+    },
+    {
+      "description": "scrollback_bytes has no default",
+      "group": "store",
+      "path": "read/config-missing-required"
+    },
+    {
+      "description": "only the two required keys: no [memory], no [pressure], no agent paths",
+      "group": "store",
+      "path": "read/config-no-memory"
+    },
+    {
+      "description": "bytes that are not UTF-8 are an error",
+      "group": "store",
+      "path": "read/config-not-utf8"
+    },
+    {
+      "description": "pressure values are clamped or defaulted, and reported",
+      "group": "store",
+      "path": "read/config-pressure-clamped"
+    },
+    {
+      "description": "one pressure value, in range: not reported",
+      "group": "store",
+      "path": "read/config-pressure-partial"
+    },
+    {
+      "description": "a wrong type in [pressure] is an error",
+      "group": "store",
+      "path": "read/config-pressure-wrong-type"
+    },
+    {
+      "description": "session_high_mb has no effect but is still parsed and reported",
+      "group": "store",
+      "path": "read/config-retired-soft-limit"
+    },
+    {
+      "description": "unknown keys and tables are ignored",
+      "group": "store",
+      "path": "read/config-unknown-keys"
+    },
+    {
+      "description": "written before components and health_write_failures existed",
+      "group": "store",
+      "path": "read/health-before-components"
+    },
+    {
+      "description": "a corrupt file reads as absent",
+      "group": "store",
+      "path": "read/health-corrupt"
+    },
+    {
+      "description": "a component entry with every field missing; several keys, in any order",
+      "group": "store",
+      "path": "read/health-empty-component"
+    },
+    {
+      "description": "only the required field",
+      "group": "store",
+      "path": "read/health-minimal"
+    },
+    {
+      "description": "the required field missing reads as absent",
+      "group": "store",
+      "path": "read/health-without-updated"
+    },
+    {
+      "description": "an empty state directory",
+      "group": "store",
+      "path": "read/missing-everything"
+    },
+    {
+      "description": "a corrupt journal is an error for list and append, and is left alone",
+      "group": "store",
+      "path": "read/recovery-corrupt"
+    },
+    {
+      "description": "events with every defaulted field missing",
+      "group": "store",
+      "path": "read/recovery-minimal"
+    },
+    {
+      "description": "one bad row makes the whole journal an error",
+      "group": "store",
+      "path": "read/recovery-one-bad-row"
+    },
+    {
+      "description": "the sequence after u32::MAX is 1",
+      "group": "store",
+      "path": "read/recovery-sequence-wrap"
+    },
+    {
+      "description": "committed rename, a source artifact cannot be removed: false, journal kept",
+      "group": "store",
+      "path": "read/rename-cleanup-fails"
+    },
+    {
+      "description": "uncommitted rename, a destination copy cannot be removed: false, journal kept",
+      "group": "store",
+      "path": "read/rename-cleanup-fails-uncommitted"
+    },
+    {
+      "description": "crash after: journal written; recover_pending_rename",
+      "group": "store",
+      "path": "read/rename-crash-0"
+    },
+    {
+      "description": "crash after: agent recording copied; recover_pending_rename",
+      "group": "store",
+      "path": "read/rename-crash-1"
+    },
+    {
+      "description": "crash after: settings file copied; recover_pending_rename",
+      "group": "store",
+      "path": "read/rename-crash-2"
+    },
+    {
+      "description": "crash after: scrollback copied; recover_pending_rename",
+      "group": "store",
+      "path": "read/rename-crash-3"
+    },
+    {
+      "description": "crash after: destination metadata written (both names on disk); recover_pending_rename",
+      "group": "store",
+      "path": "read/rename-crash-4"
+    },
+    {
+      "description": "crash after: source metadata removed (committed); recover_pending_rename",
+      "group": "store",
+      "path": "read/rename-crash-5"
+    },
+    {
+      "description": "crash after: source recording removed; recover_pending_rename",
+      "group": "store",
+      "path": "read/rename-crash-6"
+    },
+    {
+      "description": "crash after: source settings removed; recover_pending_rename",
+      "group": "store",
+      "path": "read/rename-crash-7"
+    },
+    {
+      "description": "crash after: source scrollback removed, journal still there; recover_pending_rename",
+      "group": "store",
+      "path": "read/rename-crash-8"
+    },
+    {
+      "description": "truncated rename.json is an error and stays",
+      "group": "store",
+      "path": "read/rename-journal-corrupt"
+    },
+    {
+      "description": "journal name .. is refused",
+      "group": "store",
+      "path": "read/rename-journal-dotdot"
+    },
+    {
+      "description": "journal with an empty name is refused",
+      "group": "store",
+      "path": "read/rename-journal-empty-name"
+    },
+    {
+      "description": "journal with from == to is refused",
+      "group": "store",
+      "path": "read/rename-journal-same-name"
+    },
+    {
+      "description": "journal name with a slash is refused",
+      "group": "store",
+      "path": "read/rename-journal-slash"
+    },
+    {
+      "description": "source metadata changed since the journal: refused",
+      "group": "store",
+      "path": "read/rename-metadata-mismatch"
+    },
+    {
+      "description": "journal with neither metadata file: refused",
+      "group": "store",
+      "path": "read/rename-metadata-missing"
+    },
+    {
+      "description": "rename_session errors that leave the directory alone",
+      "group": "store",
+      "path": "read/rename-refusals"
+    },
+    {
+      "description": "rename_session onto an existing artifact is refused before anything is written",
+      "group": "store",
+      "path": "read/rename-target-taken"
+    },
+    {
+      "description": "a session record with every defaulted field missing",
+      "group": "store",
+      "path": "read/sessions-minimal"
+    },
+    {
+      "description": "bad records are skipped, only *.json is read, the name inside the file wins over the file name",
+      "group": "store",
+      "path": "read/sessions-mixed"
+    },
+    {
+      "description": "claude/<name>.settings.json for hook command /opt/demo/bin/amber hook (pretty JSON, no newline)",
+      "group": "app",
+      "path": "store/app-claude-settings"
+    },
+    {
+      "description": "clean-shutdown: unix seconds in decimal, no newline (normalised to 1700000000)",
+      "group": "app",
+      "path": "store/app-clean-shutdown"
+    },
+    {
+      "description": "ui-layout.json as layout_cas::save writes it: the caller's text byte for byte, mode 0600, lock removed",
+      "group": "app",
+      "path": "store/app-layout"
+    },
+    {
+      "description": "memory-history/<UTC day>.jsonl: one record per line, a new file per day; directory 0700, files 0600",
+      "group": "app",
+      "path": "store/app-memory-history"
+    },
+    {
+      "description": "claude/<name>.json from a SessionStart hook: updated is max(now, previous + 1), shown with a previous value in the future; a first record has its time normalised to 1700000000",
+      "group": "app",
+      "path": "store/app-record-session"
+    },
+    {
+      "description": "an event recorded by the daemon (its time normalised to 1700000000)",
+      "group": "app",
+      "path": "store/app-recovery-event"
+    },
+    {
+      "description": "shell-init/ startup files that wrap codex in bash and zsh panes",
+      "group": "app",
+      "path": "store/app-shell-init"
+    },
+    {
+      "description": "web-token and router-token: the token bytes alone, no newline, mode 0600 (made-up values; real ones are 43 base64url characters)",
+      "group": "app",
+      "path": "store/app-tokens"
+    },
+    {
+      "description": "claude/<name>.json with no optional field, and with both for every agent_kind",
+      "group": "store",
+      "path": "store/claude"
+    },
+    {
+      "description": "closed-sessions.json: newest first, unset and set rows, title trimmed, blank title dropped",
+      "group": "store",
+      "path": "store/closed"
+    },
+    {
+      "description": "31 panes archived, then one re-archived: 30 rows stay, the oldest is gone, the repeated id moves to the front",
+      "group": "store",
+      "path": "store/closed-cap"
+    },
+    {
+      "description": "of rows 1..3: take 2, restore it (front), forget 3",
+      "group": "store",
+      "path": "store/closed-take-restore-forget"
+    },
+    {
+      "description": "config.toml written from the defaults",
+      "group": "store",
+      "path": "store/config-default"
+    },
+    {
+      "description": "config.toml with every optional value set and no default left",
+      "group": "store",
+      "path": "store/config-full"
+    },
+    {
+      "description": "recovery-events.json: the store assigns sequence, maps unknown levels to info and cuts long fields by characters",
+      "group": "store",
+      "path": "store/recovery-events"
+    },
+    {
+      "description": "502 events appended: the newest 500 stay, sequences 3..502",
+      "group": "store",
+      "path": "store/recovery-events-cap"
+    },
+    {
+      "description": "a cleared journal is an empty array, not a missing file",
+      "group": "store",
+      "path": "store/recovery-events-cleared"
+    },
+    {
+      "description": "remove_session removes recording, settings, scrollback and metadata of one name only",
+      "group": "store",
+      "path": "store/remove/after"
+    },
+    {
+      "description": "two sessions, one with every per-session file",
+      "group": "store",
+      "path": "store/remove/before"
+    },
+    {
+      "description": "remove_claude removes only the recording",
+      "group": "store",
+      "path": "store/remove/claude-only"
+    },
+    {
+      "description": "the same directory after renaming amber-1-1-0-move to amber-1-2-0-move",
+      "group": "store",
+      "path": "store/rename/after"
+    },
+    {
+      "description": "a session with every per-session file, before rename_session",
+      "group": "store",
+      "path": "store/rename/before"
+    },
+    {
+      "description": "the directory in the middle of a rename, with rename.json as Rust writes it",
+      "group": "store",
+      "path": "store/rename/journal"
+    },
+    {
+      "description": "scrollback/<name>.bin is the raw bytes, including NUL and invalid UTF-8; an empty one is an empty file",
+      "group": "store",
+      "path": "store/scrollback"
+    },
+    {
+      "description": "one session of every kind, every optional field set",
+      "group": "store",
+      "path": "store/sessions-set"
+    },
+    {
+      "description": "one session of every kind, every optional field unset",
+      "group": "store",
+      "path": "store/sessions-unset"
+    },
+    {
+      "description": "snapshot-health.json with every field set",
+      "group": "store",
+      "path": "store/snapshot-health"
+    },
+    {
+      "description": "snapshot-health.json with nothing recorded",
+      "group": "store",
+      "path": "store/snapshot-health-empty"
+    }
+  ],
+  "normalised": {
+    "map order": "the order of keys in the maps of snapshot-health.json is unspecified, so written fixtures have one key per map",
+    "session order": "directory listing order is unspecified, so expected.json sorts sessions by name",
+    "time": "every timestamp is a fixed value passed in, except where a case says it is normalised"
+  },
+  "operations": {
+    "append / file_sizes": "result of appending one memory-history record, and the size of every file afterwards",
+    "append_recovery_event": "append the value of sample_event",
+    "archive_closed": "archive the value of sample_closed",
+    "expected none / expected stale": "save the text next over the file, expecting no file, or a version that is not current",
+    "layout_cas_text_is_the_file": "the editor's load returns the file text unchanged; null when it reads as absent",
+    "list_closed": "the rows of closed-sessions.json that pass validation",
+    "list_recovery_events(limit)": "newest events in file order; limit 0 means 200",
+    "list_sessions": "read every sessions/*.json, skipping unreadable ones",
+    "load_config": "parse config.toml; ok is the parsed settings, memory_normalized is [memory] after unsafe values are replaced",
+    "load_or_create_token": "the same token, or a newly made one; file_rewritten says whether the file changed",
+    "load_token": "read web-token, trimmed; null when blank or not UTF-8",
+    "mosaic": "what the web server takes from ui-layout.json",
+    "pressure_was_normalized": "true when a [pressure] value was clamped or defaulted; null when the file does not load",
+    "read/closed-rejects": "each key is sample_closed with that one field replaced, then archived",
+    "read_claude [name]": "read claude/<name>.json; in read/claude the keys are the names",
+    "read_scrollback": "read scrollback/<name>.bin",
+    "read_session [name]": "read sessions/<name>.json; ok null when there is none",
+    "read_snapshot_health": "read snapshot-health.json; null when absent or unreadable",
+    "record hook reports": "read/app-record-session-refused: each key is a refused SessionStart report for session agent",
+    "recover_pending_rename": "finish or undo the rename that rename.json records; ok false means cleanup failed and the journal is kept",
+    "rename_session": "rename amber-1-1-0-move to amber-1-2-0-move; 'with a journal pending' does it while rename.json exists, 'of a missing source' renames the name absent",
+    "result shape": "{\"ok\": value} or {\"error\": text}; a value that is not wrapped cannot fail",
+    "sample_closed": {
+      "closed_at": 1700000001,
+      "cwd": "/srv/demo/project",
+      "id": "00000000000000000000000000000001",
+      "kind": "shell",
+      "name": "amber-1-1-1-closed"
+    },
+    "sample_event": {
+      "at": 1700000001,
+      "detail": "1",
+      "event": "e",
+      "level": "info",
+      "sequence": 999
+    },
+    "sets_unused_soft_limit": "the file has memory.session_high_mb",
+    "stale_sessions": "of the listed names, those whose entry in sessions is missing or more than max_age seconds older than now",
+    "unusable_memory_settings": "one warning per [memory] value that was replaced"
+  }
+}

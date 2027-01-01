@@ -1,0 +1,22 @@
+{
+  "mode": "0666 less the umask, also when the target had another mode",
+  "names_exhausted_error": "could not allocate a unique temp name for <root>/t/f: File exists (os error 17)",
+  "order": [
+    "create parent directories",
+    "create temporary",
+    "write all",
+    "fsync temporary",
+    "close",
+    "rename over target",
+    "open parent directory",
+    "fsync parent directory"
+  ],
+  "target_directory": {
+    "error": "Is a directory (os error 21)",
+    "temporary_left": false
+  },
+  "target_symlink": "replaced by a regular file; the pointee is untouched",
+  "temporary_attempts": 1000,
+  "temporary_name": "<file name>.<pid>.<sequence>.tmp, in the target's directory",
+  "temporary_open": "write-only, create-new; an existing name is skipped"
+}

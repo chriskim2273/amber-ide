@@ -1,0 +1,12 @@
+{
+  "name": "amber-1-1-2-grok",
+  "cwd": "/srv/demo/project",
+  "kind": "grok",
+  "updated": 1700000000,
+  "resume_as_claude": false,
+  "resume_as_muse": false,
+  "resume_as_codex": false,
+  "run_state": null,
+  "slot": 0,
+  "protected": false
+}

@@ -1,0 +1,25 @@
+{
+  "absent": {
+    "ok": null
+  },
+  "bad-kind": {
+    "error": "unknown variant `Pi`, expected one of `shell`, `claude`, `grok`, `codex`, `opencode`, `hermes`, `pi`, `muse` at line 1 column 59"
+  },
+  "corrupt": {
+    "error": "expected ident at line 1 column 2"
+  },
+  "extra": {
+    "ok": {
+      "cwd": "/",
+      "session_id": "abc",
+      "updated": 1
+    }
+  },
+  "old": {
+    "ok": {
+      "cwd": "/srv/demo/project",
+      "session_id": "abc",
+      "updated": 1
+    }
+  }
+}

@@ -1,0 +1,6 @@
+budget saved; live immediately (no restart)
+configured budget : <N> MiB
+effective budget : <N> GiB
+physical RAM : <N> MiB
+service cap : none
+per-pane limit : <N> GiB

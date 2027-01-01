@@ -1,0 +1,28 @@
+{
+  "read_snapshot_health": {
+    "components": {
+      "fresh": {
+        "history": 5,
+        "metadata": 0,
+        "recording": 0
+      },
+      "old": {
+        "history": 0,
+        "metadata": 0,
+        "recording": 0
+      }
+    },
+    "failures": 0,
+    "health_write_failures": 0,
+    "last_pass_failed_sessions": [],
+    "sessions": {
+      "fresh": 1001,
+      "old": 900
+    },
+    "updated": 1000
+  },
+  "stale_sessions at now=1000 max_age=30 of fresh,old,never": [
+    "old",
+    "never"
+  ]
+}

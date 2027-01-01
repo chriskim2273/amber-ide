@@ -1,0 +1,34 @@
+{
+  "source": "process-tree-rss",
+  "sampled_at_ms": 0,
+  "partial": true,
+  "sessions_total": 0,
+  "charged_kib": 0,
+  "rss_kib": 0,
+  "sessions": [
+    {
+      "name": "alpha",
+      "slot": 0,
+      "incarnation": "0",
+      "source": "process-tree-rss",
+      "partial": true,
+      "rss_kib": 0
+    },
+    {
+      "name": "amber-1-1-0-ab",
+      "slot": 0,
+      "incarnation": "0",
+      "source": "process-tree-rss",
+      "partial": true,
+      "rss_kib": 0
+    },
+    {
+      "name": "delta",
+      "slot": 0,
+      "incarnation": "0",
+      "source": "process-tree-rss",
+      "partial": true,
+      "rss_kib": 0
+    }
+  ]
+}

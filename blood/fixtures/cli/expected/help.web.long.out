@@ -1,0 +1,11 @@
+Serve the mobile web UI for live sessions on 127.0.0.1 (spec `2026-07-19-amber-web-mobile-design.md`). A long-lived daemon CLIENT — it never binds another interface; reach it from a phone by fronting it with `tailscale serve`
+
+Usage: amber web [OPTIONS]
+
+Options:
+      --port <PORT>      Port on 127.0.0.1 [default: 7717]
+      --new-token        Rotate the web token, invalidating existing QR links
+      --print-url        Print the tokenised URL and exit (does not serve)
+      --root <ROOT>      
+      --socket <SOCKET>  
+  -h, --help             Print help

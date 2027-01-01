@@ -1,0 +1,7 @@
+{
+  "session_id": "00000000-0000-4000-8000-000000000001",
+  "cwd": "/srv/demo/project",
+  "updated": 1700000000,
+  "session_file": "/srv/demo/agent/session.jsonl",
+  "agent_kind": "pi"
+}

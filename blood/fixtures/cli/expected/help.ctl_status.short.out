@@ -1,0 +1,7 @@
+Report whether the daemon is reachable and how many sessions it holds
+
+Usage: amber ctl status [OPTIONS]
+
+Options:
+      --socket <SOCKET>  
+  -h, --help             Print help

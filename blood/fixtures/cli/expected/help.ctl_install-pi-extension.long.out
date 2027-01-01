@@ -1,0 +1,6 @@
+Install or repair Amber's global Pi session-id extension
+
+Usage: amber ctl install-pi-extension
+
+Options:
+  -h, --help  Print help

@@ -1,0 +1,22 @@
+Diagnostics + lifecycle helpers
+
+Usage: amber ctl <COMMAND>
+
+Commands:
+  doctor                Resolve agent binaries (claude, grok, codex, opencode, hermes, pi, muse) via your login shell and record them in config (the distribution-safe path — never the daemon's own PATH; spec §8)
+  usage                 Report each agent provider's plan quota (5h window and weekly)
+  status                Report whether the daemon is reachable and how many sessions it holds
+  budget                View or change amber's aggregate memory budget — the soft ceiling the guardian enforces by parking agent panes under real pressure. Changes persist to config and take effect immediately (no restart). A single pane's own limit is `amber limit`
+  memory                Report detailed per-session memory (explicit, read-only, cached 10 s by the daemon). Requires a B1-capable daemon; an older daemon is reported as unsupported instead of silently returning nothing. `--summary` (default) prints totals; `--details` also prints one row per session; `--json` prints the wire report
+  thaw-all              Resume every pane that was paused for lack of memory. Works without the daemon, so it helps when that is what went wrong
+  snapshot-now          Ask the running daemon to flush a snapshot to the state store now
+  browser-host          Ensure or inspect the resident Electron browser host used by Pi tools
+  web                   Control the `amber web` browser/mobile server: service lifecycle, the phone URL, tailscale mapping, and live status. `--json` is the contract the desktop app consumes; the human output is for people only
+  router                Control the `amber-router` local OpenAI-compatible proxy: service lifecycle, slot listing, and live status. `--json` is the contract the desktop app consumes
+  install               Build + install the amber binary and boot unit (systemd user unit on Linux, launchd agent on macOS) by running the repo's install script
+  uninstall             Symmetric to `install`: stop + disable + remove the boot unit (systemd user unit on Linux, launchd agent on macOS). Keeps the installed binary and the state store by default; opt into removing them with the flags. Idempotent — running it twice is not an error
+  install-pi-extension  Install or repair Amber's global Pi session-id extension
+  help                  Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help

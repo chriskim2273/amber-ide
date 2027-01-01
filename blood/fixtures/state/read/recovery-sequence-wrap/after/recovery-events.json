@@ -1,0 +1,16 @@
+[
+  {
+    "at": 1,
+    "sequence": 4294967295,
+    "level": "info",
+    "event": "x",
+    "detail": ""
+  },
+  {
+    "at": 1700000001,
+    "sequence": 1,
+    "level": "info",
+    "event": "e",
+    "detail": "1"
+  }
+]

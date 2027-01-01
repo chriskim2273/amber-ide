@@ -1,0 +1,9 @@
+Install + enable the boot unit
+
+Usage: amber ctl router enable [OPTIONS]
+
+Options:
+      --port <PORT>  Port the service listens on (must match the installed unit) [default: 7719]
+      --json         Emit machine-readable JSON
+      --root <ROOT>  
+  -h, --help         Print help

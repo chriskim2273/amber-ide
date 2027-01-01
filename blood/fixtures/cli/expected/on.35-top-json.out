@@ -1,0 +1,111 @@
+{
+  "sampled_at_ms": 0,
+  "source": "process-tree",
+  "machine": {
+    "cores": 0,
+    "cpu": 0,
+    "total_kb": 0,
+    "available_kb": 0,
+    "swap_total_kb": 0,
+    "swap_free_kb": 0
+  },
+  "panes": [
+    {
+      "name": "alpha",
+      "slot": 0,
+      "cpu": 0,
+      "memory_kb": 0,
+      "process_count": 0,
+      "paused_count": 0,
+      "left_behind_count": 0,
+      "main": {
+        "pid": 0,
+        "is_agent": false
+      },
+      "history": {
+        "cpu": "<samples>",
+        "memory_mb": "<samples>"
+      },
+      "processes": [
+        {
+          "pid": 0,
+          "parent": 0,
+          "start_time": 0,
+          "name": "sleep",
+          "folder": "<TMP>/home/proj",
+          "age_s": 0,
+          "cpu": 0,
+          "memory_kb": 0,
+          "paused": false,
+          "left_behind": false
+        }
+      ],
+      "not_listed": 0
+    },
+    {
+      "name": "amber-1-1-0-ab",
+      "slot": 0,
+      "cpu": 0,
+      "memory_kb": 0,
+      "process_count": 0,
+      "paused_count": 0,
+      "left_behind_count": 0,
+      "main": {
+        "pid": 0,
+        "is_agent": false
+      },
+      "history": {
+        "cpu": "<samples>",
+        "memory_mb": "<samples>"
+      },
+      "processes": [
+        {
+          "pid": 0,
+          "parent": 0,
+          "start_time": 0,
+          "name": "sleep",
+          "folder": "<TMP>/home/proj",
+          "age_s": 0,
+          "cpu": 0,
+          "memory_kb": 0,
+          "paused": false,
+          "left_behind": false
+        }
+      ],
+      "not_listed": 0
+    },
+    {
+      "name": "delta",
+      "slot": 0,
+      "cpu": 0,
+      "memory_kb": 0,
+      "process_count": 0,
+      "paused_count": 0,
+      "left_behind_count": 0,
+      "main": {
+        "pid": 0,
+        "is_agent": false
+      },
+      "history": {
+        "cpu": "<samples>",
+        "memory_mb": "<samples>"
+      },
+      "processes": [
+        {
+          "pid": 0,
+          "parent": 0,
+          "start_time": 0,
+          "name": "sleep",
+          "folder": "<TMP>/home/proj",
+          "age_s": 0,
+          "cpu": 0,
+          "memory_kb": 0,
+          "paused": false,
+          "left_behind": false
+        }
+      ],
+      "not_listed": 0
+    }
+  ],
+  "outside": []
+}

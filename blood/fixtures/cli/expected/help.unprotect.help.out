@@ -1,0 +1,10 @@
+Clear a session's automatic-suspend protection
+
+Usage: amber unprotect [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  Session to unprotect: a name, or the slot number `amber ls` prints
+
+Options:
+      --socket <SOCKET>  
+  -h, --help             Print help

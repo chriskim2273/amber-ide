@@ -1,0 +1,15 @@
+{
+  "read_snapshot_health": {
+    "components": {},
+    "failures": 0,
+    "health_write_failures": 0,
+    "last_pass_failed_sessions": [],
+    "sessions": {},
+    "updated": 1000
+  },
+  "stale_sessions at now=1000 max_age=30 of fresh,old,never": [
+    "fresh",
+    "old",
+    "never"
+  ]
+}

@@ -1,0 +1,13 @@
+Raw-mode terminal client — the `tmux attach` replacement. Detach with the prefix key then `d` (default `Ctrl-b`; remap via `AMBER_PREFIX=C-a`, or disable interception with `--no-prefix`). With no <name>, attaches the most-recently-updated live session
+
+Usage: amber attach [OPTIONS] [NAME]
+
+Arguments:
+  [NAME]  Session to attach: a name, or the slot number `amber ls` prints (stable — it does not change when another session dies). Omit to attach the newest live session
+
+Options:
+      --no-prefix        Disable detach-prefix interception; forward stdin fully raw
+      --no-status        Disable the bottom status bar (the terminal title still shows)
+      --force            Attach even when already inside an amber session (allow nesting)
+      --socket <SOCKET>  
+  -h, --help             Print help

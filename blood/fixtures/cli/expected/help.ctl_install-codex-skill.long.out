@@ -1,0 +1,4 @@
+Usage: amber ctl install-codex-skill
+
+Options:
+  -h, --help  Print help

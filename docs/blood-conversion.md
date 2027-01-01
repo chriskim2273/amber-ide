@@ -45,4 +45,40 @@ below are recorded verbatim from `blood --version`.
   - `249M	/home/poyto/.blood`
   - `32M	/home/poyto/.cache/blood`
 
-Next: Phase 0b golden fixtures
+## Phase 0b — golden fixtures from the Rust build (2027-01-01)
+
+The Rust build is the oracle. Production code is unchanged.
+
+| Fixtures | Content | Checked by |
+|---|---|---|
+| `blood/fixtures/proto/` | 220 encoded frames, 162 decode cases, Pi command validation | `cargo test -p amber-core --test golden_proto` |
+| `blood/fixtures/state/` | 104 cases: files as written, legacy and corrupt input, rename and crash recovery, atomic-write rules | `cargo test -p amber-core --test golden_state`, then `cargo test -p amber --test golden_state` |
+| `blood/fixtures/cli/` | 366 cases: help of every command, errors, no daemon, a private daemon | `blood/fixtures/cli/run.sh --compare <binary>` |
+| `blood/fixtures/baseline.md` | Rust 1450 passed, 18 ignored; app 1723 passed, 1 skipped | |
+
+- `AMBER_BLESS=1` rewrites the fixtures (amber-core first, then amber).
+  `proto/README.md` and the index files describe the formats without Rust terms.
+- `run.sh` needs `bwrap` and runs the binary with no network, no user bus and
+  a private home, so it can't reach a live daemon.
+- **Do they notice a change?** Every `default`, `skip_serializing_if` and
+  `rename` in `proto.rs`, `tasks.rs` and `state.rs` was removed in turn: 163 of
+  243 failed a golden. The other 80 can't change behaviour (67 are `default` on
+  an `Option`, 13 are comments).
+- **No fixtures for:** `last-crash-report.json`, `web-gateway.json`, the
+  `browser-host-*` files, the `ui-layout.json.lock` format, `router.toml`,
+  attaching with a terminal, `amber web` serving, `amber run`.
+
+Behaviour of the Rust build that the fixtures record and a port must copy, or
+change on purpose:
+
+- `known_control_variant()` omits 11 messages (`PiHook`, `PiHookAck`,
+  `SupervisorHello`, `SupervisorCommand`, `ListClosed`, `ClosedSessions`,
+  `ReopenClosed`, `ForgetClosed`, `GetUsage`, `RefreshUsage`, `Usage`). A
+  malformed one is skipped as if it came from a newer version. Not fixed.
+- serde_json doesn't always round parsed floats correctly (`1.25e-300` is
+  written back as `1.2499999999999998e-300`). Infinite or NaN percentages are
+  written as `null`, which then can't be read.
+- Many error texts come from serde_json, toml, clap or the OS. Compare success
+  or failure there, not the wording.
+
+Next: Phase 1 feasibility spikes

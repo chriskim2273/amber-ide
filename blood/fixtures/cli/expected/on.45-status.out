@@ -1,0 +1,4 @@
+daemon: up (<TMP>/run/amber-ide/amberd.sock) — 3 session(s)
+snapshot: all 3 session record(s) fresh (last successful capture <AGE> ago)
+snapshot: (live session names from the daemon; counters from the on-disk advisory file)
+snapshot: volume: <SIZE> available (<N> inodes free)

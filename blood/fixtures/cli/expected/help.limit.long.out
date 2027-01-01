@@ -1,0 +1,11 @@
+Show or change a pane's hard memory limit. A pane that reaches it loses its biggest job instead of slowing down the whole machine
+
+Usage: amber limit [OPTIONS] <NAME> [SIZE]
+
+Arguments:
+  <NAME>  Pane: a name, or the slot number `amber ls` prints
+  [SIZE]  `12G`, `1536M`, or `default`. Leave out to show the current limit
+
+Options:
+      --socket <SOCKET>  
+  -h, --help             Print help

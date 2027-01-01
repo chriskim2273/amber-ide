@@ -1,0 +1,9 @@
+Report registration, inhibit and readiness state
+
+Usage: amber ctl browser-host status [OPTIONS]
+
+Options:
+      --root <ROOT>      Override the state root (primarily for isolated validation)
+      --socket <SOCKET>  Override the readiness socket (primarily for isolated validation)
+      --json             Emit machine-readable JSON for status
+  -h, --help             Print help

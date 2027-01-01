@@ -1,0 +1,7 @@
+{
+  "file_rewritten": false,
+  "load_or_create_token": {
+    "ok": "not-a-real-token"
+  },
+  "load_token": "not-a-real-token"
+}

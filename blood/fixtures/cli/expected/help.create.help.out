@@ -1,0 +1,13 @@
+Create a new session
+
+Usage: amber create [OPTIONS] --cwd <CWD> <NAME>
+
+Arguments:
+  <NAME>  
+
+Options:
+      --cwd <CWD>        
+      --kind <KIND>      [default: shell]
+      --title <TITLE>    Optional friendly title shown by `amber ls` and the app
+      --socket <SOCKET>  
+  -h, --help             Print help

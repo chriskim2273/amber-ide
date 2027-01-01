@@ -1,0 +1,9 @@
+[
+  {
+    "at": 1700000000,
+    "sequence": 1,
+    "level": "info",
+    "event": "daemon.restore",
+    "detail": "restored 0 of 0 sessions; parked 0; failed 0; pending 0"
+  }
+]

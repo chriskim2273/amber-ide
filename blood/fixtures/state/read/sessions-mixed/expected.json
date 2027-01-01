@@ -1,0 +1,67 @@
+{
+  "list_sessions": [
+    {
+      "cwd": "/srv/demo/project",
+      "kind": "shell",
+      "name": "a",
+      "protected": false,
+      "resume_as_claude": false,
+      "resume_as_codex": false,
+      "resume_as_muse": false,
+      "run_state": null,
+      "slot": 0,
+      "updated": 1
+    },
+    {
+      "cwd": "/srv/demo/project",
+      "kind": "shell",
+      "name": "b",
+      "protected": false,
+      "resume_as_claude": false,
+      "resume_as_codex": false,
+      "resume_as_muse": false,
+      "run_state": null,
+      "slot": 0,
+      "updated": 1
+    },
+    {
+      "cwd": "/srv/demo/project",
+      "kind": "pi",
+      "name": "extra",
+      "protected": false,
+      "resume_as_claude": false,
+      "resume_as_codex": false,
+      "resume_as_muse": false,
+      "run_state": "odd",
+      "slot": 0,
+      "updated": 1
+    },
+    {
+      "cwd": "/srv/demo/project",
+      "kind": "shell",
+      "name": "inner-name",
+      "protected": false,
+      "resume_as_claude": false,
+      "resume_as_codex": false,
+      "resume_as_muse": false,
+      "run_state": null,
+      "slot": 0,
+      "updated": 1
+    }
+  ],
+  "read_session absent": {
+    "ok": null
+  },
+  "read_session corrupt": {
+    "error": "EOF while parsing a string at line 1 column 13"
+  },
+  "read_session empty": {
+    "error": "EOF while parsing a value at line 1 column 0"
+  },
+  "read_session missing-field": {
+    "error": "missing field `updated` at line 1 column 37"
+  },
+  "read_session unknown-kind": {
+    "error": "unknown variant `gemini`, expected one of `shell`, `claude`, `grok`, `codex`, `opencode`, `hermes`, `pi`, `muse` at line 1 column 37"
+  }
+}

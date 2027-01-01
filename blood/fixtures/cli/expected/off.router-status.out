@@ -1,0 +1,4 @@
+unit:   inactive
+url:    http://127.0.0.1:1/v1
+pi:     no-config
+router: unreachable

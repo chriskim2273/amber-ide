@@ -1,0 +1,6 @@
+error: the following required arguments were not provided:
+  --cwd <CWD>
+
+Usage: amber create --cwd <CWD> <NAME>
+
+For more information, try '--help'.

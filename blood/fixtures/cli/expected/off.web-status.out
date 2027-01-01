@@ -1,0 +1,5 @@
+unit:      inactive
+port:      1
+tailscale: not-running 
+url:       http://127.0.0.1:1/app  (login url: `amber ctl web url`)
+server:    unreachable

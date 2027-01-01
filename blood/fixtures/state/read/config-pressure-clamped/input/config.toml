@@ -1,0 +1,8 @@
+snapshot_interval_secs = 10
+scrollback_bytes = 2097152
+[pressure]
+cpu_some_percent = 250.0
+io_full_percent = -1.0
+memory_full_percent = nan
+sustain_seconds = 0
+cooldown_seconds = 5

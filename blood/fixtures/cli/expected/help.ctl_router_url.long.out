@@ -1,0 +1,9 @@
+Print the loopback base URL agents should point at
+
+Usage: amber ctl router url [OPTIONS]
+
+Options:
+      --port <PORT>  Port the service listens on (must match the installed unit) [default: 7719]
+      --json         Emit machine-readable JSON
+      --root <ROOT>  
+  -h, --help         Print help

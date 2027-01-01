@@ -1,0 +1,9 @@
+Clear the durable explicit-stop inhibit. Does not start the app
+
+Usage: amber ctl browser-host enable [OPTIONS]
+
+Options:
+      --root <ROOT>      Override the state root (primarily for isolated validation)
+      --socket <SOCKET>  Override the readiness socket (primarily for isolated validation)
+      --json             Emit machine-readable JSON for status
+  -h, --help             Print help

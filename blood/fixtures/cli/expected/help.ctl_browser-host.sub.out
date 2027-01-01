@@ -1,0 +1,15 @@
+Ensure or inspect the resident Electron browser host used by Pi tools
+
+Usage: amber ctl browser-host [OPTIONS] <COMMAND>
+
+Commands:
+  ensure  Start the registered host if necessary and wait for readiness
+  status  Report registration, inhibit and readiness state
+  enable  Clear the durable explicit-stop inhibit. Does not start the app
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+      --root <ROOT>      Override the state root (primarily for isolated validation)
+      --socket <SOCKET>  Override the readiness socket (primarily for isolated validation)
+      --json             Emit machine-readable JSON for status
+  -h, --help             Print help

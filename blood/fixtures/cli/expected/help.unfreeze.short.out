@@ -1,0 +1,10 @@
+Unfreeze a previously frozen agent session (resume the same conversation)
+
+Usage: amber unfreeze [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  Session to unfreeze: a name, or the slot number `amber ls` prints
+
+Options:
+      --socket <SOCKET>  
+  -h, --help             Print help

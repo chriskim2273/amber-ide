@@ -1,0 +1,9 @@
+Report unit state, tailscale state, URL and connected clients
+
+Usage: amber ctl web status [OPTIONS]
+
+Options:
+      --port <PORT>  Port the service listens on (must match the installed unit) [default: 7717]
+      --json         Emit machine-readable JSON
+      --root <ROOT>  
+  -h, --help         Print help

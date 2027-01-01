@@ -1,0 +1,6 @@
+Session hook target invoked by claude/codex/opencode/hermes/pi; records the session id from stdin (`AMBER_SESSION`/`AMBER_STATE_DIR` env, spec §6.2)
+
+Usage: amber hook
+
+Options:
+  -h, --help  Print help

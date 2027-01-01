@@ -1,0 +1,42 @@
+[
+  {
+    "provider": "claude",
+    "plan": null,
+    "gauges": [],
+    "updated": 0,
+    "state": "unavailable",
+    "detail": "claude not logged in"
+  },
+  {
+    "provider": "codex",
+    "plan": null,
+    "gauges": [],
+    "updated": 0,
+    "state": "unavailable",
+    "detail": "Codex not installed; live quota unavailable"
+  },
+  {
+    "provider": "grok",
+    "plan": null,
+    "gauges": [],
+    "updated": 0,
+    "state": "unavailable",
+    "detail": "grok exposes no quota data"
+  },
+  {
+    "provider": "muse",
+    "plan": null,
+    "gauges": [],
+    "updated": 0,
+    "state": "unavailable",
+    "detail": "muse exposes no quota data"
+  },
+  {
+    "provider": "antigravity",
+    "plan": null,
+    "gauges": [],
+    "updated": 0,
+    "state": "unavailable",
+    "detail": "pi antigravity not logged in"
+  }
+]

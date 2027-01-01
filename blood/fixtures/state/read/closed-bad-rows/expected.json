@@ -1,0 +1,21 @@
+{
+  "list_closed": {
+    "ok": [
+      {
+        "closed_at": 5,
+        "cwd": "/srv",
+        "id": "0123456789abcdef",
+        "kind": "shell",
+        "name": "minimal"
+      },
+      {
+        "closed_at": 5,
+        "cwd": "/srv",
+        "id": "0123456789abcdef",
+        "kind": "shell",
+        "name": "trimmed-title",
+        "title": "t"
+      }
+    ]
+  }
+}

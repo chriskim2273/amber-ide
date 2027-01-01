@@ -1,0 +1,17 @@
+snapshot_interval_secs = 10
+scrollback_bytes = 2097152
+
+[memory]
+enabled = true
+pane_limit = true
+emergency_pause = true
+pause_below_pct = 8
+clear_above_pct = 25
+history = true
+
+[pressure]
+cpu_some_percent = 25.0
+io_full_percent = 20.0
+memory_full_percent = 2.0
+sustain_seconds = 120
+cooldown_seconds = 10

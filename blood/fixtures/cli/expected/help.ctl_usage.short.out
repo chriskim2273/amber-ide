@@ -1,0 +1,8 @@
+Report each agent provider's plan quota (5h window and weekly)
+
+Usage: amber ctl usage [OPTIONS]
+
+Options:
+      --json             
+      --socket <SOCKET>  
+  -h, --help             Print help

@@ -1,0 +1,16 @@
+[
+  {
+    "id": "00000000000000000000000000000002",
+    "closed_at": 1700000002,
+    "name": "amber-1-1-2-closed",
+    "cwd": "/srv/demo/project",
+    "kind": "shell"
+  },
+  {
+    "id": "00000000000000000000000000000001",
+    "closed_at": 1700000001,
+    "name": "amber-1-1-1-closed",
+    "cwd": "/srv/demo/project",
+    "kind": "shell"
+  }
+]

@@ -1,0 +1,8 @@
+{
+  "of a missing source": {
+    "error": "no such session: absent"
+  },
+  "with a journal pending": {
+    "error": "another session rename is pending recovery"
+  }
+}

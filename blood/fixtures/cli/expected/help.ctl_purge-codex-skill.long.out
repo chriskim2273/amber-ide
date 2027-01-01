@@ -1,0 +1,4 @@
+Usage: amber ctl purge-codex-skill
+
+Options:
+  -h, --help  Print help

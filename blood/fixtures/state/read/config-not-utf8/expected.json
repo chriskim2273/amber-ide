@@ -1,0 +1,8 @@
+{
+  "load_config": {
+    "error": "stream did not contain valid UTF-8"
+  },
+  "pressure_was_normalized": null,
+  "sets_unused_soft_limit": false,
+  "unusable_memory_settings": []
+}

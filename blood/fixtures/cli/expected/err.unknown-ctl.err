@@ -1,0 +1,5 @@
+error: unrecognized subcommand 'nonsense'
+
+Usage: amber ctl <COMMAND>
+
+For more information, try '--help'.

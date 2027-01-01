@@ -1,0 +1,6 @@
+error: the following required arguments were not provided:
+  <NAME>
+
+Usage: amber kill <NAME>
+
+For more information, try '--help'.

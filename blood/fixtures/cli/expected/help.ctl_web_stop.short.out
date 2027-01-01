@@ -1,0 +1,7 @@
+Usage: amber ctl web stop [OPTIONS]
+
+Options:
+      --port <PORT>  Port the service listens on (must match the installed unit) [default: 7717]
+      --json         Emit machine-readable JSON
+      --root <ROOT>  
+  -h, --help         Print help

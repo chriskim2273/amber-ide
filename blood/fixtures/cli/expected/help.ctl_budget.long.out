@@ -1,0 +1,19 @@
+View or change amber's aggregate memory budget — the soft ceiling the guardian enforces by parking agent panes under real pressure. Changes persist to config and take effect immediately (no restart). A single pane's own limit is `amber limit`.
+
+The budget cannot exceed systemd's limit on `amber.service` (`MemoryMax`, 85% of RAM as shipped); pass --systemd to raise that too.
+
+Usage: amber ctl budget [OPTIONS] [SET]
+
+Arguments:
+  [SET]
+          New budget: `20G`, `1536M`, a bare MiB count like `20480`, or `auto` (half of physical RAM, capped by the service). Omit to view the current state
+
+Options:
+      --systemd
+          ALSO raise `amber.service`'s `MemoryMax` when it is below the budget, and remove a `MemoryHigh` set by an older version, live + persistently (`systemctl --user set-property`). Without it, a budget above the existing cap is silently clamped to the cap
+
+      --socket <SOCKET>
+          
+
+  -h, --help
+          Print help (see a summary with '-h')

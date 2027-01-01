@@ -1,0 +1,9 @@
+Print a read-only Claude-session handoff for the current Codex session
+
+Usage: amber handoff <SESSION_ID>
+
+Arguments:
+  <SESSION_ID>  Claude Code session UUID
+
+Options:
+  -h, --help  Print help

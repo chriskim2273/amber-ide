@@ -1,0 +1,5 @@
+{
+  "rename_session": {
+    "error": "target session artifact already exists: <root>/scrollback/amber-1-2-0-move.bin"
+  }
+}

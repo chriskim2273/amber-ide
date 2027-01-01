@@ -1,0 +1,14 @@
+{
+  "name": "amber-1-1-0-move",
+  "cwd": "/srv/demo/project",
+  "kind": "claude",
+  "updated": 1700000000,
+  "title": "Title \"quoted\" \\ é 漢 🦀",
+  "resume_as_claude": true,
+  "resume_as_muse": true,
+  "resume_as_codex": true,
+  "run_state": "suspended",
+  "slot": 5,
+  "protected": true,
+  "memory_limit_mb": 4096
+}

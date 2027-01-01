@@ -1,0 +1,7 @@
+error: the following required arguments were not provided:
+  <FROM>
+  <TO>
+
+Usage: amber rename <FROM> <TO>
+
+For more information, try '--help'.

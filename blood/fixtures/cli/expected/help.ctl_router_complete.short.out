@@ -1,0 +1,9 @@
+Rewrite a prompt via the router's `auto` alias. Reads `{"prompt": "..."}` on stdin, prints `{"text": "..."}`
+
+Usage: amber ctl router complete [OPTIONS]
+
+Options:
+      --port <PORT>  Port the service listens on (must match the installed unit) [default: 7719]
+      --json         Emit machine-readable JSON
+      --root <ROOT>  
+  -h, --help         Print help (see more with '--help')

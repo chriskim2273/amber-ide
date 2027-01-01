@@ -1,0 +1,8 @@
+{
+  "load_config": {
+    "error": "TOML parse error at line 1, column 1\n  |\n1 | snapshot_interval_secs = 10\n  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^\nmissing field `scrollback_bytes`\n"
+  },
+  "pressure_was_normalized": null,
+  "sets_unused_soft_limit": false,
+  "unusable_memory_settings": []
+}

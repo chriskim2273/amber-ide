@@ -1,0 +1,9 @@
+Write amber's own provider entry into Pi's models.json
+
+Usage: amber ctl router install-pi-provider [OPTIONS]
+
+Options:
+      --port <PORT>  Port the service listens on (must match the installed unit) [default: 7719]
+      --json         Emit machine-readable JSON
+      --root <ROOT>  
+  -h, --help         Print help

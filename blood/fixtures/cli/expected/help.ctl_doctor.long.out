@@ -1,0 +1,7 @@
+Resolve agent binaries (claude, grok, codex, opencode, hermes, pi, muse) via your login shell and record them in config (the distribution-safe path — never the daemon's own PATH; spec §8)
+
+Usage: amber ctl doctor [OPTIONS]
+
+Options:
+      --root <ROOT>  
+  -h, --help         Print help

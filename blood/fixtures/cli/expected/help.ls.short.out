@@ -1,0 +1,7 @@
+List live sessions
+
+Usage: amber ls [OPTIONS]
+
+Options:
+      --socket <SOCKET>  
+  -h, --help             Print help

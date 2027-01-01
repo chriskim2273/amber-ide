@@ -1,0 +1,9 @@
+Install + enable the boot unit (opt-in: it opens a local port), then map it with `tailscale serve`
+
+Usage: amber ctl web enable [OPTIONS]
+
+Options:
+      --port <PORT>  Port the service listens on (must match the installed unit) [default: 7717]
+      --json         Emit machine-readable JSON
+      --root <ROOT>  
+  -h, --help         Print help

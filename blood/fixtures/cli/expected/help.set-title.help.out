@@ -1,0 +1,12 @@
+Set or clear a session's friendly title without renaming its identity
+
+Usage: amber title [OPTIONS] <NAME> [TITLE]
+
+Arguments:
+  <NAME>   Session name or stable slot number from `amber ls`
+  [TITLE]  New title. Omit with --clear to remove the title
+
+Options:
+      --clear            Clear the current friendly title
+      --socket <SOCKET>  
+  -h, --help             Print help

@@ -1,0 +1,2 @@
+amber web enabled at boot (<TMP>/home/.config/systemd/user/amber-web.service)
+tailscale serve failed: 

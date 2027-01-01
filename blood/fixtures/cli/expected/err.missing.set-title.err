@@ -1,0 +1,6 @@
+error: the following required arguments were not provided:
+  <NAME>
+
+Usage: amber title <NAME> [TITLE]
+
+For more information, try '--help'.

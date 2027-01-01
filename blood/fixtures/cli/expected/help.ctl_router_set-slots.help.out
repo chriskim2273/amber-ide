@@ -1,0 +1,20 @@
+Replace the slot list from a JSON document on stdin.
+
+The app calls this instead of talking to the admin API itself, so the router's bearer token never enters the desktop process or an IPC trace.
+
+Usage: amber ctl router set-slots [OPTIONS]
+
+Options:
+      --port <PORT>
+          Port the service listens on (must match the installed unit)
+          
+          [default: 7719]
+
+      --json
+          Emit machine-readable JSON
+
+      --root <ROOT>
+          
+
+  -h, --help
+          Print help (see a summary with '-h')

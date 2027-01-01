@@ -1,0 +1,2065 @@
+{
+  "cases": [
+    {
+      "feed": "whole",
+      "file": "decode/legacy_create.bin",
+      "name": "legacy_create",
+      "outcomes": [
+        {
+          "json": "{\"Create\":{\"name\":\"a\",\"cwd\":\"/\",\"kind\":\"shell\"}}",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "Create"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/legacy_attach.bin",
+      "name": "legacy_attach",
+      "outcomes": [
+        {
+          "json": "{\"Attach\":{\"name\":\"a\",\"raw_client\":false,\"preview\":false}}",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "Attach"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/legacy_attach_resume_null.bin",
+      "name": "legacy_attach_resume_null",
+      "outcomes": [
+        {
+          "json": "{\"Attach\":{\"name\":\"a\",\"raw_client\":false,\"preview\":false}}",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "Attach"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/legacy_set_title.bin",
+      "name": "legacy_set_title",
+      "outcomes": [
+        {
+          "json": "{\"SetTitle\":{\"name\":\"a\",\"title\":null}}",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "SetTitle"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/legacy_title_set.bin",
+      "name": "legacy_title_set",
+      "outcomes": [
+        {
+          "json": "{\"TitleSet\":{\"name\":\"a\",\"title\":null}}",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "TitleSet"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/legacy_report_run_state.bin",
+      "name": "legacy_report_run_state",
+      "outcomes": [
+        {
+          "json": "{\"ReportRunState\":{\"name\":\"a\",\"state\":\"claude\"}}",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "ReportRunState"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/legacy_pi_hook.bin",
+      "name": "legacy_pi_hook",
+      "outcomes": [
+        {
+          "json": "{\"PiHook\":{\"name\":\"a\",\"event\":\"e\",\"session_id\":\"i\",\"session_file\":null,\"cwd\":\"/\",\"pid\":2,\"pid_start_time\":0}}",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "PiHook"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/legacy_set_pane_memory_limit.bin",
+      "name": "legacy_set_pane_memory_limit",
+      "outcomes": [
+        {
+          "json": "{\"SetPaneMemoryLimit\":{\"name\":\"a\",\"mb\":null}}",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "SetPaneMemoryLimit"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/legacy_search_scrollback.bin",
+      "name": "legacy_search_scrollback",
+      "outcomes": [
+        {
+          "json": "{\"SearchScrollback\":{\"request_id\":1,\"query\":\"q\",\"names\":[],\"limit\":0}}",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "SearchScrollback"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/legacy_list_recovery_events.bin",
+      "name": "legacy_list_recovery_events",
+      "outcomes": [
+        {
+          "json": "{\"ListRecoveryEvents\":{\"limit\":0}}",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "ListRecoveryEvents"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/legacy_recovery_event.bin",
+      "name": "legacy_recovery_event",
+      "outcomes": [
+        {
+          "json": "{\"RecoveryEvents\":{\"events\":[{\"at\":1,\"sequence\":0,\"level\":\"info\",\"event\":\"e\",\"detail\":\"d\"}]}}",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "RecoveryEvents"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/legacy_closed_session.bin",
+      "name": "legacy_closed_session",
+      "outcomes": [
+        {
+          "json": "{\"ClosedSessions\":{\"sessions\":[{\"id\":\"i\",\"closed_at\":1,\"name\":\"a\",\"cwd\":\"/\",\"kind\":\"shell\",\"resumable\":false}]}}",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "ClosedSessions"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/legacy_session_info.bin",
+      "name": "legacy_session_info",
+      "outcomes": [
+        {
+          "json": "{\"Sessions\":{\"sessions\":[{\"name\":\"a\",\"cwd\":\"/\",\"kind\":\"shell\",\"alive\":true,\"updated\":0,\"run_state\":null,\"claude_id\":null,\"cols\":0,\"rows\":0,\"slot\":0,\"protected\":false,\"memory_limit_kb\":0,\"memory_limit_custom\":false}]}}",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "Sessions"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/legacy_pause_info.bin",
+      "name": "legacy_pause_info",
+      "outcomes": [
+        {
+          "json": "{\"Sessions\":{\"sessions\":[{\"name\":\"a\",\"cwd\":\"/\",\"kind\":\"shell\",\"alive\":true,\"updated\":0,\"run_state\":null,\"claude_id\":null,\"cols\":0,\"rows\":0,\"slot\":0,\"protected\":false,\"memory_limit_kb\":0,\"memory_limit_custom\":false,\"paused\":{\"since\":5,\"grew_kb\":0,\"over_ms\":0,\"current_kb\":0,\"biggest\":null,\"can_freeze\":false,\"auto_resume\":false}}]}}",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "Sessions"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/legacy_job_info.bin",
+      "name": "legacy_job_info",
+      "outcomes": [
+        {
+          "json": "{\"MemoryGuard\":{\"kind\":\"job-killed\",\"name\":null,\"job\":{\"label\":\"cc\",\"rss_kb\":0,\"certain\":false},\"limit_kb\":0,\"suggested_limit_kb\":0,\"at\":0}}",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "MemoryGuard"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/legacy_memory_guard.bin",
+      "name": "legacy_memory_guard",
+      "outcomes": [
+        {
+          "json": "{\"MemoryGuard\":{\"kind\":\"resumed\",\"name\":null,\"job\":null,\"limit_kb\":0,\"suggested_limit_kb\":0,\"at\":0}}",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "MemoryGuard"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/legacy_memory_stat.bin",
+      "name": "legacy_memory_stat",
+      "outcomes": [
+        {
+          "json": "{\"MemoryStat\":{\"name\":\"a\",\"rss_kb\":0,\"growing\":false}}",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "MemoryStat"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/legacy_memory_pressure.bin",
+      "name": "legacy_memory_pressure",
+      "outcomes": [
+        {
+          "json": "{\"MemoryPressure\":{\"level\":\"critical\",\"current_kb\":0,\"budget_kb\":0,\"blocked\":false}}",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "MemoryPressure"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/legacy_resource_pressure.bin",
+      "name": "legacy_resource_pressure",
+      "outcomes": [
+        {
+          "json": "{\"ResourcePressure\":{\"level\":\"normal\",\"causes\":[],\"blocked\":false}}",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "ResourcePressure"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/legacy_budget_applied.bin",
+      "name": "legacy_budget_applied",
+      "outcomes": [
+        {
+          "json": "{\"BudgetApplied\":{\"mb\":0,\"effective_budget_kb\":0,\"cgroup_limit_kb\":0,\"session_high_kb\":0}}",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "BudgetApplied"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/legacy_memory_details.bin",
+      "name": "legacy_memory_details",
+      "outcomes": [
+        {
+          "json": "{\"MemoryDetails\":{\"report\":{\"source\":\"cgroup2\",\"sampled_at_ms\":0,\"partial\":false,\"sessions_total\":0,\"sessions\":[]}}}",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "MemoryDetails"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/legacy_memory_detail_row.bin",
+      "name": "legacy_memory_detail_row",
+      "outcomes": [
+        {
+          "json": "{\"MemoryDetails\":{\"report\":{\"source\":\"cgroup2\",\"sampled_at_ms\":0,\"partial\":false,\"sessions_total\":0,\"sessions\":[{\"name\":\"a\",\"slot\":0,\"source\":\"cgroup2\",\"partial\":false}]}}}",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "MemoryDetails"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/legacy_gauge_and_provider.bin",
+      "name": "legacy_gauge_and_provider",
+      "outcomes": [
+        {
+          "json": "{\"Usage\":{\"providers\":[{\"provider\":\"p\",\"plan\":null,\"gauges\":[{\"kind\":\"k\",\"label\":\"l\",\"percent\":50.0,\"resets_at\":null,\"stale\":false}],\"updated\":0,\"state\":\"ok\",\"detail\":null},{\"provider\":\"q\",\"plan\":null,\"gauges\":[],\"updated\":0,\"state\":\"error\",\"detail\":null}]}}",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "Usage"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/legacy_get_tasks.bin",
+      "name": "legacy_get_tasks",
+      "outcomes": [
+        {
+          "json": "{\"GetTasks\":{\"request_id\":1,\"open\":[],\"history\":false}}",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "GetTasks"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/legacy_tasks_report.bin",
+      "name": "legacy_tasks_report",
+      "outcomes": [
+        {
+          "json": "{\"Tasks\":{\"request_id\":1,\"report\":{\"sampled_at_ms\":0,\"source\":\"cgroup2\",\"machine\":{\"cores\":0},\"panes\":[],\"outside\":[]}}}",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "Tasks"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/legacy_tasks_nested.bin",
+      "name": "legacy_tasks_nested",
+      "outcomes": [
+        {
+          "json": "{\"Tasks\":{\"request_id\":1,\"report\":{\"sampled_at_ms\":0,\"source\":\"cgroup2\",\"machine\":{\"cores\":0},\"panes\":[{\"name\":\"a\",\"slot\":0,\"process_count\":0,\"paused_count\":0,\"left_behind_count\":0,\"not_listed\":0},{\"name\":\"b\",\"slot\":0,\"process_count\":0,\"paused_count\":0,\"left_behind_count\":0,\"main\":{\"pid\":1,\"is_agent\":false},\"history\":{\"cpu\":[],\"memory_mb\":[]},\"processes\":[{\"pid\":2,\"parent\":1,\"start_time\":3,\"name\":\"n\",\"memory_kb\":4,\"paused\":false,\"left_behind\":false}],\"not_listed\":0}],\"outside\":[{\"label\":\"o\",\"memory_kb\":1}]}}}",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "Tasks"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/legacy_task_action.bin",
+      "name": "legacy_task_action",
+      "outcomes": [
+        {
+          "json": "{\"TaskAction\":{\"request_id\":1,\"pane\":\"a\",\"pid\":2,\"start_time\":3,\"whole_tree\":false,\"action\":\"force-end\"}}",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "TaskAction"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/legacy_task_action_done.bin",
+      "name": "legacy_task_action_done",
+      "outcomes": [
+        {
+          "json": "{\"TaskActionDone\":{\"request_id\":1,\"reached\":0}}",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "TaskActionDone"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/legacy_subagent_transcript.bin",
+      "name": "legacy_subagent_transcript",
+      "outcomes": [
+        {
+          "json": "{\"PiBridgeCommand\":{\"name\":\"a\",\"command\":{\"SubagentTranscript\":{\"requestId\":\"r\",\"runId\":\"u\"}}}}",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "PiBridgeCommand"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/legacy_subagent_control.bin",
+      "name": "legacy_subagent_control",
+      "outcomes": [
+        {
+          "json": "{\"PiBridgeCommand\":{\"name\":\"a\",\"command\":{\"SubagentControl\":{\"requestId\":\"r\",\"action\":\"stop\",\"runId\":\"u\"}}}}",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "PiBridgeCommand"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/extra_field_variant.bin",
+      "name": "extra_field_variant",
+      "outcomes": [
+        {
+          "json": "{\"Kill\":{\"name\":\"a\"}}",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "Kill"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/extra_field_nested.bin",
+      "name": "extra_field_nested",
+      "outcomes": [
+        {
+          "json": "{\"Sessions\":{\"sessions\":[{\"name\":\"a\",\"cwd\":\"/\",\"kind\":\"shell\",\"alive\":true,\"updated\":0,\"run_state\":null,\"claude_id\":null,\"cols\":0,\"rows\":0,\"slot\":0,\"protected\":false,\"memory_limit_kb\":0,\"memory_limit_custom\":false}]}}",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "Sessions"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/extra_field_pi_command.bin",
+      "name": "extra_field_pi_command",
+      "outcomes": [
+        {
+          "json": "{\"PiBridgeCommand\":{\"name\":\"a\",\"command\":{\"UploadFinish\":{\"requestId\":\"r\",\"attachmentId\":\"i\"}}}}",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "PiBridgeCommand"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/duplicate_key.bin",
+      "name": "duplicate_key",
+      "outcomes": [
+        {
+          "json": "{\"Kill\":{\"name\":\"second\"}}",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "Kill"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/whitespace_and_escapes.bin",
+      "name": "whitespace_and_escapes",
+      "outcomes": [
+        {
+          "json": "{\"Kill\":{\"name\":\"A/😀\"}}",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "Kill"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/unit_variant_object_null.bin",
+      "name": "unit_variant_object_null",
+      "outcomes": [
+        {
+          "json": "\"Hello\"",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "Hello"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/unit_variant_object_map.bin",
+      "name": "unit_variant_object_map",
+      "outcomes": [
+        {
+          "error": "invalid type: map, expected unit",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/struct_variant_as_array.bin",
+      "name": "struct_variant_as_array",
+      "outcomes": [
+        {
+          "error": "invalid type: sequence, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/pi_event_key_order.bin",
+      "name": "pi_event_key_order",
+      "outcomes": [
+        {
+          "json": "{\"PiEvent\":{\"name\":\"a\",\"seq\":1,\"event\":{\"a\":2,\"b\":1,\"f\":1.5,\"h\":1.8446744073709552e+19,\"m\":-0.0,\"n\":1000.0}}}",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "PiEvent"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/epoch_with_plus.bin",
+      "name": "epoch_with_plus",
+      "outcomes": [
+        {
+          "json": "{\"AttachBacklog\":{\"name\":\"a\",\"epoch\":\"7\",\"end_offset\":1,\"full\":true}}",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "AttachBacklog"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/future_variant_string.bin",
+      "name": "future_variant_string",
+      "outcomes": [
+        {
+          "error": "unknown variant `FutureThing`, expected one of `Hello`, `ListSessions`, `Create`, `Attach`, `Detach`, `Focus`, `Resize`, `Kill`, `Rename`, `SetTitle`, `TitleSet`, `ReportRunState`, `PiHook`, `PiHookAck`, `AgentHook`, `SupervisorHello`, `SupervisorCommand`, `Suspend`, `Resume`, `SetProtected`, `SetPaneMemoryLimit`, `ResolvePause`, `Snapshot`, `SnapshotOk`, `DumpBacklog`, `SearchScrollback`, `SearchResults`, `ListRecoveryEvents`, `ClearRecoveryEvents`, `RecoveryEvents`, `RecoveryEventsCleared`, `ListClosed`, `ClosedSessions`, `ReopenClosed`, `ForgetClosed`, `Backlog`, `WatchSessions`, `WatchMemoryPressure`, `WatchPiEvents`, `WatchMemoryGuard`, `PiBridgeHello`, `PiBridgeCommand`, `PiEvent`, `PiBridgeStatus`, `ListSessionsDetailed`, `Sessions`, `SessionsChanged`, `Activity`, `MemoryStat`, `MemoryGuard`, `MemoryPressure`, `ResourcePressure`, `RunStateAck`, `AttachBacklog`, `SetMemoryBudget`, `GetMemoryBudget`, `BudgetApplied`, `GetCapabilities`, `Capabilities`, `GetMemoryDetails`, `MemoryDetails`, `GetTasks`, `Tasks`, `TaskAction`, `TaskActionDone`, `GetUsage`, `RefreshUsage`, `Usage`, `SessionList`, `Created`, `Killed`, `Exit`, `Error`",
+          "outcome": "undecodable-control"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/future_variant_object.bin",
+      "name": "future_variant_object",
+      "outcomes": [
+        {
+          "error": "unknown variant `FutureThing`, expected one of `Hello`, `ListSessions`, `Create`, `Attach`, `Detach`, `Focus`, `Resize`, `Kill`, `Rename`, `SetTitle`, `TitleSet`, `ReportRunState`, `PiHook`, `PiHookAck`, `AgentHook`, `SupervisorHello`, `SupervisorCommand`, `Suspend`, `Resume`, `SetProtected`, `SetPaneMemoryLimit`, `ResolvePause`, `Snapshot`, `SnapshotOk`, `DumpBacklog`, `SearchScrollback`, `SearchResults`, `ListRecoveryEvents`, `ClearRecoveryEvents`, `RecoveryEvents`, `RecoveryEventsCleared`, `ListClosed`, `ClosedSessions`, `ReopenClosed`, `ForgetClosed`, `Backlog`, `WatchSessions`, `WatchMemoryPressure`, `WatchPiEvents`, `WatchMemoryGuard`, `PiBridgeHello`, `PiBridgeCommand`, `PiEvent`, `PiBridgeStatus`, `ListSessionsDetailed`, `Sessions`, `SessionsChanged`, `Activity`, `MemoryStat`, `MemoryGuard`, `MemoryPressure`, `ResourcePressure`, `RunStateAck`, `AttachBacklog`, `SetMemoryBudget`, `GetMemoryBudget`, `BudgetApplied`, `GetCapabilities`, `Capabilities`, `GetMemoryDetails`, `MemoryDetails`, `GetTasks`, `Tasks`, `TaskAction`, `TaskActionDone`, `GetUsage`, `RefreshUsage`, `Usage`, `SessionList`, `Created`, `Killed`, `Exit`, `Error`",
+          "outcome": "undecodable-control"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/two_key_object.bin",
+      "name": "two_key_object",
+      "outcomes": [
+        {
+          "error": "invalid value: map, expected map with a single key",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/empty_object.bin",
+      "name": "empty_object",
+      "outcomes": [
+        {
+          "error": "invalid value: map, expected map with a single key",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/number_body.bin",
+      "name": "number_body",
+      "outcomes": [
+        {
+          "error": "invalid type: integer `5`, expected string or map",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/null_body.bin",
+      "name": "null_body",
+      "outcomes": [
+        {
+          "error": "invalid type: null, expected string or map",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/array_body.bin",
+      "name": "array_body",
+      "outcomes": [
+        {
+          "error": "invalid type: sequence, expected string or map",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_missing_field.bin",
+      "name": "wrong_shape_missing_field",
+      "outcomes": [
+        {
+          "error": "missing field `rows`",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_type.bin",
+      "name": "wrong_shape_type",
+      "outcomes": [
+        {
+          "error": "invalid type: integer `5`, expected a string",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_out_of_range.bin",
+      "name": "wrong_shape_out_of_range",
+      "outcomes": [
+        {
+          "error": "invalid value: integer `65536`, expected u16",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_string_form.bin",
+      "name": "wrong_shape_string_form",
+      "outcomes": [
+        {
+          "error": "invalid type: unit variant, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_null_for_default.bin",
+      "name": "wrong_shape_null_for_default",
+      "outcomes": [
+        {
+          "error": "invalid type: null, expected u64",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_unknown_enum_value.bin",
+      "name": "wrong_shape_unknown_enum_value",
+      "outcomes": [
+        {
+          "error": "unknown variant `high`, expected `normal` or `critical`",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_unknown_pi_command.bin",
+      "name": "wrong_shape_unknown_pi_command",
+      "outcomes": [
+        {
+          "error": "unknown variant `Future`, expected one of `Snapshot`, `Prompt`, `PromptWithAttachments`, `UploadBegin`, `UploadChunk`, `UploadFinish`, `UploadCancel`, `SubagentStatus`, `SubagentTranscript`, `SubagentControl`, `Abort`, `SetThinkingLevel`",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_epoch_number.bin",
+      "name": "wrong_shape_epoch_number",
+      "outcomes": [
+        {
+          "error": "invalid type: integer `1`, expected a string",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_epoch_text.bin",
+      "name": "wrong_shape_epoch_text",
+      "outcomes": [
+        {
+          "error": "invalid digit found in string",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/invalid_json.bin",
+      "name": "invalid_json",
+      "outcomes": [
+        {
+          "error": "EOF while parsing a value at line 1 column 8",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/invalid_json_trailing.bin",
+      "name": "invalid_json_trailing",
+      "outcomes": [
+        {
+          "error": "trailing characters at line 1 column 9",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/invalid_json_empty.bin",
+      "name": "invalid_json_empty",
+      "outcomes": [
+        {
+          "error": "EOF while parsing a value at line 1 column 0",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/invalid_json_utf8.bin",
+      "name": "invalid_json_utf8",
+      "outcomes": [
+        {
+          "error": "invalid unicode code point at line 1 column 19",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/invalid_json_bom.bin",
+      "name": "invalid_json_bom",
+      "outcomes": [
+        {
+          "error": "expected value at line 1 column 1",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/invalid_json_raw_control_char.bin",
+      "name": "invalid_json_raw_control_char",
+      "outcomes": [
+        {
+          "error": "control character (\\u0000-\\u001F) found while parsing a string at line 2 column 0",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/invalid_json_lone_surrogate.bin",
+      "name": "invalid_json_lone_surrogate",
+      "outcomes": [
+        {
+          "error": "unexpected end of hex escape at line 1 column 24",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/invalid_json_number_range.bin",
+      "name": "invalid_json_number_range",
+      "outcomes": [
+        {
+          "error": "number out of range at line 1 column 44",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/unknown_tag_3.bin",
+      "name": "unknown_tag_3",
+      "outcomes": [
+        {
+          "error": "unknown frame tag 3",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/unknown_tag_255.bin",
+      "name": "unknown_tag_255",
+      "outcomes": [
+        {
+          "error": "unknown frame tag 255",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/empty_body.bin",
+      "name": "empty_body",
+      "outcomes": [
+        {
+          "error": "empty frame body",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/data_no_name_length.bin",
+      "name": "data_no_name_length",
+      "outcomes": [
+        {
+          "error": "truncated data frame header",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/data_half_name_length.bin",
+      "name": "data_half_name_length",
+      "outcomes": [
+        {
+          "error": "truncated data frame header",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/data_name_longer_than_body.bin",
+      "name": "data_name_longer_than_body",
+      "outcomes": [
+        {
+          "error": "truncated data frame name",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/data_invalid_utf8_name.bin",
+      "name": "data_invalid_utf8_name",
+      "outcomes": [
+        {
+          "error": "invalid utf-8 sequence of 1 bytes from index 0",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/data_name_splits_char.bin",
+      "name": "data_name_splits_char",
+      "outcomes": [
+        {
+          "error": "incomplete utf-8 byte sequence from index 0",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/backlog_no_name_length.bin",
+      "name": "backlog_no_name_length",
+      "outcomes": [
+        {
+          "error": "truncated data frame header",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/backlog_name_longer_than_body.bin",
+      "name": "backlog_name_longer_than_body",
+      "outcomes": [
+        {
+          "error": "truncated data frame name",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/backlog_invalid_utf8_name.bin",
+      "name": "backlog_invalid_utf8_name",
+      "outcomes": [
+        {
+          "error": "invalid utf-8 sequence of 1 bytes from index 0",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/length_cap_plus_one.bin",
+      "name": "length_cap_plus_one",
+      "outcomes": [
+        {
+          "error": "frame length 67108865 exceeds maximum 67108864",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/length_u32_max.bin",
+      "name": "length_u32_max",
+      "outcomes": [
+        {
+          "error": "frame length 4294967295 exceeds maximum 67108864",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/length_cap_header_only.bin",
+      "name": "length_cap_header_only",
+      "outcomes": [
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/no_bytes.bin",
+      "name": "no_bytes",
+      "outcomes": [
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/partial_header.bin",
+      "name": "partial_header",
+      "outcomes": [
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/partial_body.bin",
+      "name": "partial_body",
+      "outcomes": [
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/two_frames.bin",
+      "name": "two_frames",
+      "outcomes": [
+        {
+          "json": "\"Hello\"",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "Hello"
+        },
+        {
+          "kind": "data",
+          "outcome": "frame",
+          "payload_hex": "7879",
+          "session": "a"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/undecodable_then_frame.bin",
+      "name": "undecodable_then_frame",
+      "outcomes": [
+        {
+          "error": "unknown variant `FutureThing`, expected one of `Hello`, `ListSessions`, `Create`, `Attach`, `Detach`, `Focus`, `Resize`, `Kill`, `Rename`, `SetTitle`, `TitleSet`, `ReportRunState`, `PiHook`, `PiHookAck`, `AgentHook`, `SupervisorHello`, `SupervisorCommand`, `Suspend`, `Resume`, `SetProtected`, `SetPaneMemoryLimit`, `ResolvePause`, `Snapshot`, `SnapshotOk`, `DumpBacklog`, `SearchScrollback`, `SearchResults`, `ListRecoveryEvents`, `ClearRecoveryEvents`, `RecoveryEvents`, `RecoveryEventsCleared`, `ListClosed`, `ClosedSessions`, `ReopenClosed`, `ForgetClosed`, `Backlog`, `WatchSessions`, `WatchMemoryPressure`, `WatchPiEvents`, `WatchMemoryGuard`, `PiBridgeHello`, `PiBridgeCommand`, `PiEvent`, `PiBridgeStatus`, `ListSessionsDetailed`, `Sessions`, `SessionsChanged`, `Activity`, `MemoryStat`, `MemoryGuard`, `MemoryPressure`, `ResourcePressure`, `RunStateAck`, `AttachBacklog`, `SetMemoryBudget`, `GetMemoryBudget`, `BudgetApplied`, `GetCapabilities`, `Capabilities`, `GetMemoryDetails`, `MemoryDetails`, `GetTasks`, `Tasks`, `TaskAction`, `TaskActionDone`, `GetUsage`, `RefreshUsage`, `Usage`, `SessionList`, `Created`, `Killed`, `Exit`, `Error`",
+          "outcome": "undecodable-control"
+        },
+        {
+          "json": "\"Hello\"",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "Hello"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/frame_then_partial.bin",
+      "name": "frame_then_partial",
+      "outcomes": [
+        {
+          "json": "\"Hello\"",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "Hello"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/frame_then_bad_tag.bin",
+      "name": "frame_then_bad_tag",
+      "outcomes": [
+        {
+          "json": "\"Hello\"",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "Hello"
+        },
+        {
+          "error": "unknown frame tag 9",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/invalid_json_too_deep.bin",
+      "name": "invalid_json_too_deep",
+      "outcomes": [
+        {
+          "error": "recursion limit exceeded at line 1 column 165",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/float_parsing.bin",
+      "name": "float_parsing",
+      "outcomes": [
+        {
+          "json": "{\"Usage\":{\"providers\":[{\"provider\":\"p\",\"plan\":null,\"gauges\":[{\"kind\":\"k\",\"label\":\"l\",\"percent\":1.2499999999999998e-300,\"resets_at\":null,\"stale\":false},{\"kind\":\"k\",\"label\":\"l\",\"percent\":123456789.1234568,\"resets_at\":null,\"stale\":false},{\"kind\":\"k\",\"label\":\"l\",\"percent\":0.1,\"resets_at\":null,\"stale\":false},{\"kind\":\"k\",\"label\":\"l\",\"percent\":-0.0,\"resets_at\":null,\"stale\":false},{\"kind\":\"k\",\"label\":\"l\",\"percent\":1.8446744073709552e+19,\"resets_at\":null,\"stale\":false}],\"updated\":0,\"state\":\"ok\",\"detail\":null}]}}",
+          "kind": "control",
+          "outcome": "frame",
+          "variant": "Usage"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_Hello.bin",
+      "name": "wrong_shape_variant_Hello",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected unit",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_ListSessions.bin",
+      "name": "wrong_shape_variant_ListSessions",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected unit",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_Create.bin",
+      "name": "wrong_shape_variant_Create",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_Attach.bin",
+      "name": "wrong_shape_variant_Attach",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_Detach.bin",
+      "name": "wrong_shape_variant_Detach",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_Focus.bin",
+      "name": "wrong_shape_variant_Focus",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_Resize.bin",
+      "name": "wrong_shape_variant_Resize",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_Kill.bin",
+      "name": "wrong_shape_variant_Kill",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_Rename.bin",
+      "name": "wrong_shape_variant_Rename",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_SetTitle.bin",
+      "name": "wrong_shape_variant_SetTitle",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_TitleSet.bin",
+      "name": "wrong_shape_variant_TitleSet",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_ReportRunState.bin",
+      "name": "wrong_shape_variant_ReportRunState",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_PiHook.bin",
+      "name": "wrong_shape_variant_PiHook",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "undecodable-control"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_PiHookAck.bin",
+      "name": "wrong_shape_variant_PiHookAck",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "undecodable-control"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_AgentHook.bin",
+      "name": "wrong_shape_variant_AgentHook",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_SupervisorHello.bin",
+      "name": "wrong_shape_variant_SupervisorHello",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "undecodable-control"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_SupervisorCommand.bin",
+      "name": "wrong_shape_variant_SupervisorCommand",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "undecodable-control"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_Suspend.bin",
+      "name": "wrong_shape_variant_Suspend",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_Resume.bin",
+      "name": "wrong_shape_variant_Resume",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_SetProtected.bin",
+      "name": "wrong_shape_variant_SetProtected",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_SetPaneMemoryLimit.bin",
+      "name": "wrong_shape_variant_SetPaneMemoryLimit",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_ResolvePause.bin",
+      "name": "wrong_shape_variant_ResolvePause",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_Snapshot.bin",
+      "name": "wrong_shape_variant_Snapshot",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected unit",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_SnapshotOk.bin",
+      "name": "wrong_shape_variant_SnapshotOk",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected unit",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_DumpBacklog.bin",
+      "name": "wrong_shape_variant_DumpBacklog",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_SearchScrollback.bin",
+      "name": "wrong_shape_variant_SearchScrollback",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_SearchResults.bin",
+      "name": "wrong_shape_variant_SearchResults",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_ListRecoveryEvents.bin",
+      "name": "wrong_shape_variant_ListRecoveryEvents",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_ClearRecoveryEvents.bin",
+      "name": "wrong_shape_variant_ClearRecoveryEvents",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected unit",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_RecoveryEvents.bin",
+      "name": "wrong_shape_variant_RecoveryEvents",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_RecoveryEventsCleared.bin",
+      "name": "wrong_shape_variant_RecoveryEventsCleared",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected unit",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_ListClosed.bin",
+      "name": "wrong_shape_variant_ListClosed",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected unit",
+          "outcome": "undecodable-control"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_ClosedSessions.bin",
+      "name": "wrong_shape_variant_ClosedSessions",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "undecodable-control"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_ReopenClosed.bin",
+      "name": "wrong_shape_variant_ReopenClosed",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "undecodable-control"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_ForgetClosed.bin",
+      "name": "wrong_shape_variant_ForgetClosed",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "undecodable-control"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_Backlog.bin",
+      "name": "wrong_shape_variant_Backlog",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_WatchSessions.bin",
+      "name": "wrong_shape_variant_WatchSessions",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected unit",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_WatchMemoryPressure.bin",
+      "name": "wrong_shape_variant_WatchMemoryPressure",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_WatchPiEvents.bin",
+      "name": "wrong_shape_variant_WatchPiEvents",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_WatchMemoryGuard.bin",
+      "name": "wrong_shape_variant_WatchMemoryGuard",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_PiBridgeHello.bin",
+      "name": "wrong_shape_variant_PiBridgeHello",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_PiBridgeCommand.bin",
+      "name": "wrong_shape_variant_PiBridgeCommand",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_PiEvent.bin",
+      "name": "wrong_shape_variant_PiEvent",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_PiBridgeStatus.bin",
+      "name": "wrong_shape_variant_PiBridgeStatus",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_ListSessionsDetailed.bin",
+      "name": "wrong_shape_variant_ListSessionsDetailed",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected unit",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_Sessions.bin",
+      "name": "wrong_shape_variant_Sessions",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_SessionsChanged.bin",
+      "name": "wrong_shape_variant_SessionsChanged",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_Activity.bin",
+      "name": "wrong_shape_variant_Activity",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_MemoryStat.bin",
+      "name": "wrong_shape_variant_MemoryStat",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_MemoryGuard.bin",
+      "name": "wrong_shape_variant_MemoryGuard",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_MemoryPressure.bin",
+      "name": "wrong_shape_variant_MemoryPressure",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_ResourcePressure.bin",
+      "name": "wrong_shape_variant_ResourcePressure",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_RunStateAck.bin",
+      "name": "wrong_shape_variant_RunStateAck",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_AttachBacklog.bin",
+      "name": "wrong_shape_variant_AttachBacklog",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_SetMemoryBudget.bin",
+      "name": "wrong_shape_variant_SetMemoryBudget",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_GetMemoryBudget.bin",
+      "name": "wrong_shape_variant_GetMemoryBudget",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected unit",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_BudgetApplied.bin",
+      "name": "wrong_shape_variant_BudgetApplied",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_GetCapabilities.bin",
+      "name": "wrong_shape_variant_GetCapabilities",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected unit",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_Capabilities.bin",
+      "name": "wrong_shape_variant_Capabilities",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_GetMemoryDetails.bin",
+      "name": "wrong_shape_variant_GetMemoryDetails",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected unit",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_MemoryDetails.bin",
+      "name": "wrong_shape_variant_MemoryDetails",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_GetTasks.bin",
+      "name": "wrong_shape_variant_GetTasks",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_Tasks.bin",
+      "name": "wrong_shape_variant_Tasks",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_TaskAction.bin",
+      "name": "wrong_shape_variant_TaskAction",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_TaskActionDone.bin",
+      "name": "wrong_shape_variant_TaskActionDone",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_GetUsage.bin",
+      "name": "wrong_shape_variant_GetUsage",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected unit",
+          "outcome": "undecodable-control"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_RefreshUsage.bin",
+      "name": "wrong_shape_variant_RefreshUsage",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected unit",
+          "outcome": "undecodable-control"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_Usage.bin",
+      "name": "wrong_shape_variant_Usage",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "undecodable-control"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_SessionList.bin",
+      "name": "wrong_shape_variant_SessionList",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_Created.bin",
+      "name": "wrong_shape_variant_Created",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_Killed.bin",
+      "name": "wrong_shape_variant_Killed",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_Exit.bin",
+      "name": "wrong_shape_variant_Exit",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "whole",
+      "file": "decode/wrong_shape_variant_Error.bin",
+      "name": "wrong_shape_variant_Error",
+      "outcomes": [
+        {
+          "error": "invalid type: boolean `false`, expected struct variant",
+          "outcome": "hard-error"
+        }
+      ]
+    },
+    {
+      "feed": "split-every-boundary",
+      "file": "decode/split_every_boundary.bin",
+      "name": "split_every_boundary",
+      "outcomes": [
+        {
+          "kind": "data",
+          "outcome": "frame",
+          "payload_hex": "00ff0a",
+          "session": "sé"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    },
+    {
+      "feed": "synthesized",
+      "file": null,
+      "input": {
+        "fill_byte": 0,
+        "fill_count": 67108858,
+        "prefix_hex": "04000000010003636170"
+      },
+      "name": "length_exactly_cap",
+      "outcomes": [
+        {
+          "kind": "data",
+          "outcome": "frame",
+          "payload_fill_byte": 0,
+          "payload_len": 67108858,
+          "session": "cap"
+        },
+        {
+          "outcome": "needs-more"
+        }
+      ]
+    }
+  ],
+  "format": "Feed the input to a fresh decoder and pull until needs-more or hard-error; outcomes lists every result in order. feed=split-every-boundary: for each k from 0 to the length, feed the first k bytes, then the rest; a proper prefix gives only needs-more. The strict client decoder (next_frame) turns undecodable-control into an error with the same text.",
+  "max_frame_len": 67108864
+}

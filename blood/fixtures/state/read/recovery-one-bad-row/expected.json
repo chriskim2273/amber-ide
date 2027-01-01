@@ -1,0 +1,8 @@
+{
+  "append_recovery_event": {
+    "error": "missing field `level` at line 1 column 57"
+  },
+  "list_recovery_events(0)": {
+    "error": "missing field `level` at line 1 column 57"
+  }
+}

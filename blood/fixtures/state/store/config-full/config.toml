@@ -1,0 +1,27 @@
+claude_path = "/opt/demo/bin/claude"
+grok_path = "/opt/demo/bin/grok"
+codex_path = "/opt/demo/bin/codex"
+opencode_path = "/opt/demo/bin/opencode"
+hermes_path = "/opt/demo/bin/hermes"
+pi_path = "/opt/demo/bin/pi"
+muse_path = "/opt/demo/bin/muse"
+snapshot_interval_secs = 30
+scrollback_bytes = 1048576
+
+[memory]
+enabled = false
+budget_mb = 8192
+session_high_mb = 2048
+pane_limit = false
+pane_max_mb = 4096
+emergency_pause = false
+pause_below_pct = 5
+clear_above_pct = 40
+history = false
+
+[pressure]
+cpu_some_percent = 50.5
+io_full_percent = 0.0
+memory_full_percent = 100.0
+sustain_seconds = 1
+cooldown_seconds = 3600

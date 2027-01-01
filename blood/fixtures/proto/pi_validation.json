@@ -1,0 +1,1436 @@
+{
+  "decode_pi_upload_chunk": [
+    {
+      "decoded_hex": "41",
+      "decoded_len": 1,
+      "error": null,
+      "input": "QQ==",
+      "name": "one_byte",
+      "ok": true
+    },
+    {
+      "decoded_hex": "4142",
+      "decoded_len": 2,
+      "error": null,
+      "input": "QUI=",
+      "name": "two_bytes",
+      "ok": true
+    },
+    {
+      "decoded_hex": "414243",
+      "decoded_len": 3,
+      "error": null,
+      "input": "QUJD",
+      "name": "three_bytes",
+      "ok": true
+    },
+    {
+      "decoded_hex": "00108310518720928b30d38f41149351559761969b71d79f8218a39259a7a29aabb2dbafc31cb3d35db7e39ebbf3dfbf",
+      "decoded_len": 48,
+      "error": null,
+      "input": "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
+      "name": "full_alphabet",
+      "ok": true
+    },
+    {
+      "decoded_hex": null,
+      "decoded_len": null,
+      "error": "Pi upload chunk is not canonical base64",
+      "input": "",
+      "name": "empty",
+      "ok": false
+    },
+    {
+      "decoded_hex": null,
+      "decoded_len": null,
+      "error": "Pi upload chunk is not canonical base64",
+      "input": "QUJDRA",
+      "name": "length_not_multiple_of_4",
+      "ok": false
+    },
+    {
+      "decoded_hex": null,
+      "decoded_len": null,
+      "error": "Pi upload chunk is not canonical base64",
+      "input": "Q===",
+      "name": "padding_three",
+      "ok": false
+    },
+    {
+      "decoded_hex": null,
+      "decoded_len": null,
+      "error": "Pi upload chunk is not canonical base64",
+      "input": "====",
+      "name": "padding_four",
+      "ok": false
+    },
+    {
+      "decoded_hex": null,
+      "decoded_len": null,
+      "error": "Pi upload chunk is not canonical base64",
+      "input": "QQ==QUJD",
+      "name": "padding_inside",
+      "ok": false
+    },
+    {
+      "decoded_hex": null,
+      "decoded_len": null,
+      "error": "Pi upload chunk is not canonical base64",
+      "input": "QU=J",
+      "name": "padding_third_only",
+      "ok": false
+    },
+    {
+      "decoded_hex": null,
+      "decoded_len": null,
+      "error": "Pi upload chunk is not canonical base64",
+      "input": "QR==",
+      "name": "noncanonical_two_pad",
+      "ok": false
+    },
+    {
+      "decoded_hex": null,
+      "decoded_len": null,
+      "error": "Pi upload chunk is not canonical base64",
+      "input": "QUJ=",
+      "name": "noncanonical_one_pad",
+      "ok": false
+    },
+    {
+      "decoded_hex": null,
+      "decoded_len": null,
+      "error": "Pi upload chunk is not canonical base64",
+      "input": "ab-_",
+      "name": "url_alphabet",
+      "ok": false
+    },
+    {
+      "decoded_hex": null,
+      "decoded_len": null,
+      "error": "Pi upload chunk is not canonical base64",
+      "input": "QU D",
+      "name": "whitespace",
+      "ok": false
+    },
+    {
+      "decoded_hex": null,
+      "decoded_len": null,
+      "error": "Pi upload chunk is not canonical base64",
+      "input": "QUJD\nQUJ",
+      "name": "newline",
+      "ok": false
+    },
+    {
+      "decoded_hex": null,
+      "decoded_len": null,
+      "error": "Pi upload chunk is not canonical base64",
+      "input": "QUé",
+      "name": "non_ascii",
+      "ok": false
+    },
+    {
+      "decoded_hex": {
+        "$repeat_byte": 0,
+        "count": 49152
+      },
+      "decoded_len": 49152,
+      "error": null,
+      "input": {
+        "$repeat": "A",
+        "count": 65536,
+        "tail": ""
+      },
+      "name": "decoded_max",
+      "ok": true
+    },
+    {
+      "decoded_hex": {
+        "$repeat_byte": 0,
+        "count": 49151
+      },
+      "decoded_len": 49151,
+      "error": null,
+      "input": {
+        "$repeat": "A",
+        "count": 65535,
+        "tail": "="
+      },
+      "name": "decoded_max_one_pad",
+      "ok": true
+    },
+    {
+      "decoded_hex": null,
+      "decoded_len": null,
+      "error": "Pi upload chunk is not canonical base64",
+      "input": {
+        "$repeat": "A",
+        "count": 65540,
+        "tail": ""
+      },
+      "name": "encoded_over",
+      "ok": false
+    }
+  ],
+  "format": "Any string may be written as {\"$repeat\": c, \"count\": n, \"tail\": t}, meaning c n times then t. command is the serde JSON of PiCommand.",
+  "validate_pi_command": [
+    {
+      "command": "Snapshot",
+      "error": null,
+      "name": "snapshot",
+      "ok": true
+    },
+    {
+      "command": "Abort",
+      "error": null,
+      "name": "abort",
+      "ok": true
+    },
+    {
+      "command": {
+        "Prompt": {
+          "delivery": "now",
+          "message": "hi"
+        }
+      },
+      "error": null,
+      "name": "prompt_ok",
+      "ok": true
+    },
+    {
+      "command": {
+        "Prompt": {
+          "delivery": "now",
+          "message": ""
+        }
+      },
+      "error": "Pi prompt must not be empty",
+      "name": "prompt_empty",
+      "ok": false
+    },
+    {
+      "command": {
+        "Prompt": {
+          "delivery": "now",
+          "message": " \t\r\n\u000b\f"
+        }
+      },
+      "error": "Pi prompt must not be empty",
+      "name": "prompt_ascii_space",
+      "ok": false
+    },
+    {
+      "command": {
+        "Prompt": {
+          "delivery": "now",
+          "message": "        　"
+        }
+      },
+      "error": "Pi prompt must not be empty",
+      "name": "prompt_unicode_space",
+      "ok": false
+    },
+    {
+      "command": {
+        "Prompt": {
+          "delivery": "now",
+          "message": "﻿"
+        }
+      },
+      "error": null,
+      "name": "prompt_bom_is_not_space",
+      "ok": true
+    },
+    {
+      "command": {
+        "Prompt": {
+          "delivery": "now",
+          "message": "​"
+        }
+      },
+      "error": null,
+      "name": "prompt_zero_width_is_not_space",
+      "ok": true
+    },
+    {
+      "command": {
+        "Prompt": {
+          "delivery": "now",
+          "message": "a\u0000b"
+        }
+      },
+      "error": null,
+      "name": "prompt_control_chars_allowed",
+      "ok": true
+    },
+    {
+      "command": {
+        "Prompt": {
+          "delivery": "now",
+          "message": {
+            "$repeat": "x",
+            "count": 65536,
+            "tail": ""
+          }
+        }
+      },
+      "error": null,
+      "name": "prompt_max_bytes",
+      "ok": true
+    },
+    {
+      "command": {
+        "Prompt": {
+          "delivery": "now",
+          "message": {
+            "$repeat": "x",
+            "count": 65537,
+            "tail": ""
+          }
+        }
+      },
+      "error": "Pi prompt exceeds the 64 KiB limit",
+      "name": "prompt_over_bytes",
+      "ok": false
+    },
+    {
+      "command": {
+        "Prompt": {
+          "delivery": "now",
+          "message": {
+            "$repeat": "é",
+            "count": 32768,
+            "tail": ""
+          }
+        }
+      },
+      "error": null,
+      "name": "prompt_multibyte_max",
+      "ok": true
+    },
+    {
+      "command": {
+        "Prompt": {
+          "delivery": "now",
+          "message": {
+            "$repeat": "é",
+            "count": 32768,
+            "tail": "x"
+          }
+        }
+      },
+      "error": "Pi prompt exceeds the 64 KiB limit",
+      "name": "prompt_multibyte_over",
+      "ok": false
+    },
+    {
+      "command": {
+        "PromptWithAttachments": {
+          "attachments": [],
+          "delivery": "steer",
+          "message": "m",
+          "requestId": ""
+        }
+      },
+      "error": "Pi request id must not be empty",
+      "name": "request_id_empty",
+      "ok": false
+    },
+    {
+      "command": {
+        "PromptWithAttachments": {
+          "attachments": [],
+          "delivery": "steer",
+          "message": "m",
+          "requestId": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        }
+      },
+      "error": null,
+      "name": "request_id_max",
+      "ok": true
+    },
+    {
+      "command": {
+        "PromptWithAttachments": {
+          "attachments": [],
+          "delivery": "steer",
+          "message": "m",
+          "requestId": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        }
+      },
+      "error": "Pi request id exceeds the 128-byte limit",
+      "name": "request_id_over",
+      "ok": false
+    },
+    {
+      "command": {
+        "PromptWithAttachments": {
+          "attachments": [],
+          "delivery": "steer",
+          "message": "m",
+          "requestId": "ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+        }
+      },
+      "error": "Pi request id exceeds the 128-byte limit",
+      "name": "request_id_multibyte_over",
+      "ok": false
+    },
+    {
+      "command": {
+        "PromptWithAttachments": {
+          "attachments": [],
+          "delivery": "steer",
+          "message": "m",
+          "requestId": "a\nb"
+        }
+      },
+      "error": "Pi request id contains a control character",
+      "name": "request_id_newline",
+      "ok": false
+    },
+    {
+      "command": {
+        "PromptWithAttachments": {
+          "attachments": [],
+          "delivery": "steer",
+          "message": "m",
+          "requestId": "a"
+        }
+      },
+      "error": "Pi request id contains a control character",
+      "name": "request_id_del",
+      "ok": false
+    },
+    {
+      "command": {
+        "PromptWithAttachments": {
+          "attachments": [],
+          "delivery": "steer",
+          "message": "m",
+          "requestId": "a"
+        }
+      },
+      "error": "Pi request id contains a control character",
+      "name": "request_id_c1",
+      "ok": false
+    },
+    {
+      "command": {
+        "PromptWithAttachments": {
+          "attachments": [],
+          "delivery": "steer",
+          "message": "m",
+          "requestId": "a b/ "
+        }
+      },
+      "error": null,
+      "name": "request_id_space_allowed",
+      "ok": true
+    },
+    {
+      "command": {
+        "PromptWithAttachments": {
+          "attachments": [],
+          "delivery": "steer",
+          "message": "",
+          "requestId": ""
+        }
+      },
+      "error": "Pi request id must not be empty",
+      "name": "request_id_checked_first",
+      "ok": false
+    },
+    {
+      "command": {
+        "PromptWithAttachments": {
+          "attachments": [],
+          "delivery": "steer",
+          "message": "  ",
+          "requestId": "req-1"
+        }
+      },
+      "error": "Pi prompt must contain text or an attachment",
+      "name": "attachments_none_no_text",
+      "ok": false
+    },
+    {
+      "command": {
+        "PromptWithAttachments": {
+          "attachments": [
+            "att-1"
+          ],
+          "delivery": "steer",
+          "message": "",
+          "requestId": "req-1"
+        }
+      },
+      "error": null,
+      "name": "attachments_only",
+      "ok": true
+    },
+    {
+      "command": {
+        "PromptWithAttachments": {
+          "attachments": [
+            "a0",
+            "a1",
+            "a2",
+            "a3",
+            "a4",
+            "a5",
+            "a6",
+            "a7",
+            "a8"
+          ],
+          "delivery": "steer",
+          "message": {
+            "$repeat": "x",
+            "count": 65537,
+            "tail": ""
+          },
+          "requestId": "req-1"
+        }
+      },
+      "error": "Pi prompt exceeds the 64 KiB limit",
+      "name": "attachments_prompt_over",
+      "ok": false
+    },
+    {
+      "command": {
+        "PromptWithAttachments": {
+          "attachments": [
+            "a0",
+            "a1",
+            "a2",
+            "a3",
+            "a4",
+            "a5",
+            "a6",
+            "a7"
+          ],
+          "delivery": "steer",
+          "message": "",
+          "requestId": "req-1"
+        }
+      },
+      "error": null,
+      "name": "attachments_max",
+      "ok": true
+    },
+    {
+      "command": {
+        "PromptWithAttachments": {
+          "attachments": [
+            "a0",
+            "a1",
+            "a2",
+            "a3",
+            "a4",
+            "a5",
+            "a6",
+            "a7",
+            "a8"
+          ],
+          "delivery": "steer",
+          "message": "",
+          "requestId": "req-1"
+        }
+      },
+      "error": "Pi prompt exceeds the 8-attachment limit",
+      "name": "attachments_over",
+      "ok": false
+    },
+    {
+      "command": {
+        "PromptWithAttachments": {
+          "attachments": [
+            "att-1",
+            "att-1"
+          ],
+          "delivery": "steer",
+          "message": "",
+          "requestId": "req-1"
+        }
+      },
+      "error": "Pi prompt contains a duplicate attachment id",
+      "name": "attachments_duplicate",
+      "ok": false
+    },
+    {
+      "command": {
+        "PromptWithAttachments": {
+          "attachments": [
+            ""
+          ],
+          "delivery": "steer",
+          "message": "",
+          "requestId": "req-1"
+        }
+      },
+      "error": "Pi attachment id must not be empty",
+      "name": "attachment_id_empty",
+      "ok": false
+    },
+    {
+      "command": {
+        "PromptWithAttachments": {
+          "attachments": [
+            "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+          ],
+          "delivery": "steer",
+          "message": "",
+          "requestId": "req-1"
+        }
+      },
+      "error": null,
+      "name": "attachment_id_max",
+      "ok": true
+    },
+    {
+      "command": {
+        "PromptWithAttachments": {
+          "attachments": [
+            "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+          ],
+          "delivery": "steer",
+          "message": "",
+          "requestId": "req-1"
+        }
+      },
+      "error": "Pi attachment id exceeds the 128-byte limit",
+      "name": "attachment_id_over",
+      "ok": false
+    },
+    {
+      "command": {
+        "PromptWithAttachments": {
+          "attachments": [
+            "a\tb"
+          ],
+          "delivery": "steer",
+          "message": "",
+          "requestId": "req-1"
+        }
+      },
+      "error": "Pi attachment id contains a control character",
+      "name": "attachment_id_control",
+      "ok": false
+    },
+    {
+      "command": {
+        "PromptWithAttachments": {
+          "attachments": [
+            "a.b"
+          ],
+          "delivery": "steer",
+          "message": "",
+          "requestId": "req-1"
+        }
+      },
+      "error": "Pi attachment id contains an invalid character",
+      "name": "attachment_id_dot",
+      "ok": false
+    },
+    {
+      "command": {
+        "PromptWithAttachments": {
+          "attachments": [
+            "é"
+          ],
+          "delivery": "steer",
+          "message": "",
+          "requestId": "req-1"
+        }
+      },
+      "error": "Pi attachment id contains an invalid character",
+      "name": "attachment_id_non_ascii",
+      "ok": false
+    },
+    {
+      "command": {
+        "PromptWithAttachments": {
+          "attachments": [
+            "AZaz09-_"
+          ],
+          "delivery": "steer",
+          "message": "",
+          "requestId": "req-1"
+        }
+      },
+      "error": null,
+      "name": "attachment_id_all_classes",
+      "ok": true
+    },
+    {
+      "command": {
+        "UploadBegin": {
+          "filename": "a.txt",
+          "mimeType": "text/plain",
+          "requestId": "req-1",
+          "size": 0
+        }
+      },
+      "error": null,
+      "name": "upload_begin_ok",
+      "ok": true
+    },
+    {
+      "command": {
+        "UploadBegin": {
+          "filename": "",
+          "mimeType": "text/plain",
+          "requestId": "req-1",
+          "size": 1
+        }
+      },
+      "error": "Pi attachment filename must not be empty",
+      "name": "filename_empty",
+      "ok": false
+    },
+    {
+      "command": {
+        "UploadBegin": {
+          "filename": {
+            "$repeat": "😀",
+            "count": 255,
+            "tail": ""
+          },
+          "mimeType": "text/plain",
+          "requestId": "req-1",
+          "size": 1
+        }
+      },
+      "error": null,
+      "name": "filename_max_chars",
+      "ok": true
+    },
+    {
+      "command": {
+        "UploadBegin": {
+          "filename": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+          "mimeType": "text/plain",
+          "requestId": "req-1",
+          "size": 1
+        }
+      },
+      "error": "Pi attachment filename exceeds the 255-character limit",
+      "name": "filename_over_chars",
+      "ok": false
+    },
+    {
+      "command": {
+        "UploadBegin": {
+          "filename": "a/b",
+          "mimeType": "text/plain",
+          "requestId": "req-1",
+          "size": 1
+        }
+      },
+      "error": "Pi attachment filename contains a control or path-separator character",
+      "name": "filename_slash",
+      "ok": false
+    },
+    {
+      "command": {
+        "UploadBegin": {
+          "filename": "a\\b",
+          "mimeType": "text/plain",
+          "requestId": "req-1",
+          "size": 1
+        }
+      },
+      "error": "Pi attachment filename contains a control or path-separator character",
+      "name": "filename_backslash",
+      "ok": false
+    },
+    {
+      "command": {
+        "UploadBegin": {
+          "filename": "a\u0000",
+          "mimeType": "text/plain",
+          "requestId": "req-1",
+          "size": 1
+        }
+      },
+      "error": "Pi attachment filename contains a control or path-separator character",
+      "name": "filename_control",
+      "ok": false
+    },
+    {
+      "command": {
+        "UploadBegin": {
+          "filename": "..",
+          "mimeType": "text/plain",
+          "requestId": "req-1",
+          "size": 1
+        }
+      },
+      "error": null,
+      "name": "filename_dotdot_allowed",
+      "ok": true
+    },
+    {
+      "command": {
+        "UploadBegin": {
+          "filename": "a",
+          "mimeType": "",
+          "requestId": "req-1",
+          "size": 1
+        }
+      },
+      "error": "Pi attachment MIME type must not be empty",
+      "name": "mime_empty",
+      "ok": false
+    },
+    {
+      "command": {
+        "UploadBegin": {
+          "filename": "a",
+          "mimeType": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+          "requestId": "req-1",
+          "size": 1
+        }
+      },
+      "error": null,
+      "name": "mime_max",
+      "ok": true
+    },
+    {
+      "command": {
+        "UploadBegin": {
+          "filename": "a",
+          "mimeType": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+          "requestId": "req-1",
+          "size": 1
+        }
+      },
+      "error": "Pi attachment MIME type exceeds the 128-byte limit",
+      "name": "mime_over",
+      "ok": false
+    },
+    {
+      "command": {
+        "UploadBegin": {
+          "filename": "a",
+          "mimeType": "a\r",
+          "requestId": "req-1",
+          "size": 1
+        }
+      },
+      "error": "Pi attachment MIME type contains a control character",
+      "name": "mime_control",
+      "ok": false
+    },
+    {
+      "command": {
+        "UploadBegin": {
+          "filename": "a",
+          "mimeType": "text/plain",
+          "requestId": "req-1",
+          "size": 16777216
+        }
+      },
+      "error": null,
+      "name": "size_max",
+      "ok": true
+    },
+    {
+      "command": {
+        "UploadBegin": {
+          "filename": "a",
+          "mimeType": "text/plain",
+          "requestId": "req-1",
+          "size": 16777217
+        }
+      },
+      "error": "Pi attachment exceeds the 16 MiB limit",
+      "name": "size_over",
+      "ok": false
+    },
+    {
+      "command": {
+        "UploadChunk": {
+          "attachmentId": "att-1",
+          "data": "QQ==",
+          "offset": 0,
+          "requestId": "req-1"
+        }
+      },
+      "error": null,
+      "name": "chunk_ok",
+      "ok": true
+    },
+    {
+      "command": {
+        "UploadChunk": {
+          "attachmentId": "att-1",
+          "data": "QQ==",
+          "offset": 16777216,
+          "requestId": "req-1"
+        }
+      },
+      "error": null,
+      "name": "chunk_offset_max",
+      "ok": true
+    },
+    {
+      "command": {
+        "UploadChunk": {
+          "attachmentId": "att-1",
+          "data": "QQ==",
+          "offset": 16777217,
+          "requestId": "req-1"
+        }
+      },
+      "error": "Pi attachment offset exceeds the 16 MiB limit",
+      "name": "chunk_offset_over",
+      "ok": false
+    },
+    {
+      "command": {
+        "UploadChunk": {
+          "attachmentId": "att-1",
+          "data": "",
+          "offset": 16777217,
+          "requestId": "req-1"
+        }
+      },
+      "error": "Pi attachment offset exceeds the 16 MiB limit",
+      "name": "chunk_offset_checked_before_data",
+      "ok": false
+    },
+    {
+      "command": {
+        "UploadChunk": {
+          "attachmentId": "att-1",
+          "data": "QQ=",
+          "offset": 0,
+          "requestId": "req-1"
+        }
+      },
+      "error": "Pi upload chunk is not canonical base64",
+      "name": "chunk_bad_data",
+      "ok": false
+    },
+    {
+      "command": {
+        "UploadFinish": {
+          "attachmentId": "att-1",
+          "requestId": "req-1"
+        }
+      },
+      "error": null,
+      "name": "finish_ok",
+      "ok": true
+    },
+    {
+      "command": {
+        "UploadFinish": {
+          "attachmentId": "att-1",
+          "requestId": ""
+        }
+      },
+      "error": "Pi request id must not be empty",
+      "name": "finish_bad_request",
+      "ok": false
+    },
+    {
+      "command": {
+        "UploadFinish": {
+          "attachmentId": "a b",
+          "requestId": "req-1"
+        }
+      },
+      "error": "Pi attachment id contains an invalid character",
+      "name": "finish_bad_attachment",
+      "ok": false
+    },
+    {
+      "command": {
+        "UploadCancel": {
+          "attachmentId": "att-1",
+          "requestId": "req-1"
+        }
+      },
+      "error": null,
+      "name": "cancel_ok",
+      "ok": true
+    },
+    {
+      "command": {
+        "UploadCancel": {
+          "attachmentId": "att-1",
+          "requestId": ""
+        }
+      },
+      "error": "Pi request id must not be empty",
+      "name": "cancel_bad_request",
+      "ok": false
+    },
+    {
+      "command": {
+        "UploadCancel": {
+          "attachmentId": "a b",
+          "requestId": "req-1"
+        }
+      },
+      "error": "Pi attachment id contains an invalid character",
+      "name": "cancel_bad_attachment",
+      "ok": false
+    },
+    {
+      "command": {
+        "SubagentStatus": {
+          "requestId": "req-1"
+        }
+      },
+      "error": null,
+      "name": "status_ok",
+      "ok": true
+    },
+    {
+      "command": {
+        "SubagentStatus": {
+          "requestId": ""
+        }
+      },
+      "error": "Pi request id must not be empty",
+      "name": "status_empty_request",
+      "ok": false
+    },
+    {
+      "command": {
+        "SubagentTranscript": {
+          "requestId": "req-1",
+          "runId": "run"
+        }
+      },
+      "error": null,
+      "name": "transcript_ok",
+      "ok": true
+    },
+    {
+      "command": {
+        "SubagentTranscript": {
+          "requestId": "req-1",
+          "runId": ""
+        }
+      },
+      "error": "Pi subagent run id must not be empty",
+      "name": "run_id_empty",
+      "ok": false
+    },
+    {
+      "command": {
+        "SubagentTranscript": {
+          "requestId": "req-1",
+          "runId": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        }
+      },
+      "error": null,
+      "name": "run_id_max",
+      "ok": true
+    },
+    {
+      "command": {
+        "SubagentTranscript": {
+          "requestId": "req-1",
+          "runId": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        }
+      },
+      "error": "Pi subagent run id exceeds the 256-byte limit",
+      "name": "run_id_over",
+      "ok": false
+    },
+    {
+      "command": {
+        "SubagentTranscript": {
+          "requestId": "req-1",
+          "runId": "a/b"
+        }
+      },
+      "error": "Pi subagent run id contains a path separator or whitespace",
+      "name": "run_id_slash",
+      "ok": false
+    },
+    {
+      "command": {
+        "SubagentTranscript": {
+          "requestId": "req-1",
+          "runId": "a\\b"
+        }
+      },
+      "error": "Pi subagent run id contains a path separator or whitespace",
+      "name": "run_id_backslash",
+      "ok": false
+    },
+    {
+      "command": {
+        "SubagentTranscript": {
+          "requestId": "req-1",
+          "runId": "a b"
+        }
+      },
+      "error": "Pi subagent run id contains a path separator or whitespace",
+      "name": "run_id_space",
+      "ok": false
+    },
+    {
+      "command": {
+        "SubagentTranscript": {
+          "requestId": "req-1",
+          "runId": "a b"
+        }
+      },
+      "error": "Pi subagent run id contains a path separator or whitespace",
+      "name": "run_id_nbsp",
+      "ok": false
+    },
+    {
+      "command": {
+        "SubagentTranscript": {
+          "requestId": "req-1",
+          "runId": "a\n"
+        }
+      },
+      "error": "Pi subagent run id contains a control character",
+      "name": "run_id_control",
+      "ok": false
+    },
+    {
+      "command": {
+        "SubagentTranscript": {
+          "index": 500,
+          "requestId": "req-1",
+          "runId": "run"
+        }
+      },
+      "error": null,
+      "name": "index_max",
+      "ok": true
+    },
+    {
+      "command": {
+        "SubagentTranscript": {
+          "index": 501,
+          "requestId": "req-1",
+          "runId": "run"
+        }
+      },
+      "error": "Pi subagent index exceeds the 500-child limit",
+      "name": "index_over",
+      "ok": false
+    },
+    {
+      "command": {
+        "SubagentControl": {
+          "action": "stop",
+          "childId": "c",
+          "requestId": "req-1",
+          "runId": "run"
+        }
+      },
+      "error": "Pi subagent child targets are not supported",
+      "name": "control_child_id",
+      "ok": false
+    },
+    {
+      "command": {
+        "SubagentControl": {
+          "action": "stop",
+          "index": 0,
+          "requestId": "req-1",
+          "runId": "run"
+        }
+      },
+      "error": "Pi subagent child targets are not supported",
+      "name": "control_index",
+      "ok": false
+    },
+    {
+      "command": {
+        "SubagentControl": {
+          "action": "stop",
+          "requestId": "req-1",
+          "runId": "run"
+        }
+      },
+      "error": null,
+      "name": "control_Stop_no_message",
+      "ok": true
+    },
+    {
+      "command": {
+        "SubagentControl": {
+          "action": "stop",
+          "message": "go",
+          "requestId": "req-1",
+          "runId": "run"
+        }
+      },
+      "error": "Pi subagent Stop does not accept a message",
+      "name": "control_Stop_message",
+      "ok": false
+    },
+    {
+      "command": {
+        "SubagentControl": {
+          "action": "stop",
+          "message": " ",
+          "requestId": "req-1",
+          "runId": "run"
+        }
+      },
+      "error": "Pi subagent Stop does not accept a message",
+      "name": "control_Stop_blank_message",
+      "ok": false
+    },
+    {
+      "command": {
+        "SubagentControl": {
+          "action": "steer",
+          "requestId": "req-1",
+          "runId": "run"
+        }
+      },
+      "error": "Pi subagent Steer requires a message",
+      "name": "control_Steer_no_message",
+      "ok": false
+    },
+    {
+      "command": {
+        "SubagentControl": {
+          "action": "steer",
+          "message": "go",
+          "requestId": "req-1",
+          "runId": "run"
+        }
+      },
+      "error": null,
+      "name": "control_Steer_message",
+      "ok": true
+    },
+    {
+      "command": {
+        "SubagentControl": {
+          "action": "steer",
+          "message": " ",
+          "requestId": "req-1",
+          "runId": "run"
+        }
+      },
+      "error": "Pi subagent Steer message must not be empty",
+      "name": "control_Steer_blank_message",
+      "ok": false
+    },
+    {
+      "command": {
+        "SubagentControl": {
+          "action": "interrupt",
+          "requestId": "req-1",
+          "runId": "run"
+        }
+      },
+      "error": null,
+      "name": "control_Interrupt_no_message",
+      "ok": true
+    },
+    {
+      "command": {
+        "SubagentControl": {
+          "action": "interrupt",
+          "message": "go",
+          "requestId": "req-1",
+          "runId": "run"
+        }
+      },
+      "error": "Pi subagent Interrupt does not accept a message",
+      "name": "control_Interrupt_message",
+      "ok": false
+    },
+    {
+      "command": {
+        "SubagentControl": {
+          "action": "interrupt",
+          "message": " ",
+          "requestId": "req-1",
+          "runId": "run"
+        }
+      },
+      "error": "Pi subagent Interrupt does not accept a message",
+      "name": "control_Interrupt_blank_message",
+      "ok": false
+    },
+    {
+      "command": {
+        "SubagentControl": {
+          "action": "resume",
+          "requestId": "req-1",
+          "runId": "run"
+        }
+      },
+      "error": "Pi subagent Resume requires a message",
+      "name": "control_Resume_no_message",
+      "ok": false
+    },
+    {
+      "command": {
+        "SubagentControl": {
+          "action": "resume",
+          "message": "go",
+          "requestId": "req-1",
+          "runId": "run"
+        }
+      },
+      "error": null,
+      "name": "control_Resume_message",
+      "ok": true
+    },
+    {
+      "command": {
+        "SubagentControl": {
+          "action": "resume",
+          "message": " ",
+          "requestId": "req-1",
+          "runId": "run"
+        }
+      },
+      "error": "Pi subagent Resume message must not be empty",
+      "name": "control_Resume_blank_message",
+      "ok": false
+    },
+    {
+      "command": {
+        "SubagentControl": {
+          "action": "steer",
+          "message": {
+            "$repeat": "x",
+            "count": 65536,
+            "tail": ""
+          },
+          "requestId": "req-1",
+          "runId": "run"
+        }
+      },
+      "error": null,
+      "name": "control_message_max",
+      "ok": true
+    },
+    {
+      "command": {
+        "SubagentControl": {
+          "action": "resume",
+          "message": {
+            "$repeat": "x",
+            "count": 65537,
+            "tail": ""
+          },
+          "requestId": "req-1",
+          "runId": "run"
+        }
+      },
+      "error": "Pi subagent message exceeds the 64 KiB limit",
+      "name": "control_message_over",
+      "ok": false
+    },
+    {
+      "command": {
+        "SetThinkingLevel": {
+          "level": "off"
+        }
+      },
+      "error": null,
+      "name": "thinking_off",
+      "ok": true
+    },
+    {
+      "command": {
+        "SetThinkingLevel": {
+          "level": "minimal"
+        }
+      },
+      "error": null,
+      "name": "thinking_minimal",
+      "ok": true
+    },
+    {
+      "command": {
+        "SetThinkingLevel": {
+          "level": "low"
+        }
+      },
+      "error": null,
+      "name": "thinking_low",
+      "ok": true
+    },
+    {
+      "command": {
+        "SetThinkingLevel": {
+          "level": "medium"
+        }
+      },
+      "error": null,
+      "name": "thinking_medium",
+      "ok": true
+    },
+    {
+      "command": {
+        "SetThinkingLevel": {
+          "level": "high"
+        }
+      },
+      "error": null,
+      "name": "thinking_high",
+      "ok": true
+    },
+    {
+      "command": {
+        "SetThinkingLevel": {
+          "level": "xhigh"
+        }
+      },
+      "error": null,
+      "name": "thinking_xhigh",
+      "ok": true
+    },
+    {
+      "command": {
+        "SetThinkingLevel": {
+          "level": "max"
+        }
+      },
+      "error": null,
+      "name": "thinking_max",
+      "ok": true
+    },
+    {
+      "command": {
+        "SetThinkingLevel": {
+          "level": ""
+        }
+      },
+      "error": "unsupported Pi thinking level: ",
+      "name": "thinking_empty",
+      "ok": false
+    },
+    {
+      "command": {
+        "SetThinkingLevel": {
+          "level": "High"
+        }
+      },
+      "error": "unsupported Pi thinking level: High",
+      "name": "thinking_High",
+      "ok": false
+    },
+    {
+      "command": {
+        "SetThinkingLevel": {
+          "level": "ultra"
+        }
+      },
+      "error": "unsupported Pi thinking level: ultra",
+      "name": "thinking_ultra",
+      "ok": false
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+Print one slot's plaintext API key. Deliberate user gesture only
+
+Usage: amber ctl router key [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  
+
+Options:
+      --port <PORT>  Port the service listens on (must match the installed unit) [default: 7719]
+      --json         Emit machine-readable JSON
+      --root <ROOT>  
+  -h, --help         Print help

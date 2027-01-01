@@ -1,0 +1,6 @@
+Resume every pane that was paused for lack of memory. Works without the daemon, so it helps when that is what went wrong
+
+Usage: amber ctl thaw-all
+
+Options:
+  -h, --help  Print help

@@ -1,0 +1,8 @@
+{
+  "append_recovery_event": {
+    "error": "EOF while parsing an object at line 1 column 2"
+  },
+  "list_recovery_events(0)": {
+    "error": "EOF while parsing an object at line 1 column 2"
+  }
+}

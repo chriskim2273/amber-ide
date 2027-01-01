@@ -1,0 +1,8 @@
+error: the following required arguments were not provided:
+  --slot <SLOT>
+  --role <ROLE>
+  <COMMAND>...
+
+Usage: amber __cgroup-exec --slot <SLOT> --role <ROLE> <COMMAND>...
+
+For more information, try '--help'.

@@ -1,0 +1,8 @@
+{
+  "load_config": {
+    "error": "TOML parse error at line 4, column 19\n  |\n4 | sustain_seconds = \"long\"\n  |                   ^^^^^^\ninvalid type: string \"long\", expected u64\n"
+  },
+  "pressure_was_normalized": null,
+  "sets_unused_soft_limit": false,
+  "unusable_memory_settings": []
+}

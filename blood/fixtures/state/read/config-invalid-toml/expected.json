@@ -1,0 +1,8 @@
+{
+  "load_config": {
+    "error": "TOML parse error at line 3, column 8\n  |\n3 | [memory\n  |        ^\ninvalid table header\nexpected `.`, `]`\n"
+  },
+  "pressure_was_normalized": null,
+  "sets_unused_soft_limit": false,
+  "unusable_memory_settings": []
+}

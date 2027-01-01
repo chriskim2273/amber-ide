@@ -1,0 +1,11 @@
+[
+  {
+    "at": 1700000000,
+    "sequence": 1,
+    "level": "error",
+    "event": "session.restore_failed",
+    "session": "amber-1-1-0-a",
+    "detail": "made-up detail",
+    "code": 1
+  }
+]

@@ -1,0 +1,11 @@
+source : process-tree-rss
+current (charged): <N> MiB
+anon : —
+file : —
+kernel : —
+swap : —
+rss (fallback) : <N> MiB
+sessions : <N> of <N> reported
+sample age : <N> ms
+note: partial sample — some counters/sessions unavailable (see --details)
+note: process-tree RSS estimate (no delegated cgroup containment); anon/file/kernel/swap unavailable

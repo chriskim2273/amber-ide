@@ -1,0 +1,27 @@
+[
+  {
+    "id": "00000000000000000000000000000003",
+    "closed_at": 1700000003,
+    "name": "amber-1-1-3-closed",
+    "cwd": "/srv/demo/project",
+    "kind": "shell"
+  },
+  {
+    "id": "00000000000000000000000000000002",
+    "closed_at": 1700000002,
+    "name": "amber-1-1-2-closed",
+    "cwd": "/srv/demo/project",
+    "kind": "pi",
+    "title": "padded title",
+    "session_id": "ses_demo",
+    "session_file": "/srv/demo/agent/session.jsonl",
+    "agent_kind": "pi"
+  },
+  {
+    "id": "00000000000000000000000000000001",
+    "closed_at": 1700000001,
+    "name": "amber-1-1-1-closed",
+    "cwd": "/srv/demo/project",
+    "kind": "shell"
+  }
+]

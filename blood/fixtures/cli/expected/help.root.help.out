@@ -1,0 +1,27 @@
+amber session daemon + CLI
+
+Usage: amber [COMMAND]
+
+Commands:
+  daemon     Run the daemon (the boot unit runs this)
+  attach     Raw-mode terminal client — the `tmux attach` replacement. Detach with the prefix key then `d` (default `Ctrl-b`; remap via `AMBER_PREFIX=C-a`, or disable interception with `--no-prefix`). With no <name>, attaches the most-recently-updated live session
+  ls         List live sessions
+  create     Create a new session
+  kill       Kill (destroy) a session
+  freeze     Freeze an agent session (kill the child to free RAM; the pane stays)
+  unfreeze   Unfreeze a previously frozen agent session (resume the same conversation)
+  protect    Protect a session from automatic suspension and from being paused when memory runs low. A manual freeze and the pane's memory limit still apply
+  limit      Show or change a pane's hard memory limit. A pane that reaches it loses its biggest job instead of slowing down the whole machine
+  top        Show what every pane uses, and end single processes
+  unprotect  Clear a session's automatic-suspend protection
+  rename     Rename a session (spec §2). Because a pane's workspace/tab is encoded in its session name, this is also how a pane moves between tabs. A shell is renamed in place (same child); a claude session is respawned under the new name and resumes the same conversation
+  title      Set or clear a session's friendly title without renaming its identity [aliases: set-title]
+  web        Serve the mobile web UI for live sessions on 127.0.0.1 (spec `2026-07-19-amber-web-mobile-design.md`). A long-lived daemon CLIENT — it never binds another interface; reach it from a phone by fronting it with `tailscale serve`
+  run        Supervise an agent session inside its pty (spawned by the daemon as the agent session's child process; not meant to be run directly by users)
+  hook       Session hook target invoked by claude/codex/opencode/hermes/pi; records the session id from stdin (`AMBER_SESSION`/`AMBER_STATE_DIR` env, spec §6.2)
+  handoff    Print a read-only Claude-session handoff for the current Codex session
+  ctl        Diagnostics + lifecycle helpers
+  help       Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help

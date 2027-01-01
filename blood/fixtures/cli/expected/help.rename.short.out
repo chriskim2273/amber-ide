@@ -1,0 +1,11 @@
+Rename a session (spec §2). Because a pane's workspace/tab is encoded in its session name, this is also how a pane moves between tabs. A shell is renamed in place (same child); a claude session is respawned under the new name and resumes the same conversation
+
+Usage: amber rename [OPTIONS] <FROM> <TO>
+
+Arguments:
+  <FROM>  
+  <TO>    
+
+Options:
+      --socket <SOCKET>  
+  -h, --help             Print help

@@ -1,0 +1,5 @@
+error: the argument '--once' cannot be used with '--json'
+
+Usage: amber top --once
+
+For more information, try '--help'.

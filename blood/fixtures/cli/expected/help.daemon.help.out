@@ -1,0 +1,8 @@
+Run the daemon (the boot unit runs this)
+
+Usage: amber daemon [OPTIONS]
+
+Options:
+      --root <ROOT>      
+      --socket <SOCKET>  
+  -h, --help             Print help

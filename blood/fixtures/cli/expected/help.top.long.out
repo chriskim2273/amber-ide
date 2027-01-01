@@ -1,0 +1,9 @@
+Show what every pane uses, and end single processes
+
+Usage: amber top [OPTIONS]
+
+Options:
+      --once             Print one table and exit
+      --json             Print one report with all processes and exit
+      --socket <SOCKET>  
+  -h, --help             Print help

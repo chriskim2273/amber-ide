@@ -1,0 +1,7 @@
+{
+  "file_rewritten": false,
+  "load_or_create_token": {
+    "error": "refusing to use <root>/web-token: it is not private to the current user"
+  },
+  "load_token": "not-a-real-token"
+}

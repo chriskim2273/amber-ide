@@ -1,0 +1,10 @@
+Kill (destroy) a session
+
+Usage: amber kill [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  Session to kill: a name, or the slot number `amber ls` prints
+
+Options:
+      --socket <SOCKET>  
+  -h, --help             Print help

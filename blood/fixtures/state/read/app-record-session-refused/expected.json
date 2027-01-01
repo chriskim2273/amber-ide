@@ -1,0 +1,14 @@
+{
+  "another directory": {
+    "error": "hook cwd /srv/other does not match session agent's cwd /srv/demo/project — refusing to record (likely a nested/unrelated claude sharing an inherited AMBER_SESSION)"
+  },
+  "no session_id": {
+    "error": "hook input missing session_id"
+  },
+  "not json": {
+    "error": "expected ident at line 1 column 2"
+  },
+  "pi": {
+    "error": "Pi hooks must be recorded through the daemon"
+  }
+}

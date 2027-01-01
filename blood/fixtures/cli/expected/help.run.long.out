@@ -1,0 +1,10 @@
+Supervise an agent session inside its pty (spawned by the daemon as the agent session's child process; not meant to be run directly by users)
+
+Usage: amber run [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  
+
+Options:
+      --kind <KIND>  Which agent to supervise: `claude` (default), `grok`, `codex`, `opencode`, `hermes`, `pi`, or `muse`. Passed by the daemon rather than read from the store, which the spawn races [default: claude]
+  -h, --help         Print help

@@ -1,0 +1,5 @@
+snapshot_interval_secs = 10
+scrollback_bytes = 2097152
+[memory]
+pause_below_pct = 30
+clear_above_pct = 10

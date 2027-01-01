@@ -1,0 +1,9 @@
+Usage: amber __cgroup-exec --slot <SLOT> --role <ROLE> <COMMAND>...
+
+Arguments:
+  <COMMAND>...  
+
+Options:
+      --slot <SLOT>  
+      --role <ROLE>  [possible values: supervisor, workload]
+  -h, --help         Print help

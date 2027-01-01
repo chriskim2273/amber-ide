@@ -1,0 +1,4 @@
+snapshot_interval_secs = 10
+scrollback_bytes = 2097152
+[pressure]
+sustain_seconds = 7

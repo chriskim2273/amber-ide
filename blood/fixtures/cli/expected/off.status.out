@@ -1,0 +1,5 @@
+daemon: unreachable at <TMP>/run/amber-ide/amberd.sock
+snapshot: no snapshot has completed yet (no readable snapshot-health.json)
+snapshot: (stored session records; on-disk advisory only — may not reflect a running daemon)
+snapshot: volume: free space unavailable on this platform
+snapshot: next: once the daemon is running, `amber ctl snapshot-now` records the first health file

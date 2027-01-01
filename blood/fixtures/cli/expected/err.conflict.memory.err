@@ -1,0 +1,5 @@
+error: the argument '--summary' cannot be used with '--details'
+
+Usage: amber ctl memory --summary
+
+For more information, try '--help'.

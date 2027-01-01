@@ -1,0 +1,6 @@
+error: the following required arguments were not provided:
+  <SESSION_ID>
+
+Usage: amber handoff <SESSION_ID>
+
+For more information, try '--help'.

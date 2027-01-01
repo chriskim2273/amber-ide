@@ -1,0 +1,8 @@
+{
+  "archive_closed": {
+    "error": "invalid type: map, expected a sequence at line 1 column 0"
+  },
+  "list_closed": {
+    "error": "invalid type: map, expected a sequence at line 1 column 0"
+  }
+}

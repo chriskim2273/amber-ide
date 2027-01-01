@@ -1,0 +1,47 @@
+{
+  "load_config": {
+    "memory_normalized": {
+      "budget_mb": 1024,
+      "clear_above_pct": 25,
+      "emergency_pause": true,
+      "enabled": true,
+      "history": true,
+      "pane_limit": true,
+      "pane_max_mb": null,
+      "pause_below_pct": 8,
+      "session_high_mb": 4096
+    },
+    "ok": {
+      "claude_path": null,
+      "codex_path": null,
+      "grok_path": null,
+      "hermes_path": null,
+      "memory": {
+        "budget_mb": 1024,
+        "clear_above_pct": 25,
+        "emergency_pause": true,
+        "enabled": true,
+        "history": true,
+        "pane_limit": true,
+        "pane_max_mb": null,
+        "pause_below_pct": 8,
+        "session_high_mb": 4096
+      },
+      "muse_path": null,
+      "opencode_path": null,
+      "pi_path": null,
+      "pressure": {
+        "cooldown_seconds": 10,
+        "cpu_some_percent": 25.0,
+        "io_full_percent": 20.0,
+        "memory_full_percent": 2.0,
+        "sustain_seconds": 120
+      },
+      "scrollback_bytes": 2097152,
+      "snapshot_interval_secs": 10
+    }
+  },
+  "pressure_was_normalized": false,
+  "sets_unused_soft_limit": false,
+  "unusable_memory_settings": []
+}

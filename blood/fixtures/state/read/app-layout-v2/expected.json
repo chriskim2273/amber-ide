@@ -1,0 +1,40 @@
+{
+  "layout_cas_text_is_the_file": true,
+  "mosaic": {
+    "activeWorkspace": 2,
+    "frozen": {
+      "amber-2-3-0-a": {
+        "note": "later"
+      }
+    },
+    "version": 2,
+    "workspaces": {
+      "2": {
+        "activeTab": 3,
+        "label": "work é",
+        "tabOrder": [
+          3,
+          1
+        ],
+        "tabs": {
+          "3": {
+            "label": "logs",
+            "tree": {
+              "a": {
+                "kind": "leaf",
+                "paneId": "amber-2-3-0-a"
+              },
+              "b": {
+                "kind": "leaf",
+                "paneId": "browser-2-3-1-b"
+              },
+              "dir": "h",
+              "kind": "split",
+              "ratio": 0.25
+            }
+          }
+        }
+      }
+    }
+  }
+}

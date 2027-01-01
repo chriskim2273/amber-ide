@@ -1,0 +1,7 @@
+Ask the running daemon to flush a snapshot to the state store now
+
+Usage: amber ctl snapshot-now [OPTIONS]
+
+Options:
+      --socket <SOCKET>  
+  -h, --help             Print help

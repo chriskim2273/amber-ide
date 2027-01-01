@@ -1,0 +1,10 @@
+Freeze an agent session (kill the child to free RAM; the pane stays)
+
+Usage: amber freeze [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  Session to freeze: a name, or the slot number `amber ls` prints
+
+Options:
+      --socket <SOCKET>  
+  -h, --help             Print help

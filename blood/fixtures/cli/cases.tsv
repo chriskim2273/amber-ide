@@ -1,0 +1,367 @@
+# id	mode(off|on)	[env:K=V] [stdin:TEXT] [norm:KIND] args...
+help.root.long	off	--help
+help.root.short	off	-h
+help.root.help	off	help
+help.daemon.long	off	daemon	--help
+help.daemon.short	off	daemon	-h
+help.daemon.help	off	help	daemon
+help.attach.long	off	attach	--help
+help.attach.short	off	attach	-h
+help.attach.help	off	help	attach
+help.ls.long	off	ls	--help
+help.ls.short	off	ls	-h
+help.ls.help	off	help	ls
+help.create.long	off	create	--help
+help.create.short	off	create	-h
+help.create.help	off	help	create
+help.kill.long	off	kill	--help
+help.kill.short	off	kill	-h
+help.kill.help	off	help	kill
+help.freeze.long	off	freeze	--help
+help.freeze.short	off	freeze	-h
+help.freeze.help	off	help	freeze
+help.unfreeze.long	off	unfreeze	--help
+help.unfreeze.short	off	unfreeze	-h
+help.unfreeze.help	off	help	unfreeze
+help.protect.long	off	protect	--help
+help.protect.short	off	protect	-h
+help.protect.help	off	help	protect
+help.limit.long	off	limit	--help
+help.limit.short	off	limit	-h
+help.limit.help	off	help	limit
+help.top.long	off	top	--help
+help.top.short	off	top	-h
+help.top.help	off	help	top
+help.unprotect.long	off	unprotect	--help
+help.unprotect.short	off	unprotect	-h
+help.unprotect.help	off	help	unprotect
+help.rename.long	off	rename	--help
+help.rename.short	off	rename	-h
+help.rename.help	off	help	rename
+help.title.long	off	title	--help
+help.title.short	off	title	-h
+help.title.help	off	help	title
+help.set-title.long	off	set-title	--help
+help.set-title.short	off	set-title	-h
+help.set-title.help	off	help	set-title
+help.web.long	off	web	--help
+help.web.short	off	web	-h
+help.web.help	off	help	web
+help.run.long	off	run	--help
+help.run.short	off	run	-h
+help.run.help	off	help	run
+help.__cgroup-exec.long	off	__cgroup-exec	--help
+help.__cgroup-exec.short	off	__cgroup-exec	-h
+help.__cgroup-exec.help	off	help	__cgroup-exec
+help.hook.long	off	hook	--help
+help.hook.short	off	hook	-h
+help.hook.help	off	help	hook
+help.handoff.long	off	handoff	--help
+help.handoff.short	off	handoff	-h
+help.handoff.help	off	help	handoff
+help.ctl.long	off	ctl	--help
+help.ctl.short	off	ctl	-h
+help.ctl.help	off	help	ctl
+help.ctl_doctor.long	off	ctl	doctor	--help
+help.ctl_doctor.short	off	ctl	doctor	-h
+help.ctl_doctor.help	off	help	ctl	doctor
+help.ctl_usage.long	off	ctl	usage	--help
+help.ctl_usage.short	off	ctl	usage	-h
+help.ctl_usage.help	off	help	ctl	usage
+help.ctl_status.long	off	ctl	status	--help
+help.ctl_status.short	off	ctl	status	-h
+help.ctl_status.help	off	help	ctl	status
+help.ctl_budget.long	off	ctl	budget	--help
+help.ctl_budget.short	off	ctl	budget	-h
+help.ctl_budget.help	off	help	ctl	budget
+help.ctl_memory.long	off	ctl	memory	--help
+help.ctl_memory.short	off	ctl	memory	-h
+help.ctl_memory.help	off	help	ctl	memory
+help.ctl_thaw-all.long	off	ctl	thaw-all	--help
+help.ctl_thaw-all.short	off	ctl	thaw-all	-h
+help.ctl_thaw-all.help	off	help	ctl	thaw-all
+help.ctl_snapshot-now.long	off	ctl	snapshot-now	--help
+help.ctl_snapshot-now.short	off	ctl	snapshot-now	-h
+help.ctl_snapshot-now.help	off	help	ctl	snapshot-now
+help.ctl_browser-host.long	off	ctl	browser-host	--help
+help.ctl_browser-host.short	off	ctl	browser-host	-h
+help.ctl_browser-host.help	off	help	ctl	browser-host
+help.ctl_browser-host_ensure.long	off	ctl	browser-host	ensure	--help
+help.ctl_browser-host_ensure.short	off	ctl	browser-host	ensure	-h
+help.ctl_browser-host_ensure.help	off	help	ctl	browser-host	ensure
+help.ctl_browser-host_status.long	off	ctl	browser-host	status	--help
+help.ctl_browser-host_status.short	off	ctl	browser-host	status	-h
+help.ctl_browser-host_status.help	off	help	ctl	browser-host	status
+help.ctl_browser-host_enable.long	off	ctl	browser-host	enable	--help
+help.ctl_browser-host_enable.short	off	ctl	browser-host	enable	-h
+help.ctl_browser-host_enable.help	off	help	ctl	browser-host	enable
+help.ctl_web.long	off	ctl	web	--help
+help.ctl_web.short	off	ctl	web	-h
+help.ctl_web.help	off	help	ctl	web
+help.ctl_web_status.long	off	ctl	web	status	--help
+help.ctl_web_status.short	off	ctl	web	status	-h
+help.ctl_web_status.help	off	help	ctl	web	status
+help.ctl_web_start.long	off	ctl	web	start	--help
+help.ctl_web_start.short	off	ctl	web	start	-h
+help.ctl_web_start.help	off	help	ctl	web	start
+help.ctl_web_stop.long	off	ctl	web	stop	--help
+help.ctl_web_stop.short	off	ctl	web	stop	-h
+help.ctl_web_stop.help	off	help	ctl	web	stop
+help.ctl_web_restart.long	off	ctl	web	restart	--help
+help.ctl_web_restart.short	off	ctl	web	restart	-h
+help.ctl_web_restart.help	off	help	ctl	web	restart
+help.ctl_web_enable.long	off	ctl	web	enable	--help
+help.ctl_web_enable.short	off	ctl	web	enable	-h
+help.ctl_web_enable.help	off	help	ctl	web	enable
+help.ctl_web_disable.long	off	ctl	web	disable	--help
+help.ctl_web_disable.short	off	ctl	web	disable	-h
+help.ctl_web_disable.help	off	help	ctl	web	disable
+help.ctl_web_url.long	off	ctl	web	url	--help
+help.ctl_web_url.short	off	ctl	web	url	-h
+help.ctl_web_url.help	off	help	ctl	web	url
+help.ctl_web_rotate-token.long	off	ctl	web	rotate-token	--help
+help.ctl_web_rotate-token.short	off	ctl	web	rotate-token	-h
+help.ctl_web_rotate-token.help	off	help	ctl	web	rotate-token
+help.ctl_router.long	off	ctl	router	--help
+help.ctl_router.short	off	ctl	router	-h
+help.ctl_router.help	off	help	ctl	router
+help.ctl_router_status.long	off	ctl	router	status	--help
+help.ctl_router_status.short	off	ctl	router	status	-h
+help.ctl_router_status.help	off	help	ctl	router	status
+help.ctl_router_start.long	off	ctl	router	start	--help
+help.ctl_router_start.short	off	ctl	router	start	-h
+help.ctl_router_start.help	off	help	ctl	router	start
+help.ctl_router_stop.long	off	ctl	router	stop	--help
+help.ctl_router_stop.short	off	ctl	router	stop	-h
+help.ctl_router_stop.help	off	help	ctl	router	stop
+help.ctl_router_restart.long	off	ctl	router	restart	--help
+help.ctl_router_restart.short	off	ctl	router	restart	-h
+help.ctl_router_restart.help	off	help	ctl	router	restart
+help.ctl_router_enable.long	off	ctl	router	enable	--help
+help.ctl_router_enable.short	off	ctl	router	enable	-h
+help.ctl_router_enable.help	off	help	ctl	router	enable
+help.ctl_router_disable.long	off	ctl	router	disable	--help
+help.ctl_router_disable.short	off	ctl	router	disable	-h
+help.ctl_router_disable.help	off	help	ctl	router	disable
+help.ctl_router_url.long	off	ctl	router	url	--help
+help.ctl_router_url.short	off	ctl	router	url	-h
+help.ctl_router_url.help	off	help	ctl	router	url
+help.ctl_router_rotate-token.long	off	ctl	router	rotate-token	--help
+help.ctl_router_rotate-token.short	off	ctl	router	rotate-token	-h
+help.ctl_router_rotate-token.help	off	help	ctl	router	rotate-token
+help.ctl_router_install-pi-provider.long	off	ctl	router	install-pi-provider	--help
+help.ctl_router_install-pi-provider.short	off	ctl	router	install-pi-provider	-h
+help.ctl_router_install-pi-provider.help	off	help	ctl	router	install-pi-provider
+help.ctl_router_slots.long	off	ctl	router	slots	--help
+help.ctl_router_slots.short	off	ctl	router	slots	-h
+help.ctl_router_slots.help	off	help	ctl	router	slots
+help.ctl_router_set-slots.long	off	ctl	router	set-slots	--help
+help.ctl_router_set-slots.short	off	ctl	router	set-slots	-h
+help.ctl_router_set-slots.help	off	help	ctl	router	set-slots
+help.ctl_router_key.long	off	ctl	router	key	--help
+help.ctl_router_key.short	off	ctl	router	key	-h
+help.ctl_router_key.help	off	help	ctl	router	key
+help.ctl_router_complete.long	off	ctl	router	complete	--help
+help.ctl_router_complete.short	off	ctl	router	complete	-h
+help.ctl_router_complete.help	off	help	ctl	router	complete
+help.ctl_install.long	off	ctl	install	--help
+help.ctl_install.short	off	ctl	install	-h
+help.ctl_install.help	off	help	ctl	install
+help.ctl_uninstall.long	off	ctl	uninstall	--help
+help.ctl_uninstall.short	off	ctl	uninstall	-h
+help.ctl_uninstall.help	off	help	ctl	uninstall
+help.ctl_install-codex-skill.long	off	ctl	install-codex-skill	--help
+help.ctl_install-codex-skill.short	off	ctl	install-codex-skill	-h
+help.ctl_install-codex-skill.help	off	help	ctl	install-codex-skill
+help.ctl_purge-codex-skill.long	off	ctl	purge-codex-skill	--help
+help.ctl_purge-codex-skill.short	off	ctl	purge-codex-skill	-h
+help.ctl_purge-codex-skill.help	off	help	ctl	purge-codex-skill
+help.ctl_install-pi-extension.long	off	ctl	install-pi-extension	--help
+help.ctl_install-pi-extension.short	off	ctl	install-pi-extension	-h
+help.ctl_install-pi-extension.help	off	help	ctl	install-pi-extension
+help.ctl.sub	off	ctl	help
+err.nosub.ctl	off	ctl
+help.ctl_web.sub	off	ctl	web	help
+err.nosub.ctl_web	off	ctl	web
+help.ctl_router.sub	off	ctl	router	help
+err.nosub.ctl_router	off	ctl	router
+help.ctl_browser-host.sub	off	ctl	browser-host	help
+err.nosub.ctl_browser-host	off	ctl	browser-host
+err.version	off	--version
+err.version-short	off	-V
+err.unknown-command	off	nonsense
+err.unknown-help	off	help	nonsense
+err.unknown-flag	off	--bogus
+err.unknown-flag-ls	off	ls	--bogus
+err.unknown-flag-web-status	off	ctl	web	status	--bogus
+err.unknown-ctl	off	ctl	nonsense
+err.missing.create	off	create
+err.missing.kill	off	kill
+err.missing.freeze	off	freeze
+err.missing.unfreeze	off	unfreeze
+err.missing.protect	off	protect
+err.missing.unprotect	off	unprotect
+err.missing.limit	off	limit
+err.missing.rename	off	rename
+err.missing.title	off	title
+err.missing.set-title	off	set-title
+err.missing.run	off	run
+err.missing.handoff	off	handoff
+err.missing.__cgroup-exec	off	__cgroup-exec
+err.missing.create-cwd	off	create	s1
+err.missing.rename-to	off	rename	s1
+err.missing.router-key	off	ctl	router	key
+err.missing.option-value	off	ls	--socket
+err.type.web-port	off	web	--port	abc
+err.type.web-port-range	off	web	--port	70000
+err.type.ctl-web-port	off	ctl	web	--port	abc	status
+err.type.ctl-router-port	off	ctl	router	--port	-1	status
+err.type.run-slot-zero	off	run	s1	--slot	0
+err.type.run-slot-text	off	run	s1	--slot	x
+err.type.cgroup-slot	off	__cgroup-exec	--slot	0	--role	workload	--	true
+err.type.cgroup-role	off	__cgroup-exec	--slot	1	--role	bogus	--	true
+err.type.cgroup-nocommand	off	__cgroup-exec	--slot	1	--role	workload
+err.conflict.top	off	top	--once	--json
+err.conflict.memory	off	ctl	memory	--summary	--details
+err.extra-arg	off	ls	extra
+off.bare	off
+off.bare-nested	off	env:AMBER_SESSION=outer
+off.attach	off	attach
+off.attach-name	off	attach	work
+off.attach-slot	off	attach	3
+off.attach-nested	off	env:AMBER_SESSION=outer	attach	work
+off.ls	off	ls
+off.create	off	create	work	--cwd	{CWD}
+off.kill	off	kill	work
+off.kill-slot	off	kill	1
+off.rename	off	rename	a	b
+off.title	off	title	work	Hello
+off.title-clear	off	title	work	--clear
+off.title-neither	off	title	work
+off.title-both	off	title	work	Hello	--clear
+off.freeze	off	freeze	work
+off.unfreeze	off	unfreeze	work
+off.protect	off	protect	work
+off.unprotect	off	unprotect	work
+off.limit	off	limit	work
+off.limit-set	off	limit	work	12G
+off.limit-bad	off	limit	work	twelve
+off.top	off	top
+off.top-once	off	top	--once
+off.top-json	off	top	--json
+off.explicit-socket	off	ls	--socket	{HOME}/none.sock
+off.status	off	norm:health	ctl	status
+off.usage	off	ctl	usage
+off.usage-json	off	ctl	usage	--json
+off.memory	off	ctl	memory
+off.memory-details	off	ctl	memory	--details
+off.memory-json	off	ctl	memory	--json
+off.budget	off	ctl	budget
+off.budget-set	off	ctl	budget	20G
+off.budget-bad	off	ctl	budget	lots
+off.snapshot-now	off	ctl	snapshot-now
+off.thaw-all	off	ctl	thaw-all
+off.doctor	off	norm:health	ctl	doctor
+off.doctor-agents	off	env:FAKE_AGENTS=1	norm:health	ctl	doctor
+off.browser-status	off	ctl	browser-host	status
+off.browser-status-json	off	ctl	browser-host	status	--json
+off.browser-ensure	off	ctl	browser-host	ensure
+off.browser-enable	off	ctl	browser-host	enable
+off.web-status	off	ctl	web	--port	1	status
+off.web-status-json	off	ctl	web	status	--port	1	--json
+off.web-url	off	norm:token	ctl	web	--port	1	url
+off.web-print-url	off	norm:token	web	--port	1	--print-url
+off.web-print-url-new	off	norm:token	web	--port	1	--new-token	--print-url
+off.router-status	off	ctl	router	--port	1	status
+off.router-status-json	off	ctl	router	status	--port	1	--json
+off.router-url	off	ctl	router	--port	1	url
+off.router-slots	off	ctl	router	--port	1	slots
+off.router-key	off	ctl	router	--port	1	key	alpha
+off.router-set-slots-bad	off	stdin:notjson	ctl	router	--port	1	set-slots
+off.router-set-slots	off	stdin:{"slots":[]}	ctl	router	--port	1	set-slots
+off.router-complete	off	stdin:{"prompt":"hi"}	ctl	router	--port	1	complete
+off.router-complete-bad	off	stdin:notjson	ctl	router	--port	1	complete
+off.router-pi	off	ctl	router	--port	1	install-pi-provider
+off.hook-no-session	off	stdin:{}	hook
+off.hook-bad-json	off	env:AMBER_SESSION=work	stdin:notjson	hook
+off.hook-claude	off	env:AMBER_SESSION=work	stdin:{"session_id":"11111111-2222-3333-4444-555555555555","cwd":"/made/up"}	hook
+off.handoff-bad	off	handoff	not-a-uuid
+off.handoff-unknown	off	handoff	11111111-2222-3333-4444-555555555555
+off.install-dry	off	ctl	install	--dry-run
+off.install-dry-web	off	ctl	install	--dry-run	--web
+off.uninstall-dry	off	ctl	uninstall	--dry-run
+off.uninstall-dry-all	off	ctl	uninstall	--dry-run	--purge-binary	--purge-state	--web
+off.codex-skill-install	off	ctl	install-codex-skill
+off.codex-skill-purge	off	ctl	purge-codex-skill
+off.pi-extension	off	ctl	install-pi-extension
+off.web-start	off	norm:token	ctl	web	--port	1	start
+off.router-start	off	norm:token	ctl	router	--port	1	start
+off.web-stop	off	norm:token	ctl	web	--port	1	stop
+off.router-stop	off	norm:token	ctl	router	--port	1	stop
+off.web-restart	off	norm:token	ctl	web	--port	1	restart
+off.router-restart	off	norm:token	ctl	router	--port	1	restart
+off.web-enable	off	norm:token	ctl	web	--port	1	enable
+off.router-enable	off	norm:token	ctl	router	--port	1	enable
+off.web-disable	off	norm:token	ctl	web	--port	1	disable
+off.router-disable	off	norm:token	ctl	router	--port	1	disable
+off.web-rotate-token	off	norm:token	ctl	web	--port	1	rotate-token
+off.router-rotate-token	off	norm:token	ctl	router	--port	1	rotate-token
+off.web-enable-json	off	norm:token	ctl	web	--port	1	--json	enable
+off.budget-systemd	off	ctl	budget	20G	--systemd
+on.01-status	on	norm:health	ctl	status
+on.02-ls-empty	on	ls
+on.03-attach-none	on	attach
+on.04-create	on	create	alpha	--cwd	{CWD}
+on.05-create-title	on	create	beta	--cwd	{CWD}	--title	Second pane
+on.06-create-duplicate	on	create	alpha	--cwd	{CWD}
+on.07-create-bad-name	on	create	bad/name	--cwd	{CWD}
+on.08-create-bad-kind	on	create	gamma	--cwd	{CWD}	--kind	nonsense
+on.09-create-pane	on	create	amber-1-1-0-ab	--cwd	{CWD}	--kind	shell
+on.10-ls	on	ls
+on.11-title	on	title	alpha	First pane
+on.12-title-slot	on	set-title	2	Renamed
+on.13-title-clear	on	title	alpha	--clear
+on.14-title-unknown	on	title	ghost	Hello
+on.15-title-unknown-slot	on	title	99	Hello
+on.16-title-control	on	title	alpha	badtitle
+on.17-title-long	on	title	alpha	xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+on.18-rename	on	rename	beta	delta
+on.19-rename-existing	on	rename	delta	alpha
+on.20-rename-unknown	on	rename	ghost	other
+on.21-rename-bad	on	rename	delta	bad/name
+on.22-freeze-shell	on	freeze	alpha
+on.23-unfreeze-shell	on	unfreeze	alpha
+on.24-freeze-unknown	on	freeze	ghost
+on.25-protect	on	protect	alpha
+on.26-ls-protected	on	ls
+on.27-unprotect	on	unprotect	1
+on.28-protect-unknown-slot	on	protect	99
+on.29-limit	on	norm:num	limit	alpha
+on.30-limit-set	on	norm:num	limit	alpha	1G
+on.31-limit-default	on	norm:num	limit	alpha	default
+on.32-limit-unknown	on	limit	ghost
+on.33-top-once	on	norm:top	top	--once
+on.34-top-piped	on	norm:top	top
+on.35-top-json	on	norm:json	top	--json
+on.36-memory	on	norm:num	ctl	memory
+on.37-memory-details	on	norm:num	ctl	memory	--details
+on.38-memory-json	on	norm:json	ctl	memory	--json
+on.39-budget	on	norm:num	ctl	budget
+on.40-budget-set	on	norm:num	ctl	budget	2G
+on.41-budget-auto	on	norm:num	ctl	budget	auto
+on.42-usage	on	ctl	usage
+on.43-usage-json	on	norm:json	ctl	usage	--json
+on.44-snapshot-now	on	ctl	snapshot-now
+on.45-status	on	norm:health	ctl	status
+on.46-attach-unknown-slot	on	attach	99
+on.47-kill	on	kill	alpha
+on.48-kill-slot	on	kill	2
+on.49-kill-unknown	on	kill	ghost
+on.50-kill-unknown-slot	on	kill	99
+on.51-ls	on	ls
+on.52-create-reuses-slot	on	create	epsilon	--cwd	{CWD}
+on.53-ls	on	ls
+on.54-kill-rest	on	kill	epsilon
+on.55-kill-pane	on	kill	amber-1-1-0-ab
+on.56-ls-empty	on	ls
+on.57-daemon-second	on	daemon

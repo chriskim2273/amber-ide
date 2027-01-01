@@ -1,0 +1,4 @@
+snapshot_interval_secs = 10
+scrollback_bytes = 2097152
+[memory]
+session_high_mb = 4096

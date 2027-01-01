@@ -1,0 +1,10 @@
+Report detailed per-session memory (explicit, read-only, cached 10 s by the daemon). Requires a B1-capable daemon; an older daemon is reported as unsupported instead of silently returning nothing. `--summary` (default) prints totals; `--details` also prints one row per session; `--json` prints the wire report
+
+Usage: amber ctl memory [OPTIONS]
+
+Options:
+      --summary          
+      --details          
+      --json             
+      --socket <SOCKET>  
+  -h, --help             Print help

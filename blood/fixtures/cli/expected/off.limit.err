@@ -1,0 +1,1 @@
+Error: cannot reach the amber daemon at <TMP>/run/amber-ide/amberd.sock (No such file or directory (os error 2)) — is it running? start it with `amber daemon` or the systemd/launchd service

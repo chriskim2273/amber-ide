@@ -1,0 +1,20 @@
+Rewrite a prompt via the router's `auto` alias. Reads `{"prompt": "..."}` on stdin, prints `{"text": "..."}`.
+
+The app calls this instead of talking to `/v1/chat/completions` itself, so the router's Bearer token never enters the desktop process or an IPC trace.
+
+Usage: amber ctl router complete [OPTIONS]
+
+Options:
+      --port <PORT>
+          Port the service listens on (must match the installed unit)
+          
+          [default: 7719]
+
+      --json
+          Emit machine-readable JSON
+
+      --root <ROOT>
+          
+
+  -h, --help
+          Print help (see a summary with '-h')

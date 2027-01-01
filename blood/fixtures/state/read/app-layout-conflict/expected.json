@@ -1,0 +1,14 @@
+{
+  "expected none": {
+    "conflict": {
+      "text": "current",
+      "version": "current"
+    }
+  },
+  "expected stale": {
+    "conflict": {
+      "text": "current",
+      "version": "current"
+    }
+  }
+}
