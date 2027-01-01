@@ -47,6 +47,14 @@ class FilterRequestHead(unittest.TestCase):
         self.assertTrue(out.endswith(b"toknEXTRA"))
         self.assertNotIn(b"Tailscale-User-Login", out)
 
+    def test_rejects_header_names_the_backend_may_read_differently(self):
+        for name in (b"\xc2\x85Tailscale-User-Login", b"\xe3\x80\x80X-Forwarded-Host", b"\xffTailscale-User-Login",
+                     b" Tailscale-User-Login", b"Tailscale-User-Login ", b"A\nTailscale-User-Login", b""):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                filter_request_head(b"GET / HTTP/1.1\r\nHost: x\r\n" + name + b": spoof\r\n\r\n")
+        with self.assertRaises(ValueError):
+            filter_request_head(b"GET / HTTP/1.1\r\nno colon\r\n\r\n")
+
     def test_rejects_incomplete_head(self):
         with self.assertRaises(ValueError):
             filter_request_head(b"GET / HTTP/1.1\r\nHost: x\r\n")
