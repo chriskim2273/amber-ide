@@ -74,16 +74,14 @@ impl KeyHealth {
         }
 
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-        let wait = match retry_after {
-            // Honored verbatim: a multi-hour value is daily-quota exhaustion, not a burst.
-            Some(d) => d,
-            None => {
-                let shift = (self.consecutive_failures - 1).min(6);
-                let ms = default_ms.saturating_mul(1u64 << shift).min(max_ms);
-                Duration::from_millis(ms)
-            }
-        };
-        self.cooling_until = Some(now + wait);
+        // Honored verbatim: a multi-hour value is daily-quota exhaustion, not a burst.
+        // One that no clock can hold counts as missing.
+        let until = retry_after.and_then(|d| now.checked_add(d)).unwrap_or_else(|| {
+            let shift = (self.consecutive_failures - 1).min(6);
+            let ms = default_ms.saturating_mul(1u64 << shift).min(max_ms);
+            now + Duration::from_millis(ms)
+        });
+        self.cooling_until = Some(until);
     }
 }
 
@@ -145,6 +143,18 @@ mod tests {
         ));
         assert!(matches!(
             h.state(now + Duration::from_secs(7_201)),
+            KeyState::Live
+        ));
+    }
+
+    #[test]
+    fn a_retry_after_beyond_the_clock_falls_back_to_backoff() {
+        let now = Instant::now();
+        let mut h = KeyHealth::new();
+        h.cool_down(now, Some(Duration::from_secs(u64::MAX)), 1_000, 60_000);
+        assert!(matches!(h.state(now), KeyState::Cooling { .. }));
+        assert!(matches!(
+            h.state(now + Duration::from_millis(1_001)),
             KeyState::Live
         ));
     }
