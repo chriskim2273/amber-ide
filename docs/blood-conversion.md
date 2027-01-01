@@ -348,3 +348,30 @@ ported yet".
 tailscale or curl behind the commands (stubs only).
 
 Next: Phase 5, the decision about the router.
+
+## Phase 5 — the router stays on Rust (2027-01-01)
+
+Decision: `crates/router-core` and `crates/amber-router` are not ported now. The router sends people's provider keys
+over HTTPS. Blood's own TLS is ruled out, and `tls.awslc`, the one candidate left, falls short:
+
+| Needed | `tls.awslc` in Blood 0.0.29 |
+|---|---|
+| One static musl program | No archive for musl. It linked only with AWS-LC built by ourselves, from a mix of musl and glibc headers, and a fork of two Blood packages whose security updates would be ours |
+| TLS 1.2 as well as 1.3 | 1.3 only. The Rust router reaches a gateway that speaks 1.2, this one can't |
+| No unaudited TLS code | AWS-LC does the handshake, encryption and certificate checks. Blood's unaudited `tls` package still splits the incoming records, reads the root certificates and parses the server's certificates a second time |
+| Maturity | Marked "early"; the archives were a few days old |
+
+What did hold, tested twice independently: every wrong certificate was refused (39 cases, made-up roots), 9,600
+altered handshakes caused no trap, hang or false acceptance, a stream that is cut off is told apart from one that
+ended, and neither memory nor descriptors grew over thousands of connections. A thread that traps does leak its
+connection. Two valid but rare certificates that the Rust router accepts were refused.
+
+Look at it again when there is an official musl archive, TLS 1.2 or the decision to do without it, and a release that
+is no longer "early". `docs/blood-router-design.md` has the router's complete behaviour and a plan: about 4,500 lines.
+
+**What follows for Phase 7.** The router needs cargo in the build, and a few helpers of the `amber` crate (state
+folder, secret files, random bytes, base64url). They move into the router's crate before `crates/amber` can go.
+
+**Found on the way, in the Rust router:** a 429 answer with an enormous `retry-after` breaks it until it is reloaded, and
+a stream that starts with a byte order mark is cut without trying the next provider. Both were seen, neither is fixed.
+Section 9 of the design lists the smaller ones.
