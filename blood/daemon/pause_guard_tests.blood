@@ -1,0 +1,215 @@
+namespace amber.pause_guard
+
+priv fn locked_kb() -> u64 needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text("/proc/self/status")
+    let .Some(status) = read else { assert false }
+    for line in std.text.lines(status) {
+        if line.starts_with("VmLck:") {
+            let words: Vec<str> = std.text.split_whitespace(line)
+            let parsed: Option<u64> = try std.num.parse_u64(words[1])
+            let .Some(kb) = parsed else { assert false }
+            return kb
+        }
+    }
+    assert false
+}
+
+test "guard_locks_its_code_but_not_the_whole_daemon" {
+    provide { std.sys.Host, std.os.Libc, amber.memory_guard.Guard } {
+        let before = locked_kb()
+        let result = amber.memory_guard.Guard.lock_memory()
+        let after = locked_kb()
+        if result >= 0 {
+            assert after > before
+            assert result > 512 * 1024
+        } else {
+            // A debug build can be larger than an ordinary user may lock.
+            assert result == -12 // ENOMEM
+        }
+        assert after < 64 * 1024
+    }
+}
+
+/// `count` panes running `cat`, over fake control group files, and a guard.
+priv linear struct Box {
+    rig: amber.manager.Rig
+    manager: std.sync.Shared<amber.manager.SessionManager>
+    sessions: Vec<std.sync.Shared<amber.pty.PtySession>>
+    table: SharedTable
+    events: std.sync.Channel<PauseEvent>
+    switch: amber.memory_guard.PauseSwitch
+    guard: PauseGuard
+    now: u64
+}
+
+/// Rewrites in place, as the kernel's control files change: the guard holds them open.
+priv fn write(path: str, body: str) needs { std.sys.Fs } {
+    let written: Result<(), std.sys.IoError> = try amber.platform.write_file(path, std.bytes.of_str(body).view_of())
+    assert written is .Ok(_)
+}
+
+priv fn table_of(b: Box, lines: Option<(u8, u8)>) -> Table needs { std.os.Libc } {
+    let table = Table.empty()
+    table.lines = lines
+    for i in 0..b.sessions.len_linear() {
+        let slot = (i + 1).to_u32()
+        let opened: Result<std.sync.Shared<PaneFiles>, std.os.Errno> = try PaneFiles.open(b.rig.path("pane-$slot"))
+        match move opened {
+            .Ok(files) => table.panes.push_linear(Pane { slot, epoch: 1, session: b.sessions[i].share(), files: move files, can_freeze: false, protected: false }),
+            .Err(error) => assert false,
+        }
+    }
+    move table
+}
+
+priv fn Box.new(count: u64) -> Box needs { pty.PtySys, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Threads, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc, amber.host.Native, amber.cgroup.Sys } {
+    let rig = amber.manager.Rig.start()
+    let owned = rig.manager("exec cat")
+    let sessions: Vec<std.sync.Shared<amber.pty.PtySession>> = Vec.new_linear()
+    // As long as the real file.
+    let stat = "anon 1048576\nfile 0\nshmem 0\n"
+    for i in 0..200u64 {
+        stat.push("some_counter 0\n")
+    }
+    for i in 0..count {
+        let name = "amber-1-1-$i-pane"
+        assert owned.make(name, rig.dir(), amber.state.SessionKind.Shell)
+        match move owned.session(name) {
+            .Some(session) => sessions.push_linear(move session),
+            .None => assert false,
+        }
+        let workload = rig.path("pane-${i + 1}")
+        amber.manager.make_dir(workload)
+        write(std.path.join(workload, "memory.stat"), stat)
+        write(std.path.join(workload, "memory.swap.current"), "4096\n")
+        write(std.path.join(workload, "cgroup.freeze"), "0")
+    }
+    // Low on memory, so that every rule is looked at.
+    write(rig.path("meminfo"), "MemTotal: 33554432 kB\nMemAvailable: 1048576 kB\n")
+    let table = SharedTable.new()
+    let events: std.sync.Channel<PauseEvent> = std.sync.Channel.new(EVENTS_WAITING)
+    let switch = amber.memory_guard.PauseSwitch.new()
+    let guard = PauseGuard.new(table.share(), rig.path("meminfo"), events.sink(), switch.share())
+    let made = Box {
+        rig: move rig,
+        manager: std.sync.Shared.new(move owned),
+        sessions: move sessions,
+        table: move table,
+        events: move events,
+        switch: move switch,
+        guard: move guard,
+        now: 1_000_000,
+    }
+    made.table.store(table_of(made, .Some((8u8, 25u8))))
+    move made
+}
+
+priv fn Box.tick(mut b: Box) needs { std.os.Libc, std.sys.Clock } {
+    b.now += 250
+    let _ = b.guard.tick(b.now)
+}
+
+priv fn Box.paused(b: Box) -> bool {
+    std.sync.Shared.with(b.sessions[0], { s => is_paused(s) })
+}
+
+/// The first pane takes another 64 MiB, and that much less is free.
+priv fn Box.grow(b: Box, grown_kb: u64) needs { std.sys.Fs } {
+    write(b.rig.path("pane-1/memory.stat"), "anon ${(1024 + grown_kb) * 1024}\nfile 0\nshmem 0\n")
+    write(b.rig.path("meminfo"), "MemTotal: 33554432 kB\nMemAvailable: ${1_048_576 - grown_kb} kB\n")
+}
+
+test "a_warm_guard_tick_allocates_nothing" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live } {
+        let bench = Box.new(20)
+        for i in 0..10u64 {
+            bench.tick()
+        }
+        let counted = std.perf.heap_allocs()
+        let probe: Vec<u64> = []
+        probe.push(1)
+        assert std.perf.heap_allocs() > counted // allocations are being counted
+        // Past the point where the policy starts to forget old samples.
+        let before = std.perf.heap_allocs()
+        for i in 11..201u64 {
+            bench.tick()
+        }
+        assert std.perf.heap_allocs() == before
+
+        // The tick that matters most: one pane takes what is left.
+        let grown_kb: u64 = 0
+        while !bench.paused() {
+            grown_kb += 65_536
+            assert grown_kb < 1_048_576 // never paused
+            bench.grow(grown_kb)
+            let quiet = std.perf.heap_allocs()
+            bench.tick()
+            assert std.perf.heap_allocs() == quiet
+        }
+        let frozen: Option<str> = try std.sys.Fs.read_text(bench.rig.path("pane-1/cgroup.freeze"))
+        assert frozen == .Some("1")
+        bench.finish()
+    }
+}
+
+priv fn Box.finish(move b: Box) needs { std.sys.Fs, std.os.Libc, amber.host.Native } {
+    let Box { rig, manager, sessions, table, events, switch, guard, now } = move b
+    guard.release()
+    table.release()
+    events.release()
+    switch.release()
+    Vec.drain_with(move sessions) { move s => amber.pty.PtySession.release(move s) }
+    amber.manager.SessionManager.release(move manager)
+    // Stops the pty thread, which kills the cats.
+    rig.finish()
+}
+
+/// Waits at most 5 s for `paused` or `resumed` of the first pane.
+priv fn Box.next_is_resumed(b: Box) needs { std.sys.Clock } {
+    let waited = std.time.Timer.start()
+    loop {
+        assert waited.elapsed_ms() < 5_000
+        match b.events.recv_timeout(100_000_000) {
+            .Ok(event) => {
+                if event is .Resumed { slot, epoch } {
+                    assert slot == 1 && epoch == 1
+                    return
+                }
+            }
+            .Err(error) => {}
+        }
+    }
+}
+
+test "a_refused_lock_is_logged_and_ignored" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live } {
+        let bench = Box.new(1)
+        bench.tick()
+        let grown_kb: u64 = 0
+        while !bench.paused() {
+            grown_kb += 65_536
+            assert grown_kb < 1_048_576
+            bench.grow(grown_kb)
+            bench.tick()
+        }
+        // Pausing is switched off, so a working guard resumes the pane at once.
+        bench.table.store(table_of(bench, .None))
+        let second = PauseGuard.new(bench.table.share(), "/nonexistent", bench.events.sink(), bench.switch.share())
+        let switch = bench.switch.share()
+        let started = std.sys.Thread.spawn(move second, std.sys.Thread.Options { name: .Some("guard") }, { move g =>
+            g.run(-13) // EACCES
+            0u64
+        })
+        match move started {
+            .Ok(running) => {
+                bench.next_is_resumed()
+                switch.stop()
+                let _: u64 = std.sys.Thread.join(move running)
+            }
+            .Err(error) => assert false,
+        }
+        assert !bench.paused()
+        switch.release()
+        bench.finish()
+    }
+}

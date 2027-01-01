@@ -6,8 +6,8 @@ Package {
     // No `entry`: the program is `--emit staticlib` linked under host/main.c
     // (build.sh). A Blood executable would end at the first trap of any thread.
     ffi: Ffi {
-        symbols: ["amber_*"]
-        linux: Link { c_sources: ["host/shim.c"], c_flags: ["-std=c11", "-D_GNU_SOURCE", "-Wall", "-Wextra"] }
-        macos: Link { c_sources: ["host/shim.c"], c_flags: ["-std=c11", "-Wall", "-Wextra"] }
+        symbols: ["amber_*", "blood_pty_*", "chmod", "getxattr", "kill", "setxattr"]
+        linux: Link { c_sources: ["host/shim.c", "pty/pty.c", "daemon/guard_shim.c", "daemon/run_shim.c"], c_flags: ["-std=c11", "-D_GNU_SOURCE", "-Wall", "-Wextra"] }
+        macos: Link { c_sources: ["host/shim.c", "pty/pty.c", "daemon/guard_shim.c", "daemon/run_shim.c"], c_flags: ["-std=c11", "-Wall", "-Wextra"] }
     }
 }

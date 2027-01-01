@@ -1,0 +1,254 @@
+//! One `amber run`: find the agent, supervise it, and end as a login shell.
+namespace amber.supervisor
+
+/// Which agent this pane runs, from the daemon's own argv and not the store:
+/// the pty is spawned before the metadata is written, so reading it there races
+/// and starts claude in a grok or codex pane. Anything unknown is claude.
+pub fn agent_kind_of(kind: str) -> str {
+    match kind {
+        "grok" | "codex" | "opencode" | "hermes" | "pi" | "muse" => kind.clone(),
+        _ => "claude",
+    }
+}
+
+fn cached_path(cfg: amber.state.Config, kind: str) -> Option<str> {
+    match kind {
+        "grok" => cfg.grok_path.clone(),
+        "codex" => cfg.codex_path.clone(),
+        "opencode" => cfg.opencode_path.clone(),
+        "hermes" => cfg.hermes_path.clone(),
+        "pi" => cfg.pi_path.clone(),
+        "muse" => cfg.muse_path.clone(),
+        _ => cfg.claude_path.clone(),
+    }
+}
+
+fn resolve(kind: str) -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    match kind {
+        "grok" => amber.grok.resolve_grok(),
+        "codex" => amber.codex.resolve_codex(),
+        "opencode" => amber.opencode.resolve_opencode(),
+        "hermes" => amber.hermes.resolve_hermes(),
+        "pi" => amber.pi.resolve_pi(),
+        "muse" => amber.muse.resolve_muse(),
+        _ => amber.claude.resolve_claude(),
+    }
+}
+
+fn remember(mut cfg: amber.state.Config, kind: str, path: str) {
+    let value: Option<str> = .Some(path.clone())
+    match kind {
+        "grok" => cfg.grok_path = value,
+        "codex" => cfg.codex_path = value,
+        "opencode" => cfg.opencode_path = value,
+        "hermes" => cfg.hermes_path = value,
+        "pi" => cfg.pi_path = value,
+        "muse" => cfg.muse_path = value,
+        _ => cfg.claude_path = value,
+    }
+}
+
+/// Rust's `Path::exists`: a symlink counts only while its target is there.
+pub fn cached_exists(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok()
+}
+
+/// The agent binary, from config.toml while it still exists (agents move when
+/// they update themselves), else from the login shell.
+fn agent_binary(store: amber.state.StateStore, kind: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { amber.Error } {
+    let cfg = store.load_config()?
+    if cached_path(cfg, kind) is .Some(path) {
+        if cached_exists(path) {
+            return .Some(path.clone())
+        }
+    }
+    let resolved = resolve(kind)
+    if resolved is .Some(path) {
+        remember(mut cfg, kind, path)
+        store.save_config(cfg)?
+    }
+    resolved
+}
+
+/// Installs what the agent needs to record its conversation, and accepts the
+/// folder-trust dialog that would block a detached pane for ever.
+fn prepare(kind: str, agent_path: str, store: amber.state.StateStore, root: str, name: str, cwd: str) -> Agent needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.os.Libc } fails { amber.Error } {
+    match kind {
+        "grok" => .Grok,
+        "codex" => {
+            amber.codex.ensure_cwd_trusted(cwd)
+            let exe: Result<str, amber.Error> = try amber.manager.resolve_command_exe()
+            if move exe is .Ok(exe) {
+                let outcome = amber.codex.ensure_global_codex_hook_checked(amber.manager.hook_command(exe))
+                amber.codex.record_hook_install_failure(store, outcome, .Some(name.clone()))
+            }
+            .Codex
+        }
+        "opencode" => {
+            amber.opencode.ensure_global_opencode_plugin()
+            .OpenCode
+        }
+        "hermes" => {
+            amber.hermes.ensure_global_hermes_plugin(agent_path)
+            .Hermes
+        }
+        // Muse has no hook to install; its id is read from its own store.
+        "muse" => .Muse,
+        "pi" => {
+            amber.pi.ensure_global_pi_extension()
+            .Pi
+        }
+        _ => {
+            amber.claude.ensure_cwd_trusted(cwd)
+            let exe = amber.manager.resolve_command_exe()?
+            let hook = amber.manager.hook_command(exe)
+            .Claude { settings: amber.claude.write_settings(root, name, hook)? }
+        }
+    }
+}
+
+/// All three must be in place before an agent starts: with its default
+/// disposition a later signal would end `amber run`, and the daemon would then
+/// delete the session. Each stays blocked and is read by the wait loops.
+pub fn install_suspend_handlers_with(ctl: SupervisorControl, register: (i32, SupervisorControl) -> Result<(), str>) fails { amber.Error } {
+    // SIGUSR1 (suspend), SIGUSR2 (resume), SIGURG (ending).
+    for which in [0i32, 1i32, 2i32] {
+        if move register(which, ctl) is .Err(message) {
+            fail amber.Error { message: move message }
+        }
+    }
+}
+
+fn install_suspend_handlers(mut ctl: SupervisorControl) needs { Sys } fails { amber.Error } {
+    install_suspend_handlers_with(ctl, { which, _ctl =>
+        let code = Sys.block_signal(which)
+        if code == 0i32 { .Ok(()) } else { .Err(os_error(code)) }
+    })?
+    ctl.signals = true
+}
+
+/// What `amber run` ends in: the directory and slot the shell gets.
+struct Fallback {
+    cwd: str
+    slot: Option<u32>
+}
+
+fn supervise_session(store: amber.state.StateStore, mut reporter: RunStateReporter, root: str, name: str, kind: str, slot: Option<u32>) -> Fallback needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, amber.cgroup.Sys, pty.PtySys, amber.host.Native, Sys } fails { amber.Error } {
+    let meta = store.read_session(name)?
+    let session_slot: Option<u32> = slot
+    let cwd: Option<str> = .None
+    if meta is .Some(meta) {
+        if session_slot is .None && meta.slot > 0u32 {
+            session_slot = .Some(meta.slot)
+        }
+        cwd = .Some(meta.cwd.clone())
+    }
+    let agent_kind = agent_kind_of(kind)
+    let agent_path = agent_binary(store, agent_kind)?
+    let cwd: str = match move cwd {
+        .Some(c) => move c,
+        .None => {
+            let here: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(".")
+            match move here {
+                .Ok(dir) => move dir,
+                .Err(e) => fail amber.Error { message: "$e" },
+            }
+        }
+    }
+
+    // A ^C typed into the pane must not end the supervisor or what it starts
+    // before the agent: Rust's TerminalInterruptGuard.
+    Sys.ignore_interrupts()
+
+    if agent_path is .Some(path) {
+        let agent = prepare(agent_kind, path, store, root, name, cwd)?
+        let label = agent.label()
+        let ctl = SupervisorControl.new()
+        let installed: Result<(), amber.Error> = try install_suspend_handlers(mut ctl)
+        match move installed {
+            .Ok(_) => {
+                // A rename restoration may need the new supervisor to park
+                // before its first spawn.
+                if std.sys.Env.var_bytes("AMBER_START_SUSPENDED") is .Some(_) {
+                    ctl.apply(.Suspend)
+                }
+                let supervised: Result<SuperviseOutcome, amber.Error> = try supervise_agent(
+                    agent,
+                    path,
+                    root,
+                    name,
+                    cwd,
+                    3u32,
+                    { state => reporter.report(state) },
+                    ctl,
+                    session_slot,
+                )
+                match move supervised {
+                    .Ok(outcome) => {
+                        if outcome is .Exhausted {
+                            std.sys.Stdio.eprintln("amber: $label exhausted retries for session $name; falling back to shell")
+                        }
+                    }
+                    .Err(e) => {
+                        ctl.release()
+                        fail e
+                    }
+                }
+            }
+            .Err(error) => {
+                std.sys.Stdio.eprintln("amber: cannot safely supervise $label for session $name: $error; falling back to shell")
+            }
+        }
+        ctl.release()
+    } else {
+        std.sys.Stdio.eprintln("amber: $agent_kind not found on PATH; falling back to shell")
+    }
+
+    Fallback { cwd: move cwd, slot: session_slot }
+}
+
+pub fn run_session(root: str, name: str, socket: str, kind: str, slot: Option<u32>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Threads, std.os.Libc, amber.cgroup.Sys, pty.PtySys, amber.host.Native, Sys } fails { amber.Error } {
+    let reporter = RunStateReporter.start(socket, name)?
+    let store = amber.state.StateStore.new(root)
+    let prepared: Result<Fallback, amber.Error> = try supervise_session(store, mut reporter, root, name, kind, slot)
+    store.close()
+    let fallback = match move prepared {
+        .Ok(fallback) => move fallback,
+        .Err(e) => {
+            reporter.release()
+            fail e
+        }
+    }
+    // `exec` ends the reporting thread, so the daemon has to have the final
+    // state first.
+    reporter.report_and_wait("shell-fallback")
+    reporter.release()
+    shell_fallback(fallback.cwd, name, fallback.slot)?
+}
+
+/// `exec $SHELL -l` in `cwd`, so the pane never dies. It carries
+/// `AMBER_SESSION`, so an agent started by hand in it is recorded against this
+/// pane, and it moves into the pane's workload group so the memory limit
+/// covers it. Only returns on error.
+fn shell_fallback(cwd: str, name: str, slot: Option<u32>) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, Sys } fails { amber.Error } {
+    if move workload_placement(slot) is .Some(workload) {
+        let fd = std.os.into_raw(move workload)
+        let code = Sys.join_group(fd)
+        if code != 0i32 {
+            let why = os_error(code)
+            std.sys.Stdio.eprintln("amber: this shell runs without the pane's memory limit: $why")
+        }
+        std.os.close_quiet(std.os.from_raw(fd))
+    }
+    let shell: str = std.sys.Env.var("SHELL") ?? "/bin/sh"
+    let argv: Vec<str> = [shell.clone(), "-l"]
+    let vars: Vec<str> = ["AMBER_SESSION=$name"]
+    let code = Sys.exec_shell(
+        std.bytes.of_str(shell).view_of(),
+        blob(argv.view_of()).view_of(),
+        blob(vars.view_of()).view_of(),
+        std.bytes.of_str(cwd).view_of(),
+    )
+    let why = os_error(code)
+    fail amber.Error { message: "failed to exec shell fallback $shell: $why" }
+}

@@ -1,0 +1,733 @@
+/// The tests of crates/amber/tests that reach inside the daemon (socket.rs,
+/// resume_attach.rs, input_isolation.rs, watch.rs, usage_control.rs,
+/// task_manager.rs), so blood-parity/daemon/rust-tests.sh can't run them. Here
+/// the daemon serves socket pairs in this process, over the manager's rig.
+namespace amber.daemon
+
+priv linear struct Bed {
+    rig: amber.manager.Rig
+    manager: std.sync.Shared<amber.manager.SessionManager>
+    watchers: std.sync.Shared<amber.watchers.Watchers>
+    usage: std.sync.Shared<amber.usage.UsageCache>
+    daemon: std.sync.Shared<Daemon>
+    started: std.sync.Channel<amber.crew.Started>
+    sink: std.sync.Sink<amber.crew.Started>
+}
+
+priv fn Bed.over(move rig: amber.manager.Rig, move manager: amber.manager.SessionManager) -> Bed {
+    Bed.serving(move rig, std.sync.Shared.new(move manager), .None)
+}
+
+priv fn Bed.serving(move rig: amber.manager.Rig, move shared: std.sync.Shared<amber.manager.SessionManager>, move tasks: Option<std.sync.Shared<amber.pane_tasks.Tasks>>) -> Bed {
+    let watchers: std.sync.Shared<amber.watchers.Watchers> = std.sync.Shared.new(amber.watchers.Watchers.new())
+    let usage: std.sync.Shared<amber.usage.UsageCache> = amber.usage.UsageCache.new()
+    let daemon: std.sync.Shared<Daemon> = Daemon.new(shared.share(), watchers.share(), usage.share(), move tasks)
+    let started: std.sync.Channel<amber.crew.Started> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<amber.crew.Started> = started.sink()
+    Bed { rig: move rig, manager: move shared, watchers: move watchers, usage: move usage, daemon: move daemon, started: move started, sink: move sink }
+}
+
+/// Panes are `/bin/sh` on a real pty.
+priv fn Bed.start() -> Bed needs { std.sys.Env, std.sys.Fs, std.sys.Threads, std.sys.Poll, std.sys.Clock, std.sys.Process, std.os.Libc, amber.host.Native } {
+    let rig: amber.manager.Rig = amber.manager.Rig.start()
+    let manager: amber.manager.SessionManager = rig.manager("exec /bin/sh")
+    Bed.over(move rig, move manager)
+}
+
+/// Removes `names`, waits for every connection thread and stops the pty thread.
+priv fn Bed.finish(move bed: Bed, names: [str]) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, std.sys.Random, amber.cgroup.Sys, amber.host.Native } {
+    let Bed { rig, manager, watchers, usage, daemon, started, sink } = move bed
+    for i in 0..names.len() {
+        let done: Result<(), amber.Error> = manager.with { m => try m.remove(names[i]) }
+        assert done is .Ok(_)
+    }
+    let members: Vec<amber.crew.Started> = []
+    let joined: bool = amber.crew.join_all(started, mut members, 20_000u64)
+    assert joined
+    sink.release()
+    started.release()
+    Daemon.release(move daemon)
+    amber.usage.UsageCache.release(move usage)
+    amber.watchers.Watchers.release(move watchers)
+    amber.manager.SessionManager.release(move manager)
+    rig.finish()
+}
+
+/// One client connection. `hang_up` before the bed is finished.
+priv struct Client {
+    fd: i32
+    decoder: amber.proto.Decoder
+    /// Every control message that came, and the output by session.
+    controls: Vec<amber.proto.ControlMsg>
+    output: Vec<u8>
+}
+
+priv fn Bed.connect(bed: Bed) -> Client needs { std.sys.Unix, std.sys.Net, std.os.Libc, pty.PtySys, std.sys.Fs, std.sys.Threads, std.sys.Clock, std.sys.ProcSys, std.sys.Stdio, std.os.FdAtSys, amber.cgroup.Sys, amber.host.Native } {
+    let Ends { client, server } = ends()
+    let raw: i32 = std.os.into_raw(move client)
+    let borrowed: std.os.Fd = std.os.from_raw(raw)
+    let set: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(borrowed, true)
+    let _ = std.os.into_raw(move borrowed)
+    assert set is .Ok(_)
+    Daemon.serve_connection(bed.daemon, move server, bed.sink)
+    Client { fd: raw, decoder: amber.proto.Decoder.new(), controls: [], output: [] }
+}
+
+priv fn Client.put(c: Client, move frame: amber.proto.Frame) needs { std.sys.Net, std.os.Libc, std.sys.Clock } {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(amber.proto.encode(frame))
+    let sent: Result<(), amber.Error> = try write_bounded(c.fd, bytes, 5000u64)
+    assert sent is .Ok(_)
+}
+
+priv fn Client.send(c: Client, move msg: amber.proto.ControlMsg) needs { std.sys.Net, std.os.Libc, std.sys.Clock } {
+    c.put(amber.proto.Frame.Control(move msg))
+}
+
+priv fn Client.type_into(c: Client, name: str, text: str) needs { std.sys.Net, std.os.Libc, std.sys.Clock } {
+    c.put(amber.proto.Frame.Data { session: name.clone(), bytes: std.bytes.of_str(text) })
+}
+
+/// The next frame within `limit_ms`, kept in `controls` or `output`.
+priv fn Client.take(mut c: Client, limit_ms: u64) -> Option<amber.proto.Frame> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let found: Option<amber.proto.Frame> = next_frame(c.fd, mut c.decoder, limit_ms)
+    if found is .Some(frame) {
+        match frame {
+            .Control(msg) => c.controls.push(msg.clone()),
+            .Data { session: _, bytes } => c.output.append_copy(bytes),
+            .Backlog { session: _, bytes: _ } => {}
+        }
+    }
+    move found
+}
+
+priv fn Client.printed(c: Client, needle: str) -> bool {
+    amber.manager.holds_bytes(c.output.view_of(), std.bytes.of_str(needle).view_of())
+}
+
+priv fn Client.errors_with(c: Client, needle: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..c.controls.len() {
+        if c.controls[i] is .Error { msg } {
+            if msg.contains(needle) {
+                n += 1
+            }
+        }
+    }
+    n
+}
+
+/// Reads until `needle` is in the output; false after `limit_ms`.
+priv fn Client.await_output(mut c: Client, needle: str, limit_ms: u64) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let timer: std.time.Timer = std.time.Timer.start()
+    while !c.printed(needle) && timer.elapsed_ms() < limit_ms {
+        let _ = c.take(100u64)
+    }
+    c.printed(needle)
+}
+
+/// Reads whatever comes for `ms`.
+priv fn Client.listen(mut c: Client, ms: u64) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let timer: std.time.Timer = std.time.Timer.start()
+    while timer.elapsed_ms() < ms {
+        let _ = c.take(20u64)
+    }
+}
+
+priv fn Client.hang_up(c: Client) needs { std.os.Libc, std.sys.Net } {
+    shut_socket(c.fd)
+    close_fd(std.os.from_raw(c.fd))
+}
+
+priv fn attach_to(name: str, raw_client: bool, move resume: Option<amber.proto.AttachResume>) -> amber.proto.ControlMsg {
+    amber.proto.ControlMsg.Attach { name: name.clone(), raw_client, preview: false, resume: move resume }
+}
+
+/// A shell pane with `history` already in its ring.
+priv fn seeded(bed: Bed, name: str, history: str) needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, amber.host.Native, amber.cgroup.Sys } {
+    assert pane(bed.manager, name)
+    if !history.is_empty() {
+        with_pane(bed, name, { p => p.preload(std.bytes.of_str(history).view_of()) })
+    }
+}
+
+priv fn with_pane<T>(bed: Bed, name: str, body: |amber.pty.PtySession| -> T) -> T needs { std.os.Libc, std.sys.Process } {
+    let found: Option<std.sync.Shared<amber.pty.PtySession>> = bed.manager.with { m => m.session(name) }
+    let session: std.sync.Shared<amber.pty.PtySession> = match move found {
+        .Some(session) => move session,
+        .None => quit<std.sync.Shared<amber.pty.PtySession>>(),
+    }
+    let out: T = std.sync.Shared.with(session, { p => body(p) })
+    amber.pty.PtySession.release(move session)
+    move out
+}
+
+/// The tests can't spawn a real agent: a shell whose record says claude.
+priv fn make_claude(bed: Bed, name: str) needs { std.sys.Fs, std.sys.Process } {
+    bed.manager.with { m => {
+        let meta: amber.state.SessionMeta = m.meta_named(name)
+        meta.kind = .Claude
+        m.put_meta(meta)
+    } }
+}
+
+test "default_attach_to_claude_session_replays_backlog" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let bed: Bed = Bed.start()
+            seeded(bed, "c2", "XTERM_BACKLOG_OK")
+            make_claude(bed, "c2")
+            let c: Client = bed.connect()
+            c.send(attach_to("c2", false, .None))
+            assert c.await_output("XTERM_BACKLOG_OK", 10_000u64)
+            c.hang_up()
+            bed.finish(["c2"])
+        }
+    }
+}
+
+// A plain terminal must not get a full-screen program's history.
+test "raw_attach_to_claude_session_skips_backlog" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let bed: Bed = Bed.start()
+            seeded(bed, "c", "OLD_ALT_SCREEN_BYTES")
+            make_claude(bed, "c")
+            let c: Client = bed.connect()
+            c.send(attach_to("c", true, .None))
+            // Same connection, so the attach is handled before this input.
+            c.type_into("c", "echo LIVE_MARKER\n")
+            assert c.await_output("LIVE_MARKER", 10_000u64)
+            assert !c.printed("OLD_ALT_SCREEN_BYTES")
+            c.hang_up()
+            bed.finish(["c"])
+        }
+    }
+}
+
+test "raw_attach_to_shell_session_replays_backlog" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let bed: Bed = Bed.start()
+            seeded(bed, "sh", "SHELL_HISTORY_OK")
+            let c: Client = bed.connect()
+            c.send(attach_to("sh", true, .None))
+            assert c.await_output("SHELL_HISTORY_OK", 10_000u64)
+            c.hang_up()
+            bed.finish(["sh"])
+        }
+    }
+}
+
+test "raw_attach_to_live_resume_flagged_shell_still_replays_backlog" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let bed: Bed = Bed.start()
+            seeded(bed, "flagged-shell", "FLAGGED_SHELL_HISTORY")
+            bed.manager.with { m => {
+                let meta: amber.state.SessionMeta = m.meta_named("flagged-shell")
+                meta.resume_as_claude = true
+                m.put_meta(meta)
+            } }
+            let c: Client = bed.connect()
+            c.send(attach_to("flagged-shell", true, .None))
+            assert c.await_output("FLAGGED_SHELL_HISTORY", 10_000u64)
+            c.hang_up()
+            bed.finish(["flagged-shell"])
+        }
+    }
+}
+
+priv fn subscribers(bed: Bed, name: str) -> u64 needs { std.sys.Process, std.os.Libc } {
+    with_pane(bed, name, { p => p.subscriber_count() })
+}
+
+priv fn await_subscribers(bed: Bed, name: str, wanted: u64) -> bool needs { std.sys.Process, std.os.Libc, std.sys.Clock } {
+    let timer: std.time.Timer = std.time.Timer.start()
+    while subscribers(bed, name) != wanted && timer.elapsed_ms() < 5_000u64 {
+        gap(20)
+    }
+    subscribers(bed, name) == wanted
+}
+
+test "reattach_replaces_subscription_not_stacks_it" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let bed: Bed = Bed.start()
+            seeded(bed, "idle", "")
+            let c: Client = bed.connect()
+            c.send(attach_to("idle", false, .None))
+            assert await_subscribers(bed, "idle", 1u64)
+            c.send(attach_to("idle", false, .None))
+            let timer: std.time.Timer = std.time.Timer.start()
+            while timer.elapsed_ms() < 3_000u64 {
+                assert subscribers(bed, "idle") <= 1u64
+                gap(20)
+            }
+            assert subscribers(bed, "idle") == 1u64
+            c.hang_up()
+            bed.finish(["idle"])
+        }
+    }
+}
+
+test "disconnecting_client_releases_its_subscription" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let bed: Bed = Bed.start()
+            seeded(bed, "idle", "")
+            let c: Client = bed.connect()
+            c.send(attach_to("idle", false, .None))
+            assert await_subscribers(bed, "idle", 1u64)
+            c.hang_up() // with no further output from the session
+            assert await_subscribers(bed, "idle", 0u64)
+            bed.finish(["idle"])
+        }
+    }
+}
+
+// ---- Delta re-attach ----
+
+const MODES_COMMAND: str = "printf '\\033[?1049h\\033[?1000h\\033[?1002h\\033[?1003h\\033[?1004h\\033[?1006h\\033[?25l\\033[2JFRAME-ONE'; i=0; while [ $$i -lt 300 ]; do printf 'filler-%s\\n' $$i; i=$$((i+1)); done; printf '%s\\n' 'FRAME''-LAST'\n"
+
+priv fn ring_holds(bed: Bed, name: str, needle: str) needs { std.sys.Process, std.os.Libc, std.sys.Clock } {
+    bed.manager.with { m => m.await_output(name, needle) }
+}
+
+// Entering the alternate screen again would clear what the user is reading.
+test "a_delta_replay_never_carries_the_preamble" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let bed: Bed = Bed.start()
+            let name: str = "amber-1-1-0-a"
+            seeded(bed, name, "")
+            let producer: Client = bed.connect()
+            producer.type_into(name, MODES_COMMAND)
+            ring_holds(bed, name, "FRAME-LAST")
+            // A prompt may still be on its way.
+            gap(200)
+            let (epoch, offset) = with_pane(bed, name, { p => (p.scrollback_epoch(), p.scrollback_written()) })
+            let c: Client = bed.connect()
+            c.send(attach_to(name, false, .Some(amber.proto.AttachResume { epoch: amber.proto.Epoch { value: epoch }, offset })))
+            let first: Option<amber.proto.Frame> = c.take(8_000u64)
+            assert first is .Some(.Control(.AttachBacklog { full: false }))
+            let replay: Option<amber.proto.Frame> = c.take(8_000u64)
+            assert replay is .Some(.Data { session: _, bytes: _ })
+            if replay is .Some(.Data { session, bytes }) {
+                assert session == name
+                let alt: Vec<u8> = std.bytes.of_str("\u{1b}[?1049h")
+                assert !(bytes.len() >= alt.len() && bytes[0u64..alt.len()] == alt.view_of())
+            }
+            c.hang_up()
+            producer.hang_up()
+            bed.finish([name])
+        }
+    }
+}
+
+test "reattach_with_a_stale_watermark_falls_back_to_full_with_reset_semantics" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let bed: Bed = Bed.start()
+            let name: str = "amber-1-1-0-a"
+            seeded(bed, name, "")
+            let producer: Client = bed.connect()
+            producer.type_into(name, "printf '%s\\n' 'MARK''ER-A'\n")
+            ring_holds(bed, name, "MARKER-A")
+            gap(200)
+            let written: u64 = with_pane(bed, name, { p => p.scrollback_written() })
+            let c: Client = bed.connect()
+            c.send(attach_to(name, false, .Some(amber.proto.AttachResume { epoch: amber.proto.Epoch { value: 424_242 }, offset: 9_000 })))
+            let first: Option<amber.proto.Frame> = c.take(8_000u64)
+            assert first is .Some(.Control(.AttachBacklog { full: true }))
+            if first is .Some(.Control(.AttachBacklog { end_offset })) {
+                assert end_offset >= written
+                assert end_offset <= with_pane(bed, name, { p => p.scrollback_written() })
+            }
+            c.hang_up()
+            producer.hang_up()
+            bed.finish([name])
+        }
+    }
+}
+
+// ---- Focus, input and suspension ----
+
+/// A shell with signal traps, recorded as an agent whose supervisor has parked.
+priv fn trapped_agent(bed: Bed, name: str) needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Random, amber.host.Native, amber.cgroup.Sys } {
+    assert pane(bed.manager, name)
+    // The markers are split, so the typed line, echoed until `stty` runs,
+    // never holds one.
+    assert (bed.manager.with { m => m.send(name, "stty -echo && trap 'echo SOCKET_''SUSPEND_SIGNAL' USR1 && trap 'echo SOCKET_''RESUME_SIGNAL' USR2 && echo TRAPS_''READY\n") })
+    ring_holds(bed, name, "TRAPS_READY")
+    make_claude(bed, name)
+    with_pane(bed, name, { p => p.set_run_state(.Some("suspended")) })
+}
+
+priv fn claim(bed: Bed, name: str, origin: amber.pty.SuspendOrigin) needs { std.sys.Process, std.os.Libc } {
+    assert with_pane(bed, name, { p => p.claim_suspend(origin).is_some() })
+}
+
+priv fn origin_of(bed: Bed, name: str) -> amber.pty.SuspendOrigin needs { std.sys.Process, std.os.Libc } {
+    with_pane(bed, name, { p => p.suspend_origin() })
+}
+
+priv fn await_origin_none(bed: Bed, name: str) -> bool needs { std.sys.Process, std.os.Libc, std.sys.Clock } {
+    let timer: std.time.Timer = std.time.Timer.start()
+    while origin_of(bed, name) != .None && timer.elapsed_ms() < 5_000u64 {
+        gap(10)
+    }
+    origin_of(bed, name) == .None
+}
+
+test "focus_never_resumes_manual_suspension" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let bed: Bed = Bed.start()
+            trapped_agent(bed, "agent")
+            claim(bed, "agent", .Manual)
+            let c: Client = bed.connect()
+            c.send(amber.proto.ControlMsg.Focus { name: "agent" })
+            c.listen(100u64)
+            assert origin_of(bed, "agent") == .Manual
+            assert with_pane(bed, "agent", { p => p.run_state() }) == .Some("suspended")
+            c.hang_up()
+            bed.finish(["agent"])
+        }
+    }
+}
+
+test "focus_refreshes_use_and_resumes_only_memory_suspension" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let bed: Bed = Bed.start()
+            trapped_agent(bed, "agent")
+            claim(bed, "agent", .Pressure)
+            let before: u64 = with_pane(bed, "agent", { p => p.last_used_ms() })
+            gap(2)
+            let c: Client = bed.connect()
+            c.send(amber.proto.ControlMsg.Focus { name: "agent" })
+            assert await_origin_none(bed, "agent")
+            assert with_pane(bed, "agent", { p => p.last_used_ms() }) > before
+            // A shell may hold a trap back while it waits in `read`: an empty
+            // line wakes it. The marker still needs the signal.
+            c.type_into("agent", "\n")
+            ring_holds(bed, "agent", "SOCKET_RESUME_SIGNAL")
+            c.hang_up()
+            bed.finish(["agent"])
+        }
+    }
+}
+
+test "input_uses_the_same_focus_boundary_before_write" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let bed: Bed = Bed.start()
+            trapped_agent(bed, "agent")
+            claim(bed, "agent", .Pressure)
+            let c: Client = bed.connect()
+            c.type_into("agent", "echo INPUT_AFTER_FOCUS\n")
+            ring_holds(bed, "agent", "INPUT_AFTER_FOCUS")
+            ring_holds(bed, "agent", "SOCKET_RESUME_SIGNAL")
+            assert origin_of(bed, "agent") == .None
+            c.hang_up()
+            bed.finish(["agent"])
+        }
+    }
+}
+
+priv fn send_and_settle(mut c: Client, name: str, text: str, needle: str) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    c.type_into(name, text)
+    let timer: std.time.Timer = std.time.Timer.start()
+    while c.errors_with(needle) == 0u64 && timer.elapsed_ms() < 8_000u64 {
+        let _ = c.take(100u64)
+    }
+}
+
+test "pending_and_manual_suspend_rejections_are_visible_and_coalesced" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let bed: Bed = Bed.start()
+            let name: str = "amber-1-1-0-phases"
+            seeded(bed, name, "")
+            let c: Client = bed.connect()
+            c.send(attach_to(name, false, .None))
+            make_claude(bed, name)
+            with_pane(bed, name, { p => p.set_run_state(.Some("claude")) })
+
+            // A pressure park claimed but not yet confirmed: refused, and said.
+            claim(bed, name, .Pressure)
+            let pending: str = "input refused during suspend transition"
+            send_and_settle(mut c, name, "PRESSURE-PHASE-MARKER\n", pending)
+            assert c.errors_with("input for session $name rejected:") >= 1u64
+            assert c.errors_with(pending) >= 1u64
+            c.listen(600u64)
+            assert !c.printed("PRESSURE-PHASE-MARKER")
+
+            with_pane(bed, name, { p => p.clear_suspend_origin() })
+            c.type_into(name, "echo PHASE-ALIVE\n")
+            assert c.await_output("PHASE-ALIVE", 8_000u64)
+
+            // A burst into a frozen pane gives one notice.
+            claim(bed, name, .Manual)
+            for _i in 0..4u64 {
+                c.type_into(name, "MANUAL-MARKER\n")
+            }
+            send_and_settle(mut c, name, "MANUAL-MARKER\n", "manually suspended")
+            c.listen(700u64)
+            assert c.errors_with("manually suspended") == 1u64
+            assert !c.printed("MANUAL-MARKER")
+            with_pane(bed, name, { p => p.clear_suspend_origin() })
+            c.hang_up()
+            bed.finish([name])
+        }
+    }
+}
+
+// ---- Pauses, pressure, usage, tasks ----
+
+/// Reads until a session list says whether `name` is paused; false after 5 s.
+priv fn await_paused(mut c: Client, name: str, expected: bool) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let timer: std.time.Timer = std.time.Timer.start()
+    while timer.elapsed_ms() < 5_000u64 {
+        if c.take(100u64) is .Some(frame) {
+            if frame is .Control(msg) {
+                let listed: Vec<amber.proto.SessionInfo> = match msg {
+                    .Sessions { sessions } => sessions.clone(),
+                    .SessionsChanged { added } => added.clone(),
+                    _ => [],
+                }
+                for i in 0..listed.len() {
+                    if listed[i].name == name && listed[i].paused.is_some() == expected {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+test "resolving_a_pause_tells_every_client_and_refuses_what_makes_no_sense" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let bed: Bed = Bed.start()
+            let name: str = "paused-pane"
+            seeded(bed, name, "")
+            with_pane(bed, name, { p => p.paused.with { mut held =>
+                held = .Some(amber.pty.Pause { info: amber.proto.PauseInfo { since: 1, grew_kb: 1, over_ms: 1, current_kb: 1, biggest: .None, can_freeze: false, auto_resume: true }, job: .None })
+            } })
+            let watcher: Client = bed.connect()
+            watcher.send(amber.proto.ControlMsg.WatchSessions)
+            assert await_paused(mut watcher, name, true)
+
+            let c: Client = bed.connect()
+            c.send(amber.proto.ControlMsg.ResolvePause { name: name.clone(), action: .Freeze, since: 1 })
+            c.send(amber.proto.ControlMsg.ResolvePause { name: name.clone(), action: .Continue, since: 1 })
+            c.send(amber.proto.ControlMsg.ResolvePause { name: name.clone(), action: .Continue, since: 1 })
+            assert await_paused(mut watcher, name, false)
+            let timer: std.time.Timer = std.time.Timer.start()
+            while c.errors_with("session is not paused: $name") == 0u64 && timer.elapsed_ms() < 5_000u64 {
+                let _ = c.take(100u64)
+            }
+            assert c.errors_with("only an agent") == 1u64
+            assert c.errors_with("session is not paused: $name") == 1u64
+            watcher.hang_up()
+            c.hang_up()
+            bed.finish([name])
+        }
+    }
+}
+
+/// The next control message, or `.None` after `ms`.
+priv fn next_control(mut c: Client, ms: u64) -> Option<amber.proto.ControlMsg> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    match c.take(ms) {
+        .Some(.Control(msg)) => .Some(msg.clone()),
+        _ => .None,
+    }
+}
+
+test "memory_pressure_reaches_only_versioned_opt_in_watchers" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let bed: Bed = Bed.start()
+            // An older client watches but never asks for pressure events.
+            let old: Client = bed.connect()
+            old.send(amber.proto.ControlMsg.WatchSessions)
+            assert next_control(mut old, 5_000u64) is .Some(.Sessions { sessions: _ })
+            let current: Client = bed.connect()
+            current.send(amber.proto.ControlMsg.WatchSessions)
+            assert next_control(mut current, 5_000u64) is .Some(.Sessions { sessions: _ })
+            current.send(amber.proto.ControlMsg.WatchMemoryPressure { version: 1 })
+            // A reply to a later request shows that the opt-in was handled.
+            current.send(amber.proto.ControlMsg.ListSessionsDetailed)
+            assert next_control(mut current, 5_000u64) is .Some(.Sessions { sessions: _ })
+
+            let pressure: amber.proto.ControlMsg = amber.proto.ControlMsg.MemoryPressure { level: "critical", current_kb: 9_000, budget_kb: 8_000, blocked: false }
+            bed.watchers.with { w => w.broadcast_pressure(pressure.clone()) }
+            assert next_control(mut current, 5_000u64) == .Some(pressure.clone())
+
+            // Had it leaked to the old client, it would be the next frame.
+            old.send(amber.proto.ControlMsg.ListSessionsDetailed)
+            assert next_control(mut old, 5_000u64) is .Some(.Sessions { sessions: _ })
+            old.hang_up()
+            current.hang_up()
+            bed.finish([])
+        }
+    }
+}
+
+// `GetUsage` answers from the daemon's cache, never from a live fetch.
+test "get_usage_replies_with_the_cached_snapshot" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let bed: Bed = Bed.start()
+            bed.usage.with { u => u.store([amber.proto.ProviderUsage { provider: "codex", plan: .Some("pro"), gauges: [], updated: 42, state: "ok", detail: .None }]) }
+            let c: Client = bed.connect()
+            c.send(amber.proto.ControlMsg.GetUsage)
+            let reply: Option<amber.proto.ControlMsg> = next_control(mut c, 5_000u64)
+            assert reply is .Some(.Usage { providers: _ })
+            if reply is .Some(.Usage { providers }) {
+                assert providers.len() == 1u64
+                if providers.len() == 1u64 {
+                    assert providers[0].provider == "codex"
+                    assert providers[0].updated == 42
+                    assert providers[0].plan == .Some("pro")
+                    assert providers[0].state == "error" // an old sample is not live
+                }
+            }
+            let began: std.time.Timer = std.time.Timer.start()
+            c.send(amber.proto.ControlMsg.RefreshUsage)
+            let again: Option<amber.proto.ControlMsg> = next_control(mut c, 5_000u64)
+            assert again is .Some(.Usage { providers: _ })
+            if again is .Some(.Usage { providers }) {
+                assert providers.len() == 1u64 && providers[0].updated == 42
+            }
+            assert began.elapsed_ms() < 1_000u64 // no fetch on the read thread
+            c.hang_up()
+            bed.finish([])
+        }
+    }
+}
+
+// An empty list, never a made-up zero and never an error for the red banner.
+test "get_usage_without_a_poller_is_an_empty_list_not_an_error" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let bed: Bed = Bed.start()
+            let c: Client = bed.connect()
+            c.send(amber.proto.ControlMsg.GetUsage)
+            let reply: Option<amber.proto.ControlMsg> = next_control(mut c, 5_000u64)
+            assert reply is .Some(.Usage { providers: _ })
+            if reply is .Some(.Usage { providers }) {
+                assert providers.is_empty()
+            }
+            c.hang_up()
+            bed.finish([])
+        }
+    }
+}
+
+priv fn action_answer(mut c: Client, request_id: u64) -> str needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    c.send(amber.proto.ControlMsg.TaskAction { request_id, pane: "amber-1-1-0-a", pid: 1, start_time: 1, action: .End })
+    let timer: std.time.Timer = std.time.Timer.start()
+    while timer.elapsed_ms() < 5_000u64 {
+        if next_control(mut c, 100u64) is .Some(.TaskActionDone { request_id: answered, error }) {
+            assert answered == request_id
+            return match error {
+                .Some(text) => text.clone(),
+                .None => "",
+            }
+        }
+    }
+    "no answer"
+}
+
+test "an_action_is_answered_even_if_there_is_too_much_to_do" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys } {
+        provide { std.sys.Threads.Live, amber.host.Native, amber.memory_guard.Guard } {
+            let rig: amber.manager.Rig = amber.manager.Rig.start()
+            let manager: std.sync.Shared<amber.manager.SessionManager> = std.sync.Shared.new(rig.manager("exec /bin/sh"))
+            let tasks: std.sync.Shared<amber.pane_tasks.Tasks> = amber.pane_tasks.Tasks.new(manager, "/proc/meminfo")
+            let bed: Bed = Bed.serving(move rig, move manager, .Some(tasks.share()))
+            seeded(bed, "amber-1-1-0-a", "")
+            let c: Client = bed.connect()
+
+            let busy: Vec<amber.pane_tasks.Permit> = []
+            std.sync.Shared.with(tasks, { t =>
+                for n in 0..1_000u64 {
+                    let admitted: Option<amber.pane_tasks.Permit> = t.admit(n)
+                    if move admitted is .Some(permit) {
+                        busy.push(move permit)
+                    }
+                }
+            })
+            assert !busy.is_empty() && busy.len() < 1_000u64
+            assert action_answer(mut c, 1).contains("Nothing was done")
+            std.sync.Shared.with(tasks, { t =>
+                loop {
+                    let taken: Result<amber.pane_tasks.Permit, std.NotFound> = try busy.pop()
+                    match move taken {
+                        .Ok(permit) => t.done(move permit),
+                        .Err(_) => break,
+                    }
+                }
+            })
+            assert action_answer(mut c, 2) == "That process has already ended."
+
+            c.hang_up()
+            amber.pane_tasks.Tasks.release(move tasks)
+            bed.finish(["amber-1-1-0-a"])
+        }
+    }
+}
+
+// The place of a query is held by its thread, not by the connection: a client
+// that asks and goes must not make room for more threads.
+test "a_closed_connection_keeps_its_task_places_until_the_work_ends" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys } {
+        provide { std.sys.Threads.Live, amber.host.Native, amber.memory_guard.Guard } {
+            let rig: amber.manager.Rig = amber.manager.Rig.start()
+            let manager: std.sync.Shared<amber.manager.SessionManager> = std.sync.Shared.new(rig.manager("exec /bin/sh"))
+            let tasks: std.sync.Shared<amber.pane_tasks.Tasks> = amber.pane_tasks.Tasks.new(manager, "/proc/meminfo")
+            let bed: Bed = Bed.serving(move rig, move manager, .Some(tasks.share()))
+            let c: Client = bed.connect()
+            let id: u64 = bed.daemon.with { d => d.next_connection.load(.Relaxed) }
+
+            // Queries of this connection that are still being worked on.
+            let busy: Vec<amber.pane_tasks.Permit> = []
+            std.sync.Shared.with(tasks, { t =>
+                for _n in 0..amber.pane_tasks.MAX_PER_CONNECTION {
+                    let admitted: Option<amber.pane_tasks.Permit> = t.admit(id)
+                    if move admitted is .Some(permit) {
+                        busy.push(move permit)
+                    }
+                }
+            })
+            assert busy.len() == amber.pane_tasks.MAX_PER_CONNECTION
+
+            c.hang_up()
+            // The reader ends the connection.
+            let readers: Vec<amber.crew.Started> = []
+            assert amber.crew.join_all(bed.started, mut readers, 5_000u64)
+            let more: bool = std.sync.Shared.with(tasks, { t =>
+                let admitted: Option<amber.pane_tasks.Permit> = t.admit(id)
+                if move admitted is .Some(permit) {
+                    t.done(move permit)
+                    true
+                } else {
+                    false
+                }
+            })
+            assert !more
+
+            std.sync.Shared.with(tasks, { t =>
+                loop {
+                    let permit: amber.pane_tasks.Permit = busy.pop() catch { NotFound {} => break }
+                    t.done(move permit)
+                }
+            })
+            amber.pane_tasks.Tasks.release(move tasks)
+            bed.finish([])
+        }
+    }
+}

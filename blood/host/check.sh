@@ -119,6 +119,11 @@ for flavour in dev release static; do
         has "and closes the descriptors it was given" "nothread closed=true"
     fi
 
+    run full
+    is "full box table: exit" "$rc" 0
+    is "full box table: threads refused" "$(count "^full free=[0-2] cannot start worker thread echo: ")" 3
+    has "full box table: three free boxes are enough" "full free=3 done 7"
+
     run lock
     is "poisoned lock: exit" "$rc" 101
     has "the lock is seen as poisoned" "locker trapped 4 poisoned=true"

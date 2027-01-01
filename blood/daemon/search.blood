@@ -1,0 +1,283 @@
+//! Search over the retained raw bytes of the panes (global scrollback search).
+namespace amber.search
+
+priv const DEFAULT_LIMIT: u64 = 100
+priv const MAX_LIMIT: u64 = 200
+priv const MAX_QUERY_CHARS: u64 = 256
+priv const MAX_PREVIEW_CHARS: u64 = 240
+
+@derive(Copy, Eq)
+priv enum StripState {
+    Text
+    Escape
+    Csi
+    ControlString
+}
+
+/// Remove terminal control sequences without interpreting cursor movement or
+/// constructing a screen. The result is only a searchable text approximation
+/// of the retained raw-byte ring, never a second terminal emulator.
+pub fn sanitize_scrollback(bytes: [u8]) -> str {
+    let n: u64 = bytes.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let state: StripState = .Text
+    // Inside a control string: the last byte was ESC, so `\` ends it.
+    let escape: bool = false
+    let i: u64 = 0
+    while i < n {
+        match state {
+            .Text => {
+                // Copy a whole run of verbatim bytes at once.
+                let start = i
+                while i < n {
+                    let byte = bytes[i]
+                    if byte == 10u8 || (byte >= 0x20u8 && byte <= 0x7eu8) || byte >= 0x80u8 {
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+                out.push_bytes(bytes[start..i])
+                if i >= n {
+                    break
+                }
+                let byte = bytes[i]
+                i += 1
+                if byte == 0x1bu8 {
+                    state = .Escape
+                } else if byte == 9u8 {
+                    out.push_byte(32u8)
+                }
+            }
+            .Escape => {
+                let byte = bytes[i]
+                i += 1
+                // `[` opens CSI; `]`, `P`, `_`, `^`, `X` open a control string.
+                state = if byte == '[' {
+                    .Csi
+                } else if byte == ']' || byte == 'P' || byte == '_' || byte == '^' || byte == 'X' {
+                    escape = false
+                    .ControlString
+                } else {
+                    .Text
+                }
+            }
+            .Csi => {
+                while i < n {
+                    let byte = bytes[i]
+                    i += 1
+                    if byte >= 0x40u8 && byte <= 0x7eu8 {
+                        state = .Text
+                        break
+                    }
+                }
+            }
+            .ControlString => {
+                while i < n {
+                    let byte = bytes[i]
+                    i += 1
+                    if byte == 0x07u8 || (escape && byte == 92u8) {
+                        state = .Text
+                        break
+                    }
+                    escape = byte == 0x1bu8
+                }
+            }
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// The words of `line` joined by single spaces, cut after `MAX_PREVIEW_CHARS`
+/// characters, without materializing every word of a huge line.
+priv fn preview(line: str) -> str {
+    let out: str = ""
+    let taken: u64 = 0
+    let gap: bool = false
+    let at: u64 = 0
+    while at < line.len() && taken < MAX_PREVIEW_CHARS {
+        let decoded = std.text.decode_char(line, at)
+        at += decoded.len
+        if std.text.is_whitespace(decoded.c) {
+            gap = taken > 0
+            continue
+        }
+        if gap {
+            gap = false
+            out.push(" ")
+            taken += 1
+            if taken >= MAX_PREVIEW_CHARS {
+                break
+            }
+        }
+        std.text.push_char(mut out, decoded.c)
+        taken += 1
+    }
+    out
+}
+
+pub fn validate_query(query: str) -> str fails { amber.Error } {
+    let trimmed: str = amber.trim_white_space(query)
+    let count: u64 = char_count(trimmed)
+    if count == 0 {
+        fail amber.Error { message: "search query is empty" }
+    }
+    if count > MAX_QUERY_CHARS {
+        fail amber.Error { message: "search query exceeds $MAX_QUERY_CHARS characters" }
+    }
+    trimmed
+}
+
+priv fn char_count(s: str) -> u64 {
+    let count: u64 = 0
+    for i in 0..s.len() {
+        // Every byte that does not continue a scalar starts one.
+        if (s.byte(i) & 0xC0u8) != 0x80u8 {
+            count += 1
+        }
+    }
+    count
+}
+
+/// A query validated and normalized exactly once per search.
+pub struct PreparedSearch {
+    priv needle: str
+    priv needle_ascii: bool
+    priv limit: u64
+}
+
+pub fn PreparedSearch.limit(p: PreparedSearch) -> u64 {
+    p.limit
+}
+
+pub fn prepare_search(query: str, limit: u16) -> PreparedSearch fails { amber.Error } {
+    let checked: str = validate_query(query)?
+    let needle: str = to_lowercase(checked)
+    let needle_ascii: bool = is_ascii(needle)
+    let capped: u64 = if limit == 0u16 { DEFAULT_LIMIT } else { std.num.min(limit.to_u64(), MAX_LIMIT) }
+    PreparedSearch { needle, needle_ascii, limit: capped }
+}
+
+priv fn is_ascii(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) >= 0x80u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `line` contains the prepared needle under the Unicode-lowercase
+/// rule. An all-ASCII line against an all-ASCII needle is folded into a reused
+/// buffer; anything else lowercases fully, which keeps U+0130 and final sigma.
+priv fn line_matches(line: str, prepared: PreparedSearch, mut scratch: str) -> bool {
+    if prepared.needle_ascii && is_ascii(line) {
+        if prepared.needle.len() > line.len() {
+            return false
+        }
+        scratch.clear()
+        scratch.push(std.text.ascii_lower_str(line))
+        scratch.contains(prepared.needle)
+    } else {
+        to_lowercase(line).contains(prepared.needle)
+    }
+}
+
+/// Scan one ring's bytes into `results`, stopping at the prepared limit.
+/// Returns `true` when cancelled (the caller must discard `results`).
+/// Cancellation is checked before every line, so a superseded scan abandons
+/// long rings promptly. The sanitized text lives only for this call, so memory
+/// stays at one ring.
+pub fn search_ring_cancellable(
+    name: str,
+    bytes: [u8],
+    prepared: PreparedSearch,
+    cancelled: || -> bool,
+    mut results: Vec<amber.proto.SearchResult>,
+) -> bool {
+    if results.len() >= prepared.limit {
+        return false
+    }
+    let text: str = sanitize_scrollback(bytes)
+    let scratch: str = ""
+    let start: u64 = 0
+    let number: u64 = 0
+    while start < text.len() {
+        let newline: Option<u64> = try text.find_from("\n", start)
+        let end: u64 = newline ?? text.len()
+        // A `\r` before the end of a line is not part of it.
+        let stop: u64 = if end > start && text.byte(end - 1) == 13u8 { end - 1 } else { end }
+        number += 1
+        if cancelled() {
+            return true
+        }
+        let line: str = text[start..stop].clone()
+        if line_matches(line, prepared, mut scratch) {
+            results.push(amber.proto.SearchResult {
+                name: name.clone(),
+                line: if number > 0xffff_ffffu64 { 0xffff_ffffu32 } else { number.to_u32() },
+                preview: preview(line),
+            })
+            if results.len() >= prepared.limit {
+                return false
+            }
+        }
+        start = end + 1
+    }
+    false
+}
+
+/// Cancellable search over point-in-time ring snapshots. `None` means a newer
+/// request superseded this work.
+pub fn search_snapshots_cancellable(
+    query: str,
+    sessions: [(str, Vec<u8>)],
+    names: [str],
+    limit: u16,
+    cancelled: || -> bool,
+) -> Option<Vec<amber.proto.SearchResult>> fails { amber.Error } {
+    let prepared: PreparedSearch = prepare_search(query, limit)?
+    let wanted: Set<str> = Set.new<str>()
+    for i in 0..names.len() {
+        wanted.insert(names[i].clone())
+    }
+    // By name, and in the given order among equal names.
+    let order: Vec<(str, u64)> = []
+    for i in 0..sessions.len() {
+        order.push((sessions[i].0.clone(), i))
+    }
+    order.sort_by({ a, b =>
+        match a.0.cmp(b.0) {
+            .Equal => a.1.cmp(b.1),
+            other => other,
+        }
+    })
+    let results: Vec<amber.proto.SearchResult> = []
+    for entry in order {
+        if cancelled() {
+            return .None
+        }
+        let (name, at) = (entry.0.clone(), entry.1)
+        if !wanted.is_empty() && !wanted.contains(name.clone()) {
+            continue
+        }
+        if search_ring_cancellable(name, sessions[at].1.view_of(), prepared, cancelled, mut results) {
+            return .None
+        }
+        if results.len() >= prepared.limit {
+            break
+        }
+    }
+    .Some(results)
+}
+
+/// Non-cancellable wrapper used by pure callers.
+pub fn search_snapshots(
+    query: str,
+    sessions: [(str, Vec<u8>)],
+    names: [str],
+    limit: u16,
+) -> Vec<amber.proto.SearchResult> fails { amber.Error } {
+    let none: Vec<amber.proto.SearchResult> = []
+    search_snapshots_cancellable(query, sessions, names, limit, { => false })? ?? move none
+}

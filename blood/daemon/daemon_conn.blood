@@ -1,0 +1,393 @@
+/// The accept loop and one connection's read loop.
+namespace amber.daemon
+
+/// One subscription this connection holds.
+pub linear struct Sub {
+    pub name: str
+    pub session: std.sync.Shared<amber.pty.PtySession>
+    pub id: u64
+    /// Set when this attach generation is replaced, detached or disconnected.
+    pub cancelled: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+/// The Pi bridge this connection registered.
+pub struct PiOwner {
+    pub name: str
+    pub generation: u64
+}
+
+/// What has to be undone when a connection ends, however its reader ends.
+pub struct ConnState {
+    pub id: u64
+    pub conn: std.sync.Shared<amber.watchers.Conn>
+    pub subs: std.sync.Shared<std.sync.Mutex<Vec<Sub>>>
+    pub pi: std.sync.Mutex<Option<PiOwner>>
+    /// The flag of the newest search; at most one.
+    pub search: std.sync.Mutex<Vec<std.sync.Shared<std.sync.Atomic<bool>>>>
+}
+
+pub fn drop_flag(move flag: std.sync.Shared<std.sync.Atomic<bool>>) {
+    flag.release_with { move v => let _ = v.into_inner() }
+}
+
+/// Cancel BEFORE unsubscribing, so that a forwarder still holding queued chunks
+/// writes none of them after this.
+pub fn Sub.drop_it(move sub: Sub) needs { std.os.Libc } {
+    let Sub { name: _, session, id, cancelled } = move sub
+    cancelled.with { flag => flag.store(true, .SeqCst) }
+    session.with { s => s.unsubscribe(id) }
+    amber.pty.PtySession.release(move session)
+    drop_flag(move cancelled)
+}
+
+priv fn take_sub(mut subs: Vec<Sub>, i: u64) -> Option<Sub> {
+    let taken: Result<Sub, std.NotFound> = try subs.swap_remove(i)
+    match move taken {
+        .Ok(sub) => .Some(move sub),
+        .Err(_) => .None,
+    }
+}
+
+/// Drops this connection's subscriptions to `name`; all of them for `.None`.
+pub fn ConnState.unsubscribe(s: ConnState, name: Option<str>) needs { std.os.Libc } {
+    let dropped: Vec<Sub> = s.subs.with_mutex { mut subs =>
+        let out: Vec<Sub> = Vec.new_linear<Sub>()
+        let i: u64 = 0
+        while i < subs.len() {
+            let wanted: bool = match name {
+                .Some(n) => subs.view_linear()[i].name == n,
+                .None => true,
+            }
+            if wanted {
+                match take_sub(mut subs, i) {
+                    .Some(sub) => out.push_linear(move sub),
+                    .None => i += 1,
+                }
+            } else {
+                i += 1
+            }
+        }
+        move out
+    }
+    dropped.drain_with { move sub => sub.drop_it() }
+}
+
+pub fn drop_subs(move subs: std.sync.Shared<std.sync.Mutex<Vec<Sub>>>) needs { std.os.Libc } {
+    subs.release_with { move v => v.into_inner().drain_with { move sub => sub.drop_it() } }
+}
+
+/// Supersedes the running search and gives the flag of the next one.
+pub fn ConnState.next_search(s: ConnState) -> std.sync.Shared<std.sync.Atomic<bool>> {
+    let fresh: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new(std.sync.Atomic.new(false))
+    let kept = fresh.share()
+    s.search.with { mut current =>
+        cancel_all(mut current)
+        current.push_linear(move kept)
+    }
+    move fresh
+}
+
+priv fn cancel_all(mut flags: Vec<std.sync.Shared<std.sync.Atomic<bool>>>) {
+    while !flags.is_empty() {
+        let taken: Result<std.sync.Shared<std.sync.Atomic<bool>>, std.NotFound> = try flags.pop()
+        match move taken {
+            .Ok(flag) => {
+                flag.with { f => f.store(true, .SeqCst) }
+                drop_flag(move flag)
+            }
+            .Err(_) => break,
+        }
+    }
+}
+
+priv fn drop_state(move s: ConnState) needs { std.os.Libc } {
+    let ConnState { id: _, conn, subs, pi, search } = move s
+    drop_subs(move subs)
+    let _ = pi.into_inner()
+    search.into_inner().drain_with { move flag => drop_flag(move flag) }
+    amber.watchers.Conn.release(move conn)
+}
+
+pub fn ConnState.release(move s: std.sync.Shared<ConnState>) needs { std.os.Libc } {
+    s.release_with { move v => drop_state(move v) }
+}
+
+/// Takes the state out of `carried` into the register. A closure can't move a
+/// value it captured, so it comes in a list of one.
+priv fn Daemon.keep(d: Daemon, mut carried: Vec<std.sync.Shared<ConnState>>) {
+    d.connections.with { mut all =>
+        while !carried.is_empty() {
+            let taken: Result<std.sync.Shared<ConnState>, std.NotFound> = try carried.pop()
+            match move taken {
+                .Ok(state) => all.push_linear(move state),
+                .Err(_) => break,
+            }
+        }
+    }
+}
+
+priv fn take_state(d: Daemon, id: u64) -> Vec<std.sync.Shared<ConnState>> {
+    d.connections.with { mut all =>
+        let out: Vec<std.sync.Shared<ConnState>> = Vec.new_linear<std.sync.Shared<ConnState>>()
+        let i: u64 = 0
+        while i < all.len() {
+            let found: bool = all.view_linear()[i].with { s => s.id == id }
+            if found {
+                let taken: Result<std.sync.Shared<ConnState>, std.NotFound> = try all.swap_remove(i)
+                match move taken {
+                    .Ok(state) => out.push_linear(move state),
+                    .Err(_) => {}
+                }
+                break
+            }
+            i += 1
+        }
+        move out
+    }
+}
+
+/// Releases everything a connection held and closes its socket. Called by its
+/// reader, or by main if the reader trapped; a second call finds nothing.
+pub fn Daemon.end_connection(d: Daemon, id: u64) needs {
+    pty.PtySys, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, amber.cgroup.Sys, amber.host.Native,
+} {
+    let found: Vec<std.sync.Shared<ConnState>> = take_state(d, id)
+    found.drain_with { move state =>
+        state.with { s =>
+            s.search.with { mut current => cancel_all(mut current) }
+            s.unsubscribe(.None)
+            let owned: Option<PiOwner> = s.pi.with { mut pi =>
+                let had = pi.clone()
+                pi = .None
+                had
+            }
+            if owned is .Some(o) {
+                if d.pi_bridges.unregister(o.name, o.generation) {
+                    d.watchers.with { w => w.broadcast_pi(amber.proto.ControlMsg.PiBridgeStatus { name: o.name.clone(), available: false }) }
+                }
+            }
+            d.watchers.with { w => w.forget(id) }
+            s.conn.with { c => c.close() }
+        }
+        ConnState.release(move state)
+    }
+}
+
+/// The handles one connection's reader works with.
+pub linear struct Ctx {
+    pub daemon: std.sync.Shared<Daemon>
+    pub manager: std.sync.Shared<amber.manager.SessionManager>
+    pub watchers: std.sync.Shared<amber.watchers.Watchers>
+    pub conn: std.sync.Shared<amber.watchers.Conn>
+    pub state: std.sync.Shared<ConnState>
+    /// The same list the state holds.
+    pub subs: std.sync.Shared<std.sync.Mutex<Vec<Sub>>>
+    pub started: std.sync.Sink<amber.crew.Started>
+}
+
+pub fn Ctx.close(move ctx: Ctx) needs {
+    amber.host.Native, std.os.Libc,
+} {
+    let Ctx { daemon, manager, watchers, conn, state, subs, started } = move ctx
+    drop_subs(move subs)
+    amber.manager.SessionManager.release(move manager)
+    amber.watchers.Watchers.release(move watchers)
+    amber.watchers.Conn.release(move conn)
+    ConnState.release(move state)
+    started.release()
+    Daemon.release(move daemon)
+}
+
+/// What the accept thread owns. The listener is closed with its scope.
+pub linear struct AcceptArgs {
+    pub daemon: std.sync.Shared<Daemon>
+    pub listener: i32
+    pub started: std.sync.Sink<amber.crew.Started>
+}
+
+/// `listener` is also in the thread's scope, which closes it.
+pub fn AcceptArgs.new(move daemon: std.sync.Shared<Daemon>, listener: i32, move started: std.sync.Sink<amber.crew.Started>) -> AcceptArgs {
+    AcceptArgs { daemon, listener, started }
+}
+
+pub fn accept_discard(move args: AcceptArgs) needs {
+    amber.host.Native, std.os.Libc,
+} {
+    let AcceptArgs { daemon, listener: _, started } = move args
+    started.release()
+    Daemon.release(move daemon)
+}
+
+priv fn accept_one(listener: i32) -> Result<std.os.Fd, std.sys.IoError> needs { std.sys.Unix, std.os.Libc } {
+    let fd: std.os.Fd = std.os.from_raw(listener)
+    let accepted: Result<std.os.Fd, std.sys.IoError> = try amber.transport.accept(fd)
+    let _ = std.os.into_raw(move fd)
+    move accepted
+}
+
+/// Registers an accepted socket and starts its reader.
+pub fn Daemon.serve_connection(
+    daemon: view std.sync.Shared<Daemon>,
+    move fd: std.os.Fd,
+    started: std.sync.Sink<amber.crew.Started>,
+) needs {
+    pty.PtySys, std.sys.Fs, std.sys.Threads, std.sys.Net, std.sys.ProcSys, std.sys.Stdio, std.os.Libc,
+    std.os.FdAtSys, amber.cgroup.Sys, amber.host.Native,
+} {
+    let id: u64 = daemon.with { d => d.next_connection.fetch_add(1u64, .Relaxed) + 1u64 }
+    let conn: std.sync.Shared<amber.watchers.Conn> = amber.watchers.Conn.open(id, move fd)
+    let state: std.sync.Shared<ConnState> = std.sync.Shared.new(ConnState {
+        id,
+        conn: conn.share(),
+        subs: std.sync.Shared.new(std.sync.Mutex.new(Vec.new_linear<Sub>())),
+        pi: std.sync.Mutex.new(Option<PiOwner>.None),
+        search: std.sync.Mutex.new(Vec.new_linear<std.sync.Shared<std.sync.Atomic<bool>>>()),
+    })
+    let kept = state.share()
+    let carried: Vec<std.sync.Shared<ConnState>> = Vec.new_linear<std.sync.Shared<ConnState>>()
+    carried.push_linear(move kept)
+    daemon.with { d => d.keep(mut carried) }
+    carried.drain_with { move left => ConnState.release(move left) }
+    let ctx: Ctx = Ctx {
+        daemon: daemon.share(),
+        manager: daemon.with { d => d.manager.share() },
+        watchers: daemon.with { d => d.watchers.share() },
+        conn: move conn,
+        subs: state.with { s => s.subs.share() },
+        state: move state,
+        started: started.share(),
+    }
+    // Too many threads on the machine must not end every session.
+    match try amber.crew.launch(
+        "reader-$id",
+        amber.host.Work.Conn { job: ConnJob.Reader { ctx: move ctx } },
+        [],
+        amber.crew.OnTrap.Connection { id },
+        started,
+    ) {
+        .Ok(_) => {}
+        .Err(e) => {
+            std.sys.Stdio.eprintln("amber daemon: could not serve a connection: ${e.message}")
+            daemon.with { d => d.end_connection(id) }
+        }
+    }
+}
+
+/// Runs until the process ends; one connection erroring out never stops it.
+pub fn accept_main(move args: AcceptArgs) -> u32 needs {
+    std.sys.Unix, pty.PtySys, std.sys.Fs, std.sys.Threads, std.sys.Clock, std.sys.Net, std.sys.ProcSys,
+    std.sys.Stdio, std.os.Libc, std.os.FdAtSys, amber.cgroup.Sys, amber.host.Native,
+} {
+    let serving: bool = true
+    while serving {
+        match accept_one(args.listener) {
+            .Ok(fd) => Daemon.serve_connection(args.daemon, move fd, args.started),
+            .Err(e) => {
+                std.sys.Stdio.eprintln("amber daemon: accept error: ${e}")
+                // Out of descriptors fails at once, every time.
+                std.time.sleep(std.time.millis(10))
+            }
+        }
+    }
+    accept_discard(move args)
+    0u32
+}
+
+priv fn admit_frame(m: amber.manager.SessionManager, session: str, bytes: Vec<u8>, mut carried: Vec<amber.input_queue.Notify>) -> u64 needs {
+    pty.PtySys, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.os.Libc,
+    std.os.FdAtSys, amber.cgroup.Sys, amber.host.Native,
+} fails { amber.Error } {
+    let taken: Result<amber.input_queue.Notify, std.NotFound> = try carried.pop()
+    let notify: Option<amber.input_queue.Notify> = match move taken {
+        .Ok(n) => .Some(move n),
+        .Err(_) => .None,
+    }
+    m.admit_input(session, bytes.view_of(), move notify)?
+}
+
+priv fn handle_frame(ctx: Ctx, mut input: InputWatch, move frame: amber.proto.Frame) needs {
+    pty.PtySys, std.sys.Fs, std.sys.Threads, std.sys.Clock, std.sys.Net, std.sys.Env, std.sys.Process, std.sys.ProcSys,
+    std.sys.Random, std.sys.Stdio, std.os.Libc, std.os.FdAtSys, amber.cgroup.Sys, amber.host.Native,
+} {
+    match move frame {
+        .Control(msg) => handle_control(ctx, move msg),
+        // Admitted to the pane's own bounded queue and done: the blocking pty
+        // write runs elsewhere, so one pane whose child stopped reading can't
+        // stall this connection's control frames or any other pane. A refused
+        // frame is rejected whole, and both a refusal and a late failure are
+        // reported as `Error` on this connection; no input byte is echoed.
+        .Data { session, bytes } => {
+            let notify: Option<amber.input_queue.Notify> = input.notify(ctx.conn, ctx.started)
+            let carried: Vec<amber.input_queue.Notify> = Vec.new_linear<amber.input_queue.Notify>()
+            if move notify is .Some(n) {
+                carried.push_linear(move n)
+            }
+            let admitted: Result<u64, amber.Error> = ctx.manager.with { m => try admit_frame(m, session, bytes, mut carried) }
+            carried.drain_with { move left => left.release() }
+            match admitted {
+                .Ok(_) => input.note_accepted(session),
+                .Err(e) => input.report_rejected(ctx.conn, ctx.started, session, e.message),
+            }
+        }
+        // Daemon to client only. Well formed and meaningless here.
+        .Backlog { session: _, bytes: _ } => {}
+    }
+}
+
+priv fn connection_loop(ctx: Ctx, mut input: InputWatch) needs {
+    pty.PtySys, std.sys.Fs, std.sys.Threads, std.sys.Clock, std.sys.Net, std.sys.Env, std.sys.Process, std.sys.ProcSys,
+    std.sys.Random, std.sys.Stdio, std.os.Libc, std.os.FdAtSys, amber.cgroup.Sys, amber.host.Native,
+} fails { amber.Error } {
+    let raw: i32 = ctx.conn.with { c => c.fd }
+    let decoder: amber.proto.Decoder = amber.proto.Decoder.new()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        loop {
+            let next: Option<amber.proto.Decoded> = decoder.next_decoded()?
+            let .Some(decoded) = move next else { break }
+            match move decoded {
+                .Frame(frame) => handle_frame(ctx, mut input, move frame),
+                // Forward compatibility: a newer client's new message. Framing
+                // is length prefixed and the frame is consumed, so log and
+                // skip, without a reply.
+                .UndecodableControl(e) => std.sys.Stdio.eprintln("amber daemon: skipping undecodable control frame: ${e.message}"),
+            }
+        }
+        chunk.clear()
+        match read_wait(raw, mut chunk, 8192u64) {
+            .Got { n: _ } => decoder.feed(chunk.view_of()),
+            .Ended => return,
+            .Failed { message } => fail amber.Error { message },
+        }
+    }
+}
+
+priv fn run_reader(move ctx: Ctx) needs {
+    pty.PtySys, std.sys.Fs, std.sys.Threads, std.sys.Clock, std.sys.Net, std.sys.Env, std.sys.Process, std.sys.ProcSys,
+    std.sys.Random, std.sys.Stdio, std.os.Libc, std.os.FdAtSys, amber.cgroup.Sys, amber.host.Native,
+} {
+    let input: InputWatch = InputWatch.new()
+    let ended: Result<(), amber.Error> = try connection_loop(ctx, mut input)
+    if ended is .Err(e) {
+        std.sys.Stdio.eprintln("amber daemon: connection error: ${e.message}")
+    }
+    input.close()
+    let id: u64 = ctx.conn.with { c => c.id }
+    ctx.daemon.with { d => d.end_connection(id) }
+    ctx.close()
+}
+
+/// Shuts the socket of a live connection, so that its reader ends it.
+pub fn Daemon.shut_connection(d: Daemon, id: u64) needs { std.os.Libc } {
+    d.connections.with { mut all =>
+        let list = all.view_linear()
+        for i in 0..list.len() {
+            list[i].with { s =>
+                if s.id == id {
+                    // Not under the write lock: a wedged write would hold it.
+                    s.conn.with { c => shut_socket(c.fd) }
+                }
+            }
+        }
+    }
+}

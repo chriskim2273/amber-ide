@@ -1,0 +1,21 @@
+namespace amber.cmd_run
+
+fn described(args: [str]) -> str {
+    match parse_run(args) {
+        .Some(run) => {
+            let slot: str = match run.slot {
+                .Some(n) => "$n",
+                .None => "-",
+            }
+            "${run.name} ${run.kind} $slot"
+        }
+        .None => "refused",
+    }
+}
+
+test "internal_run_accepts_explicit_slot_and_legacy_invocation" {
+    let explicit: Vec<str> = ["name", "--kind", "claude", "--slot", "7"]
+    assert described(explicit.view_of()) == "name claude 7"
+    let legacy: Vec<str> = ["name"]
+    assert described(legacy.view_of()) == "name claude -"
+}

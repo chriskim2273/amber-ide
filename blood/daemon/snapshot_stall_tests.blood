@@ -1,0 +1,123 @@
+/// A snapshot must not stop the user typing.
+///
+/// Measured on a live Rust daemon: every 10 s (the snapshot interval) input
+/// froze for ~3.5 s and then every queued keystroke landed at once, because the
+/// snapshot held the session table's lock across all of its work and `write`,
+/// the path an `Input` frame takes, needs that same lock.
+///
+/// The port of crates/amber/tests/snapshot_stall.rs, which calls the manager
+/// directly and so can't be run against a built daemon.
+namespace amber.daemon
+
+/// Generous: the point is to catch a multi-SECOND freeze, not to police jitter.
+const MAX_BLOCKED_MS: u64 = 400
+
+/// Blood deviation: the typing runs on the second thread and the snapshots on
+/// the test's own, because a snapshot needs services no second thread can have.
+priv linear struct Typist {
+    manager: std.sync.Shared<amber.manager.SessionManager>
+    stop: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+/// Types for four seconds and answers the worst stall, or the limit if a write
+/// failed.
+priv fn Typist.run(move t: Typist) -> u64 needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } {
+    let Typist { manager, stop } = move t
+    let worst: u64 = 0
+    let total: std.time.Timer = std.time.Timer.start()
+    while total.elapsed_ms() < 4000u64 {
+        let one: std.time.Timer = std.time.Timer.start()
+        let sent: Result<(), amber.Error> = manager.with { m => try m.write("amber-1-1-0-s0", std.bytes.of_str("x").view_of()) }
+        let waited: u64 = if sent is .Ok(_) { one.elapsed_ms() } else { MAX_BLOCKED_MS }
+        worst = std.num.max(worst, waited)
+        std.time.sleep(std.time.millis(10))
+    }
+    stop.with { f => f.store(true, .SeqCst) }
+    amber.manager.SessionManager.release(move manager)
+    stop.release_with { move v => let _ = v.into_inner() }
+    worst
+}
+
+priv fn pane(m: view std.sync.Shared<amber.manager.SessionManager>, name: str) -> bool needs {
+    pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, amber.host.Native, amber.cgroup.Sys,
+} {
+    let made: Result<std.sync.Shared<amber.pty.PtySession>, amber.Error> = m.with { x => try x.create(name, "/tmp", .Shell) }
+    match move made {
+        .Ok(session) => {
+            amber.pty.PtySession.release(move session)
+            true
+        }
+        .Err(_) => false,
+    }
+}
+
+priv fn quit<T: ?Discard>() -> T needs { std.sys.Process } {
+    std.sys.Process.exit(1)
+    quit<T>()
+}
+
+priv fn gap(ms: i64) needs { std.sys.Clock } {
+    std.time.sleep(std.time.millis(ms))
+}
+
+/// A manager with its pty thread. A test can't go on without them.
+priv fn hosted(dir: str, started: view std.sync.Sink<amber.crew.Started>) -> std.sync.Shared<amber.manager.SessionManager> needs { std.sys.Threads, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, amber.host.Native } {
+    let host: Result<amber.pty.PtyHost, amber.Error> = try amber.pty.PtyHost.start(started)
+    match move host {
+        .Ok(pty_host) => match try amber.manager.SessionManager.new(dir) {
+            .Ok(m) => std.sync.Shared.new(m.with_pty_host(move pty_host)),
+            .Err(_) => {
+                pty_host.release()
+                quit<std.sync.Shared<amber.manager.SessionManager>>()
+            }
+        },
+        .Err(_) => quit<std.sync.Shared<amber.manager.SessionManager>>(),
+    }
+}
+
+test "snapshot_does_not_block_input" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let temp_dir = std.test.TempDir.with_prefix("amber-stall")?
+            let dir: str = std.test.TempDir.keep(move temp_dir)
+            let rx: std.sync.Channel<amber.crew.Started> = std.sync.Channel.unbounded()
+            let sink = rx.sink()
+            let manager: std.sync.Shared<amber.manager.SessionManager> = hosted(dir, sink)
+            // Shell sessions are the ones a snapshot looks for an agent in.
+            let names: Vec<str> = ["amber-1-1-0-s0", "amber-1-1-1-s1", "amber-1-1-2-s2", "amber-1-1-3-s3"]
+            for i in 0..names.len() {
+                assert pane(manager, names[i])
+            }
+            let stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new(std.sync.Atomic.new(false))
+            let job: Typist = Typist { manager: manager.share(), stop: stop.share() }
+            let threads: Vec<std.sys.Thread<u64>> = Vec.new_linear<std.sys.Thread<u64>>()
+            match std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, { move j => j.run() }) {
+                .Ok(thread) => threads.push_linear(move thread),
+                .Err(e) => {
+                    let std.sys.Thread.SpawnError { arg, error: _ } = move e
+                    let _ = arg.run()
+                    assert false // could not start a thread
+                }
+            }
+            while (stop.with { f => !f.load(.SeqCst) }) {
+                let saved: Result<(), amber.Error> = manager.with { m => try m.snapshot() }
+                assert saved is .Ok(_)
+                // The real snapshot timer leaves a gap.
+                gap(100)
+            }
+            threads.drain_with { move thread => assert thread.join() < MAX_BLOCKED_MS } // a keystroke waited on the snapshot
+
+            for i in 0..names.len() {
+                let gone: Result<(), amber.Error> = manager.with { m => try m.remove(names[i]) }
+                assert gone is .Ok(_)
+            }
+            amber.manager.SessionManager.release(move manager)
+            stop.release_with { move v => let _ = v.into_inner() }
+            let members: Vec<amber.crew.Started> = []
+            assert amber.crew.join_all(rx, mut members, 20_000u64)
+            sink.release()
+            rx.release()
+            std.sys.Fs.remove_tree(dir)?
+        }
+    }
+}

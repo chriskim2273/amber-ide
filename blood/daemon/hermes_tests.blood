@@ -1,0 +1,40 @@
+namespace amber.hermes
+
+test "argv_never_uses_continue" {
+    let id = "20260827_091523_a1b2c3"
+    assert hermes_argv(.Fresh) == ["--yolo"]
+    assert hermes_argv(.Resume { id: id.clone() }) == ["--yolo", "--resume", id]
+}
+
+test "only_exact_documented_ids_can_resume" {
+    assert is_session_id("20260827_091523_a1b2c3")
+    assert is_session_id("20260827_091523_a1b2c3d4")
+    for id in ["latest", "title", "20260827_091523_a1b2", "20260827_091523_zzzzzz"] {
+        assert !is_session_id(id)
+    }
+}
+
+test "plugin_install_is_idempotent_and_scoped" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("amber-hermes")?
+        let home = std.r#test.TempDir.keep(move temp)
+        let other = std.path.join(home, "plugins/other.py")
+        std.sys.Fs.make_dir_all(std.path.join(home, "plugins"))?
+        std.sys.write_text(other, "keep")?
+        ensure_plugin_in(home)
+        ensure_plugin_in(home)
+        let dir = std.path.join(std.path.join(home, "plugins"), PLUGIN_NAME)
+        assert std.sys.Fs.read_text(std.path.join(dir, "plugin.yaml"))? == PLUGIN_MANIFEST
+        let init = std.sys.Fs.read_text(std.path.join(dir, "__init__.py"))?
+        assert init.contains("on_session_start") && init.contains("on_session_reset") && init.contains("AMBER_SESSION")
+        assert std.sys.Fs.read_text(other)? == "keep"
+    }
+}
+
+// supervisor.rs's test of the function kept here.
+test "hermes_resumes_an_exact_recorded_id_once" {
+    let id = "20260827_091523_a1b2c3"
+    assert select_hermes_start(.Some(id.clone()), 0) == HermesStart.Resume { id: id.clone() }
+    assert select_hermes_start(.Some(id.clone()), 1) == HermesStart.Fresh
+    assert select_hermes_start(.Some("latest"), 0) == HermesStart.Fresh
+}

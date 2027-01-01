@@ -1,0 +1,635 @@
+namespace amber.watchers
+
+/// A connected client end and the daemon's connection over the other end.
+priv linear struct Pair {
+    client: std.os.Fd
+    server: std.sync.Shared<Conn>
+}
+
+// No helper here fails: a `?` would leave the linear handles behind.
+priv fn pair(id: u64) -> Pair needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
+    let made = try std.sys.Unix.pair()
+    match move made {
+        .Ok(ends) => {
+            let (client, server) = move ends
+            Pair { client: move client, server: Conn.open(id, move server) }
+        }
+        .Err(_) => {
+            assert false // no socket pair
+            Pair { client: std.os.from_raw(-1i32), server: Conn.open(id, std.os.from_raw(-1i32)) }
+        }
+    }
+}
+
+priv fn raw_of(server: view std.sync.Shared<Conn>) -> i32 {
+    server.with { c => c.fd }
+}
+
+/// The client's end with its decoder.
+priv linear struct Client {
+    fd: std.os.Fd
+    decoder: amber.proto.Decoder
+}
+
+priv fn Client.new(move fd: std.os.Fd) -> Client needs { std.sys.Net } {
+    let set: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(fd, true)
+    assert set is .Ok(_)
+    Client { fd: move fd, decoder: amber.proto.Decoder.new() }
+}
+
+priv fn close_fd(move fd: std.os.Fd) needs { std.sys.Net } {
+    let _ = try std.sys.Net.close(move fd)
+}
+
+priv fn Client.close(move c: Client) needs { std.sys.Net } {
+    let Client { fd, decoder: _ } = move c
+    close_fd(move fd)
+}
+
+/// The next frame; `.None` on end of stream or after `limit_ms` of silence.
+priv fn Client.next(mut c: Client, limit_ms: u64) -> Option<amber.proto.Frame> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let timer: std.time.Timer = std.time.Timer.start()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        match try c.decoder.next_frame() {
+            .Ok(found) => {
+                if found is .Some(frame) {
+                    return .Some(frame)
+                }
+            }
+            .Err(_) => {
+                assert false // undecodable frame from the daemon
+            }
+        }
+        let elapsed: u64 = timer.elapsed_ms()
+        if elapsed >= limit_ms {
+            return .None
+        }
+        chunk.clear()
+        match try std.sys.Net.recv_upto(c.fd, mut chunk, 4096u64) {
+            .Ok(0) => return .None,
+            .Ok(_) => c.decoder.feed(chunk.view_of()),
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) {
+                    return .None
+                }
+                let borrowed = c.fd.borrow()
+                let _ = std.os.term_poll(borrowed.raw_fd(), std.os.POLLIN, (limit_ms - elapsed).to_i32())
+            }
+        }
+    }
+}
+
+priv fn Client.is_frame(mut c: Client, want: amber.proto.ControlMsg) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let got: Option<amber.proto.Frame> = c.next(2000u64)
+    match got {
+        .Some(frame) => frame == amber.proto.Frame.Control(want.clone()),
+        .None => false,
+    }
+}
+
+priv fn Client.is_silent(mut c: Client) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let got: Option<amber.proto.Frame> = c.next(300u64)
+    got is .None
+}
+
+/// Reads to the end of the stream, waiting at most 2 s for each piece.
+priv fn assert_eof(mut c: Client) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    loop {
+        let timer: std.time.Timer = std.time.Timer.start()
+        let got: Option<amber.proto.Frame> = c.next(2000u64)
+        if got is .None {
+            assert timer.elapsed_ms() < 2000u64 // watcher stayed connected after eviction
+            return
+        }
+    }
+}
+
+/// What the tests need to start and reap forwarder threads.
+priv linear struct Crew {
+    rx: std.sync.Channel<amber.crew.Started>
+    sink: std.sync.Sink<amber.crew.Started>
+    watchers: std.sync.Shared<Watchers>
+}
+
+priv fn Crew.new() -> Crew {
+    let rx: std.sync.Channel<amber.crew.Started> = std.sync.Channel.unbounded()
+    let sink = rx.sink()
+    Crew { rx: move rx, sink: move sink, watchers: std.sync.Shared.new(Watchers.new()) }
+}
+
+priv fn Crew.register(c: Crew, server: view std.sync.Shared<Conn>, grant: Grant) needs { std.sys.Threads, amber.host.Native, std.os.Libc, std.sys.Fs, std.sys.Stdio } {
+    Watchers.register(c.watchers, server, grant, c.sink)
+}
+
+priv fn Crew.count(c: Crew) -> u64 {
+    c.watchers.with { w => w.watcher_count() }
+}
+
+priv fn Crew.broadcast(c: Crew, msg: amber.proto.ControlMsg) {
+    c.watchers.with { w => w.broadcast(msg) }
+}
+
+/// Ends every forwarder and checks that all of them went.
+priv fn Crew.finish(move c: Crew) needs { amber.host.Native, std.sys.Clock, std.os.Libc } {
+    let Crew { rx, sink, watchers } = move c
+    watchers.with { w => w.clear() }
+    let members: Vec<amber.crew.Started> = []
+    assert amber.crew.join_all(rx, mut members, 20_000u64)
+    sink.release()
+    rx.release()
+    Watchers.release(move watchers)
+}
+
+priv fn hang_up(move server: std.sync.Shared<Conn>) needs { std.os.Libc, amber.host.Native } {
+    server.with { c => c.close() }
+    Conn.release(move server)
+}
+
+priv fn removed(names: Vec<str>) -> amber.proto.ControlMsg {
+    amber.proto.ControlMsg.SessionsChanged { added: [], removed: names.clone() }
+}
+
+/// Polls `cond` for at most `limit_ms`.
+priv fn wait_until(limit_ms: u64, cond: || -> bool from { cond }) -> bool needs { std.sys.Clock } {
+    let timer: std.time.Timer = std.time.Timer.start()
+    while !cond() {
+        if timer.elapsed_ms() > limit_ms {
+            return false
+        }
+        std.time.sleep(std.time.millis(20))
+    }
+    true
+}
+
+/// Fills the send buffer of `raw` (peer not reading), so that the next write
+/// on it wedges.
+priv fn saturate(raw: i32) needs { std.sys.Net, std.os.Libc } {
+    let junk: std.bytes.Bytes = std.bytes.Bytes.from_vec(Vec.filled(8192u64, 0u8))
+    for _ in 0..100_000u64 {
+        let fd: std.os.Fd = std.os.from_raw(raw)
+        let sent: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(fd, junk, 0u64)
+        let _ = std.os.into_raw(move fd)
+        match sent {
+            .Ok(_) => {}
+            .Err(e) => {
+                assert e.kind is .WouldBlock // saturating write failed
+                return
+            }
+        }
+    }
+    assert false // the socket never filled
+}
+
+priv fn one_session(name: str) -> amber.proto.SessionInfo {
+    amber.proto.SessionInfo {
+        branch: .None,
+        name: name.clone(),
+        cwd: "/tmp",
+        kind: "shell",
+        alive: true,
+        updated: 0u64,
+        title: .None,
+        run_state: .None,
+        claude_id: .None,
+        cols: 80u16,
+        rows: 24u16,
+        slot: 0u32,
+        protected: false,
+        memory_limit_kb: 0u64,
+        memory_limit_custom: false,
+        paused: .None,
+    }
+}
+
+// Hold the snapshot builder after registration. A concurrent delta must queue
+// behind the initial full set, not overtake it on the forwarder and make the
+// client overwrite a newer state as stale.
+test "initial_snapshot_precedes_delta_queued_while_it_is_built" {
+    provide { std.sys.Host, std.os.Libc } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let crew: Crew = Crew.new()
+            let Pair { client, server } = pair(1u64)
+            let client: Client = Client.new(move client)
+            let delta: amber.proto.ControlMsg = removed(["before"])
+            // The callback runs where Rust holds the builder: registered, with
+            // no registry lock, the initial set not yet queued.
+            Watchers.register_sessions(crew.watchers, server, crew.sink, { =>
+                crew.broadcast(delta)
+                let all: Vec<amber.proto.SessionInfo> = [one_session("before")]
+                move all
+            })
+
+            let first: Option<amber.proto.Frame> = client.next(2000u64)
+            let has_before: bool = match first {
+                .Some(.Control(.Sessions { sessions })) => sessions.len() == 1u64 && sessions[0].name == "before",
+                _ => false,
+            }
+            assert has_before
+            assert client.is_frame(delta)
+            crew.finish()
+            hang_up(move server)
+            client.close()
+        }
+    }
+}
+
+test "pressure_watcher_snapshot_precedes_delta_queued_while_it_is_built" {
+    provide { std.sys.Host, std.os.Libc } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let crew: Crew = Crew.new()
+            let Pair { client, server } = pair(1u64)
+            let client: Client = Client.new(move client)
+            crew.register(server, .Pressure { version: 1u16 })
+            let delta: amber.proto.ControlMsg = removed(["after"])
+            Watchers.register_sessions(crew.watchers, server, crew.sink, { =>
+                crew.broadcast(delta)
+                let all: Vec<amber.proto.SessionInfo> = []
+                move all
+            })
+
+            assert client.is_frame(amber.proto.ControlMsg.Sessions { sessions: [] })
+            assert client.is_frame(delta)
+            crew.finish()
+            hang_up(move server)
+            client.close()
+        }
+    }
+}
+
+// Sending ResourcePressure to a version-1 strict decoder would make it
+// disconnect. Version 2 explicitly opts into the additive event.
+test "resource_pressure_is_delivered_only_to_version_two_watchers" {
+    provide { std.sys.Host, std.os.Libc } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let crew: Crew = Crew.new()
+            let Pair { client: c1, server: version_one } = pair(1u64)
+            let Pair { client: c2, server: version_two } = pair(2u64)
+            let one: Client = Client.new(move c1)
+            let two: Client = Client.new(move c2)
+            crew.register(version_one, .Pressure { version: 1u16 })
+            crew.register(version_two, .Pressure { version: 2u16 })
+
+            let memory: amber.proto.ControlMsg = amber.proto.ControlMsg.MemoryPressure {
+                level: "critical",
+                current_kb: 7_000_000u64,
+                budget_kb: 8_000_000u64,
+                blocked: false,
+            }
+            let resource: amber.proto.ControlMsg = amber.proto.ControlMsg.ResourcePressure {
+                level: .Critical,
+                causes: [amber.proto.ResourcePressureCause.Cpu],
+                blocked: false,
+            }
+            crew.watchers.with { w => w.broadcast_pressure(memory) }
+            crew.watchers.with { w => w.broadcast_resource_pressure(resource) }
+
+            assert one.is_frame(memory)
+            assert one.is_silent() // version-1 watcher received ResourcePressure
+            assert two.is_frame(memory)
+            assert two.is_frame(resource)
+            crew.finish()
+            hang_up(move version_one)
+            hang_up(move version_two)
+            one.close()
+            two.close()
+        }
+    }
+}
+
+test "only_opted_in_clients_receive_guard_events" {
+    provide { std.sys.Host, std.os.Libc } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let crew: Crew = Crew.new()
+            let Pair { client: c1, server: plain } = pair(1u64)
+            let Pair { client: c2, server: guard } = pair(2u64)
+            let plain_client: Client = Client.new(move c1)
+            let guard_client: Client = Client.new(move c2)
+            crew.register(plain, .Sessions)
+            crew.register(guard, .Guard { version: 1u16 })
+
+            let event: amber.proto.ControlMsg = amber.proto.ControlMsg.MemoryGuard {
+                kind: .JobKilled,
+                name: .Some("s"),
+                job: .None,
+                limit_kb: 0u64,
+                suggested_limit_kb: 0u64,
+                at: 0u64,
+            }
+            crew.watchers.with { w => w.broadcast_guard(event) }
+            assert guard_client.is_frame(event)
+
+            // The next thing the plain watcher sees is an ordinary event, so it
+            // was never sent the guard event and is still connected.
+            let delta: amber.proto.ControlMsg = removed(["x"])
+            crew.broadcast(delta)
+            assert plain_client.is_frame(delta)
+            assert crew.count() == 2u64
+            crew.finish()
+            hang_up(move plain)
+            hang_up(move guard)
+            plain_client.close()
+            guard_client.close()
+        }
+    }
+}
+
+test "pi_events_are_delivered_only_to_explicit_pi_watchers" {
+    provide { std.sys.Host, std.os.Libc } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let crew: Crew = Crew.new()
+            let Pair { client: c1, server: legacy } = pair(1u64)
+            let Pair { client: c2, server: pi } = pair(2u64)
+            let legacy_client: Client = Client.new(move c1)
+            let pi_client: Client = Client.new(move c2)
+            crew.register(legacy, .Sessions)
+            crew.register(pi, .Pi { version: 1u16 })
+
+            let event: amber.proto.ControlMsg = amber.proto.ControlMsg.PiEvent {
+                name: "amber-1-1-0-pi",
+                seq: 1u64,
+                event: "{\"kind\":\"snapshot\"}",
+            }
+            let status: amber.proto.ControlMsg = amber.proto.ControlMsg.PiBridgeStatus {
+                name: "amber-1-1-0-pi",
+                available: true,
+            }
+            crew.watchers.with { w => w.broadcast_pi(event) }
+            crew.watchers.with { w => w.broadcast_pi(status) }
+
+            assert legacy_client.is_silent() // legacy watcher received Pi event
+            assert pi_client.is_frame(event)
+            assert pi_client.is_frame(status)
+            crew.finish()
+            hang_up(move legacy)
+            hang_up(move pi)
+            legacy_client.close()
+            pi_client.close()
+        }
+    }
+}
+
+test "repeat_session_watch_snapshot_precedes_later_delta" {
+    provide { std.sys.Host, std.os.Libc } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let crew: Crew = Crew.new()
+            let Pair { client, server } = pair(1u64)
+            let client: Client = Client.new(move client)
+            crew.register(server, .Sessions)
+            let delta: amber.proto.ControlMsg = removed(["after"])
+            Watchers.register_sessions(crew.watchers, server, crew.sink, { =>
+                crew.broadcast(delta)
+                let all: Vec<amber.proto.SessionInfo> = []
+                move all
+            })
+
+            assert client.is_frame(amber.proto.ControlMsg.Sessions { sessions: [] })
+            assert client.is_frame(delta)
+            crew.finish()
+            hang_up(move server)
+            client.close()
+        }
+    }
+}
+
+test "broadcast_reaches_live_watchers_and_prunes_dropped_ones" {
+    provide { std.sys.Host, std.os.Libc } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let crew: Crew = Crew.new()
+            let Pair { client: ca, server: wa } = pair(1u64)
+            let Pair { client: cb, server: wb } = pair(2u64)
+            let client_a: Client = Client.new(move ca)
+            let client_b: Client = Client.new(move cb)
+            crew.register(wa, .Sessions)
+            crew.register(wb, .Sessions)
+
+            let msg: amber.proto.ControlMsg = removed(["x"])
+            crew.broadcast(msg)
+            assert client_a.is_frame(msg)
+            assert client_b.is_frame(msg)
+
+            // Close watcher B's connection: its forwarder ends on its next
+            // write and a later broadcast finds it gone.
+            hang_up(move wb)
+            let msg2: amber.proto.ControlMsg = removed(["y"])
+            crew.broadcast(msg2)
+            assert client_a.is_frame(msg2)
+            let msg3: amber.proto.ControlMsg = removed(["z"])
+            assert wait_until(5000u64, { =>
+                crew.broadcast(msg3)
+                crew.count() == 1u64
+            }) // dropped watcher pruned
+            crew.finish()
+            hang_up(move wa)
+            client_a.close()
+            client_b.close()
+        }
+    }
+}
+
+// A full queue while the initial barrier is held drops a delta. The client must
+// be disconnected, not left subscribed without that delta.
+test "queue_full_behind_initial_snapshot_evicts_and_closes_the_client" {
+    provide { std.sys.Host, std.os.Libc } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let crew: Crew = Crew.new()
+            let Pair { client, server } = pair(1u64)
+            let client: Client = Client.new(move client)
+            Watchers.register_sessions(crew.watchers, server, crew.sink, { =>
+                for index in 0..=WATCHER_QUEUE_DEPTH {
+                    crew.broadcast(removed(["$index"]))
+                }
+                assert crew.count() == 0u64 // full queue must evict watcher
+                let all: Vec<amber.proto.SessionInfo> = []
+                move all
+            })
+            assert_eof(mut client)
+            assert crew.count() == 0u64
+            crew.finish()
+            hang_up(move server)
+            client.close()
+        }
+    }
+}
+
+// The guardian's per-session sweep is one tight `broadcast` loop. The forwarder
+// is held on the initial-snapshot barrier, so nothing drains the queue. This
+// 64-stat sweep must leave the watcher registered.
+test "memory_stat_sweep_fits_without_evicting_a_blocked_forwarder" {
+    provide { std.sys.Host, std.os.Libc } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let crew: Crew = Crew.new()
+            let Pair { client, server } = pair(1u64)
+            Watchers.register_sessions(crew.watchers, server, crew.sink, { =>
+                for index in 0..64u64 {
+                    crew.broadcast(amber.proto.ControlMsg.MemoryStat { name: "s$index", rss_kb: 1024u64, growing: false })
+                }
+                assert crew.count() == 1u64 // a 64-stat sweep must not evict
+                let all: Vec<amber.proto.SessionInfo> = []
+                move all
+            })
+            crew.finish()
+            hang_up(move server)
+            close_fd(move client)
+        }
+    }
+}
+
+// Repeating WatchSessions is an Initial queue write too. If it cannot fit behind
+// the held snapshot, the client must reconnect for a full resync rather than
+// remain connected with no watcher entry.
+test "repeat_initial_snapshot_with_full_queue_evicts_and_closes_the_client" {
+    provide { std.sys.Host, std.os.Libc } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let crew: Crew = Crew.new()
+            let Pair { client, server } = pair(1u64)
+            let client: Client = Client.new(move client)
+            Watchers.register_sessions(crew.watchers, server, crew.sink, { =>
+                for index in 0..WATCHER_QUEUE_DEPTH {
+                    crew.broadcast(removed(["$index"]))
+                }
+                Watchers.register_sessions(crew.watchers, server, crew.sink, { =>
+                    assert false // full repeat must not build a snapshot
+                    let none: Vec<amber.proto.SessionInfo> = []
+                    move none
+                })
+                assert crew.count() == 0u64 // full repeat must evict watcher
+                let all: Vec<amber.proto.SessionInfo> = []
+                move all
+            })
+            assert_eof(mut client)
+            assert crew.count() == 0u64
+            crew.finish()
+            hang_up(move server)
+            client.close()
+        }
+    }
+}
+
+// One watcher whose peer never reads must not block broadcast() and must not
+// delay delivery to a healthy watcher. Registered first so that a blocking
+// implementation wedges before reaching the healthy one.
+test "wedged_watcher_does_not_block_broadcast_or_starve_healthy_watcher" {
+    provide { std.sys.Host, std.os.Libc } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let crew: Crew = Crew.new()
+            let Pair { client: peer, server: wedged } = pair(1u64)
+            let Pair { client: healthy_peer, server: healthy } = pair(2u64)
+            let healthy_client: Client = Client.new(move healthy_peer)
+            saturate(raw_of(wedged))
+            crew.register(wedged, .Sessions)
+            crew.register(healthy, .Sessions)
+
+            let msg: amber.proto.ControlMsg = removed(["x"])
+            let timer: std.time.Timer = std.time.Timer.start()
+            crew.broadcast(msg)
+            assert timer.elapsed_ms() < 5000u64 // broadcast blocked on a wedged watcher
+            assert healthy_client.is_frame(msg) // healthy watcher starved
+            crew.finish()
+            hang_up(move wedged)
+            hang_up(move healthy)
+            close_fd(move peer)
+            healthy_client.close()
+        }
+    }
+}
+
+// A watcher that stays wedged past the bounded grace must be dropped from the
+// registry. Losing its subscription is acceptable; a blocked thread is not.
+test "persistently_wedged_watcher_is_evicted_from_registry" {
+    provide { std.sys.Host, std.os.Libc } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let crew: Crew = Crew.new()
+            let Pair { client: peer, server: wedged } = pair(1u64)
+            let Pair { client: healthy_peer, server: healthy } = pair(2u64)
+            let healthy_client: Client = Client.new(move healthy_peer)
+            saturate(raw_of(wedged))
+            crew.register(wedged, .Pressure { version: 1u16 })
+            crew.register(healthy, .Pressure { version: 1u16 })
+            assert crew.count() == 2u64
+
+            for current_kb in 0..=WATCHER_QUEUE_DEPTH {
+                let msg: amber.proto.ControlMsg = amber.proto.ControlMsg.MemoryPressure {
+                    level: "critical",
+                    current_kb,
+                    budget_kb: 100u64,
+                    blocked: false,
+                }
+                crew.watchers.with { w => w.broadcast_pressure(msg) }
+                assert healthy_client.is_frame(msg)
+            }
+            assert wait_until(15_000u64, { => crew.count() == 1u64 }) // never evicted
+            crew.finish()
+            hang_up(move wedged)
+            hang_up(move healthy)
+            close_fd(move peer)
+            healthy_client.close()
+        }
+    }
+}
+
+// The wedged watcher's write lock is shared with its connection's control
+// replies: a wedged forwarder may delay another thread on it only briefly.
+test "wedged_watchers_shared_writer_mutex_is_released_within_bounded_time" {
+    provide { std.sys.Host, std.os.Libc } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let crew: Crew = Crew.new()
+            let Pair { client: peer, server: wedged } = pair(1u64)
+            saturate(raw_of(wedged))
+            crew.register(wedged, .Sessions)
+            crew.broadcast(removed([]))
+
+            // The forwarder gets to the write.
+            assert wait_until(5000u64, { =>
+                wedged.with { c =>
+                    let free: Option<u8> = c.out.try_with { mut closed => closed }
+                    free is .None
+                }
+            })
+            let timer: std.time.Timer = std.time.Timer.start()
+            wedged.with { c => c.out.with { mut closed => closed += 0u8 } }
+            assert timer.elapsed_ms() < 10_000u64 // write lock held beyond the bounded write timeout
+            crew.finish()
+            hang_up(move wedged)
+            close_fd(move peer)
+        }
+    }
+}
+
+test "vanished_watcher_is_removed_before_reconnect_merges_capabilities" {
+    provide { std.sys.Host, std.os.Libc } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let crew: Crew = Crew.new()
+            let Pair { client: old_peer, server: old } = pair(1u64)
+            crew.register(old, .Sessions)
+            hang_up(move old)
+
+            // Wake the forwarder so that it observes the closed connection.
+            crew.broadcast(removed([]))
+            assert wait_until(5000u64, { => crew.count() == 0u64 }) // stale registry entry
+
+            let Pair { client, server: reconnect } = pair(2u64)
+            let peer: Client = Client.new(move client)
+            crew.register(reconnect, .Sessions)
+            crew.register(reconnect, .Pressure { version: 1u16 })
+            assert crew.count() == 1u64 // one live connection gets one merged entry
+
+            let sessions: amber.proto.ControlMsg = removed(["reconnected"])
+            crew.broadcast(sessions)
+            assert peer.is_frame(sessions)
+
+            let pressure: amber.proto.ControlMsg = amber.proto.ControlMsg.MemoryPressure {
+                level: "warning",
+                current_kb: 80u64,
+                budget_kb: 100u64,
+                blocked: false,
+            }
+            crew.watchers.with { w => w.broadcast_pressure(pressure) }
+            assert peer.is_frame(pressure)
+            crew.finish()
+            hang_up(move reconnect)
+            close_fd(move old_peer)
+            peer.close()
+        }
+    }
+}

@@ -1,0 +1,120 @@
+//! Pure rules for a pane's hard memory limit: the default, the swap cap that
+//! always goes with it, what a user may ask for, and how strongly jobs are
+//! marked to die before the agent. No I/O.
+namespace amber.pane_limit
+
+const MIB: u64 = 1024
+const GIB: u64 = 1048576
+const MIN_DEFAULT_KB: u64 = 2097152
+/// Smallest limit a user may set. Below this an agent can't even start.
+pub const MIN_EXPLICIT_KB: u64 = 524288
+
+/// A quarter of RAM, rounded to the nearest GiB, never under 2 GiB.
+pub fn default_pane_max_kb(physical_kb: u64) -> u64 {
+    let quarter = physical_kb / 4
+    // A quarter is at most u64::MAX / 4, so this can't overflow.
+    std.num.max((quarter + GIB / 2) / GIB * GIB, MIN_DEFAULT_KB)
+}
+
+/// Swap allowed on top of the limit. Without a cap the kernel swaps instead of
+/// killing, and the pane stalls the machine rather than being stopped.
+pub fn swap_max_kb(limit_kb: u64) -> u64 {
+    limit_kb / 8
+}
+
+/// Where the kernel starts slowing the pane down, a sliver below its limit.
+///
+/// Without it, a job that writes a file quickly fills the limit with unsaved
+/// data before the kernel starts saving it, and something is killed although
+/// nothing leaked. It must stay a sliver: the kernel's delay grows with the
+/// square of how far a pane is into the zone.
+pub fn slow_down_kb(limit_kb: u64) -> u64 {
+    std.u64.saturating_sub(limit_kb, std.num.clamp(limit_kb / 64, 16 * MIB, 32 * MIB))
+}
+
+/// The most a user may give one pane: 75% of RAM, in whole MiB.
+pub fn largest_pane_limit_kb(physical_kb: u64) -> u64 {
+    std.u64.saturating_mul(physical_kb / 4, 3) / MIB * MIB
+}
+
+/// `1.2 GiB` or `340 MiB`, the one way memory sizes are written for people.
+pub fn format_memory(kb: u64) -> str {
+    if kb < GIB {
+        "${kb / MIB} MiB"
+    } else {
+        let gib: f64 = kb.to_f64() / 1048576.0
+        "${std.text.fmt_f64_fixed_ties_even(gib, 1)} GiB"
+    }
+}
+
+@derive(Eq, Copy)
+pub enum LimitError {
+    TooSmall { min_kb: u64 }
+    TooLarge { max_kb: u64 }
+    BelowCurrentUse { current_kb: u64 }
+}
+
+impl std.Show for LimitError {
+    fn show(x: LimitError, mut out: str) {
+        let text: str = match x {
+            .TooSmall { min_kb } => "the smallest limit is ${format_memory(min_kb)}",
+            .TooLarge { max_kb } => "the largest limit on this machine is ${format_memory(max_kb)}",
+            .BelowCurrentUse { current_kb } => "this pane is using ${format_memory(current_kb)} now, so a lower limit would kill something",
+        }
+        out.push(text)
+    }
+}
+
+/// Check a limit the user asked for. Lowering it below what the pane already
+/// uses is refused, because the kernel would kill a job at once.
+pub fn validate_pane_limit_kb(requested_kb: u64, physical_kb: u64, current_kb: u64) -> u64 fails { LimitError } {
+    let max_kb = largest_pane_limit_kb(physical_kb)
+    if requested_kb > max_kb {
+        fail .TooLarge { max_kb }
+    }
+    if requested_kb < MIN_EXPLICIT_KB {
+        fail .TooSmall { min_kb: MIN_EXPLICIT_KB }
+    }
+    if requested_kb < current_kb {
+        fail .BelowCurrentUse { current_kb }
+    }
+    requested_kb
+}
+
+/// The limit every pane gets unless the user chose one for it. `None` when pane
+/// limits are switched off or the machine's memory can't be read.
+pub fn configured_pane_max_kb(config: amber.state.MemoryConfig, physical_kb: Option<u64>) -> Option<u64> {
+    if !config.pane_limit {
+        return .None
+    }
+    let .Some(physical) = physical_kb else {
+        return .None
+    }
+    match config.normalized().pane_max_mb {
+        .Some(mb) => .Some(std.num.min(std.u64.saturating_mul(mb, MIB), largest_pane_limit_kb(physical))),
+        .None => .Some(default_pane_max_kb(physical)),
+    }
+}
+
+/// What "Raise limit" offers after a kill: double, up to the largest allowed.
+pub fn suggested_limit_kb(limit_kb: u64, physical_kb: u64) -> Option<u64> {
+    let raised = std.num.min(std.u64.saturating_mul(limit_kb, 2), largest_pane_limit_kb(physical_kb))
+    if raised > limit_kb {
+        .Some(raised)
+    } else {
+        .None
+    }
+}
+
+/// Kill priority for a job so that Linux picks it before the agent, even when
+/// the agent is the largest single process. Kept as small as works, because the
+/// same number counts when the whole machine runs out of memory.
+pub fn job_oom_score_adj(agent_adj: i32, agent_rss_kb: u64, limit_kb: u64) -> i32 {
+    let margin: u64 = if limit_kb == 0 {
+        600
+    } else {
+        std.num.clamp(std.u64.saturating_mul(agent_rss_kb, 1250) / limit_kb, 100, 600)
+    }
+    // Saturating: the adjustment is read from /proc.
+    std.num.min(std.i32.saturating_add(agent_adj, margin.to_i32()), 1000)
+}

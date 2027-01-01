@@ -1,0 +1,705 @@
+//! Agent plan-quota collection.
+//!
+//! Three real sources, two honest absences:
+//! - **claude**: `GET https://api.anthropic.com/api/oauth/usage` with the
+//!   user's own stored OAuth token, the call `/usage` makes. HTTPS happens by
+//!   invoking `curl`, never by linking a TLS stack.
+//! - **codex**: live `account/rateLimits/read` through its local app-server
+//!   (`amber.codex_usage`). The rollout reader is diagnostic only: production
+//!   never calls stale logs a live quota.
+//! - **antigravity**: `POST .../v1internal:retrieveUserQuotaSummary` with the
+//!   user's own pi OAuth token.
+//! - **grok**, **muse**: nothing exists to read. They get rows that say so.
+//!
+//! OAuth tokens are read per poll, passed only as a `curl` argv element, and
+//! never logged, persisted, or placed in any frame. Amber never refreshes them:
+//! minting or rotating a credential as a side effect of a read-only status poll
+//! is a mistake.
+namespace amber.usage
+
+/// What the collectors need from an external command.
+pub struct RunOutput {
+    pub ok: bool
+    /// Human description of a failure ("exit status: 6"), for `detail`.
+    pub status: str
+    pub stdout: str
+}
+
+priv const CLAUDE_USAGE_URL: str = "https://api.anthropic.com/api/oauth/usage"
+priv const ANTIGRAVITY_QUOTA_URL: str = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
+/// The backend's User-Agent gate keys on the `antigravity` prefix.
+priv const ANTIGRAVITY_USER_AGENT: str = "antigravity/amber-quota"
+priv const CURL_TIMEOUT_SECS: str = "5"
+/// Marker curl appends via `-w` so the HTTP status survives the stdout-only
+/// runner seam. Always its own final line; a body without one (test fixtures)
+/// is treated as 200.
+priv const HTTP_MARKER: str = "__amber_http:"
+priv const RATE_LIMIT_DETAIL: str = "usage rate-limited — backing off for 10 min"
+
+/// An optional sign and decimal digits, as Rust's `str::parse::<i64>` reads
+/// `s[a..b]`. Works on bytes, so no range can cut a character.
+priv fn int_in(s: str, a: u64, b: u64) -> Option<i64> {
+    if a >= b || b > s.len() {
+        return .None
+    }
+    let at = a
+    let negative = s.byte(a) == '-'
+    if negative || s.byte(a) == '+' {
+        at += 1
+    }
+    if at >= b {
+        return .None
+    }
+    let value: i64 = 0
+    while at < b {
+        let c = s.byte(at)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        let digit = (c - '0').to_i64()
+        // Accumulate below zero: i64::MIN has no positive twin.
+        if value < -922337203685477580 || (value == -922337203685477580 && digit > 8) {
+            return .None
+        }
+        value = value * 10 - digit
+        at += 1
+    }
+    if negative {
+        .Some(value)
+    } else if value == std.i64.MIN {
+        .None
+    } else {
+        .Some(0 - value)
+    }
+}
+
+/// Split the `-w` status marker off curl's stdout. `None` means the producer
+/// predates the marker and is treated as 200.
+priv fn split_status(stdout: str) -> (str, Option<u16>) {
+    let n = stdout.len()
+    let at = n
+    while at > 0 {
+        at -= 1
+        if stdout.byte(at) == '\n' {
+            let last: str = stdout[at + 1..n].clone()
+            if !last.starts_with(HTTP_MARKER) {
+                break
+            }
+            let status: Option<u16> = match int_in(last, HTTP_MARKER.len(), last.len()) {
+                .Some(v) => if last.byte(HTTP_MARKER.len()) != '-' && v >= 0 && v <= 65535 {
+                    .Some(v.to_u16())
+                } else {
+                    .None
+                },
+                .None => .None,
+            }
+            return (stdout[0..at].clone(), status)
+        }
+    }
+    (stdout.clone(), .None)
+}
+
+priv fn json_of(bytes: [u8]) -> Result<amber.json.Value, str> {
+    match (try amber.json.parse(bytes)) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(e.message.clone()),
+    }
+}
+
+priv fn text_of(v: amber.json.Value, key: str) -> Option<str> {
+    match v.get(key) {
+        .Some(found) => found.as_str(),
+        .None => .None,
+    }
+}
+
+/// serde's `as_f64`: any number.
+priv fn float_of(v: amber.json.Value, key: str) -> Option<f64> {
+    match v.get(key) {
+        .Some(.Number { text }) => {
+            let n: Option<f64> = try std.num.parse_f64(text)
+            n
+        }
+        _ => .None,
+    }
+}
+
+/// serde's `as_i64`: an integer that fits, never a float.
+priv fn int_of(v: amber.json.Value, key: str) -> Option<i64> {
+    match v.get(key) {
+        .Some(.Number { text }) => int_in(text, 0, text.len()),
+        _ => .None,
+    }
+}
+
+priv fn present(v: amber.json.Value, key: str) -> Option<amber.json.Value> {
+    match v.get(key) {
+        .Some(.Null) => .None,
+        other => other,
+    }
+}
+
+priv fn items_of(v: amber.json.Value, key: str) -> Vec<amber.json.Value> {
+    match v.get(key) {
+        .Some(.List { items }) => items.clone(),
+        _ => [],
+    }
+}
+
+/// The server's own one-line apology, when it offers one. The token is redacted
+/// defensively even though the server never echoes it.
+priv fn server_message(body: str, token: str) -> Option<str> {
+    let parsed: Result<amber.json.Value, str> = json_of(body)
+    let v: amber.json.Value = match move parsed {
+        .Ok(v) => move v,
+        .Err(_) => return .None,
+    }
+    let nested: Option<amber.json.Value> = match v.get("error") {
+        .Some(error) => error.get("message"),
+        .None => .None,
+    }
+    let found: Option<amber.json.Value> = match move nested {
+        .Some(m) => .Some(m),
+        .None => v.get("message"),
+    }
+    let message: str = match move found {
+        .Some(m) => match m.as_str() {
+            .Some(s) => s,
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    let short: str = ""
+    let at: u64 = 0
+    let taken: u64 = 0
+    while at < message.len() && taken < 140 {
+        let decoded = std.text.decode_char(message, at)
+        let c: u32 = decoded.c
+        if amber.is_control(c) {
+            short.push(" ")
+        } else {
+            std.text.push_char(mut short, decoded.c)
+        }
+        at += decoded.len
+        taken += 1
+    }
+    let redacted: str = if token.is_empty() { short.clone() } else { short.replace(token, "[REDACTED]") }
+    let trimmed: str = amber.trim_white_space(redacted)
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
+
+priv fn followed_dir(path: str) -> bool needs { std.sys.Fs } {
+    let found: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    match move found {
+        .Ok(st) => st.kind is .Dir,
+        .Err(_) => false,
+    }
+}
+
+priv fn dir_from_env(variable: str, under_home: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var(variable) is .Some(dir) {
+        if followed_dir(dir) {
+            return .Some(dir.clone())
+        }
+    }
+    match amber.platform.user_home() {
+        .Some(home) => .Some(std.path.join(home, under_home)),
+        .None => .None,
+    }
+}
+
+/// `$CLAUDE_CONFIG_DIR` when it is an existing directory, else `~/.claude`.
+pub fn claude_config_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    dir_from_env("CLAUDE_CONFIG_DIR", ".claude")
+}
+
+/// `$PI_AGENT_DIR` when it is an existing directory, else `~/.pi/agent`, where
+/// pi keeps `auth.json`.
+pub fn pi_agent_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    dir_from_env("PI_AGENT_DIR", ".pi/agent")
+}
+
+/// Trailing `Z` / `+HH:MM` / `-HH:MM` as seconds to subtract.
+priv fn parse_utc_offset(s: str) -> i64 {
+    // Rust panics when byte 19 is inside a character; there is no offset then.
+    if s.len() < 19 || !s.is_char_boundary(19) {
+        return 0
+    }
+    let at = s.len()
+    loop {
+        if at <= 19 {
+            return 0
+        }
+        at -= 1
+        if s.byte(at) == '+' || s.byte(at) == '-' {
+            break
+        }
+    }
+    let sign: i64 = if s.byte(at) == '-' { -1 } else { 1 }
+    let start = at + 1
+    let colon = start
+    while colon < s.len() && s.byte(colon) != ':' {
+        colon += 1
+    }
+    let hours: i64 = int_in(s, start, colon) ?? 0
+    let minutes: i64 = if colon < s.len() { int_in(s, colon + 1, s.len()) ?? 0 } else { 0 }
+    // A release build of Rust wraps here.
+    sign.wrapping_mul(hours.wrapping_mul(3600).wrapping_add(minutes.wrapping_mul(60)))
+}
+
+/// Parse an RFC3339 timestamp to unix seconds. Accepts `...+00:00` and `...Z`,
+/// with or without fractional seconds.
+priv fn rfc3339_to_unix(s: str) -> Option<i64> {
+    if s.len() < 19 {
+        return .None
+    }
+    let y: i64 = int_in(s, 0, 4)?
+    let mo: i64 = int_in(s, 5, 7)?
+    let d: i64 = int_in(s, 8, 10)?
+    let h: i64 = int_in(s, 11, 13)?
+    let mi: i64 = int_in(s, 14, 16)?
+    let sec: i64 = int_in(s, 17, 19)?
+    if mo < 1 || mo > 12 || d < 1 || d > 31 {
+        return .None
+    }
+    // Days from civil (Howard Hinnant's algorithm): exact.
+    let y2: i64 = if mo <= 2 { y - 1 } else { y }
+    let era: i64 = (if y2 >= 0 { y2 } else { y2 - 399 }) / 400
+    let yoe: i64 = y2 - era * 400
+    let mp: i64 = (mo + 9) % 12
+    let doy: i64 = (153 * mp + 2) / 5 + d - 1
+    let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days: i64 = era * 146097 + doe - 719468
+    let local: i64 = days * 86400 + h * 3600 + mi * 60 + sec
+    .Some(local.wrapping_sub(parse_utc_offset(s)))
+}
+
+priv fn resets_of(v: amber.json.Value, key: str) -> Option<i64> {
+    match text_of(v, key) {
+        .Some(text) => rfc3339_to_unix(text),
+        .None => .None,
+    }
+}
+
+priv fn gauge(kind: str, label: str, percent: f64, resets_at: Option<i64>, now: i64) -> amber.proto.Gauge {
+    let stale: bool = match resets_at {
+        .Some(r) => r <= now,
+        .None => false,
+    }
+    amber.proto.Gauge { kind: kind.clone(), label: label.clone(), percent, resets_at, stale }
+}
+
+/// Map a provider window group to amber's short label.
+priv fn label_for(group: str, kind: str) -> str {
+    if group == "session" {
+        "5h window"
+    } else if group == "weekly" {
+        "weekly"
+    } else {
+        kind.clone()
+    }
+}
+
+priv fn failed(message: str) -> amber.Error {
+    amber.Error { message: message.clone() }
+}
+
+priv fn response_of(body: str) -> amber.json.Value fails { amber.Error } {
+    match json_of(body) {
+        .Ok(v) => v,
+        .Err(e) => fail amber.Error { message: "unreadable usage response: $e" },
+    }
+}
+
+/// Gauges (and the plan, when stated) from an `/api/oauth/usage` body.
+///
+/// Prefers the server-driven `limits[]` array: it names its own windows, so a
+/// new window type appears without a client change. Falls back to the
+/// `five_hour`/`seven_day` objects. The codename-keyed siblings (`tangelo`,
+/// `nimbus_quill`, …) are deliberately not read: they are unstable server-side
+/// experiment slots with no meaning to a user.
+pub fn parse_claude_usage(body: str, now: i64) -> (Vec<amber.proto.Gauge>, Option<str>) fails { amber.Error } {
+    let v: amber.json.Value = response_of(body)?
+    let organization_plan: Option<amber.json.Value> = match v.get("organization") {
+        .Some(o) => o.get("plan_type"),
+        .None => .None,
+    }
+    let plan_value: Option<amber.json.Value> = match move organization_plan {
+        .Some(p) => .Some(p),
+        .None => v.get("plan_type"),
+    }
+    let plan: Option<str> = match move plan_value {
+        .Some(p) => p.as_str(),
+        .None => .None,
+    }
+
+    let gauges: Vec<amber.proto.Gauge> = []
+    for entry in items_of(v, "limits") {
+        let percent: f64 = match float_of(entry, "percent") {
+            .Some(p) => p,
+            .None => continue,
+        }
+        let kind: str = text_of(entry, "kind") ?? "limit"
+        let group: str = text_of(entry, "group") ?? kind.clone()
+        gauges.push(gauge(group, label_for(group, kind), percent, resets_of(entry, "resets_at"), now))
+    }
+    if gauges.is_empty() {
+        let blocks: [(str, str, str); 2] = [("five_hour", "session", "5h window"), ("seven_day", "weekly", "weekly")]
+        for i in 0..2 {
+            let block: amber.json.Value = match present(v, blocks[i].0) {
+                .Some(b) => b,
+                .None => continue,
+            }
+            let percent: f64 = match float_of(block, "utilization") {
+                .Some(p) => p,
+                .None => continue,
+            }
+            gauges.push(gauge(blocks[i].1, blocks[i].2, percent, resets_of(block, "resets_at"), now))
+        }
+    }
+    if gauges.is_empty() {
+        fail failed("usage response carried no readable windows")
+    }
+    (gauges, plan)
+}
+
+priv fn seconds(now: i64) -> u64 {
+    if now < 0 { 0 } else { now.to_u64() }
+}
+
+priv fn unavailable(provider: str, detail: str, now: i64) -> amber.proto.ProviderUsage {
+    amber.proto.ProviderUsage {
+        provider: provider.clone(),
+        plan: .None,
+        gauges: [],
+        updated: seconds(now),
+        state: "unavailable",
+        detail: .Some(detail.clone()),
+    }
+}
+
+priv fn errored(provider: str, detail: str, now: i64) -> amber.proto.ProviderUsage {
+    amber.proto.ProviderUsage {
+        provider: provider.clone(),
+        plan: .None,
+        gauges: [],
+        updated: seconds(now),
+        state: "error",
+        detail: .Some(detail.clone()),
+    }
+}
+
+priv fn needs_auth(provider: str, detail: str, now: i64) -> amber.proto.ProviderUsage {
+    let row = unavailable(provider, detail, now)
+    row.state = "needs-auth"
+    row
+}
+
+priv fn live(provider: str, move plan: Option<str>, move gauges: Vec<amber.proto.Gauge>, now: i64) -> amber.proto.ProviderUsage {
+    amber.proto.ProviderUsage {
+        provider: provider.clone(),
+        plan,
+        gauges,
+        updated: seconds(now),
+        state: "ok",
+        detail: .None,
+    }
+}
+
+/// The credentials object `key` of the file at `path`, or the row that says why
+/// there is none.
+priv fn credentials(path: str, key: str, provider: str, missing: str, unreadable: str, now: i64) -> Result<amber.json.Value, amber.proto.ProviderUsage> needs { std.sys.Fs } {
+    // Text that is not UTF-8 counts as no file, as `read_to_string` does.
+    let text: str = std.sys.Fs.read_text_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => return .Err(unavailable(provider, missing, now)),
+        std.Malformed { .. } => return .Err(unavailable(provider, missing, now)),
+    }
+    let parsed: Result<amber.json.Value, str> = json_of(text)
+    match move parsed {
+        .Ok(v) => match v.get(key) {
+            .Some(block) => .Ok(block),
+            .None => .Err(unavailable(provider, missing, now)),
+        },
+        .Err(_) => .Err(unavailable(provider, unreadable, now)),
+    }
+}
+
+priv fn expired(block: amber.json.Value, key: str, now: i64) -> bool {
+    // Milliseconds.
+    match int_of(block, key) {
+        .Some(ms) => ms / 1000 <= now,
+        .None => false,
+    }
+}
+
+/// A failed request as a row. curl's stderr is never surfaced: it can echo the
+/// request line, which carries the bearer token. curl exits 0 on HTTP errors
+/// (deliberately no `-f`: the status itself is the diagnosis).
+priv fn answered(provider: str, move out: Result<RunOutput, str>, now: i64) -> Result<(str, u16), amber.proto.ProviderUsage> {
+    match move out {
+        .Ok(o) => {
+            if !o.ok {
+                return .Err(errored(provider, "usage request failed (${o.status})", now))
+            }
+            let (body, status) = split_status(o.stdout)
+            .Ok((body, status ?? 200u16))
+        }
+        .Err(e) => .Err(errored(provider, "could not run curl: $e", now)),
+    }
+}
+
+priv fn http_failure(provider: str, status: u16, body: str, token: str, now: i64) -> amber.proto.ProviderUsage {
+    let detail: str = "usage request failed (HTTP $status)"
+    if server_message(body, token) is .Some(message) {
+        detail.push(": ")
+        detail.push(message)
+    }
+    errored(provider, detail, now)
+}
+
+/// Collect claude's quota. `dir` defaults to [`claude_config_dir`].
+pub fn claude_usage_with(move dir: Option<str>, now: i64, run: [str] -> Result<RunOutput, str>) -> amber.proto.ProviderUsage needs { std.sys.Fs, std.sys.Env } {
+    fetch_claude(dir, now, run).0
+}
+
+/// The raw claude fetch, plus whether the endpoint rate-limited us. The bool
+/// drives the backoff gate; matching on detail strings would be fragile.
+priv fn fetch_claude(move dir: Option<str>, now: i64, run: [str] -> Result<RunOutput, str>) -> (amber.proto.ProviderUsage, bool) needs { std.sys.Fs, std.sys.Env } {
+    let resolved: Option<str> = match move dir {
+        .Some(d) => .Some(d),
+        .None => claude_config_dir(),
+    }
+    let base: str = match move resolved {
+        .Some(d) => d,
+        .None => return (unavailable("claude", "no home directory", now), false),
+    }
+    let found = credentials(std.path.join(base, ".credentials.json"), "claudeAiOauth", "claude", "claude not logged in", "claude credentials unreadable", now)
+    let oauth: amber.json.Value = match move found {
+        .Ok(v) => move v,
+        .Err(row) => return (row, false),
+    }
+    let token: str = match text_of(oauth, "accessToken") {
+        .Some(t) => t,
+        .None => return (unavailable("claude", "claude not logged in", now), false),
+    }
+    if expired(oauth, "expiresAt", now) {
+        return (needs_auth("claude", "claude token expired — run claude to refresh", now), false)
+    }
+    let args: Vec<str> = [
+        "-sS",
+        "--max-time",
+        CURL_TIMEOUT_SECS,
+        "-w",
+        "\n__amber_http:%{http_code}",
+        "-H",
+        "Authorization: Bearer $token",
+        "-H",
+        "anthropic-beta: oauth-2025-04-20",
+        CLAUDE_USAGE_URL,
+    ]
+    let reply = answered("claude", run(args.view_of()), now)
+    let (body, status) = match move reply {
+        .Ok(pair) => move pair,
+        .Err(row) => return (row, false),
+    }
+    if status == 200u16 {
+        let parsed = try parse_claude_usage(body, now)
+        match move parsed {
+            .Ok(pair) => {
+                let (gauges, plan) = move pair
+                (live("claude", plan, gauges, now), false)
+            }
+            .Err(e) => (errored("claude", e.message, now), false),
+        }
+    } else if status == 429u16 {
+        (errored("claude", RATE_LIMIT_DETAIL, now), true)
+    } else if status == 401u16 || status == 403u16 {
+        (needs_auth("claude", "claude token rejected — run claude to refresh", now), false)
+    } else {
+        (http_failure("claude", status, body, token, now), false)
+    }
+}
+
+/// A quota pool from a bucket id: the (kind slug, label) pair, or `None` for a
+/// prefix amber cannot name, which is skipped like claude's codename keys.
+priv fn antigravity_pool(bucket_id: str) -> Option<(str, str)> {
+    if bucket_id.starts_with("gemini-") {
+        .Some(("gemini", "Gemini"))
+    } else if bucket_id.starts_with("3p-") {
+        .Some(("claude-gpt", "Claude+GPT"))
+    } else {
+        .None
+    }
+}
+
+/// Gauges from a `retrieveUserQuotaSummary` body, in server order.
+///
+/// The endpoint states remaining fractions while a gauge carries used percent,
+/// so each gauge is the exact complement `100 * (1 - remaining)`.
+pub fn parse_antigravity_quota(body: str, now: i64) -> Vec<amber.proto.Gauge> fails { amber.Error } {
+    let v: amber.json.Value = response_of(body)?
+    let gauges: Vec<amber.proto.Gauge> = []
+    for group in items_of(v, "groups") {
+        for bucket in items_of(group, "buckets") {
+            let id: str = match text_of(bucket, "bucketId") {
+                .Some(s) => s,
+                .None => continue,
+            }
+            let (slug, pool) = match antigravity_pool(id) {
+                .Some(pair) => pair,
+                .None => continue,
+            }
+            let remaining: f64 = match float_of(bucket, "remainingFraction") {
+                .Some(r) => r,
+                .None => continue,
+            }
+            let window: str = text_of(bucket, "window") ?? "?"
+            let raw: f64 = (1.0 - remaining) * 100.0
+            let used: f64 = if raw < 0.0 { 0.0 } else if raw > 100.0 { 100.0 } else { raw }
+            gauges.push(gauge("$slug-$window", "$pool $window", used, resets_of(bucket, "resetTime"), now))
+        }
+    }
+    if gauges.is_empty() {
+        fail failed("usage response carried no readable windows")
+    }
+    gauges
+}
+
+/// Collect antigravity's quota. `dir` defaults to [`pi_agent_dir`].
+pub fn antigravity_usage_with(move dir: Option<str>, now: i64, run: [str] -> Result<RunOutput, str>) -> amber.proto.ProviderUsage needs { std.sys.Fs, std.sys.Env } {
+    fetch_antigravity(dir, now, run).0
+}
+
+/// The raw antigravity fetch, plus whether the endpoint rate-limited us.
+priv fn fetch_antigravity(move dir: Option<str>, now: i64, run: [str] -> Result<RunOutput, str>) -> (amber.proto.ProviderUsage, bool) needs { std.sys.Fs, std.sys.Env } {
+    let provider = "antigravity"
+    let resolved: Option<str> = match move dir {
+        .Some(d) => .Some(d),
+        .None => pi_agent_dir(),
+    }
+    let base: str = match move resolved {
+        .Some(d) => d,
+        .None => return (unavailable(provider, "no home directory", now), false),
+    }
+    let found = credentials(std.path.join(base, "auth.json"), "google-antigravity", provider, "pi antigravity not logged in", "pi auth.json unreadable", now)
+    let oauth: amber.json.Value = match move found {
+        .Ok(v) => move v,
+        .Err(row) => return (row, false),
+    }
+    let token: str = match text_of(oauth, "access") {
+        .Some(t) => t,
+        .None => return (unavailable(provider, "pi antigravity not logged in", now), false),
+    }
+    let project: str = text_of(oauth, "projectId") ?? ""
+    if project.is_empty() {
+        return (unavailable(provider, "pi antigravity has no project id", now), false)
+    }
+    // Amber never spends the refresh token. Pi refreshes on its own next use;
+    // until then the row says so.
+    if expired(oauth, "expires", now) {
+        return (needs_auth(provider, "antigravity token expired — run pi to refresh", now), false)
+    }
+    // Encoded, not interpolated: the project id comes from the user's own disk
+    // and must not be able to break the JSON body.
+    let encoded: str = amber.json.string(project).to_compact()
+    let args: Vec<str> = [
+        "-sS",
+        "--max-time",
+        CURL_TIMEOUT_SECS,
+        "-w",
+        "\n__amber_http:%{http_code}",
+        "-X",
+        "POST",
+        "-H",
+        "Authorization: Bearer $token",
+        "-H",
+        "Content-Type: application/json",
+        "-A",
+        ANTIGRAVITY_USER_AGENT,
+        "--data",
+        "{\"project\":$encoded}",
+        ANTIGRAVITY_QUOTA_URL,
+    ]
+    let reply = answered(provider, run(args.view_of()), now)
+    let (body, status) = match move reply {
+        .Ok(pair) => move pair,
+        .Err(row) => return (row, false),
+    }
+    if status == 200u16 {
+        let parsed = try parse_antigravity_quota(body, now)
+        match move parsed {
+            .Ok(gauges) => (live(provider, .None, gauges, now), false),
+            .Err(e) => (errored(provider, e.message, now), false),
+        }
+    } else if status == 429u16 {
+        (errored(provider, RATE_LIMIT_DETAIL, now), true)
+    } else if status == 401u16 {
+        (needs_auth(provider, "antigravity token rejected — run pi to refresh", now), false)
+    } else {
+        // A 403 with a fresh token is not an expired credential: it names a
+        // license or client-gate problem, so the server's message is the
+        // diagnosis.
+        (http_failure(provider, status, body, token, now), false)
+    }
+}
+
+/// Grok exposes no quota anywhere. This row exists so the UI says that out loud
+/// instead of omitting a kind the user runs. Amber does not read a limit banner
+/// off grok's pane: inferring state from TUI bytes is ruled out.
+pub fn grok_usage(now: i64) -> amber.proto.ProviderUsage {
+    unavailable("grok", "grok exposes no quota data", now)
+}
+
+/// Muse exposes no quota endpoint amber can read.
+pub fn muse_usage(now: i64) -> amber.proto.ProviderUsage {
+    unavailable("muse", "muse exposes no quota data", now)
+}
+
+priv fn signal_name(number: u8) -> str {
+    match number {
+        1u8 => "SIGHUP",
+        2u8 => "SIGINT",
+        3u8 => "SIGQUIT",
+        4u8 => "SIGILL",
+        6u8 => "SIGABRT",
+        7u8 => "SIGBUS",
+        8u8 => "SIGFPE",
+        9u8 => "SIGKILL",
+        11u8 => "SIGSEGV",
+        13u8 => "SIGPIPE",
+        14u8 => "SIGALRM",
+        15u8 => "SIGTERM",
+        _ => "",
+    }
+}
+
+/// Rust's `ExitStatus` display.
+priv fn status_text(status: std.sys.Exit) -> str {
+    match status {
+        .Code { code } => "exit status: $code",
+        .Signal { number } => {
+            let name = signal_name(number)
+            if name.is_empty() { "signal: $number" } else { "signal: $number ($name)" }
+        }
+        .Unknown => "unknown exit status",
+    }
+}
+
+/// The real runner: spawn `curl`.
+pub fn run_curl(args: [str]) -> Result<RunOutput, str> needs { std.sys.Process } {
+    let command = std.sys.command("curl")
+    for i in 0..args.len() {
+        command.args.push(args[i].clone())
+    }
+    let ran: Result<std.sys.BytesOutput, std.sys.IoError> = try std.sys.run_bytes(command, 0)
+    match move ran {
+        .Ok(out) => {
+            let ok: bool = match out.status {
+                .Code { code } => code == 0u8,
+                _ => false,
+            }
+            .Ok(RunOutput { ok, status: status_text(out.status), stdout: std.text.from_utf8_lossy(out.stdout.view_of()) })
+        }
+        .Err(e) => .Err("$e"),
+    }
+}

@@ -126,7 +126,8 @@ thread inside an exported function. Compared with Rust:
    sleeping without a timeout. The socket spike forgot this, and a request
    waited until another client spoke.
 4. Wire: decode control messages into real types. `std.json.Value` needed 1 GB
-   for a 32 MiB message. Add a deadline for frames that never finish.
+   for a 32 MiB message. (The deadline for unfinished frames that stood here was
+   dropped in Phase 3: each client has its own thread, as in Rust.)
 5. Daemon: reap every thread through the export and log its trap code. Abort on
    a poisoned lock, so that systemd restarts the daemon. Limit recursion depth.
 6. Signals: block them before the first thread starts.
@@ -199,7 +200,94 @@ daemon's own locks ends the process, and systemd restarts it.
    with `blood-parity`.
 
 **Not proven:** macOS and arm64; `amber-core` in the static build, since nothing
-calls it yet; power loss on a real disk (simulated only); the daemon's deadline
-for unfinished frames. None of these checks run in CI yet (Phase 7).
+calls it yet; power loss on a real disk (simulated only). None of these checks
+run in CI yet (Phase 7).
 
-Next: Phase 3, the daemon core.
+## Phase 3 — the daemon (2027-01-01)
+
+`amber daemon`, `amber run`, `amber hook` and the internal `__cgroup-exec` work
+in Blood. The code is in `blood/daemon/`, the vendored pty package in
+`blood/pty/`, the thread and lock design in `docs/blood-daemon-design.md`. No Rust
+code changed, and nothing is installed. Every other command still answers "not
+ported yet" (Phase 4).
+
+`blood/daemon/PORTED.md` accounts for all 907 Rust tests of these modules: 720
+have a Blood test of the same name, 145 run against the Blood program, and 42
+are listed with a reason (22 of them Windows only). It also lists the known
+differences.
+
+| Check | Result |
+|---|---|
+| `blood test --all-reaching`, `check`, `lint` | 982 passed, 2 skipped, advice only |
+| `session.py`, one scripted session against Rust and Blood | 0 differences, also with the static build |
+| `rust-tests.sh`, Rust commands with the Blood daemon | 133 of 133 |
+| `rust-tests.sh`, the Blood program alone | 107 of 133; the 26 need commands of Phase 4 |
+| `limits.sh`, real memory limits, pause, parking, task manager | 15 of 15 |
+| `stress.sh`, 8 clients and 12 kills, 3 seeds | no problems, on Rust as well |
+| `faults.py`, eight planted faults | all noticed |
+| `daemon/check.sh`, `host/check.sh`, `cgroup_check.sh`, `blood-parity/run.sh` | all passed |
+
+The scripts are in `blood-parity/daemon/`; its README says what each one judges.
+
+**Live**, in the same sandbox: a state folder handed from Rust to Blood, back to
+Rust and to Blood again kept every session, slot, title and the history in order,
+so going back to the Rust build stays possible. Both skip a session whose history
+is unreadable and restore the others. The unmodified Electron app opened panes on
+the Blood daemon, typed, reconnected after a daemon restart with the history shown
+once, and dropped a pane that was killed from the command line.
+
+**Review.** After these checks passed, four reviewers compared the code with Rust
+and found eleven faults that no test had seen. Each was reproduced, or shown with
+an injected delay or a full table, and then fixed:
+
+- restored history could end up behind the first output of the new shell;
+- a pane killed in the instant it was created could live on without a session
+  (no regression test: the window can't be forced without a hook);
+- closing a pane also killed programs that the user had detached;
+- programs started by the daemon and by `amber run` had signals blocked;
+- `hermes plugins enable` could be ended by Ctrl-C;
+- a client that kept asking for the task list and leaving got unlimited threads;
+- about 32,000 threads at once ended the daemon instead of one request;
+- the size that a program set on its own terminal was not reported;
+- panes had no `SHELL` if the daemon had none;
+- `--socket name` without a folder failed, an empty folder at the socket path was
+  deleted, and repeated or empty options were accepted.
+
+A search thread that traps now gives its place back as well.
+
+**Speed**, 50 idle shells, released Rust build and static Blood build, two runs
+(`bench.py`):
+
+| | Rust | Blood |
+|---|---|---|
+| Output of one pane to one client | 167–171 MB/s | 377–398 MB/s |
+| CPU for 400 MB of output | 3.5 s | 1.3 s |
+| Threads | 157 | 8 |
+| Memory (RSS) with 50 panes / after the load | 6.3 / 8.6 MB | 4.3 / 6.8 MB |
+| Echo of a key, median | 2.4 ms | 2.3 ms |
+| CPU when idle, without control groups | 7.7 % | 7.5 % |
+| Start with 50 panes to restore | 96–222 ms | 87–146 ms |
+| Size of the program | 5.9 MB, complete | 3.5 MB, daemon only |
+
+Memory stays level over 4,000 connections and 400 panes created and closed.
+
+**Rules added for the next phases**
+
+1. `build.sh` links with `--wrap=posix_spawnp`, which gives every program that
+   Blood's std starts an empty signal mask. The linker of macOS has no `--wrap`:
+   that build needs another way (Phase 7).
+2. What a thread holds outside its own memory (a place in a queue, a permit) does
+   not come back by itself when it traps. Give it back in `clean_up`
+   (`daemon_start.blood`).
+3. Collect the commands for a thread before the objects they are about, or a
+   command can arrive before its object.
+
+**Not proven:** macOS, Windows and arm64; the daemon under its real service file;
+`scripts/memory-replay.py`. One of about sixty runs of `session.py` during the
+review showed two differences whose log was not kept; 47 repeats of that seed
+showed none. None of these checks run in CI yet (Phase 7).
+
+After the settings fix of Rust (commit 58b2c92, its own branch) is merged,
+`claude.blood` and `codex.blood` must follow it.
+
+Next: Phase 4, the commands and `amber web`.

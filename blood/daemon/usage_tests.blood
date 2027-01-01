@@ -1,0 +1,467 @@
+namespace amber.usage
+
+priv fn temp_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("amber-usage")?
+    std.r#test.TempDir.keep(move dir)
+}
+
+priv fn gone(dir: str) needs { std.sys.Fs } {
+    let _removed: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(dir)
+}
+
+priv fn put(dir: str, name: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(dir, name), body)?
+}
+
+/// A runner's answer.
+priv fn reply(body: str) -> Result<RunOutput, str> {
+    .Ok(RunOutput { ok: true, status: "", stdout: body.clone() })
+}
+
+/// An answer like the real curl invocation: body plus the `-w` status marker on
+/// its own final line.
+priv fn http(status: u16, body: str) -> Result<RunOutput, str> {
+    reply("$body\n__amber_http:$status")
+}
+
+/// A fake `$CLAUDE_CONFIG_DIR` holding one unexpired credential.
+priv fn creds_dir(token: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = temp_dir()?
+    put(dir, ".credentials.json", "{\"claudeAiOauth\":{\"accessToken\":\"$token\",\"expiresAt\":99999999999999}}")?
+    dir
+}
+
+/// The Anthropic error shape: valid JSON, zero windows.
+priv const RATE_LIMIT_BODY: str = "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Rate limited\"}}"
+
+priv const LIVE_BODY: str = "{\"five_hour\": {\"utilization\": 15.0, \"resets_at\": \"2026-09-02T06:00:00.362063+00:00\"},\n\"seven_day\": {\"utilization\": 2.0, \"resets_at\": \"2026-09-06T05:00:00.362087+00:00\"},\n\"limits\": [\n{\"kind\":\"session\",\"group\":\"session\",\"percent\":15,\"severity\":\"normal\",\n\"resets_at\":\"2026-09-02T06:00:00.362063+00:00\",\"is_active\":true},\n{\"kind\":\"weekly_all\",\"group\":\"weekly\",\"percent\":2,\"severity\":\"normal\",\n\"resets_at\":\"2026-09-06T05:00:00.362087+00:00\",\"is_active\":false}\n]}"
+
+priv fn claude_rows(body: str, now: i64) -> (Vec<amber.proto.Gauge>, Option<str>) {
+    match (try parse_claude_usage(body, now)) {
+        .Ok(pair) => move pair,
+        .Err(e) => {
+            assert false
+            ([], .None)
+        }
+    }
+}
+
+priv fn claude_error(body: str) -> str {
+    match (try parse_claude_usage(body, 0)) {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+priv fn detail_of(u: amber.proto.ProviderUsage) -> str {
+    u.detail.clone() ?? ""
+}
+
+/// Everything a row can carry, as it leaves the process.
+priv fn rendered(u: amber.proto.ProviderUsage) -> str {
+    let text = std.json.encode(u)
+    "$text ${u.provider} ${u.state} ${detail_of(u)}"
+}
+
+test "parses_the_limits_array_in_preference_to_the_named_blocks" {
+    let (gauges, _) = claude_rows(LIVE_BODY, 1788300000)
+    assert gauges.len() == 2
+    assert gauges[0].kind == "session"
+    assert gauges[0].label == "5h window"
+    assert gauges[0].percent == 15.0
+    assert gauges[0].resets_at is .Some(at) && at == 1788328800
+    assert gauges[1].label == "weekly"
+    assert gauges[1].percent == 2.0
+}
+
+test "falls_back_to_five_hour_and_seven_day_when_limits_is_absent" {
+    let body = "{\"five_hour\":{\"utilization\":40.5,\"resets_at\":\"2026-09-02T06:00:00Z\"},\"seven_day\":{\"utilization\":9.0,\"resets_at\":null}}"
+    let (gauges, _) = claude_rows(body, 1788300000)
+    assert gauges.len() == 2
+    assert gauges[0].percent == 40.5
+    assert gauges[1].resets_at.is_none()
+}
+
+test "ignores_the_unstable_codename_keys" {
+    // tangelo / iguana_necktie / nimbus_quill are server-side experiment
+    // slots; parsing them would invent gauges the user cannot interpret.
+    let body = "{\"nimbus_quill\":{\"utilization\":99.0,\"resets_at\":null},\"five_hour\":{\"utilization\":1.0,\"resets_at\":null}}"
+    let (gauges, _) = claude_rows(body, 0)
+    assert gauges.len() == 1
+    assert gauges[0].percent == 1.0
+}
+
+test "marks_a_rolled_window_stale_rather_than_reporting_its_number" {
+    let body = "{\"limits\":[{\"kind\":\"session\",\"group\":\"session\",\"percent\":88,\"resets_at\":\"2026-09-02T06:00:00Z\",\"is_active\":true}]}"
+    // now is AFTER resets_at.
+    let (gauges, _) = claude_rows(body, 1788400000)
+    assert gauges[0].stale
+}
+
+test "malformed_body_is_an_error_not_a_panic" {
+    assert (try parse_claude_usage("<html>502</html>", 0)).is_err()
+}
+
+test "an_error_json_without_windows_reports_no_readable_windows" {
+    // Pins the parser's contract, not the product path: status handling
+    // intercepts error bodies before they reach this.
+    assert claude_error(RATE_LIMIT_BODY) == "usage response carried no readable windows"
+}
+
+test "http_429_names_the_rate_limit" {
+    provide { std.sys.Host } {
+        let dir = creds_dir("SECRET-TOKEN")?
+        let u = claude_usage_with(.Some(dir.clone()), 1000, { _ => http(429u16, RATE_LIMIT_BODY) })
+        assert u.state == "error"
+        let d = detail_of(u)
+        assert d.contains("rate")
+        assert !d.contains("no readable windows")
+        gone(dir)
+    }
+}
+
+test "http_401_is_needs_auth" {
+    provide { std.sys.Host } {
+        let dir = creds_dir("SECRET-TOKEN")?
+        let body = "{\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid token\"}}"
+        let u = claude_usage_with(.Some(dir.clone()), 1000, { _ => http(401u16, body) })
+        assert u.state == "needs-auth"
+        gone(dir)
+    }
+}
+
+test "http_403_is_needs_auth_for_claude" {
+    provide { std.sys.Host } {
+        // Claude shares the 401|403 branch (unlike antigravity, whose 403 names a
+        // license/client gate).
+        let dir = creds_dir("SECRET-TOKEN")?
+        let body = "{\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid token\"}}"
+        let u = claude_usage_with(.Some(dir.clone()), 1000, { _ => http(403u16, body) })
+        assert u.state == "needs-auth"
+        let d = detail_of(u)
+        assert d.contains("token rejected")
+        gone(dir)
+    }
+}
+
+test "http_500_names_the_status_and_the_server_message" {
+    provide { std.sys.Host } {
+        let dir = creds_dir("SECRET-TOKEN")?
+        let body = "{\"error\":{\"message\":\"overloaded_error: try again\"}}"
+        let u = claude_usage_with(.Some(dir.clone()), 1000, { _ => http(500u16, body) })
+        assert u.state == "error"
+        let d = detail_of(u)
+        assert d.contains("HTTP 500")
+        assert d.contains("overloaded_error")
+        gone(dir)
+    }
+}
+
+test "a_surfaced_server_message_never_leaks_the_token" {
+    provide { std.sys.Host } {
+        let dir = creds_dir("SECRET-TOKEN")?
+        let body = "{\"error\":{\"message\":\"bad key SECRET-TOKEN rejected\"}}"
+        let u = claude_usage_with(.Some(dir.clone()), 1000, { _ => http(500u16, body) })
+        let all = rendered(u)
+        assert !all.contains("SECRET-TOKEN")
+        gone(dir)
+    }
+}
+
+test "claude_fetches_at_most_once_per_window_and_reuses_the_row" {
+    provide { std.sys.Host } {
+        let calls: u64 = 0
+        let dir = creds_dir("SECRET-TOKEN")?
+        let cache = UsageCache.new()
+        cache.with({ c =>
+            let first = claude_poll(c, .Some(dir.clone()), 10000, { _ =>
+                calls += 1
+                reply(LIVE_BODY)
+            })
+            assert first.state == "ok"
+            c.store([first.clone()])
+            let reused = claude_poll(c, .Some(dir.clone()), 10100, { _ =>
+                calls += 1
+                reply(LIVE_BODY)
+            })
+            assert calls == 1
+            assert reused.updated == first.updated
+            assert reused.state == "ok"
+            let _later = claude_poll(c, .Some(dir.clone()), 10000 + CLAUDE_POLL_SECS, { _ =>
+                calls += 1
+                reply(LIVE_BODY)
+            })
+            assert calls == 2
+        })
+        UsageCache.release(move cache)
+        gone(dir)
+    }
+}
+
+test "rate_limit_backs_off_and_refresh_cannot_punch_through" {
+    provide { std.sys.Host } {
+        let calls: u64 = 0
+        let dir = creds_dir("SECRET-TOKEN")?
+        let cache = UsageCache.new()
+        cache.with({ c =>
+            let first = claude_poll(c, .Some(dir.clone()), 20000, { _ =>
+                calls += 1
+                http(429u16, RATE_LIMIT_BODY)
+            })
+            assert first.state == "error"
+            c.store([first.clone()])
+            let _a = claude_poll(c, .Some(dir.clone()), 20060, { _ =>
+                calls += 1
+                http(429u16, RATE_LIMIT_BODY)
+            })
+            assert calls == 1
+            c.request_refresh()
+            let _b = claude_poll(c, .Some(dir.clone()), 20061, { _ =>
+                calls += 1
+                http(429u16, RATE_LIMIT_BODY)
+            })
+            assert calls == 1
+            let _d = claude_poll(c, .Some(dir.clone()), 20000 + CLAUDE_BACKOFF_SECS, { _ =>
+                calls += 1
+                http(429u16, RATE_LIMIT_BODY)
+            })
+            assert calls == 2
+        })
+        UsageCache.release(move cache)
+        gone(dir)
+    }
+}
+
+test "manual_refresh_forces_a_fetch_inside_the_window" {
+    provide { std.sys.Host } {
+        let calls: u64 = 0
+        let dir = creds_dir("SECRET-TOKEN")?
+        let cache = UsageCache.new()
+        cache.with({ c =>
+            let first = claude_poll(c, .Some(dir.clone()), 30000, { _ =>
+                calls += 1
+                reply(LIVE_BODY)
+            })
+            c.store([first.clone()])
+            c.request_refresh()
+            let second = claude_poll(c, .Some(dir.clone()), 30060, { _ =>
+                calls += 1
+                reply(LIVE_BODY)
+            })
+            assert calls == 2
+            assert second.updated == 30060
+        })
+        UsageCache.release(move cache)
+        gone(dir)
+    }
+}
+
+test "repeated_refresh_requests_coalesce_into_one_forced_fetch" {
+    provide { std.sys.Host } {
+        // Panels that become visible (or spam refresh) must not be able to stack
+        // forced fetches: N requests inside one window buy exactly one fetch.
+        let calls: u64 = 0
+        let dir = creds_dir("SECRET-TOKEN")?
+        let cache = UsageCache.new()
+        cache.with({ c =>
+            let first = claude_poll(c, .Some(dir.clone()), 40000, { _ =>
+                calls += 1
+                reply(LIVE_BODY)
+            })
+            assert first.state == "ok"
+            c.store([first.clone()])
+            for _ in 0..5 {
+                c.request_refresh()
+            }
+            let forced = claude_poll(c, .Some(dir.clone()), 40060, { _ =>
+                calls += 1
+                reply(LIVE_BODY)
+            })
+            assert calls == 2
+            // The poller stores each fetch before the next tick; reuse serves the
+            // stored row, never a re-stamped one.
+            c.store([forced.clone()])
+            let reused = claude_poll(c, .Some(dir.clone()), 40120, { _ =>
+                calls += 1
+                reply(LIVE_BODY)
+            })
+            assert calls == 2
+            assert reused.updated == 40060
+        })
+        UsageCache.release(move cache)
+        gone(dir)
+    }
+}
+
+test "expired_token_is_needs_auth_and_never_spawns" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        put(dir, ".credentials.json", "{\"claudeAiOauth\":{\"accessToken\":\"sk-expired\",\"expiresAt\":1000}}")?
+        let called = false
+        let u = claude_usage_with(.Some(dir.clone()), 2000, { _ =>
+            called = true
+            reply("")
+        })
+        assert u.state == "needs-auth"
+        assert !called
+        gone(dir)
+    }
+}
+
+test "missing_credentials_file_is_unavailable" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let u = claude_usage_with(.Some(dir.clone()), 0, { _ => reply("{}") })
+        assert u.state == "unavailable"
+        gone(dir)
+    }
+}
+
+test "a_rendered_snapshot_never_contains_the_token" {
+    provide { std.sys.Host } {
+        let dir = creds_dir("sk-ant-oat-SECRET")?
+        let u = claude_usage_with(.Some(dir.clone()), 0, { _ => reply(LIVE_BODY) })
+        assert !rendered(u).contains("SECRET")
+        gone(dir)
+    }
+}
+
+test "a_failed_request_never_echoes_curl_stderr" {
+    provide { std.sys.Host } {
+        let dir = creds_dir("sk-ant-oat-SECRET")?
+        // curl's own diagnostics can echo the request line, which carries the
+        // bearer token; only the exit status is ever surfaced.
+        let u = claude_usage_with(.Some(dir.clone()), 0, { _ =>
+            .Ok(RunOutput { ok: false, status: "exit status: 6", stdout: "curl: (6) Bearer sk-ant-oat-SECRET" })
+        })
+        assert u.state == "error"
+        assert !rendered(u).contains("SECRET")
+        assert detail_of(u).contains("exit status: 6")
+        gone(dir)
+    }
+}
+
+test "rfc3339_matches_known_epochs" {
+    // Verified against `date -u -d '<s>' +%s`.
+    assert rfc3339_to_unix("2026-09-02T06:00:00.362063+00:00") is .Some(a) && a == 1788328800
+    assert rfc3339_to_unix("2026-09-06T05:00:00.362087+00:00") is .Some(b) && b == 1788670800
+    assert rfc3339_to_unix("2026-09-02T06:00:00Z") is .Some(c) && c == 1788328800
+    assert rfc3339_to_unix("1970-01-01T00:00:00Z") is .Some(d) && d == 0
+    // A non-UTC offset must be normalized, not ignored.
+    assert rfc3339_to_unix("2026-09-02T08:00:00+02:00") is .Some(e) && e == 1788328800
+    assert rfc3339_to_unix("nonsense").is_none()
+}
+
+priv fn write_rollout(dir: str, name: str, lines: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let path = std.path.join(dir, name)
+    std.sys.write_text(path, std.text.join(lines, "\n"))?
+    path
+}
+
+/// A `token_count` line with a populated rate_limits block.
+priv fn rl_line(primary: f64, p_reset: i64, secondary: f64, s_reset: i64) -> str {
+    "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"rate_limits\":{\"limit_id\":\"codex_bengalfox\",\"primary\":{\"used_percent\":$primary,\"window_minutes\":300,\"resets_at\":$p_reset},\"secondary\":{\"used_percent\":$secondary,\"window_minutes\":10080,\"resets_at\":$s_reset},\"plan_type\":\"pro\"}}}}"
+}
+
+priv const NULL_LINE: str = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"rate_limits\":null}}}"
+
+/// Make `newer` strictly newer than `older` by mtime, within two seconds.
+priv fn set_newer(newer: str, older: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let older_mtime = std.sys.Fs.stat(older)?.modified.ns
+    for _ in 0..200 {
+        let content = std.sys.Fs.read(newer)?
+        std.sys.Fs.write(newer, content)?
+        if std.sys.Fs.stat(newer)?.modified.ns > older_mtime {
+            return
+        }
+        std.time.sleep(std.time.millis(10))
+    }
+    assert false
+}
+
+test "reads_the_newest_non_null_rate_limits" {
+    provide { std.sys.Host } {
+        let tmp = temp_dir()?
+        let sessions = std.path.join(tmp, "sessions")
+        let old = write_rollout(
+            std.path.join(sessions, "2026/09/01"),
+            "rollout-a.jsonl",
+            [NULL_LINE, rl_line(10.0, 2000000000, 3.0, 2000600000)],
+        )?
+        // The newest file carries only nulls, the observed live shape. Picking
+        // "newest file" instead of "newest non-null record" reports nothing.
+        let new = write_rollout(std.path.join(sessions, "2026/09/02"), "rollout-b.jsonl", [NULL_LINE, NULL_LINE])?
+        set_newer(new, old)?
+        let u = codex_usage_in(sessions, 1000000000)
+        assert u.state == "ok"
+        assert u.plan is .Some(plan) && plan == "pro"
+        assert u.gauges.len() == 2
+        assert u.gauges[0].label == "5h window"
+        assert u.gauges[0].percent == 10.0
+        assert u.gauges[1].label == "weekly"
+        assert u.gauges[1].percent == 3.0
+        gone(tmp)
+    }
+}
+
+/// The shape codex writes today: `rate_limits` beside `info`, not inside it.
+test "reads_rate_limits_written_beside_info" {
+    provide { std.sys.Host } {
+        let tmp = temp_dir()?
+        let sessions = std.path.join(tmp, "sessions")
+        let line = "{\"timestamp\":\"2026-08-30T22:09:11Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"model_context_window\":258400},\"rate_limits\":{\"limit_id\":\"codex_bengalfox\",\"primary\":{\"used_percent\":21.0,\"window_minutes\":300,\"resets_at\":2000000000},\"secondary\":{\"used_percent\":6.0,\"window_minutes\":10080,\"resets_at\":2000600000},\"plan_type\":\"pro\"}}}"
+        let _path = write_rollout(std.path.join(sessions, "2026/08/30"), "rollout-a.jsonl", [line])?
+        let u = codex_usage_in(sessions, 1000000000)
+        assert u.state == "ok"
+        assert u.plan is .Some(plan) && plan == "pro"
+        assert u.gauges[0].percent == 21.0
+        assert u.gauges[1].percent == 6.0
+        gone(tmp)
+    }
+}
+
+test "a_passed_reset_marks_the_gauge_stale" {
+    provide { std.sys.Host } {
+        let tmp = temp_dir()?
+        let sessions = std.path.join(tmp, "sessions")
+        let _path = write_rollout(std.path.join(sessions, "2026/09/01"), "rollout-a.jsonl", [rl_line(88.0, 1000, 4.0, 2000600000)])?
+        let u = codex_usage_in(sessions, 1000000000)
+        assert u.gauges[0].stale
+        assert !u.gauges[1].stale
+        gone(tmp)
+    }
+}
+
+test "an_empty_tree_is_unavailable_not_zero" {
+    provide { std.sys.Host } {
+        let tmp = temp_dir()?
+        let u = codex_usage_in(std.path.join(tmp, "sessions"), 0)
+        assert u.state == "unavailable"
+        assert u.gauges.is_empty()
+        gone(tmp)
+    }
+}
+
+test "all_null_records_are_unavailable" {
+    provide { std.sys.Host } {
+        let tmp = temp_dir()?
+        let sessions = std.path.join(tmp, "sessions")
+        let _path = write_rollout(std.path.join(sessions, "2026/09/01"), "rollout-a.jsonl", [NULL_LINE, NULL_LINE])?
+        assert codex_usage_in(sessions, 0).state == "unavailable"
+        gone(tmp)
+    }
+}
+
+test "the_walk_is_bounded" {
+    provide { std.sys.Host } {
+        let tmp = temp_dir()?
+        let sessions = std.path.join(tmp, "sessions")
+        for i in 0..(MAX_ROLLOUT_FILES + 50) {
+            let _path = write_rollout(std.path.join(sessions, "2026/09/01"), "rollout-$i.jsonl", [NULL_LINE])?
+        }
+        assert rollout_files(sessions).len() == MAX_ROLLOUT_FILES
+        assert codex_usage_in(sessions, 0).state == "unavailable"
+        gone(tmp)
+    }
+}

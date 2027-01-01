@@ -1,0 +1,371 @@
+//! Platform-specific paths and naming rules shared by daemon clients.
+//!
+//! Only Linux is ported (macOS takes the same branches). The Windows branches
+//! of platform.rs are deferred.
+namespace amber.platform
+
+priv const MARKER: str = "__amber_answer__\n"
+
+/// 0o600: the current user only.
+priv const PRIVATE_MODE: u32 = 384
+
+/// Fill `bytes` from the operating system's cryptographic random source.
+pub fn random_bytes(mut bytes: [u8]) needs { std.sys.Random } fails { amber.Error } {
+    let random = std.sys.Random.bytes(bytes.len()) catch {
+        std.os.Errno { .. } => fail amber.Error { message: "OS random source is not readable" }
+    }
+    for i in 0..bytes.len() {
+        if i < random.len() {
+            bytes[i] = random[i]
+        }
+    }
+}
+
+priv fn io_error(e: std.sys.IoError) -> amber.Error {
+    amber.Error { message: "${e}" }
+}
+
+/// Write a file that only the current user can read or modify.
+///
+/// The caller owns the parent directory.
+pub fn write_user_private(path: str, bytes: [u8]) needs { std.sys.Fs, std.os.Libc } fails { amber.Error } {
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, PRIVATE_MODE)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        std.sys.Fs.write_all(fd, bytes)?
+        // The mode at `open` only applies when creating the file.
+        std.os.fchmod(fd.borrow().raw_fd(), PRIVATE_MODE)?
+    } catch {
+        std.sys.IoError { kind, path: at } => fail io_error(std.sys.IoError { kind, path: at }),
+        std.os.Errno { code } => fail amber.Error { message: "cannot restrict $path: errno $code" },
+    }
+    if !is_user_private(path)? {
+        fail amber.Error { message: "refusing to use $path: current-user-only permissions could not be verified" }
+    }
+}
+
+/// Whether `path` is private to the current user.
+pub fn is_user_private(path: str) -> bool needs { std.sys.Fs } fails { amber.Error } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { kind, path: at } => fail io_error(std.sys.IoError { kind, path: at })
+    }
+    (st.mode & 511) == 384
+}
+
+/// `std::fs::write`: create or truncate, a new file getting mode 0666 less the
+/// umask. `std.sys.write_text` creates 0600, which is not what the Rust build
+/// leaves behind.
+pub fn write_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 438)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+/// The directory containing Amber's persistent per-user state.
+pub fn state_root() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_STATE_HOME") is .Some(state_home) {
+        if !state_home.is_empty() {
+            return std.path.join(state_home, "amber-ide")
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    std.path.join(home, ".local/state/amber-ide")
+}
+
+/// Select an explicit state root or the platform default.
+pub fn resolve_state_root(move explicit: Option<str>) -> str needs { std.sys.Env } {
+    match move explicit {
+        .Some(root) => root,
+        .None => state_root(),
+    }
+}
+
+/// The deterministic local transport endpoint for this user.
+pub fn socket_name() -> str needs { std.sys.Env } {
+    socket_name_for_root(state_root())
+}
+
+/// The local transport endpoint paired with `root`: under the runtime
+/// directory, or `<root>/amberd.sock` when there is none.
+pub fn socket_name_for_root(root: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(runtime_dir) {
+        if !runtime_dir.is_empty() {
+            return std.path.join(std.path.join(runtime_dir, "amber-ide"), "amberd.sock")
+        }
+    }
+    std.path.join(root, "amberd.sock")
+}
+
+/// Resolve state and local-transport overrides as one coherent pair.
+pub fn resolve_paths(move root: Option<str>, move socket: Option<str>) -> (str, str) needs { std.sys.Env } {
+    let state = resolve_state_root(move root)
+    let endpoint = match move socket {
+        .Some(s) => s,
+        .None => socket_name_for_root(state),
+    }
+    (state, endpoint)
+}
+
+/// The interactive shell used when no user preference is available.
+pub fn default_shell() -> str needs { std.sys.Env } {
+    std.sys.Env.var("SHELL") ?? "/bin/sh"
+}
+
+/// What `script` prints when the user's shell runs it, or `None` if it fails or
+/// never runs.
+///
+/// Startup files may print a greeting first and logout files a farewell last,
+/// so only the line right after our own marker counts. Standard input is the
+/// null device and there is no time limit, as in the Rust build.
+pub fn ask_shell(shell: str, flag: str, script: str, extra_env: [(str, str)]) -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    let command = std.sys.command(shell)
+    std.sys.arg(mut command, flag)
+    let line = "echo __amber_answer__; $script"
+    std.sys.arg(mut command, line)
+    if !extra_env.is_empty() {
+        command.env = .Some(overlaid_env(extra_env))
+    }
+    let ran: Result<std.sys.BytesOutput, std.sys.IoError> = try std.sys.run_bytes(command, 0)
+    let .Ok(out) = move ran else { return .None }
+    let clean = match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    if !clean || out.truncated {
+        return .None
+    }
+    let printed = std.text.from_utf8_lossy(out.stdout.view_of())
+    answer_line(printed)
+}
+
+/// The line after the last marker, trimmed; `None` when there is none or it is
+/// empty.
+priv fn answer_line(printed: str) -> Option<str> {
+    let start: u64 = 0
+    let found = false
+    let from: u64 = 0
+    loop {
+        let at: Option<u64> = try printed.find_from(MARKER, from)
+        let .Some(i) = at else { break }
+        found = true
+        start = i + MARKER.len()
+        from = start
+    }
+    if !found {
+        return .None
+    }
+    let rest: str = printed[start..printed.len()].clone()
+    let end: Option<u64> = try rest.find("\n")
+    let first: str = match end {
+        .Some(i) => rest[0..i].clone(),
+        .None => rest.clone(),
+    }
+    let answer = amber.trim_white_space(first)
+    if answer.is_empty() { .None } else { .Some(answer) }
+}
+
+/// The process environment with `extra` replacing or adding variables.
+priv fn overlaid_env(extra: [(str, str)]) -> Vec<str> needs { std.sys.Env } {
+    let merged = std.BTreeMap.new<str, str>()
+    for (key, value) in std.sys.Env.vars() {
+        merged.insert(key.clone(), value.clone())
+    }
+    for (key, value) in extra {
+        merged.insert(key.clone(), value.clone())
+    }
+    let out: Vec<str> = []
+    merged.for_each { key, value => out.push("$key=$value") }
+    out
+}
+
+/// Windows needs safe standard handles for its windowless daemon; elsewhere
+/// there is nothing to do.
+pub fn redirect_standard_handles_to_null() {}
+
+pub fn user_home() -> Option<str> needs { std.sys.Env } {
+    user_home_from(std.sys.Env.var("HOME"), std.sys.Env.var("USERPROFILE"))
+}
+
+priv fn user_home_from(move home: Option<str>, move user_profile: Option<str>) -> Option<str> {
+    if move home is .Some(h) {
+        if !h.is_empty() {
+            return .Some(h)
+        }
+    }
+    if move user_profile is .Some(p) {
+        if !p.is_empty() {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+pub fn replace_file(from: str, to: str) needs { std.sys.Fs } fails { amber.Error } {
+    try {
+        std.sys.Fs.rename(from, to)?
+    } catch {
+        std.sys.IoError { kind, path } => fail io_error(std.sys.IoError { kind, path })
+    }
+}
+
+/// Validate a name before it becomes a persisted session filename.
+///
+/// The grammar is deliberately portable: state created on Unix must be safe
+/// to restore on Windows too.
+pub fn validate_session_name(name: str) fails { amber.Error } {
+    let bad = name.is_empty() || name.len() > 200
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+        if !ok {
+            bad = true
+        }
+    }
+    if bad {
+        fail amber.Error { message: "invalid session name: ${rust_quoted(name)}" }
+    }
+    if name.ends_with(".") || name.ends_with(" ") || reserved_device_name(name) {
+        fail amber.Error { message: "invalid portable session name: ${rust_quoted(name)}" }
+    }
+}
+
+/// The invisible characters Rust's `{:?}` writes as escapes: separators,
+/// format and private-use characters and noncharacters.
+priv const INVISIBLE: [(u32, u32); 25] = [
+    (0xA0, 0xA0), (0xAD, 0xAD), (0x600, 0x605), (0x61C, 0x61C), (0x6DD, 0x6DD),
+    (0x70F, 0x70F), (0x890, 0x891), (0x8E2, 0x8E2), (0x1680, 0x1680), (0x180E, 0x180E),
+    (0x2000, 0x200F), (0x2028, 0x202F), (0x205F, 0x206F), (0x3000, 0x3000), (0xE000, 0xF8FF),
+    (0xFDD0, 0xFDEF), (0xFEFF, 0xFEFF), (0xFFF0, 0xFFFB), (0x110BD, 0x110BD), (0x110CD, 0x110CD),
+    (0x13430, 0x1343F), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A), (0xE0000, 0xE007F), (0xF0000, 0x10FFFF),
+]
+
+priv fn is_invisible(c: u32) -> bool {
+    if (c & 0xFFFF) >= 0xFFFE {
+        return true
+    }
+    for range in INVISIBLE {
+        if c >= range.0 && c <= range.1 {
+            return true
+        }
+    }
+    false
+}
+
+/// `name` as Rust's `{:?}` prints it. Rust also escapes code points that no
+/// character is assigned to, which stay as they are here.
+priv fn rust_quoted(s: str) -> str {
+    let out = "\""
+    let at: u64 = 0
+    while at < s.len() {
+        let decoded = std.text.decode_char(s, at)
+        let c: u32 = decoded.c
+        if c == 34 {
+            out.push("\\\"")
+        } else if c == 92 {
+            out.push("\\\\")
+        } else if c == 10 {
+            out.push("\\n")
+        } else if c == 13 {
+            out.push("\\r")
+        } else if c == 9 {
+            out.push("\\t")
+        } else if c == 0 {
+            out.push("\\0")
+        } else if amber.is_control(c) || is_invisible(c) {
+            out.push("\\u{${hex(c)}}")
+        } else {
+            out.push(s[at..at + decoded.len])
+        }
+        at += decoded.len
+    }
+    out.push("\"")
+    out
+}
+
+/// A control character in lower-case hex without leading zeros.
+priv fn hex(c: u32) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    let started = false
+    for i in 0..8u32 {
+        let shift: u32 = 28 - i * 4
+        let digit: u64 = ((c >> shift) & 15).to_u64()
+        if digit > 0 || started || shift == 0 {
+            started = true
+            out.push(digits[digit..digit + 1])
+        }
+    }
+    out
+}
+
+/// Windows reserves these names even with an extension (for example,
+/// `CON.txt`), so compare the first filename component case-insensitively.
+priv fn reserved_device_name(name: str) -> bool {
+    let dot: Option<u64> = try name.find(".")
+    let base: str = match dot {
+        .Some(i) => name[0..i].clone(),
+        .None => name.clone(),
+    }
+    for reserved in ["CON", "PRN", "AUX", "NUL"] {
+        if std.text.eq_ignore_ascii_case(base, reserved) {
+            return true
+        }
+    }
+    if base.len() != 4 || base.byte(3) < '1' || base.byte(3) > '9' || !base.is_char_boundary(3) {
+        return false
+    }
+    let prefix: str = base[0..3].clone()
+    std.text.eq_ignore_ascii_case(prefix, "COM") || std.text.eq_ignore_ascii_case(prefix, "LPT")
+}
+
+// ---- paths, as Rust's `Path` reads them ------------------------------------
+
+/// The components Rust's `Path` sees: repeated separators and `.` are dropped,
+/// except a `.` that starts a relative path.
+priv fn components(path: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    if path.starts_with("/") {
+        parts.push("/")
+    }
+    let first = true
+    for piece in path.split("/") {
+        let leading = first
+        first = false
+        if piece.is_empty() {
+            continue
+        }
+        if piece == "." && !(leading && parts.is_empty()) {
+            continue
+        }
+        parts.push(piece.clone())
+    }
+    parts
+}
+
+/// `PathBuf` equality.
+pub fn same_path(a: str, b: str) -> bool {
+    let left = components(a)
+    let right = components(b)
+    if left.len() != right.len() {
+        return false
+    }
+    for i in 0..left.len() {
+        if left[i] != right[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// `Path::file_name`: the last component, unless it is the root, `.` or `..`.
+pub fn file_name_of(path: str) -> Option<str> {
+    let parts = components(path)
+    if parts.is_empty() {
+        return .None
+    }
+    let last = parts[parts.len() - 1].clone()
+    if last == "/" || last == "." || last == ".." {
+        return .None
+    }
+    .Some(last)
+}

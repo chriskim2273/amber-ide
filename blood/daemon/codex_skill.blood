@@ -1,0 +1,179 @@
+//! The user-level Codex skill `claude-handoff`: installed and removed only
+//! while it carries amber's ownership marker, never through a symlink.
+namespace amber.codex_skill
+
+pub const OWNERSHIP_MARKER: str = "<!-- amber-owned-skill -->"
+
+@derive(Eq, Copy)
+pub enum InstallOutcome {
+    Installed
+    Updated
+    Conflict
+}
+
+@derive(Eq, Copy)
+pub enum RemoveOutcome {
+    Removed
+    Missing
+    Conflict
+}
+
+pub fn skill_file(home: str) -> str {
+    std.path.join(home, ".agents/skills/claude-handoff/SKILL.md")
+}
+
+priv fn failed(e: std.sys.IoError) -> amber.Error {
+    amber.Error { message: "${e}" }
+}
+
+/// `lstat`, with "not there" as `None`.
+priv fn metadata(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { amber.Error } {
+    let found: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(path)
+    match move found {
+        .Ok(st) => .Some(st),
+        .Err(e) => {
+            if !(e.kind is .NotFound) {
+                fail failed(e.clone())
+            }
+            .None
+        }
+    }
+}
+
+priv fn is_owned_file(path: str) -> bool needs { std.sys.Fs } fails { amber.Error } {
+    let .Some(meta) = metadata(path)? else {
+        return false
+    }
+    if !(meta.kind is .File) {
+        return false
+    }
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, path: at } => fail failed(std.sys.IoError { kind, path: at })
+    }
+    std.bytes.validate_utf8(bytes.view_of()) catch {
+        std.Malformed { .. } => return false
+    }
+    let text = std.text.from_utf8_lossy(bytes.view_of())
+    for line in text.lines() {
+        if line == OWNERSHIP_MARKER {
+            return true
+        }
+    }
+    false
+}
+
+priv enum SkillDir {
+    Ready { path: str }
+    Missing
+    Conflict
+}
+
+priv fn skill_dir(home: str, create: bool) -> SkillDir needs { std.sys.Fs } fails { amber.Error } {
+    let path = home.clone()
+    let components: Vec<str> = [".agents", "skills", "claude-handoff"]
+    for component in components {
+        path = std.path.join(path, component)
+        match metadata(path)? {
+            .Some(meta) => {
+                if !(meta.kind is .Dir) {
+                    return .Conflict
+                }
+            }
+            .None => {
+                if !create {
+                    return .Missing
+                }
+                let made: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir(path)
+                match move made {
+                    .Ok(_) => {}
+                    .Err(e) => {
+                        if !(e.kind is .Exists) {
+                            fail failed(e.clone())
+                        }
+                        let .Some(meta) = metadata(path)? else {
+                            return .Conflict
+                        }
+                        if !(meta.kind is .Dir) {
+                            return .Conflict
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Ready { path }
+}
+
+pub fn install(home: str) -> InstallOutcome needs { std.sys.Fs } fails { amber.Error } {
+    let file = skill_file(home)
+    let dir: str = match skill_dir(home, true)? {
+        .Ready { path } => path.clone(),
+        .Missing => return .Conflict,
+        .Conflict => return .Conflict,
+    }
+    let existed = false
+    if metadata(file)? is .Some(meta) {
+        if !(meta.kind is .File) || !is_owned_file(file)? {
+            return .Conflict
+        }
+        existed = true
+    }
+    let temporary = std.path.join(dir, ".SKILL.md.amber-tmp")
+    if metadata(temporary)?.is_some() {
+        return .Conflict
+    }
+    // 438 = 0o666, less the umask.
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temporary), .CreateNew, 438)
+    match move opened {
+        .Ok(fd) => {
+            write_and_close(move fd, SKILL)?
+        }
+        .Err(e) => {
+            if !(e.kind is .Exists) {
+                fail failed(e.clone())
+            }
+            return .Conflict
+        }
+    }
+    try {
+        std.sys.Fs.rename(temporary, file)?
+    } catch {
+        std.sys.IoError { kind, path } => fail failed(std.sys.IoError { kind, path })
+    }
+    if existed { .Updated } else { .Installed }
+}
+
+priv fn write_and_close(move fd: std.os.Fd, text: str) needs { std.sys.Fs } fails { amber.Error } {
+    defer {
+        std.sys.Fs.close_quiet(move fd)
+    }
+    let bytes = std.bytes.of_str(text)
+    try {
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+    } catch {
+        std.sys.IoError { kind, path } => fail failed(std.sys.IoError { kind, path })
+    }
+}
+
+pub fn remove(home: str) -> RemoveOutcome needs { std.sys.Fs } fails { amber.Error } {
+    let file = skill_file(home)
+    let dir: str = match skill_dir(home, false)? {
+        .Ready { path } => path.clone(),
+        .Missing => return .Missing,
+        .Conflict => return .Conflict,
+    }
+    let .Some(meta) = metadata(file)? else {
+        return .Missing
+    }
+    if !(meta.kind is .File) || !is_owned_file(file)? {
+        return .Conflict
+    }
+    try {
+        std.sys.Fs.remove(file)?
+    } catch {
+        std.sys.IoError { kind, path } => fail failed(std.sys.IoError { kind, path })
+    }
+    // Keeps the directory when another user file remains.
+    let _removed = (try std.sys.Fs.remove(dir)).is_ok()
+    .Removed
+}

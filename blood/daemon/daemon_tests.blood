@@ -1,0 +1,582 @@
+namespace amber.daemon
+
+priv fn temp() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.test.TempDir.with_prefix("amber-daemon")?
+    std.test.TempDir.keep(move dir)
+}
+
+priv fn clean(dir: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(dir)
+}
+
+priv fn close_fd(move fd: std.os.Fd) needs { std.sys.Net } {
+    let _ = try std.sys.Net.close(move fd)
+}
+
+priv linear struct Ends {
+    client: std.os.Fd
+    server: std.os.Fd
+}
+
+// No helper here fails: a `?` would leave the linear handles behind.
+priv fn ends() -> Ends needs { std.sys.Unix, std.os.Libc } {
+    let made = try std.sys.Unix.pair()
+    match move made {
+        .Ok(both) => {
+            let (client, server) = move both
+            Ends { client: move client, server: move server }
+        }
+        .Err(_) => {
+            assert false // no socket pair
+            Ends { client: std.os.from_raw(-1i32), server: std.os.from_raw(-1i32) }
+        }
+    }
+}
+
+/// The next frame of a non-blocking client; `.None` on end of stream or after
+/// `limit_ms`.
+priv fn next_frame(fd: i32, mut decoder: amber.proto.Decoder, limit_ms: u64) -> Option<amber.proto.Frame> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let timer: std.time.Timer = std.time.Timer.start()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        match try decoder.next_frame() {
+            .Ok(found) => {
+                if found is .Some(frame) {
+                    return .Some(frame)
+                }
+            }
+            .Err(_) => return .None,
+        }
+        if timer.elapsed_ms() >= limit_ms {
+            return .None
+        }
+        wait_fd(fd, std.os.POLLIN, 20u64)
+        let borrowed: std.os.Fd = std.os.from_raw(fd)
+        chunk.clear()
+        let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(borrowed, mut chunk, 65536u64)
+        let _ = std.os.into_raw(move borrowed)
+        if got is .Ok(n) {
+            if n == 0 {
+                return .None
+            }
+            decoder.feed(chunk.view_of())
+        }
+    }
+}
+
+/// A daemon over an empty state directory.
+priv fn daemon_over(manager: view std.sync.Shared<amber.manager.SessionManager>) -> std.sync.Shared<Daemon> {
+    let watchers: std.sync.Shared<amber.watchers.Watchers> = std.sync.Shared.new(amber.watchers.Watchers.new())
+    Daemon.new(manager.share(), move watchers, amber.usage.UsageCache.new(), .None)
+}
+
+/// Serves `server` on its own thread until it ends, then joins it.
+priv fn serve(daemon: view std.sync.Shared<Daemon>, move server: std.os.Fd, client: i32, requests: [amber.proto.ControlMsg], mut replies: Vec<amber.proto.Frame>) -> bool needs {
+    pty.PtySys, std.sys.Fs, std.sys.Threads, std.sys.Clock, std.sys.Net, std.sys.ProcSys, std.sys.Stdio,
+    std.os.Libc, std.os.FdAtSys, amber.cgroup.Sys, amber.host.Native,
+} {
+    let rx: std.sync.Channel<amber.crew.Started> = std.sync.Channel.unbounded()
+    let sink = rx.sink()
+    Daemon.serve_connection(daemon, move server, sink)
+    let decoder: amber.proto.Decoder = amber.proto.Decoder.new()
+    for i in 0..requests.len() {
+        let bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(amber.proto.encode(amber.proto.Frame.Control(requests[i].clone())))
+        let sent: Result<(), amber.Error> = try write_bounded(client, bytes, 5000u64)
+        assert sent is .Ok(_)
+        if next_frame(client, mut decoder, 5000u64) is .Some(frame) {
+            replies.push(move frame)
+        }
+    }
+    shut_socket(client)
+    let members: Vec<amber.crew.Started> = []
+    let joined: bool = amber.crew.join_all(rx, mut members, 20_000u64)
+    sink.release()
+    rx.release()
+    joined
+}
+
+test "daemon_accepts_local_transport_stream" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let dir = temp()?
+            let manager = std.sync.Shared.new(amber.manager.SessionManager.new(dir)?)
+            let daemon = daemon_over(manager)
+            let Ends { client, server } = ends()
+            close_fd(move client)
+            // A peer that is already gone: the connection ends by itself.
+            let rx: std.sync.Channel<amber.crew.Started> = std.sync.Channel.unbounded()
+            let sink = rx.sink()
+            Daemon.serve_connection(daemon, move server, sink)
+            let members: Vec<amber.crew.Started> = []
+            assert amber.crew.join_all(rx, mut members, 20_000u64)
+            assert daemon.with { d => d.connections.with { mut all => all.len() } } == 0u64
+            sink.release()
+            rx.release()
+            Daemon.release(move daemon)
+            amber.manager.SessionManager.release(move manager)
+            clean(dir)
+        }
+    }
+}
+
+test "capabilities_and_memory_details_are_solicited_replies" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let dir = temp()?
+            let manager = std.sync.Shared.new(amber.manager.SessionManager.new(dir)?)
+            let daemon = daemon_over(manager)
+            let Ends { client, server } = ends()
+            let raw: i32 = std.os.into_raw(move client)
+            let borrowed: std.os.Fd = std.os.from_raw(raw)
+            let set: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(borrowed, true)
+            assert set is .Ok(_)
+            let replies: Vec<amber.proto.Frame> = []
+            let requests: Vec<amber.proto.ControlMsg> = [amber.proto.ControlMsg.GetCapabilities, amber.proto.ControlMsg.GetMemoryDetails]
+            assert serve(daemon, move server, raw, requests.view_of(), mut replies)
+            assert replies.len() == 2u64
+            if replies.len() == 2u64 {
+                match replies[0u64] {
+                    .Control(msg) => match msg {
+                        .Capabilities { features } => {
+                            assert features.contains(amber.proto.FEATURE_CAPABILITIES)
+                            assert features.contains(amber.proto.FEATURE_MEMORY_DETAILS)
+                        }
+                        _ => assert false, // expected Capabilities
+                    },
+                    _ => assert false,
+                }
+                match replies[1u64] {
+                    .Control(msg) => match msg {
+                        .MemoryDetails { report } => {
+                            // Empty manager: unavailable source, nothing zero-filled.
+                            assert report.source == amber.proto.MEMORY_SOURCE_UNAVAILABLE
+                            assert report.sessions.is_empty()
+                            assert report.charged_kib == .None
+                        }
+                        _ => assert false, // expected MemoryDetails
+                    },
+                    _ => assert false,
+                }
+            }
+            close_fd(move borrowed)
+            Daemon.release(move daemon)
+            amber.manager.SessionManager.release(move manager)
+            clean(dir)
+        }
+    }
+}
+
+test "write_bounded_retries_would_block_before_deadline" {
+    provide { std.sys.Host } {
+    let blocks: u64 = 3
+    let writes: u64 = 0
+    let done: Result<(), amber.Error> = try write_loop(
+        5u64,
+        1000u64,
+        { _sent =>
+            writes += 1
+            if blocks > 0 {
+                blocks -= 1
+                WriteStep.Blocked
+            } else {
+                WriteStep.Sent { n: 5u64 }
+            }
+        },
+        { _ms => {} },
+    )
+    assert done is .Ok(_)
+    assert writes == 4
+    }
+}
+
+/// Gives the waiter time to reach the lock.
+priv fn settle(ms: i64) needs { std.sys.Clock } {
+    std.time.sleep(std.time.millis(ms))
+}
+
+priv fn stale_frame() -> amber.proto.Frame {
+    amber.proto.Frame.Data { session: "s", bytes: std.bytes.of_str("stale") }
+}
+
+priv linear struct Waiter {
+    conn: std.sync.Shared<amber.watchers.Conn>
+    token: std.sync.Shared<std.sync.Atomic<bool>>
+    ready: std.sync.Sink<bool>
+    skipped: std.sync.Sink<bool>
+}
+
+priv fn Waiter.run(move w: Waiter) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    let Waiter { conn, token, ready, skipped } = move w
+    ready.send(true)
+    let written: amber.watchers.Written = conn.with { c => token.with { t => write_frame_if_current(c, stale_frame(), t) } }
+    skipped.send(written == .Skipped)
+    ready.release()
+    skipped.release()
+    token.release_with { move v => let _ = v.into_inner() }
+    amber.watchers.Conn.release(move conn)
+}
+
+/// Regression (W2): a superseded attach's forwarder must never write its late
+/// replay or queued live chunks once its subscription has been invalidated
+/// (re-Attach replace, Detach/Pi switch, disconnect). The check is serialized
+/// with the write under the connection's write lock, so a forwarder that is
+/// WAITING for the lock when cancellation lands observes it and writes nothing.
+test "superseded_forwarder_writes_nothing_after_cancellation" {
+    provide { std.sys.Host, std.os.Libc } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let Ends { client, server } = ends()
+            let raw: i32 = std.os.into_raw(move client)
+            let peer: std.os.Fd = std.os.from_raw(raw)
+            let set: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(peer, true)
+            assert set is .Ok(_)
+            let conn = amber.watchers.Conn.open(1u64, move server)
+            let decoder: amber.proto.Decoder = amber.proto.Decoder.new()
+
+            // 1) Cancelled before the write: skipped, and not one byte paid out.
+            let stale: std.sync.Atomic<bool> = std.sync.Atomic.new(true)
+            let first: amber.watchers.Written = conn.with { c => write_frame_if_current(c, stale_frame(), stale) }
+            assert first == .Skipped
+            assert next_frame(raw, mut decoder, 250u64) is .None
+
+            // 2) A DIFFERENT (replacement) subscription's token is unaffected:
+            //    its frame still writes, in full and in order.
+            let current: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+            let second: amber.watchers.Written = conn.with { c => write_frame_if_current(c, stale_frame(), current) }
+            assert second == .Ok
+            let got: Option<amber.proto.Frame> = next_frame(raw, mut decoder, 2000u64)
+            assert got is .Some(_)
+            if got is .Some(frame) {
+                assert frame == stale_frame()
+            }
+
+            // 3) Cancelled WHILE WAITING for the write lock: the lock holder
+            //    here stands in for the in-flight frame.
+            let queued: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new(std.sync.Atomic.new(false))
+            let ready: std.sync.Channel<bool> = std.sync.Channel.new(1)
+            let skipped: std.sync.Channel<bool> = std.sync.Channel.new(1)
+            let job: Waiter = Waiter { conn: conn.share(), token: queued.share(), ready: ready.sink(), skipped: skipped.sink() }
+            let waiters: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+            let jobs: Vec<Waiter> = Vec.new_linear<Waiter>()
+            jobs.push_linear(move job)
+            conn.with { c =>
+                c.out.with { mut _closed =>
+                    let next: Waiter = jobs.pop() catch { NotFound {} => return }
+                    match std.sys.Thread.spawn(move next, std.sys.Thread.Options {}, { move j => j.run() }) {
+                        .Ok(waiter) => {
+                            let came = ready.recv_timeout(5000000000)
+                            assert came.is_ok()
+                            settle(50)
+                            queued.with { t => t.store(true, .SeqCst) }
+                            waiters.push_linear(move waiter)
+                        }
+                        .Err(e) => {
+                            let std.sys.Thread.SpawnError { arg, error: _ } = move e
+                            arg.run()
+                            assert false // could not start a thread
+                        }
+                    }
+                }
+            }
+            let said = skipped.recv_timeout(5000000000)
+            assert said.is_ok()
+            if said is .Ok(was_skipped) {
+                assert was_skipped // a waiter cancelled before its check must skip
+            }
+            assert next_frame(raw, mut decoder, 250u64) is .None
+
+            jobs.drain_with { move never_run => never_run.run() }
+            waiters.drain_with { move waiter => std.sys.Thread.join(move waiter) }
+            ready.release()
+            skipped.release()
+            queued.release_with { move v => let _ = v.into_inner() }
+            amber.watchers.Conn.release(move conn)
+            close_fd(move peer)
+        }
+    }
+}
+
+test "backlog_suppressed_only_for_raw_client_on_claude_sessions" {
+    assert suppress_backlog(true, .Some(.Claude))
+    // grok is an alt-screen TUI too: same rule, or a raw `amber attach`
+    // repaints its history over a live full-screen UI.
+    assert suppress_backlog(true, .Some(.Grok))
+    assert !suppress_backlog(false, .Some(.Grok))
+    assert suppress_backlog(true, .Some(.Codex))
+    assert !suppress_backlog(false, .Some(.Codex))
+    assert suppress_backlog(true, .Some(.OpenCode))
+    assert !suppress_backlog(false, .Some(.OpenCode))
+    assert suppress_backlog(true, .Some(.Hermes))
+    assert !suppress_backlog(false, .Some(.Hermes))
+    assert suppress_backlog(true, .Some(.Pi))
+    assert !suppress_backlog(false, .Some(.Pi))
+    assert suppress_backlog(true, .Some(.Muse))
+    assert !suppress_backlog(false, .Some(.Muse))
+    assert !suppress_backlog(true, .Some(.Shell))
+    assert !suppress_backlog(false, .Some(.Claude))
+    assert !suppress_backlog(false, .Some(.Shell))
+    assert !suppress_backlog(true, .None)
+}
+
+priv fn admit_one(gate: SearchGate) -> u64 {
+    let permit: Option<u64> = gate.try_admit()
+    assert permit is .Some(_) // within the pending bound
+    permit ?? 0u64
+}
+
+test "search_gate_bounds_running_scans_and_total_pending" {
+    provide { std.sys.Host } {
+        let gate: SearchGate = SearchGate.new()
+        let permits: Vec<u64> = []
+        for _i in 0..MAX_PENDING_SEARCHES {
+            permits.push(admit_one(gate))
+        }
+        assert gate.try_admit() is .None // one past the pending bound must be refused
+        assert SEARCH_BUSY_MSG.contains("busy")
+
+        let never: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        let first: u64 = permits.pop() ?? 0u64
+        let second: u64 = permits.pop() ?? 0u64
+        assert gate.acquire_running(first, never)
+        assert gate.acquire_running(second, never)
+
+        // A third scan must wait until a running scan releases its slot.
+        let third: u64 = permits.pop() ?? 0u64
+        let looks: u64 = 0
+        let took: bool = gate.acquire_running_with(third, never, { _ =>
+            looks += 1
+            if looks == 3 {
+                gate.release(first)
+            }
+            assert looks < 10 // third scan must take the freed slot
+        })
+        assert took
+        assert looks == 3 // it did not run while both slots were taken
+        gate.release(second)
+        gate.release(third)
+        for i in 0..permits.len() {
+            gate.release(permits[i])
+        }
+        assert gate.try_admit() is .Some(_) // released slots must be reusable
+        gate.close()
+    }
+}
+
+test "search_gate_waiter_abandons_promptly_when_superseded" {
+    provide { std.sys.Host } {
+        let gate: SearchGate = SearchGate.new()
+        let never: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        assert gate.acquire_running(admit_one(gate), never)
+        assert gate.acquire_running(admit_one(gate), never)
+
+        let superseded: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        let waiter: u64 = admit_one(gate)
+        let looks: u64 = 0
+        let took: bool = gate.acquire_running_with(waiter, superseded, { _ =>
+            looks += 1
+            if looks == 3 {
+                superseded.store(true, .SeqCst)
+            }
+            assert looks < 10 // superseded waiter must abandon
+        })
+        assert !took // it must not take a slot
+        assert looks == 3 // it stayed queued while both slots were busy
+        // As the search thread does: the abandoned permit is given back.
+        gate.release(waiter)
+        let extra: u64 = 0
+        while gate.try_admit() is .Some(_) {
+            extra += 1
+            assert extra <= MAX_PENDING_SEARCHES
+        }
+        assert extra == MAX_PENDING_SEARCHES - MAX_CONCURRENT_SEARCHES
+        gate.close()
+    }
+}
+
+test "search_gate_already_cancelled_never_takes_a_slot" {
+    provide { std.sys.Host } {
+        let gate: SearchGate = SearchGate.new()
+        let permit: u64 = admit_one(gate)
+        let cancelled: std.sync.Atomic<bool> = std.sync.Atomic.new(true)
+        assert !gate.acquire_running(permit, cancelled)
+        gate.release(permit)
+        let (running, admitted) = gate.state.with { mut state =>
+            let scanning: u64 = 0
+            for i in 0..state.permits.len() {
+                let (_, on) = state.permits[i]
+                if on {
+                    scanning += 1
+                }
+            }
+            (scanning, state.permits.len())
+        }
+        assert running == 0
+        assert admitted == 0 // cancelled permit must free its pending slot
+        gate.close()
+    }
+}
+
+priv fn command_ok(command: amber.proto.PiCommand) -> bool {
+    (try amber.proto.validate_pi_command(command)).is_ok()
+}
+
+priv fn event_ok(text: str) -> bool {
+    (try validate_pi_event(text)).is_ok()
+}
+
+test "pi_command_and_event_validation_enforces_bridge_bounds" {
+    assert command_ok(.Snapshot)
+    assert command_ok(.Prompt { message: "hello", delivery: .Now })
+    assert !command_ok(.Prompt { message: "  ", delivery: .Now })
+    assert !command_ok(.Prompt { message: "x".repeat(amber.proto.PI_PROMPT_MAX_BYTES + 1), delivery: .Now })
+    assert !command_ok(.SetThinkingLevel { level: "extreme" })
+    assert event_ok("{\"kind\":\"snapshot\"}")
+    assert !event_ok("{\"payload\":true}")
+    let large: str = "x".repeat(PI_EVENT_MAX_BYTES)
+    assert !event_ok("{\"kind\":\"message_end\",\"text\":\"$large\"}")
+}
+
+priv fn agent_kind(text: str) -> bool {
+    let parsed: Result<amber.state.SessionKind, amber.Error> = try parse_kind(text)
+    match parsed {
+        .Ok(kind) => kind.is_agent() && kind.as_str() == text,
+        .Err(_) => false,
+    }
+}
+
+test "parse_kind_accepts_hermes_as_an_agent" {
+    assert agent_kind("hermes") // hermes must be a create kind
+}
+
+test "parse_kind_accepts_muse_as_an_agent" {
+    assert agent_kind("muse") // muse must be a create kind
+}
+
+test "write_bounded_gives_up_after_one_timeout_on_a_non_reading_peer" {
+    // The bound must be ONE timeout even for a buffer far larger than the
+    // socket can take: a partial send must not restart the clock. The peer is
+    // never read from.
+    provide { std.sys.Host, std.os.Libc } {
+        let Ends { client, server } = ends()
+        let set: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(server, true)
+        assert set is .Ok(_)
+        let raw: i32 = std.os.into_raw(move server)
+        let big: std.bytes.Bytes = std.bytes.Bytes.from_vec(Vec.filled(8u64 << 20, 0u8))
+        let timer: std.time.Timer = std.time.Timer.start()
+        let sent: Result<(), amber.Error> = try write_bounded(raw, big, 200u64)
+        // Generously above one timeout, far below the several it would take if
+        // the retry loop restarted the clock.
+        assert timer.elapsed_ms() < 2000u64
+        assert sent is .Err(_) // wedged peer accepted 8 MiB
+        close_fd(std.os.from_raw(raw))
+        close_fd(move client)
+    }
+}
+
+priv fn bound(path: str) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    let made: Result<std.os.Fd, amber.Error> = try prepare_socket(path)
+    match move made {
+        .Ok(fd) => {
+            close_fd(move fd)
+            true
+        }
+        .Err(_) => false,
+    }
+}
+
+priv fn refusal(path: str) -> str needs { std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    let made: Result<std.os.Fd, amber.Error> = try prepare_socket(path)
+    match move made {
+        .Ok(fd) => {
+            close_fd(move fd)
+            "" // stole a live socket
+        }
+        .Err(e) => e.message.clone(),
+    }
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok()
+}
+
+test "prepare_socket_binds_fresh_path" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp()?
+        let path = std.path.join(dir, "fresh.sock")
+        assert bound(path)
+        assert there(path)
+        clean(dir)
+    }
+}
+
+priv fn hold(path: str, mut held: Vec<std.os.Fd>) needs { std.sys.Unix } {
+    let made: Result<std.os.Fd, std.sys.IoError> = try amber.transport.bind(path)
+    match move made {
+        .Ok(fd) => held.push_linear(move fd),
+        .Err(_) => assert false,
+    }
+}
+
+test "prepare_socket_refuses_to_steal_a_live_socket" {
+    // A second daemon instance must fail loudly, not silently unbind the first
+    // one's socket (killing every client's connection path).
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp()?
+        let path = std.path.join(dir, "live.sock")
+        let held: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+        hold(path, mut held)
+        assert refusal(path).contains("already listening")
+        assert there(path) // live socket file must be left alone
+        held.drain_with { move fd => close_fd(move fd) }
+        clean(dir)
+    }
+}
+
+test "prepare_socket_replaces_stale_socket_file" {
+    // A crashed daemon leaves a socket file behind with nobody accepting. A
+    // plain file stands for it, as in the Rust test.
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp()?
+        let path = std.path.join(dir, "stale.sock")
+        std.sys.write_text(path, "")?
+        assert there(path) // precondition: stale file present
+        assert bound(path)
+        assert there(path) // rebound socket present
+        clean(dir)
+    }
+}
+
+// std's `remove` also takes an empty folder; Rust's `remove_file` does not.
+test "prepare_socket_leaves_an_empty_directory_alone" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp()?
+        let path = std.path.join(dir, "empty")
+        std.sys.Fs.make_dir_all(path)?
+        assert refusal(path) == "Is a directory (os error 21)"
+        assert there(path)
+        clean(dir)
+    }
+}
+
+// The folder of a bare socket name is "", which Rust's `create_dir_all` accepts.
+test "a_socket_name_without_a_folder_needs_no_directory" {
+    provide { std.sys.Host } {
+        let made: Result<(), amber.Error> = try amber.make_dirs("")
+        assert made is .Ok(_)
+    }
+}
+
+// Rust's permit comes back when a search panics. Here main gives it back, and
+// has only the name of the thread. The bound itself is tested above.
+test "the_permit_of_a_trapped_search_is_found_by_its_thread_name" {
+    let gate: SearchGate = SearchGate.new()
+    let permit: u64 = gate.try_admit() ?? 0u64
+    assert permit_in_name("search-$permit-77") == .Some(permit)
+    assert permit_in_name("search-12x-77") == .None
+    assert permit_in_name("search-77") == .None
+    assert permit_in_name("dump-1-77") == .None
+    gate.release(permit_in_name("search-$permit-77") ?? 0u64)
+    for _n in 0..MAX_PENDING_SEARCHES {
+        assert gate.try_admit() is .Some(_)
+    }
+    gate.close()
+}

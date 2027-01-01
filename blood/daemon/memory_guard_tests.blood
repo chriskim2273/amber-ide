@@ -1,0 +1,1143 @@
+namespace amber.memory_guard
+
+const PANE: str = "amber-1-1-0-pane"
+
+priv fn adj(pid: u32) -> i32 needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text("/proc/$pid/oom_score_adj")
+    let .Some(text) = read else { assert false }
+    let parsed: Option<i32> = try std.num.parse_i32(text.trim())
+    let .Some(value) = parsed else { assert false }
+    value
+}
+
+/// A child of the test itself: the only processes it signals.
+priv fn run_child(program: str, move args: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } {
+    let options = std.sys.SpawnOptions.piped()
+    options.stdout = .Null
+    options.stderr = .Null
+    let command = std.sys.command(program)
+    command.args = move args
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(command, options)
+    let .Ok(child) = move spawned else { assert false }
+    move child
+}
+
+priv fn sleeping() -> std.sys.IoChild needs { std.sys.Process } {
+    run_child("sleep", ["30"])
+}
+
+priv fn running(mut child: std.sys.IoChild) -> bool {
+    let status: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.try_wait()
+    status is .Ok(.None)
+}
+
+priv fn signal9(pid: u32) needs { std.sys.Process } {
+    assert pid > 1 && pid <= 2147483647
+    let sent: Result<(), std.os.Errno> = try std.sys.Process.kill(pid.to_u64(), 9)
+    assert sent is .Ok(_)
+}
+
+priv fn reap(move child: std.sys.IoChild) -> std.sys.Exit needs { std.sys.Process } {
+    let ended: Result<std.sys.Exit, std.sys.IoError> = try child.wait()
+    let .Ok(exit) = move ended else { assert false }
+    exit
+}
+
+priv fn end(move child: std.sys.IoChild) needs { std.sys.Process } {
+    child.abort()
+}
+
+/// Rewrites in place, as the kernel's control files change: the guard holds them open.
+priv fn write(path: str, body: str) needs { std.sys.Fs } {
+    let written: Result<(), std.sys.IoError> = try amber.platform.write_file(path, std.bytes.of_str(body).view_of())
+    assert written is .Ok(_)
+}
+
+test "marks_jobs_but_never_the_agent" {
+    provide { std.sys.Host, std.os.Libc } {
+        let agent = sleeping()
+        let job = sleeping()
+        let before = adj(agent.pid())
+        let pids = [agent.pid(), job.pid()]
+        let members = amber.pane_jobs.sample(pids[..])
+        members.push(amber.pane_jobs.JobProcess { pid: 4294967294, ppid: 1, start_time: 1, comm: "gone", rss_kb: 0 })
+
+        let first: Result<(), std.sys.IoError> = try apply_marks(agent.pid(), members.view_of(), 1024 * 1024)
+        assert first is .Ok(_)
+        assert adj(agent.pid()) == before
+        let marked = adj(job.pid())
+        assert marked >= before + 100 || marked == 1000
+        // A second pass changes nothing: the priority must not creep up.
+        let second: Result<(), std.sys.IoError> = try apply_marks(agent.pid(), members.view_of(), 1024 * 1024)
+        assert second is .Ok(_)
+        assert adj(job.pid()) == marked
+        end(move agent)
+        end(move job)
+    }
+}
+
+/// One shell pane in fake control groups, and a client that asked for guard
+/// events.
+priv linear struct Bench {
+    rig: amber.manager.Rig
+    groups: str
+    manager: std.sync.Shared<amber.manager.SessionManager>
+    watchers: std.sync.Shared<amber.watchers.Watchers>
+    watch: PaneWatch
+    guard: amber.pause_guard.PauseGuard
+    stop: PauseSwitch
+    now: u64
+    client: std.os.Fd
+    server: std.sync.Shared<amber.watchers.Conn>
+    decoder: amber.proto.Decoder
+    started: std.sync.Channel<amber.crew.Started>
+    workers: Vec<amber.host.Worker>
+}
+
+priv fn Bench.new(fake_agent: bool) -> Bench needs { pty.PtySys, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Threads, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc, amber.host.Native, amber.cgroup.Sys } {
+    let rig = amber.manager.Rig.start()
+    let groups = rig.path("groups")
+    amber.manager.make_dir(groups)
+    let made: Result<amber.cgroup.CgroupManager, amber.cgroup.Error> = try amber.cgroup.CgroupManager.test_root(groups)
+    let .Ok(cgroups) = move made else { assert false }
+    let config = amber.state.Config.default()
+    let built: Result<amber.manager.SessionManager, amber.Error> = try amber.manager.SessionManager.new_with_cgroups(rig.dir(), move config, move cgroups)
+    let .Ok(plain) = move built else { assert false }
+    let shell = rig.script("shell.sh", "printf 'READY\\n'\nsleep 60")
+    let owned = rig.attach(move plain).with_test_shell(shell)
+    if fake_agent {
+        rig.fake_supervisor(owned, PANE, 1, "sleep 301 & sleep 302 &")
+    } else {
+        assert owned.make(PANE, rig.dir(), amber.state.SessionKind.Shell)
+    }
+    let manager = std.sync.Shared.new(move owned)
+
+    let started: std.sync.Channel<amber.crew.Started> = std.sync.Channel.unbounded()
+    let sink = started.sink()
+    let watchers = std.sync.Shared.new(amber.watchers.Watchers.new())
+    let ends = try std.sys.Unix.pair()
+    let .Ok(pair) = move ends else { assert false }
+    let (client, server_fd) = move pair
+    let nonblocking: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(client, true)
+    assert nonblocking is .Ok(_)
+    let server = amber.watchers.Conn.open(1, move server_fd)
+    amber.watchers.Watchers.register(watchers, server, .Guard { version: 1u16 }, sink)
+    std.sync.Sink.release(move sink)
+
+    let meminfo = rig.path("meminfo")
+    write(meminfo, "MemTotal: 33554432 kB\nMemAvailable: 16777216 kB\n")
+    let stop = PauseSwitch.new()
+    let (watch, guard, job) = connect(manager.share(), watchers.share(), meminfo, stop.share())
+    let workers: Vec<amber.host.Worker> = Vec.new_linear()
+    let spawned: Result<amber.host.Worker, amber.Error> = try amber.host.spawn("history", amber.host.Work.MemoryHistory { job: move job }, [])
+    match move spawned {
+        .Ok(worker) => workers.push_linear(move worker),
+        .Err(error) => assert false,
+    }
+    Bench {
+        rig: move rig,
+        groups,
+        manager: move manager,
+        watchers: move watchers,
+        watch: move watch,
+        guard: move guard,
+        stop: move stop,
+        now: 1_000_000,
+        client: move client,
+        server: move server,
+        decoder: amber.proto.Decoder.new(),
+        started: move started,
+        workers: move workers,
+    }
+}
+
+priv fn Bench.finish(move b: Bench) needs { std.sys.Fs, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Stdio, amber.host.Native } {
+    let Bench { rig, groups, manager, watchers, watch, guard, stop, now, client, server, decoder, started, workers } = move b
+    watch.release()
+    guard.release()
+    stop.release()
+    amber.manager.SessionManager.release(move manager)
+    std.sync.Shared.with(watchers, { w => w.clear() })
+    let forwarders: Vec<amber.crew.Started> = []
+    assert amber.crew.join_all(started, mut forwarders, 20_000u64)
+    started.release()
+    amber.watchers.Watchers.release(move watchers)
+    std.sync.Shared.with(server, { c => c.close() })
+    amber.watchers.Conn.release(move server)
+    let _closed = try std.sys.Net.close(move client)
+    Vec.drain_with(move workers) { move worker =>
+        let outcome: amber.host.Outcome = amber.host.join(move worker)
+        assert outcome is .Done { status: 0 }
+    }
+    rig.finish()
+}
+
+priv fn Bench.remove(b: Bench, name: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, std.sys.Random, amber.cgroup.Sys } {
+    let removed: Result<(), amber.Error> = std.sync.Shared.with(b.manager, { m => try m.remove(name) })
+    assert removed is .Ok(_)
+}
+
+priv fn Bench.close(move b: Bench) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Random, std.os.Libc, amber.host.Native, amber.cgroup.Sys } {
+    b.remove(PANE)
+    b.finish()
+}
+
+priv fn Bench.on_pane<T>(b: Bench, body: |amber.pty.PtySession| -> T) -> T needs { std.os.Libc } {
+    std.sync.Shared.with(b.manager, { m => m.on_pane(PANE, body) })
+}
+
+priv fn Bench.pane_pid(b: Bench) -> u32 needs { std.os.Libc } {
+    let pid: Option<u32> = b.on_pane({ s => s.pid() })
+    let .Some(found) = pid else { assert false }
+    found
+}
+
+priv fn Bench.kill_pane(b: Bench) needs { std.sys.Fs, std.os.Libc } {
+    let killed: Result<(), amber.Error> = b.on_pane({ s => try s.kill() })
+    assert killed is .Ok(_)
+}
+
+priv fn Bench.pause_info(b: Bench) -> Option<amber.proto.PauseInfo> needs { std.os.Libc } {
+    b.on_pane({ s => s.pause_info() })
+}
+
+priv fn Bench.origin_is_none(b: Bench) -> bool needs { std.os.Libc } {
+    b.on_pane({ s => s.suspend_origin() is .None })
+}
+
+priv fn Bench.limit_kb(b: Bench) -> u64 needs { std.sys.Fs, std.os.Libc } {
+    let panes: Vec<PaneRef> = std.sync.Shared.with(b.manager, { m => m.guard_panes() })
+    assert panes.len() == 1
+    let limit: Option<u64> = panes[0].limit_kb
+    release_panes(move panes)
+    let .Some(found) = limit else { assert false }
+    found
+}
+
+priv fn Bench.workload(b: Bench) -> str {
+    std.path.join(b.groups, "session-1/workload")
+}
+
+priv fn Bench.file(b: Bench, name: str) -> str {
+    std.path.join(b.workload(), name)
+}
+
+priv fn Bench.set_members(b: Bench, pids: [u32]) needs { std.sys.Fs, std.sys.Process } {
+    let body: str = ""
+    for i in 0..pids.len {
+        body.push("${pids[i]}\n")
+    }
+    write(b.file("cgroup.procs"), body)
+}
+
+priv fn Bench.set_kills(b: Bench, limit_hits: u64, kills: u64) needs { std.sys.Fs, std.sys.Process } {
+    write(b.file("memory.events.local"), "oom $limit_hits\noom_kill $kills\n")
+}
+
+priv fn Bench.set_free_mib(b: Bench, mib: u64) needs { std.sys.Fs, std.sys.Process } {
+    write(b.rig.path("meminfo"), "MemTotal: 33554432 kB\nMemAvailable: ${mib * 1024} kB\n")
+}
+
+priv fn Bench.set_private_mib(b: Bench, mib: u64) needs { std.sys.Fs, std.sys.Process } {
+    write(b.file("memory.stat"), "anon ${mib << 20}\nfile 99999999999\nshmem 0\n")
+}
+
+priv fn Bench.frozen(b: Bench) -> bool needs { std.sys.Fs, std.os.Libc } {
+    std.sync.Shared.with(b.manager, { m => m.pane_frozen(1) })
+}
+
+priv fn Bench.watch_at(mut b: Bench, now: u64) needs { pty.PtySys, std.sys.Process, std.os.Libc, std.os.FdAtSys, std.sys.Fs, std.sys.Clock, std.sys.Stdio, amber.cgroup.Sys } {
+    b.watch.tick(now)
+}
+
+priv fn Bench.guard_tick(mut b: Bench) needs { std.os.Libc, std.sys.Clock } {
+    let _ = b.guard.tick(b.now)
+}
+
+/// The pane grows by 256 MiB four times a second, until it is paused or little
+/// is left.
+priv fn Bench.fill_up(mut b: Bench) needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Clock } {
+    for step in 0..10u64 {
+        if b.frozen() {
+            return
+        }
+        b.set_free_mib(3_600 - 256 * step)
+        b.set_private_mib(1_024 + 256 * step)
+        b.now += 250
+        b.guard_tick()
+    }
+}
+
+/// A pane that the guard has just paused.
+priv fn Bench.pause(mut b: Bench) needs { pty.PtySys, std.sys.Fs, std.sys.Process, std.os.Libc, std.os.FdAtSys, std.sys.Clock, std.sys.Stdio, amber.cgroup.Sys } {
+    b.set_private_mib(1_024)
+    b.watch_at(b.now)
+    b.fill_up()
+    assert b.pause_info().is_some()
+}
+
+/// What a click does on a screen that shows the pause of `since`. Empty when it
+/// was accepted, else the refusal.
+priv fn Bench.resolve_shown(b: Bench, action: amber.proto.PauseAction, since: u64) -> str needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } {
+    let resolved: Result<(), amber.Error> = std.sync.Shared.with(b.manager, { m => try m.resolve_pause(PANE, action, since) })
+    match resolved {
+        .Ok(done) => "",
+        .Err(error) => error.message.clone(),
+    }
+}
+
+priv fn Bench.resolve(b: Bench, action: amber.proto.PauseAction) -> str needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } {
+    let info = b.pause_info()
+    let since: u64 = if info is .Some(shown) { shown.since } else { 0u64 }
+    b.resolve_shown(action, since)
+}
+
+priv fn Bench.resume(mut b: Bench) needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } {
+    assert b.resolve(.Continue) == ""
+    b.now += 250
+    b.guard_tick()
+}
+
+/// The next message to the client, or `.None` when nothing arrives.
+priv fn Bench.event(mut b: Bench) -> Option<amber.proto.ControlMsg> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let timer: std.time.Timer = std.time.Timer.start()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let next: Result<Option<amber.proto.Frame>, amber.Error> = try b.decoder.next_frame()
+        match move next {
+            .Ok(found) => {
+                if move found is .Some(frame) {
+                    match move frame {
+                        .Control(msg) => return .Some(msg),
+                        _ => {}
+                    }
+                    continue
+                }
+            }
+            .Err(_) => assert false,
+        }
+        let elapsed = timer.elapsed_ms()
+        if elapsed >= 200 {
+            return .None
+        }
+        chunk.clear()
+        match try std.sys.Net.recv_upto(b.client, mut chunk, 4096u64) {
+            .Ok(0) => return .None,
+            .Ok(_) => b.decoder.feed(chunk.view_of()),
+            .Err(error) => {
+                if !(error.kind is .WouldBlock) {
+                    return .None
+                }
+                let borrowed = b.client.borrow()
+                let _ = std.os.term_poll(borrowed.raw_fd(), std.os.POLLIN, (200 - elapsed).to_i32())
+            }
+        }
+    }
+}
+
+priv fn Bench.silent(mut b: Bench) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    b.event().is_none()
+}
+
+/// A guard event, taken apart.
+priv struct Told {
+    kind: amber.proto.MemoryGuardKind
+    name: str
+    label: str
+    limit_kb: u64
+    suggested_limit_kb: u64
+    at: u64
+}
+
+priv fn Bench.told(mut b: Bench) -> Told needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let next = b.event()
+    let .Some(msg) = move next else { assert false }
+    match move msg {
+        .MemoryGuard { kind, name, job, limit_kb, suggested_limit_kb, at } => {
+            let who: str = if name is .Some(found) { found.clone() } else { "" }
+            let label: str = if job is .Some(found) { found.label.clone() } else { "" }
+            Told { kind, name: who, label, limit_kb, suggested_limit_kb, at }
+        }
+        _ => { assert false }
+    }
+}
+
+priv fn Bench.recorded(b: Bench, event: str) -> Vec<str> needs { std.sys.Fs } {
+    let read: Result<Vec<amber.proto.RecoveryEvent>, amber.Error> = std.sync.Shared.with(b.manager, { m => try m.recovery_events(100) })
+    let .Ok(events) = move read else { assert false }
+    let details: Vec<str> = []
+    for i in 0..events.len() {
+        if events[i].event == event {
+            assert (events[i].level == "warning") == (event != "memory.resumed")
+            details.push(events[i].detail.clone())
+        }
+    }
+    details
+}
+
+/// Runs `body` as a test with a bench.
+priv fn save_memory(b: Bench, move memory: amber.state.MemoryConfig) needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let config = amber.state.Config.default()
+    config.memory = move memory
+    let store = amber.state.StateStore.new(b.rig.dir())
+    let saved: Result<(), amber.Error> = try store.save_config(config)
+    store.close()
+    assert saved is .Ok(_)
+}
+
+test "a_rising_kill_count_reports_once" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live } {
+        let bench = Bench.new(false)
+        bench.set_kills(5, 5)
+        bench.watch_at(0)
+        assert bench.silent() // kills from before the daemon looked are old news
+
+        // Two real processes in the pane, using most of a small limit.
+        let job = sleeping()
+        let shell = bench.pane_pid()
+        let both = [shell, job.pid()]
+        bench.set_members(both[..])
+        let limit_kb = bench.limit_kb()
+        write(bench.file("memory.current"), "${limit_kb * 1024 * 3 / 4}")
+        bench.watch_at(1_000)
+
+        end(move job)
+        let only = [shell]
+        bench.set_members(only[..])
+        bench.set_kills(6, 7)
+        bench.watch_at(2_000)
+        let told = bench.told()
+        assert told.kind == .JobKilled
+        assert told.name == PANE
+        assert told.label == "sleep"
+        assert told.limit_kb == limit_kb
+        assert told.suggested_limit_kb > limit_kb
+        assert told.at > 1_700_000_000
+        let details = bench.recorded("memory.job_killed")
+        assert details.len() == 1
+        assert details[0].contains("sleep") && details[0].contains("limit")
+
+        bench.watch_at(3_000)
+        assert bench.silent()
+        assert bench.recorded("memory.job_killed").len() == 1
+        bench.close()
+    }
+}
+
+test "a_kill_for_the_whole_machine_does_not_blame_the_pane_limit" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live } {
+        let bench = Bench.new(false)
+        bench.watch_at(0)
+        bench.set_kills(0, 1)
+        bench.watch_at(1_000)
+        let told = bench.told()
+        assert told.kind == .JobKilled
+        assert told.label == "a job"
+        assert told.limit_kb == 0 && told.suggested_limit_kb == 0 // raising the limit would not help
+        assert bench.recorded("memory.job_killed")[0].contains("machine")
+        bench.close()
+    }
+}
+
+/// A supervised agent pane. Its supervisor has two children, to stand for the
+/// agent before and after a relaunch.
+priv fn agent_bench() -> (Bench, u32, u32) needs { pty.PtySys, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Threads, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc, amber.host.Native, amber.cgroup.Sys } {
+    let bench = Bench.new(true)
+    amber.manager.make_dir(bench.workload())
+    write(bench.file("cgroup.freeze"), "0")
+    let supervisor = bench.pane_pid()
+    let path = "/proc/$supervisor/task/$supervisor/children"
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(children) = read else { assert false }
+    let pids: Vec<u32> = []
+    for word in std.text.split_whitespace(children) {
+        let parsed: Option<u32> = try std.num.parse_u32(word)
+        let .Some(pid) = parsed else { assert false }
+        pids.push(pid)
+    }
+    assert pids.len() >= 2
+    bench.set_kills(0, 0)
+    let first = [pids[0]]
+    bench.set_members(first[..])
+    (move bench, pids[0], pids[1])
+}
+
+priv fn kill_and_wait(pid: u32) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc } {
+    signal9(pid)
+    let waited = std.time.Timer.start()
+    let one = [pid]
+    while !amber.pane_jobs.sample(one[..]).is_empty() {
+        assert waited.elapsed_ms() < 5_000
+        std.time.sleep(std.time.millis(5))
+    }
+}
+
+test "a_second_agent_death_in_ten_minutes_parks_the_pane" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live } {
+        let (bench, first, second) = agent_bench()
+        bench.watch_at(0)
+
+        kill_and_wait(first)
+        bench.set_kills(1, 1)
+        bench.watch_at(1_000)
+        let told = bench.told()
+        assert told.kind == .AgentKilled
+        assert told.label == "sleep"
+        assert bench.recorded("memory.agent_killed").len() == 1
+        assert bench.origin_is_none()
+
+        let rest = [second]
+        bench.set_members(rest[..])
+        bench.watch_at(2_000)
+        assert bench.silent()
+
+        // The supervisor is between two launches: too early to park.
+        kill_and_wait(second)
+        bench.set_kills(2, 2)
+        bench.on_pane({ s => s.set_run_state(.Some("claude-retrying")) })
+        bench.watch_at(3_000)
+        assert bench.silent()
+        assert bench.origin_is_none()
+
+        bench.on_pane({ s => s.set_run_state(.Some("claude")) })
+        bench.watch_at(4_000)
+        assert bench.told().kind == .AgentParked
+        assert bench.on_pane({ s => s.suspend_origin() is .Pressure })
+        assert bench.recorded("memory.agent_parked").len() == 1
+        bench.watch_at(5_000)
+        assert bench.silent()
+        bench.kill_pane()
+        bench.finish()
+    }
+}
+
+test "agent_deaths_far_apart_do_not_park_the_pane" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live } {
+        let (bench, first, second) = agent_bench()
+        bench.watch_at(0)
+        kill_and_wait(first)
+        bench.set_kills(1, 1)
+        bench.watch_at(1_000)
+        assert bench.told().kind == .AgentKilled
+        let rest = [second]
+        bench.set_members(rest[..])
+        bench.watch_at(2_000)
+        kill_and_wait(second)
+        bench.set_kills(2, 2)
+        bench.watch_at(601_001)
+        assert bench.told().kind == .AgentKilled
+        assert bench.origin_is_none()
+        bench.kill_pane()
+        bench.finish()
+    }
+}
+
+test "a_pane_that_cannot_be_parked_is_left_to_its_supervisor" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live } {
+        let (bench, first, second) = agent_bench()
+        bench.watch_at(0)
+        kill_and_wait(first)
+        bench.set_kills(1, 1)
+        bench.watch_at(1_000)
+        assert bench.told().kind == .AgentKilled
+        let rest = [second]
+        bench.set_members(rest[..])
+        bench.watch_at(2_000)
+        kill_and_wait(second)
+        bench.set_kills(2, 2)
+        bench.on_pane({ s => s.set_run_state(.Some("shell-fallback")) })
+        bench.watch_at(3_000)
+        assert bench.silent()
+        bench.watch_at(13_001)
+        assert bench.told().kind == .AgentKilled
+        assert bench.recorded("memory.park_failed").len() == 1
+        bench.watch_at(14_000)
+        assert bench.silent()
+        bench.kill_pane()
+        bench.finish()
+    }
+}
+
+priv fn history(b: Bench) -> Vec<amber.memory_history.HistoryRecord> needs { std.sys.Fs, std.sys.Clock } {
+    let _ = b.watch.history.flush()
+    let records: Vec<amber.memory_history.HistoryRecord> = []
+    for body in file_bodies(std.path.join(b.rig.dir(), "memory-history")) {
+        for line in std.text.lines(body) {
+            let decoded: Result<amber.memory_history.HistoryRecord, std.json.Bad> = try std.json.decode<amber.memory_history.HistoryRecord>(line)
+            let .Ok(record) = move decoded else { assert false }
+            records.push(move record)
+        }
+    }
+    records
+}
+
+/// Every file under `dir`, read. Empty when there is no such folder.
+priv fn file_bodies(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let bodies: Vec<str> = []
+    let folders: Vec<str> = []
+    folders.push(dir.clone())
+    while !folders.is_empty() {
+        let folder = folders.pop() catch { NotFound {} => break }
+        let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(folder)
+        let .Ok(entries) = move listed else { continue }
+        for entry in entries {
+            let path = std.path.join(folder, entry.name)
+            let read: Option<str> = try std.sys.Fs.read_text(path)
+            match move read {
+                .Some(text) => bodies.push(move text),
+                .None => folders.push(move path),
+            }
+        }
+    }
+    bodies
+}
+
+priv fn set_free_percent(b: Bench, percent: u64) needs { std.sys.Fs, std.sys.Process } {
+    write(b.rig.path("meminfo"), "MemTotal: 1000 kB\nMemAvailable: ${percent * 10} kB\nSwapFree: 7 kB\n")
+}
+
+test "history_is_recorded_twice_a_minute_and_every_second_when_low" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live } {
+        let bench = Bench.new(false)
+        write(bench.file("memory.current"), "2048000\n")
+        write(bench.file("memory.swap.current"), "1024\n")
+
+        set_free_percent(bench, 50)
+        for second in 0..60u64 {
+            bench.watch_at(second * 1_000)
+        }
+        let records = history(bench)
+        assert records.len() == 2
+        assert records[0].total_kb == 1000 && records[0].available_kb == 500
+        assert records[0].swap_free_kb == 7
+        assert records[0].panes[0].slot == 1 && records[0].panes[0].name == PANE
+        assert records[0].panes[0].kb == 2000 && records[0].panes[0].swap_kb == 1
+
+        set_free_percent(bench, 19)
+        for second in 60..65u64 {
+            bench.watch_at(second * 1_000)
+        }
+        assert history(bench).len() == 7
+
+        // Switched off in the settings.
+        let memory = amber.state.Config.default().memory
+        memory.history = false
+        save_memory(bench, move memory)
+        bench.watch_at(65_000)
+        bench.watch_at(66_000)
+        assert history(bench).len() == 7
+        bench.close()
+    }
+}
+
+test "the_guard_pauses_the_growing_pane_and_says_why" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live } {
+        let bench = Bench.new(false)
+        bench.pause()
+        assert bench.frozen()
+        let shown = bench.pause_info()
+        let .Some(info) = shown else { assert false }
+        assert info.grew_kb >= 256 * 1024 && info.over_ms <= 3_000
+        assert info.current_kb >= 1_280 * 1024
+        assert info.auto_resume && !info.can_freeze && info.since > 1_700_000_000
+        let listed: Result<Vec<amber.proto.SessionInfo>, amber.Error> = std.sync.Shared.with(bench.manager, { m => try m.session_infos() })
+        let .Ok(infos) = move listed else { assert false }
+        let .Some(there) = infos[0].paused else { assert false }
+        assert there == info
+
+        assert bench.silent() // the guard thread itself tells nobody
+        bench.watch_at(bench.now)
+        let told = bench.told()
+        assert told.kind == .Paused && told.limit_kb == 0
+        assert told.name == PANE
+        let details = bench.recorded("memory.paused")
+        assert details.len() == 1 && details[0].contains("grew")
+        bench.close()
+    }
+}
+
+test "the_guard_works_while_the_manager_is_locked" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let bench = Bench.new(false)
+        bench.set_private_mib(1_024)
+        bench.watch_at(bench.now)
+        let manager = bench.manager.share()
+        let locked = std.sync.Shared.new_atomic(false)
+        let release = std.sync.Shared.new_atomic(false)
+        let free_again = std.sync.Shared.new_atomic(false)
+        scope {
+            let holder = fork {
+                std.sync.Shared.with(manager, { m => m.while_sessions_are_locked(|| {
+                    std.sync.Shared.with(locked, { f => f.store(true, std.sync.Ordering.SeqCst) })
+                    // A deadline, so that a failure can't hang here.
+                    let waited = std.time.Timer.start()
+                    while !std.sync.Shared.with(release, { f => f.load(std.sync.Ordering.SeqCst) }) && waited.elapsed_ms() < 2_000 {
+                        amber.real_pause(std.time.millis(1))
+                    }
+                }) })
+                std.sync.Shared.with(free_again, { f => f.store(true, std.sync.Ordering.SeqCst) })
+            }
+            let waiting = std.time.Timer.start()
+            while !std.sync.Shared.with(locked, { f => f.load(std.sync.Ordering.SeqCst) }) {
+                assert waiting.elapsed_ms() < 5_000
+                amber.real_pause(std.time.millis(1))
+            }
+            // `frozen` and the guard need no session table; `pause_info` would.
+            let started = std.time.Timer.start()
+            bench.fill_up()
+            assert bench.frozen()
+            assert started.elapsed_ms() < 1_000
+            assert !std.sync.Shared.with(free_again, { f => f.load(std.sync.Ordering.SeqCst) })
+            std.sync.Shared.with(release, { f => f.store(true, std.sync.Ordering.SeqCst) })
+            std.tasks.Task.join_ok(move holder)
+        }
+        assert bench.pause_info().is_some()
+        std.sync.Shared.release_atomic(move locked)
+        std.sync.Shared.release_atomic(move release)
+        std.sync.Shared.release_atomic(move free_again)
+        amber.manager.SessionManager.release(move manager)
+        bench.close()
+    }
+}
+
+priv fn type_x(b: Bench) -> str needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } {
+    let typed: Result<u64, amber.Error> = std.sync.Shared.with(b.manager, { m => try m.admit_input(PANE, std.bytes.of_str("x").view_of(), .None) })
+    match typed {
+        .Ok(accepted) => "",
+        .Err(error) => error.message.clone(),
+    }
+}
+
+test "typing_into_a_paused_pane_is_refused" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live } {
+        let bench = Bench.new(false)
+        bench.pause()
+        assert type_x(bench) == "session is paused: the machine is low on memory"
+        assert bench.resolve(.Continue) == ""
+        assert type_x(bench) == ""
+        bench.close()
+    }
+}
+
+test "continue_thaws_and_tells_the_policy" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live } {
+        let bench = Bench.new(false)
+        bench.pause()
+        bench.resume()
+        assert !bench.frozen() && bench.pause_info().is_none()
+        assert bench.recorded("memory.resumed").len() == 1
+
+        bench.now += 40_000
+        bench.fill_up()
+        assert !bench.frozen() // left alone for a minute
+        bench.now += 30_000
+        bench.fill_up()
+        assert bench.frozen()
+        bench.close()
+    }
+}
+
+priv fn Bench.seconds(mut b: Bench, count: u64) needs { std.os.Libc, std.sys.Clock } {
+    for i in 0..count {
+        b.now += 1_000
+        b.guard_tick()
+    }
+}
+
+test "a_paused_pane_goes_on_by_itself_once_there_is_memory" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live } {
+        let bench = Bench.new(false)
+        bench.pause()
+        bench.watch_at(bench.now)
+        assert bench.told().kind == .Paused
+        bench.set_free_mib(9_000)
+        bench.seconds(11)
+        assert !bench.frozen() && bench.pause_info().is_none()
+        bench.watch_at(bench.now)
+        assert bench.told().kind == .Resumed
+        assert bench.recorded("memory.resumed").len() == 1
+        bench.close()
+    }
+}
+
+priv fn protect(b: Bench, on: bool) needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio } {
+    let set: Result<amber.proto.SessionInfo, amber.Error> = std.sync.Shared.with(b.manager, { m => try m.set_protected(PANE, on) })
+    assert set is .Ok(_)
+}
+
+test "a_protected_pane_goes_on_and_is_not_paused_again" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live } {
+        let bench = Bench.new(false)
+        bench.pause()
+        protect(bench, true)
+        bench.watch_at(bench.now)
+        assert bench.told().kind == .Paused
+        bench.now += 250
+        bench.guard_tick()
+        assert !bench.frozen() && bench.pause_info().is_none()
+        bench.watch_at(bench.now)
+        assert bench.told().kind == .Resumed
+        let resumed = bench.recorded("memory.resumed")
+        assert resumed.len() == 1
+        assert resumed[0] == "continued: the pane is protected"
+
+        // For good, not just for the minute that Continue gives.
+        bench.now += 120_000
+        bench.fill_up()
+        assert !bench.frozen() && bench.pause_info().is_none()
+
+        protect(bench, false)
+        bench.watch_at(bench.now)
+        bench.now += 120_000
+        bench.fill_up()
+        assert bench.frozen()
+        bench.close()
+    }
+}
+
+priv fn Bench.set_job(b: Bench, move pids: Vec<(u32, u64)>) needs { std.os.Libc } {
+    let job = amber.pane_jobs.JobTree { label: "vitest", rss_kb: 5 << 20, pids: move pids }
+    b.on_pane({ s => amber.pause_guard.set_pause_job(s, job) })
+}
+
+priv fn started_at(pid: u32) -> u64 needs { std.sys.Fs, std.os.Libc } {
+    let found: Option<u64> = amber.procinfo.process_start_time(pid)
+    let .Some(value) = found else { assert false }
+    value
+}
+
+test "stop_biggest_job_kills_only_the_job_that_was_shown" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live } {
+        let bench = Bench.new(false)
+        bench.pause()
+        assert bench.resolve(.StopBiggestJob) == "there is no job to stop"
+        assert bench.frozen()
+
+        let shown = sleeping()
+        let other = sleeping()
+        // The second pid now belongs to another process than the one shown.
+        let pids: Vec<(u32, u64)> = [(shown.pid(), started_at(shown.pid())), (other.pid(), started_at(other.pid()) - 1)]
+        bench.set_job(move pids)
+        let now_shown = bench.pause_info()
+        let .Some(info) = now_shown else { assert false }
+        let .Some(biggest) = info.biggest else { assert false }
+        assert biggest.label == "vitest" && biggest.rss_kb == 5 << 20
+
+        assert bench.resolve(.StopBiggestJob) == ""
+        assert reap(move shown) == .Signal { number: 9 }
+        assert running(mut other) // killed a process nobody asked to stop
+        assert !bench.frozen() && bench.pause_info().is_none()
+        assert bench.recorded("memory.resumed")[0].contains("vitest")
+        end(move other)
+        bench.close()
+    }
+}
+
+/// A tap on a slow connection can arrive when the pane went on by itself and was
+/// paused again, for another job.
+test "a_choice_made_for_an_earlier_pause_is_refused" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live } {
+        let bench = Bench.new(false)
+        bench.pause()
+        let job = sleeping()
+        bench.set_job([(job.pid(), started_at(job.pid()))])
+        let shown = bench.pause_info()
+        let .Some(info) = shown else { assert false }
+        let earlier = info.since - 1
+        let refusal = "session was paused again in the meantime: amber-1-1-0-pane"
+        assert bench.resolve_shown(.Continue, earlier) == refusal
+        assert bench.resolve_shown(.StopBiggestJob, earlier) == refusal
+        assert bench.resolve_shown(.Freeze, earlier) == refusal
+        assert running(mut job)
+        assert bench.frozen() && bench.on_pane({ s => amber.pause_guard.is_paused(s) })
+        end(move job)
+        bench.resume()
+        bench.close()
+    }
+}
+
+test "stop_biggest_job_when_it_already_ended_just_resumes" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live } {
+        let bench = Bench.new(false)
+        bench.pause()
+        let job = sleeping()
+        bench.set_job([(job.pid(), started_at(job.pid()))])
+        end(move job)
+        assert bench.resolve(.StopBiggestJob) == ""
+        assert !bench.frozen() && bench.pause_info().is_none()
+        bench.close()
+    }
+}
+
+priv fn can_freeze(b: Bench) -> bool needs { std.os.Libc } {
+    let shown = b.pause_info()
+    let .Some(info) = shown else { assert false }
+    info.can_freeze
+}
+
+test "freeze_is_refused_for_shells_and_agents_without_a_conversation" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live } {
+        let refusal = "only an agent with a recorded conversation can be frozen"
+        let shell = Bench.new(false)
+        shell.pause()
+        assert shell.resolve(.Freeze) == refusal
+        assert shell.frozen()
+        shell.close()
+
+        let (bench, first, second) = agent_bench()
+        bench.pause()
+        assert !can_freeze(bench)
+        assert bench.resolve(.Freeze) == refusal
+        bench.resume()
+
+        let directory = bench.rig.dir()
+        std.sync.Shared.with(bench.manager, { m => m.put_record(PANE, amber.state.ClaudeMeta {
+            session_id: "a-conversation",
+            cwd: directory.clone(),
+            updated: 1,
+            session_file: .None,
+            agent_kind: .None,
+        }) })
+        bench.now += 61_000
+        bench.pause()
+        assert can_freeze(bench)
+        assert bench.resolve(.Freeze) == ""
+        assert bench.pause_info().is_none()
+        assert bench.on_pane({ s => s.suspend_origin() is .Manual })
+        assert bench.frozen() // the supervisor thaws it once nothing is left to grow
+        bench.kill_pane()
+        bench.finish()
+    }
+}
+
+test "resolving_a_pane_that_is_not_paused_is_a_clear_error" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live } {
+        let bench = Bench.new(false)
+        let refusal = "session is not paused: amber-1-1-0-pane"
+        assert bench.resolve(.Continue) == refusal
+        assert bench.resolve(.StopBiggestJob) == refusal
+        assert bench.resolve(.Freeze) == refusal
+        let unknown: Result<(), amber.Error> = std.sync.Shared.with(bench.manager, { m => try m.resolve_pause("nobody", .Continue, 0) })
+        let .Err(error) = move unknown else { assert false }
+        assert error.message == "no such session: nobody"
+        bench.close()
+    }
+}
+
+priv fn rename_paused(b: Bench) needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, amber.host.Native, amber.cgroup.Sys } {
+    let renamed: Result<amber.proto.SessionInfo, amber.Error> = std.sync.Shared.with(b.manager, { m => try m.rename(PANE, "amber-1-2-0-pane") })
+    let .Ok(info) = move renamed else { assert false }
+    assert info.paused.is_none()
+}
+
+test "closing_or_renaming_a_paused_pane_leaves_nothing_frozen" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live } {
+        let first = Bench.new(false)
+        first.pause()
+        rename_paused(first)
+        assert !first.frozen()
+        first.remove("amber-1-2-0-pane")
+        first.finish()
+
+        let bench = Bench.new(false)
+        bench.pause()
+        bench.remove(PANE)
+        assert !exists(bench.workload())
+        // The guard still has the old pane in its table for a moment.
+        bench.set_free_mib(9_000)
+        bench.seconds(12)
+        bench.watch_at(bench.now)
+        assert !exists(bench.workload())
+        bench.finish()
+    }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    amber.manager.path_exists(path)
+}
+
+test "turning_emergency_pause_off_resumes_every_pane" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live } {
+        let bench = Bench.new(false)
+        bench.pause()
+        let memory = amber.state.Config.default().memory
+        memory.emergency_pause = false
+        save_memory(bench, move memory)
+        bench.now += 5_000
+        bench.watch_at(bench.now)
+        bench.guard_tick()
+        assert !bench.frozen() && bench.pause_info().is_none()
+        bench.fill_up()
+        assert !bench.frozen()
+        bench.close()
+    }
+}
+
+priv fn thaw_all(b: Bench) needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } {
+    std.sync.Shared.with(b.manager, { m => m.thaw_all_workloads() })
+}
+
+test "daemon_start_and_shutdown_thaw_everything" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live } {
+        // Left behind by a daemon that was killed.
+        let bench = Bench.new(false)
+        write(bench.file("cgroup.freeze"), "1")
+        thaw_all(bench)
+        assert !bench.frozen()
+
+        bench.pause()
+        bench.stop.stop()
+        thaw_all(bench)
+        assert !bench.frozen() && bench.pause_info().is_none()
+        bench.now += 5_000
+        bench.fill_up()
+        assert !bench.frozen() // not paused again on the way out
+        bench.close()
+    }
+}
+
+test "a_freeze_nobody_accounts_for_is_undone" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live } {
+        let bench = Bench.new(false)
+        write(bench.file("cgroup.freeze"), "1")
+        // Freezing an agent leaves its group paused until that is emptied.
+        for second in 0..5u64 {
+            bench.watch_at(second * 1_000)
+            assert bench.frozen()
+        }
+        bench.watch_at(5_000)
+        assert !bench.frozen()
+        bench.close()
+    }
+}
+
+test "a_pane_resumed_behind_our_back_is_not_shown_as_paused" {
+    // By `amber ctl thaw-all`, or by a supervisor that started a new agent.
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live } {
+        let bench = Bench.new(false)
+        bench.pause()
+        bench.watch_at(bench.now)
+        assert bench.told().kind == .Paused
+        write(bench.file("cgroup.freeze"), "0")
+        bench.watch_at(bench.now + 1_000)
+        bench.watch_at(bench.now + 2_000)
+        assert bench.pause_info().is_none()
+        assert bench.told().kind == .Resumed
+        bench.close()
+    }
+}
+
+test "pressure_from_outside_is_reported_without_pausing_anyone" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live } {
+        let bench = Bench.new(false)
+        bench.set_private_mib(1_024)
+        bench.watch_at(bench.now)
+        for step in 0..10u64 {
+            bench.set_free_mib(3_600 - 256 * step)
+            bench.now += 250
+            bench.guard_tick()
+        }
+        assert !bench.frozen()
+        bench.watch_at(bench.now)
+        let told = bench.told()
+        assert told.kind == .OutsidePressure && told.name == ""
+        assert bench.recorded("memory.outside_pressure").len() == 1
+        bench.close()
+    }
+}
+
+test "a_parked_pane_is_left_out_of_the_history" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live } {
+        let (bench, first, second) = agent_bench()
+        write(bench.file("memory.current"), "2048000\n")
+        bench.on_pane({ s => s.set_run_state(.Some("suspended")) })
+        bench.watch_at(0)
+        assert history(bench)[0].panes.is_empty()
+        bench.on_pane({ s => s.set_run_state(.Some("claude")) })
+        bench.watch_at(30_000)
+        assert history(bench)[1].panes.len() == 1
+        bench.kill_pane()
+        bench.finish()
+    }
+}
+
+test "a_full_disk_never_stops_the_watch_thread" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live } {
+        let bench = Bench.new(false)
+        // A file where the folder should be fails the same way for everyone.
+        let blocked = bench.rig.path("memory-history")
+        write(blocked, "")
+        bench.watch_at(0)
+        assert bench.watch.history.flush()
+        bench.set_kills(0, 1)
+        bench.watch_at(30_000)
+        assert bench.told().kind == .JobKilled
+
+        assert bench.watch.history.flush()
+        let removed: Result<(), std.sys.IoError> = try std.sys.Fs.remove(blocked)
+        assert removed is .Ok(_)
+        bench.watch_at(60_000)
+        assert !bench.watch.history.flush()
+        assert history(bench).len() == 1
+        bench.close()
+    }
+}
+
+test "records_carry_no_command_lines" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live } {
+        let bench = Bench.new(false)
+        let job = run_child("env", ["SECRET_LOOKING_VARIABLE=secret-looking-value", "sh", "-c", "sleep 30; :", "secret-looking-argument"])
+        let only = [job.pid()]
+        bench.set_members(only[..])
+        let limit_kb = bench.limit_kb()
+        write(bench.file("memory.current"), "${limit_kb * 1024 * 3 / 4}")
+        bench.watch_at(0)
+        end(move job)
+        let nobody: Vec<u32> = []
+        bench.set_members(nobody.view_of())
+        bench.set_kills(1, 1)
+        bench.watch_at(30_000)
+        assert history(bench).len() == 2
+        assert bench.recorded("memory.job_killed").len() == 1
+        // Everything the daemon wrote; the shell script is the test's own.
+        for body in file_bodies(bench.rig.dir()) {
+            assert !amber.search.to_lowercase(body).contains("secret")
+        }
+        bench.close()
+    }
+}
+
+priv fn Bench.listed_limit(b: Bench) -> u64 needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let listed: Result<Vec<amber.proto.SessionInfo>, amber.Error> = std.sync.Shared.with(b.manager, { m => try m.session_infos() })
+    let .Ok(infos) = move listed else { assert false }
+    infos[0].memory_limit_kb
+}
+
+priv fn write_limit(b: Bench, mb: u64) needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let memory = amber.state.Config.default().memory
+    memory.pane_max_mb = .Some(mb)
+    save_memory(b, move memory)
+}
+
+test "config_edits_take_effect_without_a_restart" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live } {
+        let bench = Bench.new(false)
+        let unchanged = bench.listed_limit()
+
+        bench.watch_at(0)
+        assert bench.listed_limit() == unchanged
+        write_limit(bench, 1024)
+        bench.watch_at(1_000)
+        assert bench.listed_limit() == unchanged // checked at most every 5 s
+        bench.watch_at(5_000)
+        assert bench.listed_limit() == 1024 * 1024
+        // A half-saved or broken file keeps the last good settings.
+        write(bench.rig.path("config.toml"), "[memory\n")
+        bench.watch_at(10_000)
+        assert bench.listed_limit() == 1024 * 1024
+        write_limit(bench, 2048)
+        bench.watch_at(15_000)
+        assert bench.listed_limit() == 2048 * 1024
+        bench.close()
+    }
+}

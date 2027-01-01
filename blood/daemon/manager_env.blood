@@ -1,0 +1,315 @@
+/// What a session runs, and in which environment.
+namespace amber.manager
+
+const HOOK_QUOTE_CHARS: str = "&()[]{}^=;!'+,`~"
+const DISPLAY_KEYS: [str; 3] = ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"]
+
+/// `Path::exists`: follows links, and any failure is "no".
+fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok()
+}
+
+fn stat_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let found: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    match found {
+        .Ok(st) => .Some(st),
+        .Err(_) => .None,
+    }
+}
+
+fn path_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match stat_of(path) {
+        .Some(st) => st.kind is .Dir,
+        .None => false,
+    }
+}
+
+fn path_is_file(path: str) -> bool needs { std.sys.Fs } {
+    match stat_of(path) {
+        .Some(st) => st.kind is .File,
+        .None => false,
+    }
+}
+
+/// If `path` carries the kernel's `" (deleted)"` suffix (the running binary
+/// was reinstalled) and the path without it exists, that path.
+fn repair_deleted_exe(path: str) -> Option<str> needs { std.sys.Fs } {
+    let suffix: str = " (deleted)"
+    if !path.ends_with(suffix) {
+        return .None
+    }
+    let repaired: str = path[0..path.len() - suffix.len()].clone()
+    if path_exists(repaired) { .Some(repaired) } else { .None }
+}
+
+/// This executable, even after a reinstall replaced it: a poisoned reading
+/// would fail every later agent spawn for the life of the process.
+pub fn resolve_current_exe() -> str needs { std.sys.Fs, std.os.Libc } fails { amber.Error } {
+    let .Some(target) = amber.procinfo.read_link("/proc/self/exe") else {
+        fail amber.Error { message: "cannot read the current executable path" }
+    }
+    let exe: str = std.text.from_utf8_lossy(target.view_of())
+    if path_exists(exe) {
+        return exe
+    }
+    repair_deleted_exe(exe) ?? exe.clone()
+}
+
+/// The console-capable executable for supervisors, hooks and internal
+/// commands. Windows packages start the daemon through a windowless `amberd.exe`.
+pub fn resolve_command_exe() -> str needs { std.sys.Fs, std.os.Libc } fails { amber.Error } {
+    let current: str = resolve_current_exe()?
+    let command: str = command_executable_for(current)
+    if command != current && !path_is_file(command) {
+        fail amber.Error { message: "windowless daemon $current has no adjacent console companion $command" }
+    }
+    command
+}
+
+fn command_executable_for(current: str) -> str {
+    let name: str = amber.platform.file_name_of(current) ?? ""
+    if std.text.ascii_lower_str(name) == "amberd.exe" && current.len() >= name.len() {
+        let head: str = current[0..current.len() - name.len()].clone()
+        "${head}amber.exe"
+    } else {
+        current.clone()
+    }
+}
+
+fn hook_needs_quotes(executable: str) -> bool {
+    let at: u64 = 0
+    while at < executable.len() {
+        let decoded = std.text.decode_char(executable, at)
+        let next: u64 = at + decoded.len
+        if std.text.is_whitespace(decoded.c) || HOOK_QUOTE_CHARS.contains(executable[at..next]) {
+            return true
+        }
+        at = next
+    }
+    false
+}
+
+/// A hook command, quoted whenever a shell could split or reinterpret the path.
+pub fn hook_command(executable: str) -> str {
+    if hook_needs_quotes(executable) {
+        "\"${executable.replace("\"", "\\\"")}\" hook"
+    } else {
+        "$executable hook"
+    }
+}
+
+/// `absolute && is_dir`, else `$HOME` (also the "dir no longer exists" rule).
+/// A relative cwd would resolve against wherever the daemon was started, and
+/// an agent's conversations are scoped by project directory.
+fn resolve_cwd(cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if cwd.starts_with("/") && path_is_dir(cwd) {
+        cwd.clone()
+    } else {
+        std.sys.Env.var("HOME") ?? "/"
+    }
+}
+
+/// What every pane's environment says about the terminal it is attached to.
+/// `KITTY_WINDOW_ID` advertises Kitty graphics, which image-capable programs
+/// choose from the environment alone. `TERM_PROGRAM` keeps them from treating
+/// the pane as real Kitty, and keeps an inherited terminal identity out.
+fn terminal_env(slot: u32) -> Vec<(str, str)> {
+    [
+        ("TERM", "xterm-256color"),
+        ("COLORTERM", "truecolor"),
+        ("TERM_PROGRAM", "amber"),
+        ("KITTY_WINDOW_ID", "$slot"),
+    ]
+}
+
+/// The graphical session's display variables, read FRESH from the systemd user
+/// manager: the daemon starts at boot, before `DISPLAY` is imported there, and
+/// without it a pane's clipboard tools fail silently (image paste). Not cached,
+/// except that one restore wave shares one reading. Any failure sets nothing.
+fn fresh_display_env() -> Vec<(str, str)> needs { std.sys.Process } {
+    let command = std.sys.command("systemctl")
+    std.sys.arg(mut command, "--user")
+    std.sys.arg(mut command, "show-environment")
+    let ran: Result<std.sys.BytesOutput, std.sys.IoError> = try std.sys.run_bytes(command, 0)
+    let .Ok(out) = move ran else { return [] }
+    let clean: bool = match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    if !clean {
+        return []
+    }
+    pick_env(std.text.from_utf8_lossy(out.stdout.view_of()), DISPLAY_KEYS)
+}
+
+/// An allowlist of `KEY=VALUE` lines out of an environment block. Surrounding
+/// quotes are stripped; an empty value is dropped rather than exported blank.
+fn pick_env(block: str, keys: [str]) -> Vec<(str, str)> {
+    let picked: Vec<(str, str)> = []
+    for line in block.split("\n") {
+        let found: Option<u64> = try line.find("=")
+        let .Some(at) = found else { continue }
+        let key: str = line[0..at].clone()
+        if !has_name(keys, key) {
+            continue
+        }
+        let value: str = trim_quotes(amber.trim_white_space(line[at + 1..line.len()].clone()))
+        if !value.is_empty() {
+            picked.push((key, value))
+        }
+    }
+    picked
+}
+
+fn has_name(names: [str], name: str) -> bool {
+    for i in 0..names.len() {
+        if names[i] == name {
+            return true
+        }
+    }
+    false
+}
+
+fn trim_quotes(value: str) -> str {
+    let start: u64 = 0
+    let end: u64 = value.len()
+    while start < end && value.byte(start) == 34u8 {
+        start += 1
+    }
+    while end > start && value.byte(end - 1) == 34u8 {
+        end -= 1
+    }
+    value[start..end].clone()
+}
+
+/// What the login shell `shell` says its PATH is; what its startup files print
+/// is not part of the answer.
+fn login_path_from(shell: str, env: [(str, str)]) -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    amber.platform.ask_shell(shell, "-lic", "printf '%s\\n' \"$$PATH\"", env)
+}
+
+/// The user's login-shell PATH, asked for once. A pane's programs and an
+/// agent's hooks need tools the daemon's minimal PATH lacks. No lock is held
+/// while the login shell runs.
+fn SessionManager.login_path(m: SessionManager) -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    let asked: bool = m.login.with { mut cache => cache.contains(0u8) }
+    if !asked {
+        let answer: Option<str> = login_path_from(amber.platform.default_shell(), [])
+        m.login.with { mut cache =>
+            if !cache.contains(0u8) {
+                cache.insert(0u8, answer ?? "")
+            }
+        }
+    }
+    let path: str = m.login.with { mut cache => cache.get(0u8) ?? "" }
+    if path.is_empty() { .None } else { .Some(path) }
+}
+
+/// Argv for a supervised agent. The kind is passed explicitly: `create` spawns
+/// before it persists the metadata, so a supervisor reading the store would
+/// race it and start the wrong agent.
+fn agent_launch(kind: amber.state.SessionKind, name: str, slot: u32) -> (str, Vec<str>) needs { std.sys.Fs, std.os.Libc } fails { amber.Error } {
+    let exe: str = resolve_command_exe()?
+    (exe, ["run", name.clone(), "--kind", kind.as_str().clone(), "--slot", "$slot"])
+}
+
+fn SessionManager.configured_shell(m: SessionManager) -> Option<str> {
+    match m.test_shell {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+}
+
+/// The command a session of `kind` runs. A shell is the user's shell; every
+/// agent is this binary as `amber run <name>`, which supervises the real one.
+fn SessionManager.command_for(
+    m: SessionManager,
+    kind: amber.state.SessionKind,
+    name: str,
+    cwd: str,
+    slot: u32,
+    start_suspended: bool,
+) -> amber.pty.SpawnSpec needs { std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Process } fails { amber.Error } {
+    let agent: bool = kind.is_agent()
+    let program: str = ""
+    let args: Vec<str> = []
+    let supervisor: bool = false
+    if !agent {
+        program = m.configured_shell() ?? amber.platform.default_shell()
+    } else if m.reopen_probe {
+        program = m.configured_shell() ?? "/no/such/amber-reopen-probe"
+    } else {
+        let (exe, words) = agent_launch(kind, name, slot)?
+        program = exe.clone()
+        args = words.clone()
+        supervisor = true
+    }
+    let spec = amber.pty.SpawnSpec { program: program.clone(), args: args.clone(), env: [], cwd: .Some(cwd.clone()) }
+    if m.cgroups.is_enabled() {
+        let wrapped: Vec<str> = ["__cgroup-exec", "--slot", "$slot", "--role", if supervisor { "supervisor" } else { "workload" }, "--", program.clone()]
+        for i in 0..args.len() {
+            wrapped.push(args[i].clone())
+        }
+        spec.program = resolve_current_exe()?
+        spec.args = wrapped
+    }
+    if !agent {
+        let setup = amber.codex.configure_shell(m.root, program)?
+        for i in 0..setup.args.len() {
+            spec.args.push(setup.args[i].clone())
+        }
+        for i in 0..setup.env.len() {
+            spec.env.push((setup.env[i].0.clone(), setup.env[i].1.clone()))
+        }
+    }
+    spec.env.push(("AMBER_STATE_DIR", m.root.clone()))
+    if start_suspended {
+        spec.env.push(("AMBER_START_SUSPENDED", "1"))
+    }
+    if !agent {
+        // A hand-started agent inherits the session identity for hooks.
+        spec.env.push(("AMBER_SESSION", name.clone()))
+    } else {
+        if m.socket is .Some(sock) {
+            spec.env.push(("AMBER_SOCK", sock.clone()))
+        }
+        // The reopen probe stands in for the agent and must read the resume
+        // file that was written before it existed.
+        if m.reopen_probe {
+            spec.env.push(("AMBER_SESSION", name.clone()))
+        }
+    }
+    spec
+}
+
+/// Validate and normalize a user-facing title. Unicode White_Space at the edges
+/// is trimmed (U+FEFF is kept), blank clears the title, and control characters
+/// are refused so a title cannot forge terminal or CLI output.
+pub fn SessionManager.validate_title(title: Option<str>) -> Option<str> fails { amber.Error } {
+    let .Some(raw) = title else { return .None }
+    let trimmed: str = amber.trim_white_space(raw)
+    if trimmed.is_empty() {
+        return .None
+    }
+    if trimmed.len() > MAX_TITLE_BYTES {
+        fail amber.Error { message: "title exceeds $MAX_TITLE_BYTES UTF-8 bytes" }
+    }
+    let at: u64 = 0
+    while at < trimmed.len() {
+        let decoded = std.text.decode_char(trimmed, at)
+        if amber.is_control(decoded.c) {
+            fail amber.Error { message: "title contains a control character" }
+        }
+        at += decoded.len
+    }
+    .Some(trimmed)
+}
+
+/// Persisted title data projected defensively, for a hand-edited record.
+fn safe_title(meta: amber.state.SessionMeta) -> Option<str> {
+    let checked: Result<Option<str>, amber.Error> = try SessionManager.validate_title(meta.title)
+    match checked {
+        .Ok(title) => title,
+        .Err(_) => .None,
+    }
+}

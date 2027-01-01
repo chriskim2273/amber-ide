@@ -1,0 +1,83 @@
+//! Grok supervision helpers: build the resume/fresh argv and mint the session
+//! id. The supervisor loop lives in `supervisor`.
+//!
+//! Grok differs from claude in one important way: `grok --session-id <uuid>`
+//! *assigns* the id of a NEW conversation, so amber picks the id itself and
+//! records it. There is no `SessionStart` hook, no rotating id, and nothing to
+//! write into the user's grok config. `grok --resume <uuid>` then reopens that
+//! exact conversation, keeping the same id.
+//!
+//! The one sharp edge: an assigned id can be used exactly once — grok errors
+//! with "Session ID <uuid> is already in use" if it already exists. So a fresh
+//! start ALWAYS mints a new uuid; re-passing the recorded one would fail
+//! instantly and burn the supervisor's whole retry budget.
+//!
+//! The Windows branch of `resolve_grok` (grok.rs:93-96) is deferred.
+namespace amber.grok
+
+/// How to start `grok`: reopen a recorded conversation, or begin a new one
+/// under a freshly minted id.
+@derive(std.Eq)
+pub enum GrokStart {
+    Resume { id: str }
+    /// Start a new conversation with this (unused) id.
+    Fresh { id: str }
+}
+
+/// Build grok's argument vector (excluding the program itself).
+///
+/// `bypassPermissions` is grok's equivalent of claude's
+/// `--dangerously-skip-permissions`: a pane runs detached in the daemon's pty,
+/// so an approval prompt nobody is watching would hang the session.
+pub fn grok_argv(start: GrokStart) -> Vec<str> {
+    let argv: Vec<str> = ["--permission-mode", "bypassPermissions"]
+    match start {
+        .Resume { id } => {
+            argv.push("--resume")
+            argv.push(id.clone())
+        }
+        .Fresh { id } => {
+            argv.push("--session-id")
+            argv.push(id.clone())
+        }
+    }
+    argv
+}
+
+/// Is `id` a plausible grok session id (a UUID)?
+///
+/// Guards the `Resume` arm: `--resume` takes an OPTIONAL value, so passing a
+/// blank or malformed id would silently resume "the most recent session in this
+/// cwd" — able to hijack an unrelated conversation.
+pub fn is_session_id(id: str) -> bool {
+    if id.len() != 36 {
+        return false
+    }
+    for index in 0..36 {
+        let byte = id.byte(index)
+        let ok = if index == 8 || index == 13 || index == 18 || index == 23 {
+            byte == '-'
+        } else {
+            (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f') || (byte >= 'A' && byte <= 'F')
+        }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Mint a random UUIDv4 for a new grok conversation. Rust panics when the
+/// random source cannot be read; this fails.
+pub fn new_session_id() -> str needs { std.sys.Random } fails { amber.Error } {
+    let uuid = std.Uuid.v4() catch {
+        std.os.Errno { .. } => fail amber.Error { message: "OS random source is not readable" }
+    }
+    uuid.text()
+}
+
+/// Resolve the grok binary via the user's login shell — the same
+/// distribution-safe path claude takes (spec §8); never the daemon's own PATH.
+pub fn resolve_grok() -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    amber.claude.resolve_bin("grok")
+}

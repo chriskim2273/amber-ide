@@ -1,0 +1,462 @@
+namespace amber.pane_tasks
+
+fn load(label: str, cpu: Option<u32>, memory_kb: u64) -> amber.tasks.OutsideLoad {
+    amber.tasks.OutsideLoad { label: label.clone(), cpu, memory_kb }
+}
+
+fn apps_of(count: u64) -> Vec<amber.tasks.OutsideLoad> {
+    let apps: Vec<amber.tasks.OutsideLoad> = []
+    for i in 0..count {
+        apps.push(load("app$i", .Some(0u32), 1000 - i))
+    }
+    apps
+}
+
+test "busy_apps_are_listed_even_if_they_are_small" {
+    let apps = apps_of(20)
+    for i in 12..17 {
+        apps[i].cpu = .Some(std.u64.to_u32(i) * 10)
+    }
+    apps[17].cpu = .None
+    let shown = largest_and_busiest(move apps)
+    assert shown.len() == 12
+    for i in 0..8u64 {
+        assert shown[i].label == "app$i"
+    }
+    assert shown[8].label == "app16"
+    assert shown[9].label == "app15"
+    assert shown[10].label == "app14"
+    assert shown[11].label == "app13"
+}
+
+test "an_idle_machine_does_not_fill_up_the_list" {
+    assert largest_and_busiest(apps_of(20)).len() == 8
+}
+
+test "waiting_for_the_disk_is_not_work" {
+    let stat = "cpu  100 5 50 1000 200 3 2 0 40 0\ncpu0 1 1 1 1 1 1 1 1 1 1\ncpu1 1 1\nintr 5\n"
+    let .Some(cpu) = parse_machine_cpu(stat) else { assert false }
+    assert cpu.busy == 160
+    assert cpu.total == 1360
+    assert cpu.cores == 2
+    assert parse_machine_cpu("intr 5\n").is_none()
+}
+
+fn shown_as(name: str, script: str, expected_name: str, expected_script: Option<str>) -> bool {
+    let (shown, found) = name_and_script(name.clone(), .Some(script.clone()))
+    shown == expected_name && found == expected_script
+}
+
+test "a_program_named_after_its_script_is_shown_once" {
+    assert shown_as("node", "vite.js", "node", .Some("vite.js"))
+    assert shown_as("build.sh", "build.sh", "build.sh", .None)
+    // Linux cuts a name after 15 bytes.
+    assert shown_as("generate-report", "generate-reports.py", "generate-reports.py", .None)
+    assert shown_as("node", "node-server.js", "node", .Some("node-server.js"))
+}
+
+fn one_process_report(pid: u32, start_time: u64) -> amber.tasks.TasksReport {
+    let pane: amber.tasks.PaneTasks = std.Default.default()
+    let process: amber.tasks.TaskProcess = std.Default.default()
+    process.pid = pid
+    process.start_time = start_time
+    pane.processes = .Some([move process])
+    let report = empty_report("")
+    report.panes.push(move pane)
+    report
+}
+
+fn is_complete(report: amber.tasks.TasksReport) -> bool {
+    if report.panes[0].processes is .Some(list) {
+        return list[0].script == .Some("found")
+    }
+    false
+}
+
+fn details_of(lookups: view std.sync.Shared<Lookups>, workers: std.sync.Mutex<Vec<amber.host.Worker>>, start_time: u64, sampled_at: u64) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Threads, std.os.Libc, std.os.FdAtSys, amber.host.Native } {
+    let report = one_process_report(std.sys.Process.pid(), start_time)
+    let tasks_ids: [ProcessId; 1] = [ProcessId { pid: std.sys.Process.pid(), start_time }]
+    look_up(lookups, workers, tasks_ids[..], sampled_at)
+    fill(lookups, mut report)
+    is_complete(report)
+}
+
+test "everyone_with_the_same_list_gets_the_details_that_are_looked_up_once" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, amber.host.Native, std.tasks.PoolTasks, std.sys.Threads.Live } {
+        let looked: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0)
+        let open: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(true)
+        let find = Find.Stub { stuck: 0, open: open.share(), looked: looked.share(), delay_ms: 50 }
+        let lookups = std.sync.Shared.new(Lookups.new(move find))
+        let none: Vec<amber.host.Worker> = Vec.new_linear()
+        let workers = std.sync.Mutex.new(move none)
+        let sampled_at = std.sys.Clock.now()
+        scope {
+            let one = fork { details_of(lookups, workers, 7, sampled_at) }
+            let two = fork { details_of(lookups, workers, 7, sampled_at) }
+            let three = fork { details_of(lookups, workers, 7, sampled_at) }
+            let four = fork { details_of(lookups, workers, 7, sampled_at) }
+            assert std.tasks.Task.join_ok(move one)
+            assert std.tasks.Task.join_ok(move two)
+            assert std.tasks.Task.join_ok(move three)
+            assert std.tasks.Task.join_ok(move four)
+        }
+        assert std.sync.Shared.with(looked, { n => n.load(std.sync.Ordering.SeqCst) }) == 1
+
+        // A newer list looks again, and forgets who isn't there any more.
+        amber.real_pause(std.time.millis(2i64))
+        assert details_of(lookups, workers, 7, std.sys.Clock.now())
+        assert std.sync.Shared.with(looked, { n => n.load(std.sync.Ordering.SeqCst) }) == 2
+        amber.real_pause(std.time.millis(2i64))
+        assert details_of(lookups, workers, 8, std.sys.Clock.now())
+        let keys: Vec<str> = std.sync.Shared.with(lookups, { l => std.sync.Mutex.with(l.state, { mut s => s.known.keys() }) })
+        assert keys.len() == 1
+        assert keys[0] == ProcessId { pid: std.sys.Process.pid(), start_time: 8 }.key()
+
+        join_all(move workers)
+        std.sync.Shared.release_with(move lookups, { move l => l.close() })
+        std.sync.Shared.release_atomic(move looked)
+        std.sync.Shared.release_atomic(move open)
+    }
+}
+
+fn put(path: str, text: str) needs { std.sys.Fs, std.sys.Process } {
+    let written: Result<(), std.sys.IoError> = try std.sys.write_text(path, text)
+    assert written is .Ok(_)
+}
+
+fn drop_file(path: str) needs { std.sys.Fs } {
+    let removed: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path)
+    assert removed is .Ok(_)
+}
+
+fn with_groups(root: str, move config: amber.state.Config, move cgroups: amber.cgroup.CgroupManager) -> amber.manager.SessionManager needs { std.sys.Fs, std.sys.Clock } {
+    let made: Result<amber.manager.SessionManager, amber.Error> = try amber.manager.SessionManager.new_with_cgroups(root, move config, move cgroups)
+    let .Ok(manager) = move made else { assert false }
+    move manager
+}
+
+fn join_all(move held: std.sync.Mutex<Vec<amber.host.Worker>>) needs { amber.host.Native } {
+    let rest = std.sync.Mutex.into_inner(move held)
+    Vec.drain_with(move rest) { move worker => let _ = amber.host.join(move worker) }
+}
+
+/// Real shells, without control groups.
+fn bench(rig: amber.manager.Rig, panes: [str]) -> std.sync.Shared<amber.manager.SessionManager> needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, amber.host.Native, amber.cgroup.Sys } {
+    let manager = std.sync.Shared.new(rig.quiet())
+    for i in 0..panes.len {
+        let added: Result<(), amber.Error> = std.sync.Shared.with(manager, { m => try add_pane(m, panes[i], rig.dir()) })
+        assert added is .Ok(_)
+    }
+    manager
+}
+
+fn add_pane(m: amber.manager.SessionManager, name: str, dir: str) needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, amber.host.Native, amber.cgroup.Sys } fails { amber.Error } {
+    let session = m.create(name, dir, amber.state.SessionKind.Shell)?
+    amber.pty.PtySession.release(move session)
+}
+
+fn pid_of(manager: view std.sync.Shared<amber.manager.SessionManager>, name: str) -> u32 needs { std.os.Libc } {
+    std.sync.Shared.with(manager, { m =>
+        let .Some(session) = m.session(name) else { assert false }
+        let pid: Option<u32> = std.sync.Shared.with(session, { s => s.pid() })
+        amber.pty.PtySession.release(move session)
+        pid ?? 0
+    })
+}
+
+fn find_pane(report: amber.tasks.TasksReport, name: str) -> u64 {
+    for i in 0..report.panes.len() {
+        if report.panes[i].name == name {
+            return i
+        }
+    }
+    assert false
+    0
+}
+
+fn points(t: Tasks, name: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Threads, std.os.Libc, std.os.FdAtSys, amber.host.Native } {
+    let report = t.answer([], true)
+    let at = find_pane(report, name)
+    let .Some(history) = report.panes[at].history.take() else { assert false }
+    assert history.cpu.len() == history.memory_mb.len()
+    history.cpu.len()
+}
+
+/// The pid and whether the script was found of the first process of `open`, and
+/// how long the answer took.
+fn answered(t: Tasks, open: str) -> (u32, bool, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Threads, std.os.Libc, std.os.FdAtSys, amber.host.Native } {
+    let started = std.sys.Clock.now()
+    let report = t.answer([open.clone()], true)
+    let at = find_pane(report, open)
+    let .Some(processes) = report.panes[at].processes.take() else { assert false }
+    (processes[0].pid, processes[0].script.is_some(), std.sys.Clock.now() - started)
+}
+
+fn lookup_threads(t: Tasks) -> u64 {
+    std.sync.Shared.with(t.lookups, { l => std.sync.Mutex.with(l.state, { mut s => s.threads }) })
+}
+
+fn eventually(check: () -> bool from { check }) needs { std.sys.Clock } {
+    let end = std.sys.Clock.now() + 5_000_000_000
+    while !check() {
+        assert std.sys.Clock.now() < end
+        std.time.sleep(std.time.millis(5i64))
+    }
+}
+
+test "a_drive_that_does_not_answer_holds_up_nothing_else" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.tasks.PoolTasks, std.sys.Threads.Live } {
+        let rig = amber.manager.Rig.start()
+        let manager = bench(rig, ["amber-1-1-0-a", "amber-1-1-1-b"])
+        let stuck = pid_of(manager, "amber-1-1-0-a")
+        let fine = pid_of(manager, "amber-1-1-1-b")
+        let open: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+        let looked: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0)
+        let find = Find.Stub { stuck, open: open.share(), looked: looked.share(), delay_ms: 0 }
+        let tasks = std.sync.Shared.new(Tasks.make(manager, "/proc/meminfo", false, move find))
+        std.sync.Shared.with(tasks, { t =>
+            scope {
+                let waiting = fork { answered(t, "amber-1-1-0-a") }
+                eventually({ || lookup_threads(t) > 0 })
+                let started = std.sys.Clock.now()
+                t.look_again()
+                t.forget_unwatched(std.sys.Clock.now())
+                assert std.sys.Clock.now() - started < LOOKUP_TIME_NS / 4
+                let (pid, found, took) = answered(t, "amber-1-1-1-b")
+                assert pid == fine
+                assert found
+                assert took < LOOKUP_TIME_NS
+                let first = std.tasks.Task.join_ok(move waiting)
+                assert !first.1 // its name is all there is
+            }
+            // Nobody waits twice, and no more threads pile up.
+            for round in 0..3u64 {
+                let (pid, found, took) = answered(t, "amber-1-1-0-a")
+                assert pid == stuck
+                assert !found
+                assert took < LOOKUP_TIME_NS
+                t.look_again()
+            }
+            assert lookup_threads(t) == 1
+
+            std.sync.Shared.with(open, { o => o.store(true, std.sync.Ordering.SeqCst) })
+            eventually({ || lookup_threads(t) == 0 })
+            assert answered(t, "amber-1-1-0-a").1
+        })
+        Tasks.release(move tasks)
+        std.sync.Shared.release_atomic(move open)
+        std.sync.Shared.release_atomic(move looked)
+        amber.manager.SessionManager.release(move manager)
+        rig.finish()
+    }
+}
+
+fn rename_pane(m: amber.manager.SessionManager, from: str, to: str) needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, amber.host.Native, amber.cgroup.Sys } {
+    let renamed: Result<amber.proto.SessionInfo, amber.Error> = try m.rename(from, to)
+    assert renamed is .Ok(_)
+}
+
+fn replace_pane(m: amber.manager.SessionManager, old: str, new_name: str) needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Random, amber.host.Native, amber.cgroup.Sys } {
+    let removed: Result<(), amber.Error> = try m.remove(old)
+    assert removed is .Ok(_)
+    let added: Result<(), amber.Error> = try add_pane(m, new_name, "/")
+    assert added is .Ok(_)
+}
+
+fn slot_of(manager: view std.sync.Shared<amber.manager.SessionManager>, name: str) -> u32 needs { std.sys.Fs, std.os.Libc } {
+    std.sync.Shared.with(manager, { m =>
+        let panes = m.guard_panes()
+        let slot: u32 = 0
+        for i in 0..panes.len() {
+            if panes[i].name == name {
+                slot = panes[i].slot
+            }
+        }
+        amber.memory_guard.release_panes(move panes)
+        slot
+    })
+}
+
+fn drop_list(t: Tasks) {
+    std.sync.Mutex.with(t.list, { mut list => list = .None })
+}
+
+fn is_watched(t: Tasks) -> bool {
+    std.sync.Mutex.with(t.list, { mut list => list.is_some() })
+}
+
+test "history_follows_a_rename_and_never_reaches_a_new_pane" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live } {
+        let rig = amber.manager.Rig.start()
+        let manager = bench(rig, ["amber-1-1-0-a"])
+        let tasks = Tasks.new(manager, "/proc/meminfo")
+        std.sync.Shared.with(tasks, { t =>
+            assert points(t, "amber-1-1-0-a") == 0
+            t.record_history()
+            t.record_history()
+            assert points(t, "amber-1-1-0-a") == 2
+
+            std.sync.Shared.with(manager, { m => rename_pane(m, "amber-1-1-0-a", "amber-2-1-0-a") })
+            drop_list(t)
+            assert points(t, "amber-2-1-0-a") == 2
+
+            let old = slot_of(manager, "amber-2-1-0-a")
+            std.sync.Shared.with(manager, { m => replace_pane(m, "amber-2-1-0-a", "amber-1-1-0-b") })
+            assert slot_of(manager, "amber-1-1-0-b") == old // the slot is used again
+            drop_list(t)
+            assert points(t, "amber-1-1-0-b") == 0
+        })
+        Tasks.release(move tasks)
+        amber.manager.SessionManager.release(move manager)
+        rig.finish()
+    }
+}
+
+fn history_of(t: Tasks, slot: u32) -> amber.tasks.PaneHistory {
+    std.sync.Mutex.with(t.histories, { mut histories =>
+        if histories.get_view(slot) is .Some(own) { own.points() } else { std.Default.default() }
+    })
+}
+
+test "history_is_recorded_from_control_groups_without_anyone_watching" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live } {
+        let groups = std.r#test.TempDir.with_prefix("amber-groups")?
+        defer groups.close_quiet()
+        let cgroups = amber.cgroup.CgroupManager.test_root(groups.path())?
+        let config = amber.state.Config.default()
+        let rig = amber.manager.Rig.start()
+        let manager = std.sync.Shared.new(rig.attach(with_groups(rig.dir(), move config, move cgroups)).with_test_shell(rig.script("shell.sh", "sleep 60")))
+        let added: Result<(), amber.Error> = std.sync.Shared.with(manager, { m => try add_pane(m, "amber-1-1-0-a", rig.dir()) })
+        assert added is .Ok(_)
+        let slot = slot_of(manager, "amber-1-1-0-a")
+        let workload = std.path.join(groups.path(), "session-$slot/workload")
+        amber.manager.make_dir(workload)
+        put(std.path.join(workload, "memory.current"), "314572800\n")
+        put(std.path.join(workload, "cpu.stat"), "usage_usec 1000000\n")
+        let tasks = std.sync.Shared.new(Tasks.make(manager, "/proc/meminfo", true, Find.Process))
+        std.sync.Shared.with(tasks, { t =>
+            t.record_history()
+            assert history_of(t, slot).cpu.len() == 0 // one reading says nothing about CPU
+            amber.real_pause(std.time.millis(100i64))
+            put(std.path.join(workload, "cpu.stat"), "usage_usec 1050000\n")
+            t.record_history()
+            let seen = history_of(t, slot)
+            assert seen.memory_mb.len() == 1
+            assert seen.memory_mb[0] == 300
+            assert seen.cpu[0] >= 100 && seen.cpu[0] <= 500
+
+            drop_file(std.path.join(workload, "cpu.stat"))
+            t.record_history()
+            assert history_of(t, slot).cpu.len() == 1 // an unknown value is not recorded as zero
+            assert !is_watched(t)
+            let report = t.answer([], false)
+            assert report.source == amber.tasks.TASKS_SOURCE_CGROUP2
+            assert report.panes[0].cpu == .None
+            assert report.panes[0].memory_kb == .Some(307200u64)
+        })
+        Tasks.release(move tasks)
+        amber.manager.SessionManager.release(move manager)
+        rig.finish()
+    }
+}
+
+test "clients_share_one_list_for_two_seconds" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live } {
+        let rig = amber.manager.Rig.start()
+        let manager = bench(rig, ["amber-1-1-0-a"])
+        let tasks = Tasks.new(manager, "/proc/meminfo")
+        std.sync.Shared.with(tasks, { t =>
+            let first = t.answer([], false)
+            let second = t.answer(["amber-1-1-0-a"], false)
+            assert first.sampled_at_ms == second.sampled_at_ms
+            assert second.panes[0].processes.is_some()
+            amber.real_pause(std.time.nanos(LIST_MAX_AGE_NS))
+            assert t.answer([], false).sampled_at_ms > first.sampled_at_ms
+        })
+        Tasks.release(move tasks)
+        amber.manager.SessionManager.release(move manager)
+        rig.finish()
+    }
+}
+
+test "the_list_after_an_action_is_a_new_one" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live } {
+        let rig = amber.manager.Rig.start()
+        let manager = bench(rig, ["amber-1-1-0-a"])
+        let tasks = Tasks.new(manager, "/proc/meminfo")
+        std.sync.Shared.with(tasks, { t =>
+            let first = t.answer([], false).sampled_at_ms
+            amber.real_pause(std.time.millis(5i64))
+            t.look_again()
+            let second = t.answer([], false).sampled_at_ms
+            assert second > first
+            let between: u64 = std.sync.Mutex.with(t.list, { mut list =>
+                if list is .Some(l) { l.now.at - l.before.at } else { 0 }
+            })
+            // CPU use over a few milliseconds would be a random number.
+            assert between >= SECOND_LOOK_AFTER_NS
+            assert t.answer([], false).sampled_at_ms == second // only once
+        })
+        Tasks.release(move tasks)
+        amber.manager.SessionManager.release(move manager)
+        rig.finish()
+    }
+}
+
+test "nothing_is_read_when_nobody_watches" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live } {
+        let rig = amber.manager.Rig.start()
+        let manager = bench(rig, ["amber-1-1-0-a"])
+        let tasks = Tasks.new(manager, "/proc/meminfo")
+        std.sync.Shared.with(tasks, { t =>
+            t.record_history()
+            assert !is_watched(t) // recording alone isn't watching
+            let _ = t.answer([], false)
+            assert is_watched(t)
+            t.forget_unwatched(std.sys.Clock.now() + WATCH_FOR_NS)
+            assert !is_watched(t)
+        })
+        Tasks.release(move tasks)
+        amber.manager.SessionManager.release(move manager)
+        rig.finish()
+    }
+}
+
+fn hold(t: Tasks, connection: u64, mut held: Vec<Permit>) {
+    if t.admit(connection) is .Some(permit) {
+        held.push(move permit)
+    }
+}
+
+test "one_connection_cannot_use_up_all_places" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live } {
+        let rig = amber.manager.Rig.start()
+        let manager = bench(rig, [])
+        let tasks = Tasks.new(manager, "/proc/meminfo")
+        std.sync.Shared.with(tasks, { t =>
+            let held: Vec<Permit> = []
+            for i in 0..100u64 {
+                hold(t, 1, mut held)
+            }
+            assert held.len() == MAX_PER_CONNECTION
+            let other = t.admit(2)
+            assert other.is_some()
+            if move other is .Some(permit) {
+                t.done(move permit)
+            }
+            let last: Option<Permit> = try held.pop()
+            if move last is .Some(permit) {
+                t.done(move permit)
+            }
+            hold(t, 1, mut held)
+            assert held.len() == MAX_PER_CONNECTION // a place becomes free
+            for connection in 10..100u64 {
+                hold(t, connection, mut held)
+            }
+            assert held.len() == MAX_REQUESTS
+        })
+        Tasks.release(move tasks)
+        amber.manager.SessionManager.release(move manager)
+        rig.finish()
+    }
+}

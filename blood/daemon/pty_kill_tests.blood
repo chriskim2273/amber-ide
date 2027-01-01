@@ -1,0 +1,131 @@
+//! crates/amber/tests/kill_group.rs: killing a session kills what the session
+//! STARTED, not just its direct child.
+namespace amber.pty
+
+/// True while the pid exists.
+fn pid_exists(pid: u32) -> bool needs { std.sys.Fs } {
+    exists("/proc/$pid/stat")
+}
+
+/// The first `GC:` followed by digits: an interactive shell echoes the typed
+/// `GC:$!` first.
+fn marker_in(text: [u8]) -> u32 {
+    let at: u64 = 0
+    while at + 3 < text.len() {
+        if text[at..at + 3] == b"GC:" {
+            let i: u64 = at + 3
+            let pid: u32 = 0
+            while i < text.len() && text[i] >= 48 && text[i] <= 57 {
+                pid = pid.saturating_mul(10).saturating_add((text[i] - 48).to_u32())
+                i += 1
+            }
+            // Only a whole line: more digits could still be on the way.
+            if pid > 0 && i < text.len() {
+                return pid
+            }
+        }
+        at += 1
+    }
+    0
+}
+
+fn read_marker(s: std.sync.Shared<PtySession>) -> u32 needs { std.sys.Clock } {
+    let waited = std.time.Timer.start()
+    loop {
+        let found: u32 = marker_in(history(s).view_of())
+        if found != 0 || waited.elapsed_ns() > 5000000000 {
+            return found
+        }
+        pause_ms(20)
+    }
+}
+
+fn gone_within(pid: u32, ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let waited = std.time.Timer.start()
+    while pid_exists(pid) {
+        if waited.elapsed_ns() > ms.saturating_mul(1000000) {
+            return false
+        }
+        pause_ms(20)
+    }
+    true
+}
+
+fn kill_session(s: std.sync.Shared<PtySession>) -> bool needs { std.os.Libc } {
+    std.sync.Shared.with(s, { v => v.try_kill() })
+}
+
+// The case that actually leaked, and that the process-group signal alone does
+// NOT fix: a background job started from an INTERACTIVE shell. Job control puts
+// it in its own process group, and `nohup` means the hangup does not finish it.
+test "kill_takes_down_a_backgrounded_job_from_an_interactive_shell" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            let spec = SpawnSpec { program: "bash", args: ["--norc", "-i"], env: [("PS1", "$$ ")], cwd: .Some("/tmp") }
+            let s = h.spawn(move spec, 65536)?
+            pause_ms(400) // let bash reach its prompt
+            let wrote = type_in(s, b"nohup sleep 300 >/dev/null 2>&1 & echo GC:$$!\n")
+            let gc = read_marker(s)
+            let before = gc != 0 && pid_exists(gc)
+            let killed = kill_session(s)
+            let gone = gone_within(gc, 5000)
+            release(move s)
+            h.stop()
+            assert wrote
+            assert before
+            assert killed
+            assert gone
+        }
+    }
+}
+
+test "kill_takes_down_the_whole_process_group" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            // The grandchild IGNORES SIGHUP. Without that it proves nothing: the
+            // kernel hangs up an ordinary background job for free.
+            let s = h.spawn(shell("sh -c 'trap \"\" HUP; sleep 300' & echo GC:$$!; wait"), 65536)?
+            let gc = read_marker(s)
+            let before = gc != 0 && pid_exists(gc)
+            let killed = kill_session(s)
+            let gone = gone_within(gc, 5000)
+            release(move s)
+            h.stop()
+            assert before
+            assert killed
+            assert gone
+        }
+    }
+}
+
+// Rust's `kill_process_tree` reaches the group and the descendants, not the
+// session: a server the user detached on purpose lives on.
+test "kill_leaves_a_detached_process_outside_the_group_alive" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            // `set -m` gives the subshell a group of its own; it ends at once,
+            // so the sleep has another parent and only the session is shared.
+            let spec = SpawnSpec { program: "bash", args: ["--norc", "-c", "set -m; (trap '' HUP; sleep 30 >/dev/null 2>&1 & echo GC:$$!); sleep 30"], env: [], cwd: .Some("/tmp") }
+            let s = h.spawn(move spec, 65536)?
+            let gc = read_marker(s)
+            pause_ms(200) // let the subshell end
+            let before = gc != 0 && pid_exists(gc)
+            let killed = kill_session(s)
+            let gone = gone_within(gc, 1000)
+            if before && !gone {
+                let _ = try std.sys.Process.kill(gc.to_u64(), 9)
+            }
+            release(move s)
+            h.stop()
+            assert before
+            assert killed
+            assert !gone
+        }
+    }
+}

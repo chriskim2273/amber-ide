@@ -57,7 +57,8 @@ trap 'rm -rf "$work"' EXIT
 
 (cd "$here" && blood build . "$mode" ${target[@]+"${target[@]}"} --emit staticlib -o "$work/libamber.a")
 "$cc" -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror "${opt[@]}" ${defines[@]+"${defines[@]}"} ${link[@]+"${link[@]}"} \
-    "$here/host/main.c" "$work/libamber.a" -lpthread -lm -ldl -Wl,--gc-sections -o "$work/amber"
+    "$here/host/main.c" "$work/libamber.a" -lpthread -lm -ldl -Wl,--gc-sections \
+    -Wl,--wrap=posix_spawnp -o "$work/amber"
 if [ "$mode" = --release ]; then
     need strip "apt install binutils"
     strip "$work/amber"

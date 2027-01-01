@@ -1,0 +1,107 @@
+//! `amber run <name> [--kind <kind>] [--slot <n>]`: the command the daemon
+//! starts inside every agent pane.
+namespace amber.cmd_run
+
+pub struct RunArgs {
+    pub name: str
+    pub kind: str
+    pub slot: Option<u32>
+}
+
+/// A cgroup slot is a positive u32.
+pub fn parse_slot(value: str) -> Option<u32> {
+    let digits = std.bytes.of_str(value)
+    // Rust's u32 parser takes one leading plus sign.
+    let from = if value.starts_with("+") { 1u64 } else { 0u64 }
+    if digits.len() <= from {
+        return .None
+    }
+    let n = 0u64
+    for i in from..digits.len() {
+        let b = digits[i]
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        n = n.saturating_mul(10u64).saturating_add((b - 48u8).to_u64())
+        if n > std.u32.MAX.to_u64() {
+            return .None
+        }
+    }
+    if n == 0u64 { .None } else { .Some(n.to_u32()) }
+}
+
+/// The arguments after `run`. `None` is a usage error; the caller words it.
+pub fn parse_run(args: [str]) -> Option<RunArgs> {
+    let name: Option<str> = .None
+    let kind: Option<str> = .None
+    let slot: Option<u32> = .None
+    let options = true
+    let i = 0u64
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        i += 1u64
+        if options && arg == "--" {
+            options = false
+        } else if options && arg.starts_with("-") && arg != "-" {
+            let flag: str = arg.clone()
+            let value: Option<str> = .None
+            if arg.contains("=") {
+                let at = arg.find("=") ?? 0u64
+                flag = arg[0u64..at].clone()
+                value = .Some(arg[(at + 1u64)..arg.len()].clone())
+            }
+            if value is .None {
+                if i >= args.len() {
+                    return .None
+                }
+                value = .Some(args[i].clone())
+                i += 1u64
+            }
+            let given: str = value ?? ""
+            if flag == "--kind" && kind is .None {
+                kind = .Some(given)
+            } else if flag == "--slot" && slot is .None {
+                let .Some(n) = parse_slot(given) else { return .None }
+                slot = .Some(n)
+            } else {
+                return .None
+            }
+        } else if name is .None {
+            name = .Some(arg)
+        } else {
+            return .None
+        }
+    }
+    let .Some(name) = name else { return .None }
+    .Some(RunArgs { name: name.clone(), kind: kind ?? "claude", slot })
+}
+
+/// The state root the daemon passed, or this user's default.
+pub fn state_root() -> str needs { std.sys.Env } {
+    let explicit: Option<str> = std.sys.Env.var("AMBER_STATE_DIR")
+    amber.platform.resolve_state_root(move explicit)
+}
+
+/// The daemon passes its socket as `AMBER_SOCK`; without it, the one it would
+/// derive from the state root.
+pub fn daemon_socket(root: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var("AMBER_SOCK") {
+        .Some(socket) if !socket.is_empty() => socket.clone(),
+        _ => amber.platform.socket_name_for_root(root),
+    }
+}
+
+/// The entry `main` calls. It returns only when the agent could not be
+/// supervised or the shell could not be started; otherwise `exec` replaces it.
+pub fn run(args: RunArgs) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Threads, std.os.Libc, amber.cgroup.Sys, pty.PtySys, amber.host.Native, amber.supervisor.Sys } {
+    let root = state_root()
+    let socket = daemon_socket(root)
+    let ran: Result<(), amber.Error> = try amber.supervisor.run_session(root, args.name, socket, args.kind, args.slot)
+    match move ran {
+        .Ok(_) => 0u8,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("Error: $e")
+            1u8
+        }
+    }
+}

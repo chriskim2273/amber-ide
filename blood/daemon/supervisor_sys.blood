@@ -1,0 +1,116 @@
+//! The process calls of `amber run` (run_shim.c): the agent child, the signals
+//! host/main.c keeps blocked for this command, and the shell fallback.
+namespace amber.supervisor
+
+/// Provided at the thread root and in tests, like `amber.cgroup.Sys`.
+pub shareable extern service Sys {
+    fn spawn(file: [u8], argv: [u8], vars: [u8], cwd: [u8], cgroup_fd: i32, mut pid: i32) -> i32 = "amber_run_spawn"
+    fn wait(pid: i32, block: i32, mut value: i32) -> i32 = "amber_run_wait"
+    fn kill(pid: i32) -> i32 = "amber_run_kill"
+    fn block_signal(which: i32) -> i32 = "amber_run_block_signal"
+    fn take_signals() -> u32 = "amber_run_take_signals"
+    fn ignore_interrupts() = "amber_run_ignore_interrupts"
+    fn exec_shell(file: [u8], argv: [u8], vars: [u8], cwd: [u8]) -> i32 = "amber_run_exec_shell"
+    fn error_text(code: i32, mut out: [u8]) -> u64 = "amber_run_error_text"
+    fn parent_pid() -> i32 = "amber_run_parent_pid"
+    /// Moves this process into the control group behind `fd`. 0 or errno.
+    fn join_group(fd: i32) -> i32 = "amber_run_join_group"
+}
+
+/// How one child ended.
+@derive(Eq, Copy)
+pub enum Status {
+    Exited { code: i32 }
+    Signaled { signal: i32 }
+}
+
+/// A child of ours. `status` is set once it has been reaped, so that the pid,
+/// which may be someone else's by then, is never signalled again.
+pub struct Child {
+    pub pid: i32
+    pub status: Option<Status>
+}
+
+/// Rust's `io::Error` text for an OS error.
+pub fn os_error(code: i32) -> str needs { Sys } {
+    let out: Vec<u8> = Vec.filled<u8>(200u64, 0u8)
+    let n = Sys.error_text(code, mut out)
+    let text: Vec<u8> = []
+    for i in 0u64..std.num.min(n, out.len()) {
+        text.push(out[i])
+    }
+    std.text.from_utf8_lossy(text.view_of())
+}
+
+/// Entries back to back, each ended by a NUL byte, as run_shim.c reads them.
+pub fn blob(entries: [str]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for entry in entries {
+        for b in std.bytes.of_str(entry) {
+            // A NUL inside an entry would cut it in two.
+            if b != 0u8 {
+                out.push(b)
+            }
+        }
+        out.push(0u8)
+    }
+    out
+}
+
+/// `vars` replace the inherited entries of the same name. The child stays in
+/// this process group, so the terminal's foreground group is unchanged.
+pub fn Child.spawn(program: str, args: [str], vars: [str], cwd: str, cgroup_fd: i32) -> Result<Child, str> needs { Sys } {
+    let argv: Vec<str> = [program.clone()]
+    for arg in args {
+        argv.push(arg.clone())
+    }
+    let pid = 0i32
+    let code = Sys.spawn(
+        std.bytes.of_str(program).view_of(),
+        blob(argv.view_of()).view_of(),
+        blob(vars).view_of(),
+        std.bytes.of_str(cwd).view_of(),
+        cgroup_fd,
+        mut pid,
+    )
+    if code != 0i32 {
+        return .Err(os_error(code))
+    }
+    .Ok(Child { pid, status: .None })
+}
+
+fn Child.look(mut c: Child, block: bool) -> Result<Option<Status>, str> needs { Sys } {
+    if c.status is .Some(done) {
+        return .Ok(.Some(done))
+    }
+    let value = 0i32
+    let kind = Sys.wait(c.pid, if block { 1i32 } else { 0i32 }, mut value)
+    if kind < 0i32 {
+        return .Err(os_error(0i32.saturating_sub(kind)))
+    }
+    if kind == 0i32 {
+        return .Ok(.None)
+    }
+    let status = if kind == 2i32 { Status.Signaled { signal: value } } else { Status.Exited { code: value } }
+    c.status = .Some(status)
+    .Ok(.Some(status))
+}
+
+pub fn Child.try_wait(mut c: Child) -> Result<Option<Status>, str> needs { Sys } {
+    c.look(false)
+}
+
+pub fn Child.wait(mut c: Child) -> Result<Status, str> needs { Sys } {
+    match move c.look(true) {
+        .Ok(.Some(status)) => .Ok(status),
+        .Ok(.None) => .Err("the child is still running"),
+        .Err(e) => .Err(e.clone()),
+    }
+}
+
+/// SIGKILL, unless it has been reaped already.
+pub fn Child.kill(c: Child) needs { Sys } {
+    if c.status is .None {
+        let _gone = Sys.kill(c.pid)
+    }
+}

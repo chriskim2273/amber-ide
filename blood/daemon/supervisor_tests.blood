@@ -1,0 +1,695 @@
+namespace amber.supervisor
+
+// The tests that start processes, write state or talk over a socket.
+//
+// No test here touches a control group: the cleanup is injected, and the two
+// spawn tests name a slot that no daemon has. A `blood test` inside an amber
+// pane would otherwise reach that daemon's real pane groups.
+const NO_SUCH_SLOT: u32 = 4294967295u32
+
+fn temp() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.test.TempDir.with_prefix("amber-supervisor")?
+    std.test.TempDir.keep(move dir)
+}
+
+fn remove(dir: str) needs { std.sys.Fs } {
+    let removed: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(dir)
+    assert removed.is_ok()
+}
+
+fn started(program: str, args: [str]) -> Child needs { Sys } {
+    let vars: Vec<str> = []
+    match move Child.spawn(program, args, vars.view_of(), "", -1i32) {
+        .Ok(child) => move child,
+        .Err(_) => {
+            assert false // "could not start the child"
+            Child { pid: 0i32, status: .None }
+        }
+    }
+}
+
+fn sleeper() -> Child needs { Sys } {
+    let args: Vec<str> = ["-c", "sleep 60"]
+    started("/bin/sh", args.view_of())
+}
+
+/// Reaps the child behind its handle's back, so that looking again fails.
+fn reap_outside_child(child: Child) needs { Sys } {
+    let value = 0i32
+    assert Sys.wait(child.pid, 1i32, mut value) > 0i32
+}
+
+fn true_child() -> Child needs { Sys } {
+    let none: Vec<str> = []
+    started("/bin/true", none.view_of())
+}
+
+fn denied() -> Result<Option<bool>, amber.cgroup.Error> {
+    .Err(amber.cgroup.Error { kind: .Other, message: "injected cgroup cleanup failure", code: 13i32 })
+}
+
+fn alive(child: Child) -> bool needs { Sys } {
+    let value = 0i32
+    Sys.wait(child.pid, 0i32, mut value) == 0i32
+}
+
+fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.exists(path) {
+        .Ok(found) => found,
+        .Err(_) => false,
+    }
+}
+
+fn wait_for(path: str, limit_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let clock = std.time.Timer.start()
+    while !file_exists(path) {
+        if clock.elapsed_ms() > limit_ms {
+            return false
+        }
+        std.time.sleep(std.time.millis(10i64))
+    }
+    true
+}
+
+test "slotted_agent_execs_directly_without_a_stoppable_wrapper" {
+    provide { std.sys.Host, std.os.Libc, amber.supervisor.Sys } {
+        let dir = temp()?
+        let out = std.path.join(dir, "argv")
+        // The pid the shell sees is the pid of the child: nothing stands between.
+        let args: Vec<str> = ["-c", "printf '%s %s %s' \"$$$$\" \"$0\" \"$1\" > '$out.tmp' && mv '$out.tmp' '$out'", "agent", "--resume"]
+        let vars: Vec<str> = []
+        let spawned = spawn_agent("/bin/sh", args.view_of(), vars.view_of(), dir, .Some(NO_SUCH_SLOT))
+        let child = match move spawned {
+            .Ok(child) => move child,
+            .Err(_) => {
+                assert false // "spawn failed"
+                return
+            }
+        }
+        assert child.wait().is_ok()
+        let pid = child.pid
+        assert std.sys.Fs.read_text(out)? == "$pid agent --resume"
+        remove(dir)
+    }
+}
+
+test "empty_workload_still_reclaims_a_child_that_missed_placement" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, amber.supervisor.Sys } {
+        let child = sleeper()
+        reclaim_workload_with(
+            mut child,
+            .Some(7u32),
+            { _slot => .Ok(.Some(true)) },
+            { pid => amber.pty.kill_process_tree(pid) },
+        )?
+        // An empty workload group must not leave the supervisor waiting on a
+        // live, misplaced child.
+        assert child.status is .Some(_)
+    }
+}
+
+test "reclaim_try_wait_error_keeps_the_supervisor_recoverable" {
+    provide { std.sys.Host, amber.supervisor.Sys } {
+        let child = true_child()
+        reap_outside_child(child)
+        let kill_called = false
+        reclaim_workload_with(mut child, .Some(7u32), { _slot => .Ok(.Some(true)) }, { _pid => kill_called = true })?
+        // ECHILD must not signal a possibly recycled pid.
+        assert !kill_called
+    }
+}
+
+struct SpawnJob {
+    script: str
+}
+
+fn spawn_in_thread(move job: SpawnJob) -> i32 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, Sys } {
+    let args: Vec<str> = ["-c", job.script.clone()]
+    let vars: Vec<str> = []
+    match move spawn_agent("/bin/sh", args.view_of(), vars.view_of(), "", .Some(NO_SUCH_SLOT)) {
+        .Ok(child) => child.pid,
+        .Err(_) => 0i32,
+    }
+}
+
+test "slotted_spawn_is_not_blocked_by_a_stopped_intermediate_process" {
+    provide { std.sys.Host, std.os.Libc, amber.supervisor.Sys } {
+        provide { std.sys.Threads.Live } {
+            let dir = temp()?
+            let pid_file = std.path.join(dir, "pid")
+            let job = SpawnJob { script: "printf %s $$$$ > '$pid_file.tmp' && mv '$pid_file.tmp' '$pid_file'; kill -STOP $$$$; sleep 60" }
+            let thread = match std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, { move j => spawn_in_thread(move j) }) {
+                .Ok(thread) => move thread,
+                .Err(_) => {
+                    assert false // "could not start the thread"
+                    return
+                }
+            }
+            assert wait_for(pid_file, 2000u64)
+            let clock = std.time.Timer.start()
+            while !std.sys.Thread.is_finished(thread) && clock.elapsed_ms() < 300u64 {
+                amber.real_pause(std.time.millis(5i64))
+            }
+            let was_timely = std.sys.Thread.is_finished(thread)
+            // The child is ours: end it whatever happened.
+            let pid: u32 = match try std.sys.Fs.read(pid_file) {
+                .Ok(bytes) => amber.procinfo.parse_u32(bytes.view_of()) ?? 0u32,
+                .Err(_) => 0u32,
+            }
+            assert pid > 1u32
+            assert Sys.kill(pid.to_i32()) == 0i32
+            assert std.sys.Thread.join(move thread) == pid.to_i32()
+            let value = 0i32
+            assert Sys.wait(pid.to_i32(), 1i32, mut value) == 2i32
+            // Spawn must return at the real exec, not wait on a stopped wrapper.
+            assert was_timely
+            remove(dir)
+        }
+    }
+}
+
+test "reclaim_echild_without_cgroup_never_signals_the_stale_pid" {
+    provide { std.sys.Host, amber.supervisor.Sys } {
+        let child = true_child()
+        reap_outside_child(child)
+        let kill_called = false
+        reclaim_workload_with(mut child, .None, { _slot => .Ok(.None) }, { _pid => kill_called = true })?
+        assert !kill_called
+    }
+}
+
+test "cgroup_error_is_not_masked_by_an_exited_direct_child" {
+    provide { std.sys.Host, amber.supervisor.Sys } {
+        let child = true_child()
+        reap_outside_child(child)
+        let kill_called = false
+        let result: Result<(), amber.Error> = try reclaim_workload_with(mut child, .Some(7u32), { _slot => denied() }, { _pid => kill_called = true })
+        // The direct child exiting cannot prove its descendants are gone.
+        match move result {
+            .Ok(_) => assert false,
+            .Err(error) => assert error.message.contains("cannot prove workload cleanup"),
+        }
+        assert !kill_called
+    }
+}
+
+test "final_wait_io_error_is_swallowed_after_reclaim" {
+    provide { std.sys.Host, amber.supervisor.Sys } {
+        let child = sleeper()
+        let kill_called = false
+        finish_reclaim_with(mut child, { _pid => kill_called = true }, { mut _c => .Err("injected wait failure") })
+        assert kill_called
+        assert child.wait().is_ok()
+    }
+}
+
+test "cgroup_cleanup_error_does_not_claim_a_safe_suspend" {
+    provide { std.sys.Host, amber.supervisor.Sys } {
+        let child = sleeper()
+        let process_tree_fallback = false
+        let result: Result<(), amber.Error> = try reclaim_workload_with(mut child, .Some(7u32), { _slot => denied() }, { _pid => process_tree_fallback = true })
+        match move result {
+            .Ok(_) => assert false,
+            .Err(error) => assert error.message.contains("cannot prove workload cleanup"),
+        }
+        // A failed group cleanup must not claim success by a partial tree sweep.
+        assert !process_tree_fallback
+        assert alive(child)
+        child.kill()
+        assert child.wait().is_ok()
+    }
+}
+
+test "both_suspend_signal_handlers_are_required_before_agent_launch" {
+    provide { std.sys.Host } {
+        let ctl = SupervisorControl.new()
+        let calls = 0u32
+        let result: Result<(), amber.Error> = try install_suspend_handlers_with(ctl, { _which, _ctl =>
+            calls += 1u32
+            if calls == 2u32 { .Err("injected registration failure") } else { .Ok(()) }
+        })
+        // A missing resume handler must reject supervised mode.
+        match move result {
+            .Ok(_) => assert false,
+            .Err(error) => assert error.message.contains("registration failure"),
+        }
+        assert calls == 2u32
+        ctl.release()
+    }
+}
+
+fn pi_recording(dir: str, move file: Option<str>) -> amber.state.ClaudeMeta {
+    let named: str = match move file {
+        .Some(f) => move f,
+        .None => std.path.join(dir, "2026-08-27_0198f8ea.jsonl"),
+    }
+    amber.state.ClaudeMeta {
+        session_id: "sid",
+        cwd: dir.clone(),
+        updated: 1u64,
+        session_file: .Some(named),
+        agent_kind: .Some(.Pi),
+    }
+}
+
+fn record(dir: str, move meta: amber.state.ClaudeMeta) needs { std.sys.Fs, std.sys.Process } {
+    let store = amber.state.StateStore.new(dir)
+    let written: Result<(), amber.Error> = try store.write_claude("agent", meta)
+    store.close()
+    assert written.is_ok()
+}
+
+fn events_of(dir: str) -> Vec<amber.proto.RecoveryEvent> needs { std.sys.Fs } fails { amber.Error } {
+    let store = amber.state.StateStore.new(dir)
+    let events: Result<Vec<amber.proto.RecoveryEvent>, amber.Error> = try store.list_recovery_events(20u16)
+    store.close()
+    match move events {
+        .Ok(events) => move events,
+        .Err(e) => fail e,
+    }
+}
+
+fn supervise(agent: Agent, agent_path: str, dir: str, attempts: u32, report: str -> (), ctl: SupervisorControl) -> SuperviseOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, amber.cgroup.Sys, pty.PtySys, Sys } fails { amber.Error } {
+    supervise_agent(agent, agent_path, dir, "agent", dir, attempts, report, ctl, .None)?
+}
+
+fn outcome_is(outcome: Result<SuperviseOutcome, amber.Error>, expected: SuperviseOutcome) -> bool {
+    match outcome {
+        .Ok(found) => found == expected,
+        .Err(_) => false,
+    }
+}
+
+test "an_unresumable_pi_recording_journals_why_before_leaving_a_shell" {
+    // Dropping a Pi pane to a bare shell is invisible from the pane itself, so
+    // the failed predicate has to survive in the recovery journal.
+    provide { std.sys.Host, std.os.Libc, amber.cgroup.Sys, pty.PtySys, amber.supervisor.Sys } {
+        let dir = temp()?
+        record(dir, pi_recording(dir, .None))
+        let states: Vec<str> = []
+        let ctl = SupervisorControl.new()
+        let outcome: Result<SuperviseOutcome, amber.Error> = try supervise(.Pi, std.path.join(dir, "missing-agent"), dir, 2u32, { state => states.push(state.clone()) }, ctl)
+        ctl.release()
+
+        assert outcome_is(outcome, .Exhausted)
+        // The gate returns before any agent is spawned.
+        assert states.is_empty()
+        let events = events_of(dir)?
+        let found = false
+        for event in events {
+            if event.event == "session.pi_recording_invalid" {
+                found = true
+                let session: str = event.session.clone() ?? ""
+                assert session == "agent"
+                assert event.detail.contains("session file could not be opened")
+            }
+        }
+        assert found
+        remove(dir)
+    }
+}
+
+test "a_pi_session_with_no_recording_is_a_fresh_launch_not_a_defect" {
+    // Every newly created Pi pane takes this branch, and it must not spend the
+    // retry budget or be journaled as unresumable.
+    provide { std.sys.Host } {
+        let dir = temp()?
+        let store = amber.state.StateStore.new(dir)
+        let clock = std.time.Timer.start()
+        let defect = pi_recording_defect(store, "agent", .None)
+        let elapsed = clock.elapsed_ms()
+        store.close()
+        assert defect is .None
+        assert elapsed < PI_RECORDING_RETRY_DELAY_MS
+        assert events_of(dir)?.is_empty()
+        remove(dir)
+    }
+}
+
+struct LateWrite {
+    file: str
+}
+
+fn write_later(move job: LateWrite) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    std.time.sleep(std.time.millis(120i64))
+    (try std.sys.write_text(job.file, "{\"type\":\"session\",\"id\":\"sid\"}\n")).is_ok()
+}
+
+test "a_transiently_unreadable_pi_recording_is_re_read_not_abandoned" {
+    // Pi's hook rewrites the recording, so a read can land mid-write. A
+    // transient miss must not permanently downgrade the pane.
+    provide { std.sys.Host, std.os.Libc, amber.cgroup.Sys, pty.PtySys, amber.supervisor.Sys } {
+        provide { std.sys.Threads.Live } {
+            let dir = temp()?
+            let file = std.path.join(dir, "2026-08-27_0198f8ea.jsonl")
+            record(dir, pi_recording(dir, .Some(file.clone())))
+            let job = LateWrite { file: file.clone() }
+            let writer = match std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, { move j => write_later(move j) }) {
+                .Ok(thread) => move thread,
+                .Err(_) => {
+                    assert false // "could not start the writer"
+                    return
+                }
+            }
+            let ctl = SupervisorControl.new()
+            let outcome: Result<SuperviseOutcome, amber.Error> = try supervise(.Pi, std.path.join(dir, "missing-agent"), dir, 1u32, { _state => }, ctl)
+            ctl.release()
+            assert std.sys.Thread.join(move writer)
+
+            // The missing binary still exhausts.
+            assert outcome_is(outcome, .Exhausted)
+            for event in events_of(dir)? {
+                assert event.event != "session.pi_recording_invalid"
+            }
+            remove(dir)
+        }
+    }
+}
+
+test "spawn_failure_never_reports_a_running_agent" {
+    provide { std.sys.Host, std.os.Libc, amber.cgroup.Sys, pty.PtySys, amber.supervisor.Sys } {
+        let dir = temp()?
+        let states: Vec<str> = []
+        let ctl = SupervisorControl.new()
+        let settings = std.path.join(dir, "settings.json")
+        let outcome: Result<SuperviseOutcome, amber.Error> = try supervise(.Claude { settings }, std.path.join(dir, "missing-agent"), dir, 2u32, { state => states.push(state.clone()) }, ctl)
+        ctl.release()
+        assert outcome_is(outcome, .Exhausted)
+        assert states.len() == 1u64 && states[0u64] == "claude-retrying"
+        remove(dir)
+    }
+}
+
+struct Watch {
+    marker: str
+    ctl: SupervisorControl
+    phases: std.sync.Shared<std.sync.Mutex<Vec<str>>>
+}
+
+/// Waits for the report of the initial suspension, looks that nothing has been
+/// spawned and resumes. Resumes in any case, so that the supervisor ends.
+fn resume_once_parked(move job: Watch) -> (bool, bool) needs { std.sys.Fs, std.sys.Clock } {
+    let Watch { marker, ctl, phases } = move job
+    let clock = std.time.Timer.start()
+    let parked = false
+    while !parked && clock.elapsed_ms() < 1000u64 {
+        parked = phases.with_mutex({ mut p => p.len() == 1u64 && p[0u64] == "suspended" })
+        std.time.sleep(std.time.millis(10i64))
+    }
+    let spawned_early = file_exists(marker)
+    ctl.apply(.Resume)
+    ctl.release()
+    std.sync.Shared.release_mutex(move phases)
+    (parked, spawned_early)
+}
+
+test "initial_suspend_waits_for_resume_before_spawning_an_agent" {
+    provide { std.sys.Host, std.os.Libc, amber.cgroup.Sys, pty.PtySys, amber.supervisor.Sys } {
+        provide { std.sys.Threads.Live } {
+            let dir = temp()?
+            let marker = std.path.join(dir, "spawned")
+            let agent = std.path.join(dir, "agent")
+            std.sys.write_text(agent, "#!/bin/sh\ntouch '$marker'\n")?
+            assert (try amber.cgroup.Sys.chmod(std.bytes.of_str("$agent\0").view_of(), 493u32)).is_ok()
+
+            let ctl = SupervisorControl.new()
+            ctl.apply(.Suspend)
+            let phases = std.sync.Shared.new_mutex(Vec.new<str>())
+            let job = Watch { marker: marker.clone(), ctl: ctl.share(), phases: phases.share() }
+            let watcher = match std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, { move j => resume_once_parked(move j) }) {
+                .Ok(thread) => move thread,
+                .Err(e) => {
+                    let std.sys.Thread.SpawnError { arg, error: _error } = move e
+                    let Watch { marker: _marker, ctl: unused, phases: same } = move arg
+                    unused.release()
+                    std.sync.Shared.release_mutex(move same)
+                    ctl.release()
+                    std.sync.Shared.release_mutex(move phases)
+                    assert false // "could not start the watcher"
+                    return
+                }
+            }
+
+            let settings = std.path.join(dir, "settings.json")
+            let outcome: Result<SuperviseOutcome, amber.Error> = try supervise(
+                .Claude { settings },
+                agent,
+                dir,
+                1u32,
+                { state => phases.with_mutex({ mut p => p.push(state.clone()) }) },
+                ctl,
+            )
+            ctl.release()
+            std.sync.Shared.release_mutex(move phases)
+            let (parked, spawned_early) = std.sys.Thread.join(move watcher)
+            // The initial suspension was reported, and nothing ran before resume.
+            assert parked
+            assert !spawned_early
+            assert outcome_is(outcome, .CleanExit)
+            // The agent launched after resume.
+            assert file_exists(marker)
+            remove(dir)
+        }
+    }
+}
+
+// --- the reporter against a daemon of its own ---
+
+struct Daemon {
+    /// The raw listening descriptor; the thread closes it.
+    listener: i32
+    /// Reports to read; only the last one is acknowledged, if at all.
+    connections: u32
+    acknowledge: bool
+}
+
+/// One `ReportRunState` from `fd` as "name state seq".
+fn read_report(fd: std.os.Fd) -> (str, str, u64) needs { std.os.Libc } fails { amber.Error } {
+    let decoder = amber.proto.Decoder.new()
+    let buf: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    while true {
+        let next = decoder.next_decoded()?
+        if move next is .Some(decoded) {
+            if move decoded is .Frame(.Control(message)) {
+                if message is .ReportRunState { name, state, seq } {
+                    return (name.clone(), state.clone(), seq ?? 0u64)
+                }
+            }
+            continue
+        }
+        let got: Result<u64, std.os.Errno> = try std.os.recv(fd, mut buf)
+        let n = match move got {
+            .Ok(n) => n,
+            .Err(_) => 0u64,
+        }
+        if n == 0u64 {
+            break
+        }
+        decoder.feed(buf[0u64..n])
+    }
+    fail amber.Error { message: "the reporter closed before reporting" }
+}
+
+fn serve(move daemon: Daemon) -> Vec<str> needs { std.os.Libc } {
+    let Daemon { listener, connections, acknowledge } = move daemon
+    let seen: Vec<str> = []
+    let raw = listener
+    let listener = std.os.from_raw(raw)
+    for attempt in 0u32..connections {
+        // An accept that never comes ends the test, not the machine.
+        if std.os.term_poll(raw, std.os.POLLIN, 10000i32) <= 0i32 {
+            break
+        }
+        let accepted: Result<std.os.Fd, std.os.Errno> = try std.os.accept(listener)
+        let fd = match move accepted {
+            .Ok(fd) => move fd,
+            .Err(_) => break,
+        }
+        let read: Result<(str, str, u64), amber.Error> = try read_report(fd)
+        if move read is .Ok((name, state, seq)) {
+            seen.push("$name $state $seq")
+            if acknowledge && attempt + 1u32 == connections {
+                let ack = amber.proto.encode(amber.proto.Frame.Control(amber.proto.ControlMsg.RunStateAck { name: name.clone(), seq }))
+                let sent: Result<(), std.os.Errno> = try std.os.send_all(fd, ack.view_of())
+                assert sent.is_ok()
+            }
+        }
+        std.os.close_quiet(move fd)
+    }
+    std.os.close_quiet(move listener)
+    seen
+}
+
+test "dropped_run_state_ack_retries_the_same_sequence" {
+    provide { std.sys.Host, std.os.Libc } {
+        provide { std.sys.Threads.Live } {
+            let dir = temp()?
+            let socket = std.path.join(dir, "report.sock")
+            let listener = amber.transport.bind(socket)?
+            let daemon = Daemon { listener: std.os.into_raw(move listener), connections: 2u32, acknowledge: true }
+            let server = match std.sys.Thread.spawn(move daemon, std.sys.Thread.Options {}, { move d => serve(move d) }) {
+                .Ok(thread) => move thread,
+                .Err(_) => {
+                    assert false // "could not start the daemon"
+                    return
+                }
+            }
+
+            report_until_acked(socket, "agent", "shell-fallback", 9u64)
+            let seen = std.sys.Thread.join(move server)
+            assert seen.len() == 2u64
+            assert seen[0u64] == "agent shell-fallback 9"
+            assert seen[1u64] == "agent shell-fallback 9"
+            remove(dir)
+        }
+    }
+}
+
+test "legacy_daemon_without_run_state_ack_allows_shell_fallback" {
+    provide { std.sys.Host, std.os.Libc } {
+        provide { std.sys.Threads.Live, amber.host.Native } {
+            let dir = temp()?
+            let socket = std.path.join(dir, "legacy.sock")
+            let listener = amber.transport.bind(socket)?
+            let daemon = Daemon { listener: std.os.into_raw(move listener), connections: 1u32, acknowledge: false }
+            let server = match std.sys.Thread.spawn(move daemon, std.sys.Thread.Options {}, { move d => serve(move d) }) {
+                .Ok(thread) => move thread,
+                .Err(_) => {
+                    assert false // "could not start the daemon"
+                    return
+                }
+            }
+
+            let spawned: Result<RunStateReporter, amber.Error> = try RunStateReporter.start(socket, "agent")
+            let reporter = match move spawned {
+                .Ok(reporter) => move reporter,
+                .Err(_) => {
+                    let _seen = std.sys.Thread.join(move server)
+                    assert false // "could not start the reporter"
+                    return
+                }
+            }
+            let clock = std.time.Timer.start()
+            let acknowledged = reporter.report_and_wait_for("shell-fallback", 20u64)
+            let elapsed = clock.elapsed_ms()
+            reporter.release()
+            // An older daemon sends no acknowledgement, and the fallback path
+            // must not wait for the reporter's retry loop.
+            assert !acknowledged
+            assert elapsed < 200u64
+            let seen = std.sys.Thread.join(move server)
+            assert seen.len() >= 1u64 && seen[0u64] == "agent shell-fallback 1"
+            remove(dir)
+        }
+    }
+}
+
+// --- grok, whose id amber assigns ---
+
+fn grok_text(start: amber.grok.GrokStart) -> str {
+    match start {
+        .Resume { id } => "resume $id",
+        .Fresh { id } => "fresh $id",
+    }
+}
+
+fn pick_grok(dir: str, cwd: str, recorded: Option<str>, escalation: u32) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { amber.Error } {
+    let store = amber.state.StateStore.new(dir)
+    let start: Result<amber.grok.GrokStart, amber.Error> = try select_grok_start(store, "w", cwd, recorded, escalation)
+    store.close()
+    match move start {
+        .Ok(start) => grok_text(start),
+        .Err(e) => fail e,
+    }
+}
+
+test "grok_resumes_a_recorded_uuid_first" {
+    provide { std.sys.Host } {
+        let dir = temp()?
+        let id = "9d5ed578-38af-420e-9cb5-80b0d0b68c77"
+        assert pick_grok(dir, "/tmp", .Some(id.clone()), 0u32)? == "resume $id"
+        remove(dir)
+    }
+}
+
+test "grok_mints_and_records_a_new_id_on_a_fresh_start" {
+    // No recorded id: mint one and persist it, since grok has no hook to record
+    // it for us, or the next launch could not resume.
+    provide { std.sys.Host } {
+        let dir = temp()?
+        let start = pick_grok(dir, "/tmp/proj", .None, 0u32)?
+        assert start.starts_with("fresh ")
+        let store = amber.state.StateStore.new(dir)
+        let read: Result<Option<amber.state.ClaudeMeta>, amber.Error> = try store.read_claude("w")
+        store.close()
+        match move read {
+            .Ok(.Some(meta)) => {
+                let id: str = meta.session_id.clone()
+                // The minted id must be recorded.
+                assert start == "fresh $id"
+                assert meta.cwd == "/tmp/proj"
+            }
+            _ => assert false,
+        }
+        remove(dir)
+    }
+}
+
+test "grok_retries_resume_before_abandoning_the_conversation" {
+    // A just-crashed grok session can miss once and resume fine on the next
+    // try; only after that does the ladder mint a new conversation.
+    provide { std.sys.Host } {
+        let dir = temp()?
+        let id = "9d5ed578-38af-420e-9cb5-80b0d0b68c77"
+        assert pick_grok(dir, "/tmp", .Some(id.clone()), 1u32)? == "resume $id"
+        assert pick_grok(dir, "/tmp", .Some(id.clone()), 2u32)?.starts_with("fresh ")
+        remove(dir)
+    }
+}
+
+test "grok_never_reuses_an_id_after_a_failed_attempt" {
+    // `--session-id` is rejected if the id exists, so every escalated attempt
+    // must carry a new uuid.
+    provide { std.sys.Host } {
+        let dir = temp()?
+        let recorded = "9d5ed578-38af-420e-9cb5-80b0d0b68c77"
+        let seen: Vec<str> = ["fresh $recorded"]
+        for escalation in GROK_RESUME_ATTEMPTS..(GROK_RESUME_ATTEMPTS + 3u32) {
+            let start = pick_grok(dir, "/tmp", .Some(recorded.clone()), escalation)?
+            assert start.starts_with("fresh ")
+            assert !seen.contains(start)
+            seen.push(start.clone())
+        }
+        remove(dir)
+    }
+}
+
+test "grok_refuses_a_malformed_recorded_id" {
+    // `--resume` takes an optional value: a non-uuid would resume whatever ran
+    // last in this cwd.
+    provide { std.sys.Host } {
+        let dir = temp()?
+        let bad_ids: Vec<str> = ["", "latest", "not-a-uuid"]
+        for bad in bad_ids {
+            assert pick_grok(dir, "/tmp", .Some(bad.clone()), 0u32)?.starts_with("fresh ")
+        }
+        remove(dir)
+    }
+}
+
+test "a cached agent path is trusted only while it exists, through a symlink too" {
+    provide { std.sys.Host, std.os.Libc, amber.cgroup.Sys } {
+        let dir = temp()?
+        let there = std.path.join(dir, "agent")
+        let link = std.path.join(dir, "link")
+        std.sys.write_text(there, "#!/bin/sh\n")?
+        assert cached_exists(there)
+        assert !cached_exists(std.path.join(dir, "missing"))
+        std.sys.Fs.symlink(there, link)?
+        assert cached_exists(link)
+        std.sys.Fs.remove(there)?
+        // Agents that update themselves leave a dangling link behind.
+        assert !cached_exists(link)
+        remove(dir)
+    }
+}

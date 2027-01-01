@@ -1,0 +1,355 @@
+namespace amber.procinfo
+
+fn e(pid: u32, ppid: u32, comm: str) -> ProcEntry {
+    ProcEntry { pid, ppid, comm: comm.clone(), rss_kb: 0 }
+}
+
+/// Like `e` but with an RSS (KiB), for the subtree_rss_kb tests.
+fn er(pid: u32, ppid: u32, rss_kb: u64) -> ProcEntry {
+    ProcEntry { pid, ppid, comm: "", rss_kb }
+}
+
+fn row(pid: u32, ppid: u32, comm: str, rss_kb: u64) -> ProcEntry {
+    ProcEntry { pid, ppid, comm: comm.clone(), rss_kb }
+}
+
+/// The test process's own pid.
+fn own_pid() -> u32 needs { std.os.Libc } {
+    let buf = scratch()
+    let .Some(n) = read_into("/proc/self/stat", mut buf) else { return 0 }
+    let cursor: u64 = 0
+    let text = buf.view_of()[0..n]
+    let .Some((a, b)) = next_word(text, mut cursor) else { return 0 }
+    parse_u32(text[a..b]) ?? 0
+}
+
+/// `names` for a walk from `root`: 5000 below a chain of `links` links.
+fn chain(links: u32) -> Vec<ProcEntry> {
+    let t: Vec<ProcEntry> = [e(5000, 5001, "claude")]
+    for i in 1..=links {
+        t.push(e(5000 + i, 5000 + i + 1, "link"))
+    }
+    t
+}
+
+test "process_rss_kb_measures_self_and_marks_missing_pid_unknown" {
+    provide { std.os.Libc } {
+        assert process_rss_kb(own_pid()).is_some()
+        assert process_rss_kb(0) == .None
+    }
+}
+
+test "parses_linux_memtotal_in_kibibytes" {
+    assert parse_memtotal_kb("MemTotal:       32620768 kB\nMemFree: 1 kB\n") == .Some(32_620_768)
+}
+
+test "rejects_missing_or_malformed_memtotal" {
+    assert parse_memtotal_kb("MemFree: 42 kB\n") == .None
+    assert parse_memtotal_kb("MemTotal: nope kB\n") == .None
+}
+
+test "descendants_finds_the_whole_tree_but_not_the_root" {
+    // root 100 -> 200 -> 300, plus sibling 201; 999 is unrelated.
+    let t = [er(100, 1, 0), er(200, 100, 0), er(300, 200, 0), er(201, 100, 0), er(999, 1, 0)]
+    let d = descendants_of(t, 100)
+    d.sort()
+    assert d == [200u32, 201u32, 300u32]
+}
+
+test "descendants_of_a_leaf_is_empty" {
+    assert descendants_of([er(100, 1, 0), er(200, 100, 0)], 200).is_empty()
+}
+
+test "descendants_terminates_on_a_ppid_cycle" {
+    // 200 and 300 parent each other: a walk without `seen` would spin.
+    let t = [er(100, 1, 0), er(200, 100, 0), er(300, 200, 0), er(200, 300, 0)]
+    let d = descendants_of(t, 100)
+    d.sort()
+    assert d == [200u32, 300u32]
+}
+
+test "subtree_rss_sums_root_and_all_descendants" {
+    // root 100 (10) -> 200 (20) -> 300 (30); plus sibling 201 (5) under 100.
+    let t = [er(100, 1, 10), er(200, 100, 20), er(300, 200, 30), er(201, 100, 5)]
+    assert subtree_rss_kb(t, 100) == 65 // 10+20+30+5
+    assert subtree_rss_kb(t, 200) == 50 // 20+30 (subtree from 200)
+    assert subtree_rss_kb(t, 300) == 30 // leaf
+}
+
+test "subtree_rss_absent_root_is_zero" {
+    let t = [er(100, 1, 10)]
+    assert subtree_rss_kb(t, 999) == 0
+}
+
+test "subtree_rss_ignores_unrelated_trees" {
+    let t = [er(100, 1, 10), er(500, 1, 999)] // 500 not under 100
+    assert subtree_rss_kb(t, 100) == 10
+}
+
+test "subtree_rss_cycle_terminates" {
+    // Malformed 2-cycle 10<->11 not reaching root; must not loop.
+    let t = [er(10, 11, 1), er(11, 10, 2)]
+    assert subtree_rss_kb(t, 10) == 3 // both counted once, no infinite loop
+}
+
+test "subtree_rss_self_parented_root_counts_once" {
+    // A self-parented pid (pid == ppid) must not be treated as its own child.
+    let t = [er(7, 7, 42)]
+    assert subtree_rss_kb(t, 7) == 42
+}
+
+test "is_growing_flags_sustained_rise" {
+    // Climbs 100 -> 400 (KiB), delta 300 > min 100, no dips.
+    assert is_growing([100u64, 200, 300, 400], 100, 50)
+}
+
+test "is_growing_ignores_stable_high" {
+    // Big but FLAT (jitters ~6 MiB): a healthy claude, not a leak. With a
+    // realistic 50 MiB min-growth threshold the net rise (2 MiB) is ignored.
+    assert !is_growing([900_000u64, 905_000, 899_000, 902_000], 50_000, 50_000)
+}
+
+test "is_growing_needs_enough_samples" {
+    assert !is_growing([10u64, 9999], 1, 0) // < 3 samples
+    let none: Vec<u64> = []
+    assert !is_growing(none, 1, 0)
+}
+
+test "is_growing_rejects_a_material_dip" {
+    // Net rise 100->400 but dips 300->150 mid-window beyond noise.
+    assert !is_growing([100u64, 300, 150, 400], 100, 20)
+}
+
+test "is_growing_requires_min_delta" {
+    // Rises monotonically but only by 30 < min 100.
+    assert !is_growing([100u64, 110, 120, 130], 100, 10)
+}
+
+test "matching_descendant_finds_a_versioned_muse_binary" {
+    // The Muse launcher execs `muse-bin-<version>`, so no fixed name list can
+    // match it: the predicate walk is the whole mechanism.
+    let t = [e(100, 1, "bash"), e(101, 100, "muse-bin-1.1.1-R2514.1")]
+    let found = nearest_matching_descendant(t, 100) { comm => comm == "muse" || comm.starts_with("muse-bin") }
+    assert found == .Some((101u32, "muse-bin-1.1.1-R2514.1"))
+    assert nearest_named_descendant(t, 100, ["muse"]) == .None
+}
+
+test "nearest_agent_prefers_the_parent_over_a_nested_child" {
+    let t = [e(100, 1, "bash"), e(101, 100, "pi"), e(102, 101, "pi"), e(103, 101, "claude")]
+    assert nearest_named_descendant(t, 100, ["pi", "claude"]) == .Some((101u32, "pi"))
+}
+
+test "nearest_agent_rejects_equal_depth_ambiguity" {
+    let t = [e(100, 1, "bash"), e(101, 100, "pi"), e(102, 100, "claude")]
+    assert nearest_named_descendant(t, 100, ["pi", "claude"]) == .None
+}
+
+test "two_sibling_pi_processes_are_ambiguous" {
+    let t = [e(100, 1, "bash"), e(101, 100, "pi"), e(102, 100, "pi")]
+    assert nearest_named_descendant(t, 100, ["pi"]) == .None
+}
+
+test "direct_child_claude_is_detected" {
+    let t = [e(100, 1, "bash"), e(101, 100, "claude")]
+    assert claude_descends_from_table(t, 100)
+}
+
+test "deep_chain_within_limit_is_detected" {
+    let t = [e(100, 1, "bash"), e(200, 100, "sh"), e(300, 200, "npx"), e(400, 300, "claude")]
+    assert claude_descends_from_table(t, 100)
+}
+
+test "claude_directly_under_pid_1_root_is_detected" {
+    // Root is pid 1 (init adopted the pane's shell).
+    let t = [e(1, 0, "init"), e(50, 1, "claude")]
+    assert claude_descends_from_table(t, 1)
+}
+
+test "claude_not_under_root_is_ignored" {
+    let t = [e(100, 1, "bash"), e(101, 1, "claude")]
+    assert !claude_descends_from_table(t, 100)
+}
+
+test "no_claude_returns_false" {
+    let t = [e(100, 1, "bash"), e(101, 100, "vim")]
+    assert !claude_descends_from_table(t, 100)
+}
+
+test "ppid_cycle_does_not_loop_forever" {
+    // Malformed table with a 2-cycle not reaching root: must terminate.
+    let t = [e(10, 11, "claude"), e(11, 10, "x")]
+    assert !claude_descends_from_table(t, 999)
+}
+
+test "chain_longer_than_64_is_not_falsely_matched" {
+    // claude at 5000, 70 steps below the root: the walk caps at 64.
+    let t = chain(69)
+    assert !claude_descends_from_table(t, 5070)
+}
+
+test "chain_within_64_reaches_root" {
+    // Positive control: when root is within 64 hops, it is found.
+    let t = [e(5000, 5001, "claude"), e(5001, 5002, "link"), e(5002, 5003, "link")]
+    assert claude_descends_from_table(t, 5003)
+}
+
+test "one_table_per_pass_matches_free_functions" {
+    // One index, every question: each traversal must reproduce the
+    // free-function result on the same table, including for roots that are
+    // missing, leaves, and vanished parents.
+    let t: Vec<ProcEntry> = [
+        row(100, 1, "bash", 10),
+        row(101, 100, "sh", 20),
+        row(102, 101, "claude", 30),
+        row(103, 100, "pi", 40),
+        // Parent 999 has vanished from the table.
+        row(200, 999, "claude", 50),
+        row(201, 200, "node", 60),
+        // Self-parented: never its own child.
+        row(300, 300, "claude", 70),
+    ]
+    let index = ProcessIndex.new(t.view_of())
+    for root in [100u32, 101, 102, 200, 300, 999, 555] {
+        assert index.descendants_of(root) == descendants_of(t, root)
+        assert index.subtree_rss_kb(root) == subtree_rss_kb(t, root)
+        assert index.nearest_named_descendant(root, ["claude", "pi"]) == nearest_named_descendant(t, root, ["claude", "pi"])
+        let here = index.nearest_matching_descendant(root) { c => c == "claude" }
+        let free = nearest_matching_descendant(t, root) { c => c == "claude" }
+        assert here == free
+    }
+    // The absolute values, so equivalence cannot pass on a shared bug in a case
+    // the free functions already pin down elsewhere.
+    assert index.subtree_rss_kb(100) == 100 // 10+20+30+40
+    // pi at depth 1 beats the deeper foreground-grandchild claude
+    assert index.nearest_named_descendant(100, ["claude", "pi"]) == .Some((103u32, "pi"))
+    // foreground grandchild claude under sh
+    assert index.nearest_named_descendant(100, ["claude"]) == .Some((102u32, "claude"))
+    assert index.subtree_rss_kb(300) == 70 // self-parented root counts once
+    assert index.subtree_rss_kb(999) == 0 // absent root has no RSS
+    // ...but an absent root's recorded children are still its descendants.
+    assert index.descendants_of(999) == [200u32, 201u32]
+}
+
+test "index_lookups_report_missing_and_vanished_processes" {
+    let t: Vec<ProcEntry> = [e(100, 1, "bash"), e(101, 100, "sh"), e(102, 101, "claude")]
+    let index = ProcessIndex.new(t.view_of())
+    assert index.len() == 3
+    assert !index.is_empty()
+    assert index.contains(101)
+    assert !index.contains(999)
+    let .Some(entry) = index.get(102) else { assert false
+        return }
+    assert entry.comm == "claude"
+    assert index.get(999).is_none()
+    assert index.parent_of(102) == .Some(101u32)
+    assert index.parent_of(999) == .None
+    assert index.children_of(100) == [101u32]
+    assert index.children_of(102).is_empty()
+    assert index.children_of(999).is_empty()
+    // init (1) is absent from the table: recorded once as the terminal parent,
+    // then the walk stops.
+    assert index.ancestors_of(102) == [101u32, 100u32, 1u32]
+    assert index.ancestors_of(999).is_empty()
+    let nothing: Vec<ProcEntry> = []
+    assert ProcessIndex.new(nothing.view_of()).is_empty()
+}
+
+test "index_duplicate_and_recycled_pids_terminate_and_count_once" {
+    // A recycled PID recorded twice (racy snapshot) plus a ppid cycle: point
+    // lookups take the last entry, walks visit each PID once.
+    let t: Vec<ProcEntry> = [
+        row(100, 1, "bash", 10),
+        row(200, 100, "old", 20),
+        row(200, 300, "new", 30),
+        row(300, 200, "link", 40),
+    ]
+    let index = ProcessIndex.new(t.view_of())
+    assert index.len() == 3 // distinct PIDs, not entries
+    let .Some(entry) = index.get(200) else { assert false
+        return }
+    assert entry.comm == "new"
+    assert index.parent_of(200) == .Some(300u32)
+    assert index.children_of(100) == [200u32]
+    let descendants = index.descendants_of(100)
+    descendants.sort()
+    assert descendants == [200u32, 300u32]
+    // RSS uses the last record for the recycled PID: 10 + 30 + 40.
+    assert index.subtree_rss_kb(100) == 80
+    assert index.subtree_rss_kb(100) == subtree_rss_kb(t, 100)
+    // Ancestry stops when a PID repeats instead of looping the cycle.
+    assert index.ancestors_of(300) == [200u32]
+}
+
+test "index_preserves_depth_cap_and_ambiguity" {
+    // Foreground grandchild: bash -> sh -> claude is found at depth 2.
+    let deep: Vec<ProcEntry> = [e(100, 1, "bash"), e(101, 100, "sh"), e(102, 101, "claude")]
+    assert ProcessIndex.new(deep.view_of()).nearest_named_descendant(100, ["claude"]) == .Some((102u32, "claude"))
+    // Two different agents at the same nearest depth stay ambiguous.
+    let twins: Vec<ProcEntry> = [e(100, 1, "bash"), e(101, 100, "pi"), e(102, 100, "claude")]
+    assert ProcessIndex.new(twins.view_of()).nearest_named_descendant(100, ["pi", "claude"]) == .None
+    // The 64-depth cap survives indexing: claude 70 hops below the root is not
+    // falsely matched.
+    let t = chain(69)
+    let index = ProcessIndex.new(t.view_of())
+    assert index.nearest_named_descendant(5070, ["claude"]) == .None
+    assert index.nearest_named_descendant(5070, ["claude"]) == nearest_named_descendant(t, 5070, ["claude"])
+}
+
+test "self_argv0_basename_is_the_test_binary" {
+    provide { std.os.Libc } {
+        let .Some(name) = argv0_basename(own_pid()) else { assert false
+            return }
+        assert !name.is_empty()
+        // The test harness binary is not literally "claude".
+        assert name != "claude"
+    }
+}
+
+test "self_cwd_of_matches_current_dir" {
+    provide { std.os.Libc, std.sys.Host } {
+        let .Some(got) = cwd_of(own_pid()) else { assert false
+            return }
+        assert std.path.resolve(got.to_str()?)? == std.path.resolve(".")?
+    }
+}
+
+test "process_table_contains_self_with_a_ppid_and_start_identity" {
+    provide { std.os.Libc, std.os.FdAtSys } {
+        let me = own_pid()
+        let table = process_table()
+        let found = false
+        for entry in table {
+            if entry.pid == me {
+                found = true
+                assert entry.ppid >= 1
+            }
+        }
+        assert found
+        assert process_start_time(me).is_some()
+    }
+}
+
+// Blood only.
+
+test "words and lines split as Rust's str does" {
+    let text: [u8] = "a\u{a0}b\u{3000}c\u{2028}d\u{85}e\x0Bf"
+    let cursor: u64 = 0
+    let seen: u64 = 0
+    while next_word(text, mut cursor) is .Some(_) {
+        seen += 1
+    }
+    assert seen == 6
+    let lines: [u8] = "x\r\ny\r"
+    let at: u64 = 0
+    assert next_line(lines, mut at) == .Some((0u64, 1u64))
+    assert next_line(lines, mut at) == .Some((3u64, 5u64))
+    assert next_line(lines, mut at) == .None
+}
+
+test "a process that is gone answers nothing" {
+    provide { std.os.Libc } {
+        assert argv0_basename(0) == .None
+        assert cwd_of(0).is_none()
+        assert process_start_time(0) == .None
+    }
+}

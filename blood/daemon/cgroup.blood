@@ -1,0 +1,1416 @@
+//! Delegated cgroup v2 containment: one group per session slot, with the
+//! supervisor and the workload in leaves of their own. Writes keep the order
+//! create, limits, move, verify, roll back.
+//!
+//! Windows and macOS branches (cgroup.rs:160-163, 929-933, 996-999, 1210-1213)
+//! are deferred: only Linux is ported.
+namespace amber.cgroup
+
+const DAEMON_MEMORY_LOW_BYTES: u64 = 134217728
+const DAEMON_CPU_WEIGHT: u64 = 10000
+const FOREGROUND_CPU_WEIGHT: u64 = 1000
+const BACKGROUND_CPU_WEIGHT: u64 = 100
+const KILL_TIMEOUT_NS: u64 = 2000000000
+const KILL_POLL_MS: i64 = 10
+
+const O_WRONLY: i32 = 1
+const O_TRUNC: i32 = 512
+const O_NONBLOCK: i32 = 2048
+const SIGKILL_NUMBER: i32 = 9
+const ESRCH_CODE: i32 = 3
+const EOPNOTSUPP_CODE: i32 = 95
+
+@derive(Eq, Copy)
+pub enum CgroupRole {
+    Supervisor
+    Workload
+}
+
+/// What happened when a pane's hard limit was written.
+@derive(Eq, Copy)
+pub enum LimitOutcome {
+    Applied
+    /// The kernel has no swap accounting. The limit holds, but the pane may
+    /// swap for longer before a job is stopped.
+    AppliedWithoutSwapCap
+    /// No containment here, so the pane runs without a limit.
+    Unavailable
+}
+
+pub struct CgroupManager {
+    priv root: Option<str>
+    priv mount_point: Option<str>
+    /// Memory containment and CPU weighting are negotiated independently:
+    /// missing CPU delegation must never turn off the required memory path.
+    priv has_cpu: bool
+    /// A persistent cgroup permission error must not flood the log on every
+    /// focus event. A successful reconciliation clears this latch.
+    priv cpu_error_reported: std.sync.Atomic<bool>
+}
+
+pub fn CgroupManager.duplicate(m: CgroupManager) -> CgroupManager {
+    CgroupManager {
+        root: m.root.clone(),
+        mount_point: m.mount_point.clone(),
+        has_cpu: m.has_cpu,
+        cpu_error_reported: std.sync.Atomic.new(m.cpu_error_reported.load(.SeqCst)),
+    }
+}
+
+fn CgroupManager.of(root: Option<str>, mount_point: Option<str>, has_cpu: bool) -> CgroupManager {
+    CgroupManager { root: root.clone(), mount_point: mount_point.clone(), has_cpu, cpu_error_reported: std.sync.Atomic.new(false) }
+}
+
+pub struct CgroupMount {
+    pub root: str
+    pub mount_point: str
+}
+
+/// Counters of one session group. `stat` holds only the keys actually present
+/// in `memory.stat`, in bytes.
+pub struct SessionMemorySample {
+    pub current_kib: Option<u64>
+    pub stat: Map<str, u64>
+}
+
+/// A cgroup2 `memory.stat` body by key. Unknown keys are kept; malformed lines
+/// are skipped, never zero-filled. Duplicate keys keep the last value.
+pub fn parse_memory_stat_by_key(body: str) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for line in text_lines(body) {
+        let fields = white_space_fields(line)
+        if fields.len() != 2 {
+            continue
+        }
+        if parse_u64_text(fields[1]) is .Some(value) {
+            out.insert(fields[0].clone(), value)
+        }
+    }
+    out
+}
+
+pub struct SessionPaths {
+    pub parent: str
+    pub supervisor: str
+    pub workload: str
+}
+
+pub fn SessionPaths.new(root: str, slot: u32) -> SessionPaths fails { Error } {
+    if slot == 0 {
+        fail error_of(.InvalidInput, "cgroup slot must be at least 1")
+    }
+    validate_absolute(root)?
+    let parent = std.path.join(root, "session-$slot")
+    let supervisor = std.path.join(parent, "supervisor")
+    let workload = std.path.join(parent, "workload")
+    SessionPaths { parent, supervisor, workload }
+}
+
+pub fn CgroupManager.disabled() -> CgroupManager {
+    CgroupManager.of(.None, .None, false)
+}
+
+/// A manager over a directory that stands in for a cgroup, for tests.
+pub fn CgroupManager.test_root(root: str) -> CgroupManager needs { std.sys.Fs } fails { Error } {
+    make_dir_all(root)?
+    CgroupManager.of(.Some(root.clone()), .None, false)
+}
+
+pub fn CgroupManager.test_root_with_cpu(root: str) -> CgroupManager needs { std.sys.Fs } fails { Error } {
+    make_dir_all(std.path.join(root, "_daemon"))?
+    plain_write(std.path.join(root, "_daemon/cpu.weight"), "")?
+    CgroupManager.of(.Some(root.clone()), .None, true)
+}
+
+pub fn CgroupManager.activate() -> CgroupManager needs { std.sys.Fs, std.os.Libc, std.sys.Stdio, Sys } {
+    let found: Result<CgroupManager, Error> = try activate_linux()
+    match move found {
+        .Ok(manager) => manager,
+        .Err(error) => {
+            log("amber: memory containment disabled: ${error}")
+            CgroupManager.disabled()
+        }
+    }
+}
+
+fn log(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(line)
+}
+
+fn activate_linux() -> CgroupManager needs { std.sys.Fs, std.os.Libc, std.sys.Stdio, Sys } fails { Error } {
+    let (mount, current) = own_cgroup()?
+    CgroupManager.activate_at(current, mount.mount_point)?
+}
+
+/// The cgroup2 mount and this process's group in it.
+fn own_cgroup() -> (CgroupMount, str) needs { std.sys.Fs } fails { Error } {
+    let unified = parse_unified_path(read_file("/proc/self/cgroup")?)?
+    let mount = parse_cgroup2_mount(read_file("/proc/self/mountinfo")?, unified)?
+    let current = resolve_cgroup_path(mount, unified)?
+    (move mount, current)
+}
+
+/// Activate the mandatory memory controller and, when delegated, the optional
+/// CPU controller.
+pub fn CgroupManager.activate_at(root: str, mount_point: str) -> CgroupManager needs { std.sys.Fs, std.os.Libc, std.sys.Stdio, Sys } fails { Error } {
+    let controllers = white_space_fields(read_file(std.path.join(root, "cgroup.controllers"))?)
+    if !controllers.contains("memory") {
+        fail error_of(.Unsupported, "delegated cgroup has no memory controller")
+    }
+
+    let daemon = std.path.join(root, "_daemon")
+    let made: Result<(), Error> = try make_dir(daemon)
+    match move made {
+        .Ok(done) => {}
+        .Err(error) => {
+            if error.kind != .AlreadyExists {
+                fail error
+            }
+        }
+    }
+    let pid = "${std.os.current_pid()}"
+    write_control(std.path.join(daemon, "cgroup.procs"), pid)?
+    let control = std.path.join(root, "cgroup.subtree_control")
+    let has_cpu: bool = false
+    if controllers.contains("cpu") {
+        let both: Result<(), Error> = try write_control(control, "+cpu +memory")
+        match move both {
+            .Ok(done) => {
+                has_cpu = true
+            }
+            .Err(error) => {
+                log("amber: optional CPU cgroup delegation unavailable; continuing with memory containment: ${error}")
+                enable_memory(root, daemon, pid)?
+            }
+        }
+    } else {
+        enable_memory(root, daemon, pid)?
+    }
+    let low: Result<(), Error> = try write_control(std.path.join(daemon, "memory.low"), "$DAEMON_MEMORY_LOW_BYTES")
+    if low is .Err(error) {
+        log("amber: could not reserve daemon memory.low: ${error}")
+    }
+    // ManagedOOMPreference=avoid on the service cgroup does not propagate into
+    // delegated children. oomd scores each child on its own, and killing
+    // _daemon restarts every pane.
+    set_oomd_preference(daemon, "user.oomd_omit")
+    let manager = CgroupManager.of(.Some(root.clone()), .Some(mount_point.clone()), has_cpu)
+    if has_cpu {
+        manager.reconcile_cpu_weights(0)
+    }
+    manager
+}
+
+/// Enable the memory controller alone. If even that fails, move back out of
+/// `_daemon` and remove it.
+fn enable_memory(root: str, daemon: str, pid: str) needs { std.os.Libc, std.sys.Stdio } fails { Error } {
+    let control = std.path.join(root, "cgroup.subtree_control")
+    let enabled: Result<(), Error> = try write_control(control, "+memory")
+    match move enabled {
+        .Ok(done) => {}
+        .Err(error) => {
+            let back: Result<(), Error> = try write_control(std.path.join(root, "cgroup.procs"), pid)
+            if back is .Err(rollback) {
+                log("amber: cgroup activation rollback failed: ${rollback}")
+            }
+            let removed: Result<(), Error> = try remove_dir(daemon)
+            if removed is .Err(cleanup) {
+                log("amber: cgroup activation cleanup failed: ${cleanup}")
+            }
+            fail error
+        }
+    }
+}
+
+pub fn CgroupManager.is_enabled(m: CgroupManager) -> bool {
+    m.root.is_some() && m.mount_point.is_some()
+}
+
+/// Whether optional CPU weights can be applied. Says nothing about memory
+/// containment.
+pub fn CgroupManager.cpu_enabled(m: CgroupManager) -> bool {
+    m.has_cpu
+}
+
+/// Reapply CPU priority without a quota: the daemon at 10000, the focused
+/// session at 1000, every other one at 100. Failures are best effort.
+pub fn CgroupManager.reconcile_cpu_weights(m: CgroupManager, foreground_slot: u32) needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } {
+    if !m.has_cpu {
+        return
+    }
+    let .Some(root) = m.root.clone() else {
+        return
+    }
+
+    let first_error: Option<Error> = .None
+    let daemon: Result<(), Error> = try write_control_nonblocking(std.path.join(root, "_daemon/cpu.weight"), "$DAEMON_CPU_WEIGHT")
+    if daemon is .Err(error) {
+        first_error = .Some(error.duplicate())
+    }
+    let listed: Result<Vec<std.sys.DirEntry>, Error> = try list_dir(root)
+    match move listed {
+        .Ok(entries) => {
+            let named: Vec<Result<(str, str), Error>> = []
+            for entry in entries {
+                named.push(.Ok((entry.name.clone(), std.path.join(root, entry.name))))
+            }
+            if reconcile_session_cpu_weights(move named, foreground_slot) is .Some(error) {
+                if first_error.is_none() {
+                    first_error = .Some(error.duplicate())
+                }
+            }
+        }
+        .Err(error) => {
+            if first_error.is_none() {
+                first_error = .Some(error.duplicate())
+            }
+        }
+    }
+
+    if first_error is .Some(error) {
+        let (_old, first) = m.cpu_error_reported.compare_exchange(false, true, .SeqCst, .SeqCst)
+        if first {
+            log("amber: optional CPU weighting unavailable; continuing: ${error}")
+        }
+    } else {
+        m.cpu_error_reported.store(false, .SeqCst)
+    }
+}
+
+fn Error.duplicate(e: Error) -> Error {
+    Error { kind: e.kind, message: e.message.clone(), code: e.code }
+}
+
+/// `entries` are (name, path) of what the root holds. Every valid one is
+/// written; the first failure is returned.
+pub fn reconcile_session_cpu_weights(move entries: Vec<Result<(str, str), Error>>, foreground_slot: u32) -> Option<Error> needs { std.os.Libc } {
+    let first_error: Option<Error> = .None
+    for entry in entries {
+        match entry {
+            .Err(error) => {
+                if first_error.is_none() {
+                    first_error = .Some(error.duplicate())
+                }
+            }
+            .Ok(named) => {
+                let (file_name, path) = named
+                if session_slot(file_name) is .Some(slot) {
+                    let weight: u64 = if slot == foreground_slot { FOREGROUND_CPU_WEIGHT } else { BACKGROUND_CPU_WEIGHT }
+                    let wrote: Result<(), Error> = try write_control_nonblocking(std.path.join(path, "cpu.weight"), "$weight")
+                    if wrote is .Err(error) {
+                        if first_error.is_none() {
+                            first_error = .Some(error.duplicate())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    first_error
+}
+
+/// The slot of a directory named `session-<slot>`.
+fn session_slot(name: str) -> Option<u32> {
+    if !name.starts_with("session-") {
+        return .None
+    }
+    let .Some(slot) = parse_u32_text(name[8..name.len()].clone()) else {
+        return .None
+    }
+    if slot > 0 {
+        .Some(slot)
+    } else {
+        .None
+    }
+}
+
+pub fn CgroupManager.prepare_session(m: CgroupManager, slot: u32) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Stdio, Sys } fails { Error } {
+    let .Some(root) = m.root.clone() else {
+        return ()
+    }
+    if m.mount_point.is_none() {
+        // A test root: plain files stand in for the kernel's.
+        let flag = std.path.join(root, ".fail-prepare-$slot")
+        if exists(flag) {
+            remove_file(flag)?
+            fail error_of(.Other, "injected cgroup prepare failure")
+        }
+        let paths = SessionPaths.new(root, slot)?
+        m.remove_session(slot)?
+        for path in [paths.parent.clone(), paths.supervisor.clone(), paths.workload.clone()] {
+            make_dir(path)?
+            plain_write(std.path.join(path, "cgroup.procs"), "")?
+            plain_write(std.path.join(path, "cgroup.events"), "populated 0\n")?
+            plain_write(std.path.join(path, "memory.high"), "max")?
+        }
+        plain_write(std.path.join(paths.workload, "memory.max"), "max")?
+        plain_write(std.path.join(paths.workload, "memory.swap.max"), "max")?
+        plain_write(std.path.join(paths.workload, "memory.oom.group"), "0")?
+        plain_write(std.path.join(paths.workload, "cgroup.freeze"), "0")?
+        plain_write(std.path.join(paths.workload, "memory.events.local"), "oom 0\noom_kill 0\n")?
+        if exists(std.path.join(root, ".no-limit-$slot")) {
+            remove_file(std.path.join(paths.workload, "memory.max"))?
+        }
+        plain_write(std.path.join(paths.parent, "cgroup.subtree_control"), "+memory")?
+        if m.has_cpu {
+            plain_write(std.path.join(paths.parent, "cpu.weight"), "")?
+        }
+        protect_session_from_oomd(paths)
+        return ()
+    }
+    let paths = SessionPaths.new(root, slot)?
+    if exists(paths.parent) {
+        if !m.kill_session(slot)? {
+            fail error_of(.TimedOut, "session-$slot cgroup stayed populated")
+        }
+        m.remove_session(slot)?
+    }
+
+    let created: Result<(), Error> = try create_session_groups(paths)
+    match move created {
+        .Ok(done) => {}
+        .Err(error) => {
+            // The first error is the one that says what happened.
+            let _removed: bool = (try m.remove_session(slot)).is_ok()
+            fail error
+        }
+    }
+}
+
+fn create_session_groups(paths: SessionPaths) needs { std.os.Libc, std.sys.Stdio, Sys } fails { Error } {
+    make_dir(paths.parent)?
+    make_dir(paths.supervisor)?
+    make_dir(paths.workload)?
+    write_control(std.path.join(paths.parent, "cgroup.subtree_control"), "+memory")?
+    protect_session_from_oomd(paths)
+}
+
+pub fn CgroupManager.aggregate_current_kb(m: CgroupManager) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    read_current_kb(m.root)?
+}
+
+pub fn CgroupManager.lowest_finite_limit_kb(m: CgroupManager) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let .Some(root) = m.root.clone() else {
+        return .None
+    }
+    let .Some(mount_point) = m.mount_point.clone() else {
+        fail error_of(.InvalidData, "missing cgroup2 mount boundary")
+    }
+    if !path_starts_with(root, mount_point) {
+        fail error_of(.InvalidData, "cgroup root is outside its mount point")
+    }
+    let lowest: Option<u64> = .None
+    let ancestor: str = root.clone()
+    loop {
+        for control in ["memory.high", "memory.max"] {
+            if read_finite_control(std.path.join(ancestor, control))? is .Some(bytes) {
+                let smaller: u64 = match lowest {
+                    .Some(current) => std.num.min(current, bytes),
+                    .None => bytes,
+                }
+                lowest = .Some(smaller)
+            }
+        }
+        if path_parts(ancestor) == path_parts(mount_point) {
+            break
+        }
+        let .Some(above) = path_parent(ancestor) else {
+            break
+        }
+        ancestor = above.clone()
+    }
+    match lowest {
+        .Some(bytes) => .Some(bytes / 1024),
+        .None => .None,
+    }
+}
+
+/// The group's charge and the raw `memory.stat` counters. Reads the parent
+/// only: it already includes supervisor and workload. Missing files are absent
+/// fields, never invented zeros.
+pub fn CgroupManager.session_memory_sample(m: CgroupManager, slot: u32) -> Option<SessionMemorySample> needs { std.sys.Fs } fails { Error } {
+    let .Some(root) = m.root.clone() else {
+        return .None
+    }
+    let paths = SessionPaths.new(root, slot)?
+    let current_kib = read_current_kb(.Some(paths.parent.clone()))?
+    let stat: Map<str, u64> = Map.new()
+    if read_optional(std.path.join(paths.parent, "memory.stat"))? is .Some(body) {
+        stat = parse_memory_stat_by_key(body)
+    }
+    .Some(SessionMemorySample { current_kib, stat: move stat })
+}
+
+pub fn CgroupManager.session_current_kb(m: CgroupManager, slot: u32) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let .Some(root) = m.root.clone() else {
+        return .None
+    }
+    let paths = SessionPaths.new(root, slot)?
+    read_current_kb(.Some(paths.parent.clone()))?
+}
+
+/// The group holding a session's agent, shell and jobs.
+pub fn CgroupManager.workload_path(m: CgroupManager, slot: u32) -> Option<str> {
+    let .Some(root) = m.root.clone() else {
+        return .None
+    }
+    let paths: Result<SessionPaths, Error> = try SessionPaths.new(root, slot)
+    match move paths {
+        .Ok(found) => .Some(found.workload.clone()),
+        .Err(error) => .None,
+    }
+}
+
+/// Set or remove (`None`) a pane's hard memory limit. The swap cap always goes
+/// with it: a hard limit with unlimited swap never stops anything, it only
+/// stalls the machine.
+pub fn CgroupManager.set_workload_limit(m: CgroupManager, slot: u32, limit_kb: Option<u64>) -> LimitOutcome needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let .Some(workload) = m.workload_path(slot) else {
+        return .Unavailable
+    }
+    let max = std.path.join(workload, "memory.max")
+    if !exists(max) {
+        return .Unavailable
+    }
+    let high: Option<u64> = match limit_kb {
+        .Some(kb) => .Some(amber.pane_limit.slow_down_kb(kb)),
+        .None => .None,
+    }
+    let swap_max: Option<u64> = match limit_kb {
+        .Some(kb) => .Some(amber.pane_limit.swap_max_kb(kb)),
+        .None => .None,
+    }
+    // Best effort: without it the limit still holds, it is only stricter on
+    // jobs that write files quickly.
+    let _slowed: bool = (try write_control_nonblocking(std.path.join(workload, "memory.high"), limit_text(high))).is_ok()
+    let swap: Result<(), Error> = try write_control_nonblocking(std.path.join(workload, "memory.swap.max"), limit_text(swap_max))
+    write_control_nonblocking(max, limit_text(limit_kb))?
+    if swap is .Ok(done) {
+        .Applied
+    } else {
+        .AppliedWithoutSwapCap
+    }
+}
+
+fn limit_text(kb: Option<u64>) -> str {
+    match kb {
+        .Some(size) => "${std.u64.saturating_mul(size, 1024)}",
+        .None => "max",
+    }
+}
+
+/// Where control groups are mounted, and the daemon's own group.
+pub fn CgroupManager.location(m: CgroupManager) -> Option<(str, str)> {
+    let .Some(mount) = m.mount_point.clone() else {
+        return .None
+    }
+    let .Some(root) = m.root.clone() else {
+        return .None
+    }
+    .Some((mount.clone(), root.clone()))
+}
+
+/// Everything charged to a pane's workload, cached files included, and its swap.
+pub fn CgroupManager.workload_usage_kb(m: CgroupManager, slot: u32) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    let .Some(workload) = m.workload_path(slot) else {
+        return .None
+    }
+    let .Some(current) = control_kb(std.path.join(workload, "memory.current")) else {
+        return .None
+    }
+    .Some((current, control_kb(std.path.join(workload, "memory.swap.current")) ?? 0))
+}
+
+fn control_kb(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let bytes: Result<u64, Error> = try read_u64_control(path)
+    match bytes {
+        .Ok(value) => .Some(value / 1024),
+        .Err(error) => .None,
+    }
+}
+
+/// CPU time a pane's workload has used so far, in microseconds.
+pub fn CgroupManager.workload_cpu_usec(m: CgroupManager, slot: u32) -> Option<u64> needs { std.sys.Fs } {
+    let .Some(workload) = m.workload_path(slot) else {
+        return .None
+    }
+    cpu_usec(workload)
+}
+
+/// Memory in a pane's workload that the kernel can't simply drop: what it uses
+/// now, minus cached files. A limit below this kills something.
+pub fn CgroupManager.workload_held_kb(m: CgroupManager, slot: u32) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let .Some(workload) = m.workload_path(slot) else {
+        return .None
+    }
+    let read: Result<u64, Error> = try read_u64_control(std.path.join(workload, "memory.current"))
+    let current: u64 = match move read {
+        .Ok(bytes) => bytes,
+        .Err(error) => {
+            if error.kind == .NotFound {
+                return .None
+            }
+            fail error
+        }
+    }
+    .Some(std.u64.saturating_sub(current, cached_bytes(workload)) / 1024)
+}
+
+/// Pause or resume everything in a pane's workload. False when there is nothing
+/// to pause here.
+pub fn CgroupManager.set_workload_frozen(m: CgroupManager, slot: u32, frozen: bool) -> bool needs { std.os.Libc } fails { Error } {
+    let .Some(workload) = m.workload_path(slot) else {
+        return false
+    }
+    write_freeze(workload, frozen)?
+}
+
+/// Whether a pane's workload is paused.
+pub fn CgroupManager.workload_frozen(m: CgroupManager, slot: u32) -> bool needs { std.sys.Fs } {
+    let .Some(workload) = m.workload_path(slot) else {
+        return false
+    }
+    is_frozen(workload)
+}
+
+/// Resume every paused workload. Returns how many were paused.
+pub fn CgroupManager.thaw_all(m: CgroupManager) -> u64 needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let .Some(root) = m.root.clone() else {
+        return 0
+    }
+    thaw_all_in(root)?
+}
+
+/// Processes killed in a pane's workload for lack of memory, by the kernel or
+/// by systemd-oomd. `None` when this system doesn't report it.
+pub fn CgroupManager.workload_kills(m: CgroupManager, slot: u32) -> Option<u64> needs { std.sys.Fs, Sys } fails { Error } {
+    let .Some(workload) = m.workload_path(slot) else {
+        return .None
+    }
+    read_kills(workload)?
+}
+
+/// How often a pane ran into its own limit with nothing left to free. A kill
+/// without a rise here was for the whole machine, not this limit.
+pub fn CgroupManager.workload_limit_hits(m: CgroupManager, slot: u32) -> Option<u64> needs { std.sys.Fs } {
+    let .Some(workload) = m.workload_path(slot) else {
+        return .None
+    }
+    let read: Result<str, Error> = try read_file(std.path.join(workload, "memory.events.local"))
+    match read {
+        .Ok(body) => parse_memory_stat_by_key(body).lookup("oom"),
+        .Err(error) => .None,
+    }
+}
+
+/// Every process in a pane's workload, nested groups included.
+pub fn CgroupManager.workload_pids(m: CgroupManager, slot: u32) -> Vec<u32> needs { std.sys.Fs } {
+    let .Some(workload) = m.workload_path(slot) else {
+        return []
+    }
+    read_pids(workload)
+}
+
+pub fn CgroupManager.kill_workload(m: CgroupManager, slot: u32) -> bool needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Sys } fails { Error } {
+    let .Some(root) = m.root.clone() else {
+        return false
+    }
+    if m.mount_point.is_none() {
+        return false
+    }
+    let paths = SessionPaths.new(root, slot)?
+    kill_tree(paths.workload)?
+}
+
+pub fn CgroupManager.kill_session(m: CgroupManager, slot: u32) -> bool needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Sys } fails { Error } {
+    let .Some(root) = m.root.clone() else {
+        return false
+    }
+    if m.mount_point.is_none() {
+        return false
+    }
+    let paths = SessionPaths.new(root, slot)?
+    kill_tree(paths.parent)?
+}
+
+/// Remove a session's groups, children first. Symbolic links are never
+/// followed, and only a test root has its files removed.
+pub fn CgroupManager.remove_session(m: CgroupManager, slot: u32) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let .Some(root) = m.root.clone() else {
+        return ()
+    }
+    let paths = SessionPaths.new(root, slot)?
+    let fake: bool = m.mount_point.is_none()
+    let pending: Vec<(str, bool)> = [(paths.parent.clone(), false)]
+    loop {
+        let (path, visited) = pending.pop() catch { NotFound {} => break }
+        if visited {
+            let removed: Result<(), Error> = try remove_dir(path)
+            match move removed {
+                .Ok(done) => {}
+                .Err(error) => {
+                    if error.kind != .NotFound {
+                        fail error
+                    }
+                }
+            }
+            continue
+        }
+        let found: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(path)
+        match move found {
+            .Ok(metadata) => {
+                if !(metadata.kind is .Dir) {
+                    fail error_of(.InvalidInput, "expected a cgroup directory")
+                }
+            }
+            .Err(e) => {
+                if e.kind is .NotFound {
+                    continue
+                }
+                fail fs_error(e)
+            }
+        }
+        let listed: Result<Vec<std.sys.DirEntry>, Error> = try list_dir(path)
+        let entries: Vec<std.sys.DirEntry> = match move listed {
+            .Ok(found) => move found,
+            .Err(error) => {
+                if error.kind == .NotFound {
+                    continue
+                }
+                fail error
+            }
+        }
+        pending.push((path.clone(), true))
+        for entry in entries {
+            let child = std.path.join(path, entry.name)
+            if entry.kind is .Dir {
+                pending.push((child, false))
+            } else if fake && entry.kind is .File {
+                remove_file(child)?
+            }
+        }
+    }
+}
+
+fn read_current_kb(path: Option<str>) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let .Some(group) = path else {
+        return .None
+    }
+    let read: Result<u64, Error> = try read_u64_control(std.path.join(group, "memory.current"))
+    match move read {
+        .Ok(bytes) => .Some(bytes / 1024),
+        .Err(error) => {
+            if error.kind == .NotFound {
+                return .None
+            }
+            fail error
+        }
+    }
+}
+
+/// Move this short-lived launcher into a numeric session leaf, then replace it
+/// with the requested process. A placement failure must not lose the pane.
+/// Returns only when the process could not be replaced.
+pub fn exec_current_into(slot: u32, role: CgroupRole, command: Vec<str>) needs { std.sys.Fs, std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.ProcSys } fails { Error } {
+    if command.is_empty() {
+        fail error_of(.InvalidInput, "missing command")
+    }
+    let placed: Result<(), Error> = try place_current(slot, role)
+    if placed is .Err(error) {
+        log("amber: cgroup placement failed; continuing uncontained: ${error}")
+    }
+    exec_search(command)?
+}
+
+/// `execvp`: std's `execve` does not search PATH.
+fn exec_search(argv: Vec<str>) needs { std.sys.Env, std.sys.ProcSys } fails { Error } {
+    let program = argv[0].clone()
+    let env = std.sys.inherited_env()
+    if program.contains("/") {
+        fail os_error(exec_one(program, argv, env))
+    }
+    if program.is_empty() {
+        fail os_error(2)
+    }
+    let search = std.sys.Env.var("PATH") ?? "/bin:/usr/bin"
+    let denied: bool = false
+    let last: i32 = 2
+    for dir in search.split(":") {
+        last = if dir.is_empty() { exec_one(program, argv, env) } else { exec_one(std.path.join(dir, program), argv, env) }
+        // 13 EACCES: remembered. Missing here: try the next directory.
+        if last == 13 {
+            denied = true
+        } else if !(last == 2 || last == 20 || last == 116 || last == 19 || last == 110) {
+            fail os_error(last)
+        }
+    }
+    fail os_error(if denied { 13 } else { last })
+}
+
+/// The errno of a failed `execve`. A script without "#!" is run by the shell.
+fn exec_one(path: str, argv: Vec<str>, env: Vec<str>) -> i32 needs { std.sys.ProcSys } {
+    let tried: Result<i32, std.os.Errno> = try std.sys.ProcSys.execve(path, argv.slice(0, argv.len()), env.slice(0, env.len()))
+    let code: i32 = match tried {
+        .Ok(rc) => 0,
+        .Err(e) => e.code,
+    }
+    if code != 8 {
+        return code
+    }
+    let script: Vec<str> = ["/bin/sh", path.clone()]
+    for i in 1..argv.len() {
+        script.push(argv[i].clone())
+    }
+    let again: Result<i32, std.os.Errno> = try std.sys.ProcSys.execve("/bin/sh", script.slice(0, script.len()), env.slice(0, env.len()))
+    match again {
+        .Ok(rc) => 0,
+        .Err(e) => e.code,
+    }
+}
+
+/// Open the workload's placement file while the parent may safely allocate. The
+/// descriptor is written after fork, just before the agent's exec.
+pub fn open_workload_procs_from_current(slot: u32) -> Option<std.os.Fd> needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let .Some(workload) = current_workload(slot)? else {
+        return .None
+    }
+    .Some(open_path(std.path.join(workload, "cgroup.procs"), O_WRONLY)?)
+}
+
+fn place_current(slot: u32, role: CgroupRole) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let (mount, current) = own_cgroup()?
+    let .Some(target) = placement_target(current, slot, role) else {
+        return ()
+    }
+    if !is_dir(target) {
+        fail error_of(.NotFound, "missing target cgroup $target")
+    }
+    write_control(std.path.join(target, "cgroup.procs"), "0")?
+}
+
+/// Where `role` of `slot` lives, derived from the group this process is in.
+pub fn placement_target(current: str, slot: u32, role: CgroupRole) -> Option<str> {
+    let .Some(name) = path_file_name(current) else {
+        return .None
+    }
+    let .Some(parent) = path_parent(current) else {
+        return .None
+    }
+    let service_root: str = if name == "_daemon" {
+        parent.clone()
+    } else if name == "supervisor" || name == "workload" {
+        let .Some(session) = path_file_name(parent) else {
+            return .None
+        }
+        if session_slot(session).is_none() {
+            return .None
+        }
+        let .Some(above) = path_parent(parent) else {
+            return .None
+        }
+        above.clone()
+    } else {
+        return .None
+    }
+    let paths: Result<SessionPaths, Error> = try SessionPaths.new(service_root, slot)
+    match move paths {
+        .Ok(found) => {
+            let target: str = if role == .Supervisor { found.supervisor.clone() } else { found.workload.clone() }
+            .Some(target)
+        }
+        .Err(error) => .None,
+    }
+}
+
+/// The workload beside the current supervisor. `None` means this process is not
+/// inside the expected delegated session hierarchy.
+fn current_workload(slot: u32) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let found: Result<(CgroupMount, str), Error> = try own_cgroup()
+    match move found {
+        .Ok(own) => {
+            let (mount, current) = move own
+            workload_from_current(current, slot)
+        }
+        .Err(error) => {
+            if error.kind == .NotFound {
+                return .None
+            }
+            fail error
+        }
+    }
+}
+
+/// Kill the workload beside the current supervisor.
+pub fn kill_workload_from_current(slot: u32) -> Option<bool> needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Sys } fails { Error } {
+    let .Some(workload) = current_workload(slot)? else {
+        return .None
+    }
+    .Some(kill_tree(workload)?)
+}
+
+/// `CgroupManager.workload_kills` for the supervisor, which has no manager.
+pub fn workload_kills_from_current(slot: u32) -> Option<u64> needs { std.sys.Fs, Sys } fails { Error } {
+    let .Some(workload) = current_workload(slot)? else {
+        return .None
+    }
+    read_kills(workload)?
+}
+
+pub fn workload_from_current(current: str, slot: u32) -> Option<str> {
+    let .Some(name) = path_file_name(current) else {
+        return .None
+    }
+    if name != "supervisor" {
+        return .None
+    }
+    let .Some(session) = path_parent(current) else {
+        return .None
+    }
+    let .Some(session_name) = path_file_name(session) else {
+        return .None
+    }
+    if session_name != "session-$slot" {
+        return .None
+    }
+    .Some(std.path.join(session, "workload"))
+}
+
+pub fn parse_unified_path(body: str) -> str fails { Error } {
+    for line in text_lines(body) {
+        if line.starts_with("0::") {
+            let path = line[3..line.len()].clone()
+            validate_absolute(path)?
+            return path
+        }
+    }
+    fail error_of(.NotFound, "unified cgroup entry not found")
+}
+
+pub fn parse_cgroup2_mount(body: str, unified: str) -> CgroupMount fails { Error } {
+    validate_absolute(unified)?
+    for line in text_lines(body) {
+        let split: u64 = line.find(" - ") catch { NotFound {} => continue }
+        let after = white_space_fields(line[split + 3..line.len()].clone())
+        if after.is_empty() || after[0] != "cgroup2" {
+            continue
+        }
+        let fields = white_space_fields(line[0..split].clone())
+        if fields.len() < 5 {
+            continue
+        }
+        let root = decode_proc_path(fields[3])
+        let mount_point = decode_proc_path(fields[4])
+        validate_absolute(root)?
+        validate_absolute(mount_point)?
+        if !path_starts_with(unified, root) {
+            continue
+        }
+        return CgroupMount { root, mount_point }
+    }
+    fail error_of(.NotFound, "cgroup2 mount not found")
+}
+
+pub fn resolve_cgroup_path(mount: CgroupMount, unified: str) -> str fails { Error } {
+    validate_absolute(unified)?
+    if !path_starts_with(unified, mount.root) {
+        fail error_of(.InvalidData, "unified cgroup is outside the cgroup2 mount root")
+    }
+    // Stripping an empty root leaves the whole path, which is then refused.
+    let relative: str = if mount.root.is_empty() { unified.clone() } else { strip_parts(unified, path_parts(mount.root).len()) }
+    validate_relative(relative)?
+    // `Path::join` of nothing leaves a trailing separator.
+    let resolved = mount.mount_point.clone()
+    if !resolved.ends_with("/") {
+        resolved.push("/")
+    }
+    resolved.push(relative)
+    validate_absolute(resolved)?
+    resolved
+}
+
+/// What is left of `path` after its first `count` components, as written.
+priv fn strip_parts(path: str, count: u64) -> str {
+    let at: u64 = 0
+    let seen: u64 = 0
+    let len: u64 = path.len()
+    // Skip separators and "." between components, as `Path` does.
+    loop {
+        while at < len && path.byte(at) == SLASH {
+            at += 1
+        }
+        if at >= len {
+            return ""
+        }
+        let end: u64 = at
+        while end < len && path.byte(end) != SLASH {
+            end += 1
+        }
+        let dot: bool = end == at + 1 && path.byte(at) == DOT
+        if !dot {
+            if seen == count {
+                break
+            }
+            seen += 1
+        }
+        at = end
+    }
+    // Trailing separators and "." are not part of the rest either.
+    let stop: u64 = len
+    loop {
+        while stop > at && path.byte(stop - 1) == SLASH {
+            stop -= 1
+        }
+        if stop >= at + 2 && path.byte(stop - 1) == DOT && path.byte(stop - 2) == SLASH {
+            stop -= 1
+        } else {
+            break
+        }
+    }
+    path[at..stop].clone()
+}
+
+pub fn decode_proc_path(value: str) -> str {
+    value.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")
+}
+
+pub fn open_control_nonblocking(path: str) -> std.os.Fd needs { std.os.Libc } fails { Error } {
+    open_path(path, O_WRONLY | O_TRUNC | O_NONBLOCK)?
+}
+
+priv fn open_path(path: str, flags: i32) -> std.os.Fd needs { std.os.Libc } fails { Error } {
+    // 438 = 0o666, unused without O_CREAT.
+    let opened: Result<std.os.Fd, std.os.Errno> = try std.os.open(path, flags, 438)
+    match move opened {
+        .Ok(fd) => move fd,
+        .Err(e) => fail os_error(e.code),
+    }
+}
+
+/// Write once to a file that must exist, then close it.
+priv fn write_open(move fd: std.os.Fd, value: str) needs { std.os.Libc } fails { Error } {
+    let bytes = std.bytes.of_str(value)
+    let wrote: Result<(), std.os.Errno> = try std.os.write_all(fd, bytes.view_of())
+    let _closed: bool = (try std.os.close(move fd)).is_ok()
+    if wrote is .Err(e) {
+        fail os_error(e.code)
+    }
+}
+
+fn write_control_nonblocking(path: str, value: str) needs { std.os.Libc } fails { Error } {
+    write_open(open_control_nonblocking(path)?, value)?
+}
+
+fn write_control(path: str, value: str) needs { std.os.Libc } fails { Error } {
+    write_open(open_path(path, O_WRONLY | O_TRUNC)?, value)?
+}
+
+/// systemd-oomd reads `user.oomd_omit` on the cgroup it might kill. The service
+/// unit's ManagedOOMPreference does not copy onto children Amber creates.
+fn set_oomd_preference(path: str, name: str) needs { std.sys.Stdio, Sys } {
+    let set: Result<(), Error> = try set_user_xattr(path, name, "1")
+    if set is .Err(error) {
+        // A filesystem without user xattrs must not block session start.
+        if error.code != EOPNOTSUPP_CODE {
+            log("amber: could not set $name on $path: ${error}")
+        }
+    }
+}
+
+pub fn set_user_xattr(path: str, name: str, value: str) needs { Sys } fails { Error } {
+    let path_c = c_path(path)?
+    let name_c = c_path(name)?
+    let bytes = std.bytes.of_str(value)
+    let set: Result<i32, std.os.Errno> = try Sys.setxattr(path_c.view_of(), name_c.view_of(), bytes.view_of(), 0)
+    if set is .Err(e) {
+        fail os_error(e.code)
+    }
+}
+
+pub fn read_user_xattr(path: str, name: str) -> Option<Vec<u8>> needs { Sys } {
+    let named: Result<(Vec<u8>, Vec<u8>), Error> = try c_names(path, name)
+    let .Ok(names) = move named else {
+        return .None
+    }
+    let (path_c, name_c) = move names
+    let buf = Vec.filled<u8>(32, 0u8)
+    let got: Result<i64, std.os.Errno> = try Sys.getxattr(path_c.view_of(), name_c.view_of(), mut buf.items.slice_mut(0, 32))
+    match got {
+        .Ok(n) => {
+            if n < 0 || n > 32 {
+                .None
+            } else {
+                .Some(buf.slice(0, n.to_u64()))
+            }
+        }
+        .Err(e) => .None,
+    }
+}
+
+priv fn c_names(path: str, name: str) -> (Vec<u8>, Vec<u8>) fails { Error } {
+    (c_path(path)?, c_path(name)?)
+}
+
+/// Files a group has cached, and what the kernel remembers about files, all of
+/// which it can drop. 0 when it doesn't say.
+pub fn cached_bytes(group: str) -> u64 needs { std.sys.Fs } {
+    let read: Result<str, Error> = try read_file(std.path.join(group, "memory.stat"))
+    let .Ok(body) = move read else {
+        return 0
+    }
+    let stat = parse_memory_stat_by_key(body)
+    let sum: u64 = 0
+    for key in ["active_file", "inactive_file", "slab_reclaimable"] {
+        sum = std.u64.saturating_add(sum, stat.lookup(key) ?? 0)
+    }
+    sum
+}
+
+/// CPU time a group has used so far, in microseconds.
+pub fn cpu_usec(group: str) -> Option<u64> needs { std.sys.Fs } {
+    let read: Result<str, Error> = try read_file(std.path.join(group, "cpu.stat"))
+    match read {
+        .Ok(body) => parse_memory_stat_by_key(body).lookup("usage_usec"),
+        .Err(error) => .None,
+    }
+}
+
+fn is_frozen(group: str) -> bool needs { std.sys.Fs } {
+    let read: Result<str, Error> = try read_file(std.path.join(group, "cgroup.freeze"))
+    match read {
+        .Ok(value) => amber.trim_white_space(value) == "1",
+        .Err(error) => false,
+    }
+}
+
+fn write_freeze(group: str, frozen: bool) -> bool needs { std.os.Libc } fails { Error } {
+    let wrote: Result<(), Error> = try write_control(std.path.join(group, "cgroup.freeze"), if frozen { "1" } else { "0" })
+    match move wrote {
+        .Ok(done) => true,
+        .Err(error) => {
+            if error.kind == .NotFound {
+                return false
+            }
+            fail error
+        }
+    }
+}
+
+/// Resume every paused `session-*/workload` under an amber service group. Works
+/// on the files alone, so it also helps when the daemon is down.
+pub fn thaw_all_in(root: str) -> u64 needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let thawed: u64 = 0
+    let first_error: Option<Error> = .None
+    for entry in list_dir(root)? {
+        if !entry.name.starts_with("session-") {
+            continue
+        }
+        let workload = std.path.join(std.path.join(root, entry.name), "workload")
+        if !is_frozen(workload) {
+            continue
+        }
+        let wrote: Result<bool, Error> = try write_freeze(workload, false)
+        match move wrote {
+            .Ok(done) => {
+                thawed += 1
+            }
+            .Err(error) => {
+                if first_error.is_none() {
+                    first_error = .Some(move error)
+                }
+            }
+        }
+    }
+    if first_error is .Some(error) {
+        fail error.duplicate()
+    }
+    thawed
+}
+
+/// `thaw_all_in` for a service, given its group as systemd prints it. That is
+/// empty when the service isn't running.
+pub fn thaw_service(mount: str, control_group: str) -> u64 needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let trimmed = amber.trim_white_space(control_group)
+    let from: u64 = 0
+    while from < trimmed.len() && trimmed.byte(from) == SLASH {
+        from += 1
+    }
+    let group = trimmed[from..trimmed.len()].clone()
+    if group.is_empty() {
+        return 0
+    }
+    let parts = path_parts(group)
+    if parts.contains("..") || parts.contains(".") {
+        fail error_of(.InvalidInput, "not a control group path")
+    }
+    thaw_all_in(std.path.join(mount, group))?
+}
+
+fn read_kills(workload: str) -> Option<u64> needs { std.sys.Fs, Sys } fails { Error } {
+    let .Some(body) = read_optional(std.path.join(workload, "memory.events.local"))? else {
+        return .None
+    }
+    let .Some(kernel) = parse_memory_stat_by_key(body).lookup("oom_kill") else {
+        return .None
+    }
+    let oomd: u64 = 0
+    if read_user_xattr(workload, "user.oomd_kill") is .Some(value) {
+        let text: Result<str, std.Malformed> = try std.text.from_utf8_slice(value.view_of())
+        if text is .Ok(count) {
+            oomd = parse_u64_text(amber.trim_white_space(count)) ?? 0
+        }
+    }
+    .Some(std.u64.saturating_add(kernel, oomd))
+}
+
+fn read_pids(workload: str) -> Vec<u32> needs { std.sys.Fs } {
+    let pids: Vec<u32> = []
+    let pending: Vec<str> = [workload.clone()]
+    loop {
+        let group = pending.pop() catch { NotFound {} => break }
+        // A group can vanish between listing and reading it.
+        let read: Result<str, Error> = try read_file(std.path.join(group, "cgroup.procs"))
+        let .Ok(body) = move read else {
+            continue
+        }
+        for line in text_lines(body) {
+            if parse_u32_text(amber.trim_white_space(line)) is .Some(pid) {
+                pids.push(pid)
+            }
+        }
+        let listed: Result<Vec<std.sys.DirEntry>, Error> = try list_dir(group)
+        let .Ok(entries) = move listed else {
+            continue
+        }
+        for entry in entries {
+            if entry.kind is .Dir {
+                pending.push(std.path.join(group, entry.name))
+            }
+        }
+    }
+    pids
+}
+
+fn protect_session_from_oomd(paths: SessionPaths) needs { std.sys.Stdio, Sys } {
+    // Killing the session or supervisor cgroup takes the pane's control process
+    // with it. The workload carries no mark, so when systemd-oomd has to act it
+    // can pick the pane causing the pressure rather than an app that did nothing
+    // wrong. The supervisor then resumes the conversation.
+    set_oomd_preference(paths.parent, "user.oomd_omit")
+    set_oomd_preference(paths.supervisor, "user.oomd_omit")
+}
+
+fn read_u64_control(path: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let value = read_file(path)?
+    match parse_unsigned(amber.trim_white_space(value), std.u64.MAX) {
+        .Ok(number) => number,
+        .Err(why) => fail error_of(.InvalidData, "invalid $path value: ${why.text()}"),
+    }
+}
+
+fn read_finite_control(path: str) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let .Some(value) = read_optional(path)? else {
+        return .None
+    }
+    let text = amber.trim_white_space(value)
+    if text == "max" {
+        return .None
+    }
+    match parse_unsigned(text, std.u64.MAX) {
+        .Ok(number) => .Some(number),
+        .Err(why) => fail error_of(.InvalidData, "invalid $path value: ${why.text()}"),
+    }
+}
+
+/// Kill everything in a group and wait for it to empty. False when it is still
+/// populated after two seconds.
+pub fn kill_tree(target: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Sys } fails { Error } {
+    if !exists(target) {
+        return true
+    }
+    let killed: Result<(), Error> = try write_control(std.path.join(target, "cgroup.kill"), "1")
+    let fallback: bool = match move killed {
+        .Ok(done) => false,
+        .Err(error) => {
+            if error.kind != .NotFound {
+                fail error
+            }
+            true
+        }
+    }
+    let timer = std.time.Timer.start()
+    loop {
+        if fallback && !kill_all_pids(target, timer, KILL_TIMEOUT_NS)? {
+            return false
+        }
+        if !read_populated(target)? {
+            // The group outlives its processes. Left paused, the next agent
+            // placed in it would never run.
+            let _thawed: bool = (try write_freeze(target, false)).is_ok()
+            return true
+        }
+        if timer.elapsed_ns() >= KILL_TIMEOUT_NS {
+            return false
+        }
+        std.time.sleep(std.time.millis(KILL_POLL_MS))
+    }
+    false
+}
+
+fn read_populated(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let events = std.path.join(path, "cgroup.events")
+    let read: Result<str, Error> = try read_file(events)
+    let body: str = match move read {
+        .Ok(found) => move found,
+        .Err(error) => {
+            if error.kind == .NotFound && !exists(path) {
+                return false
+            }
+            fail error
+        }
+    }
+    for line in text_lines(body) {
+        let fields = white_space_fields(line)
+        if !fields.is_empty() && fields[0] == "populated" {
+            return fields.len() > 1 && fields[1] == "1"
+        }
+    }
+    fail error_of(.InvalidData, "missing populated field in $path/cgroup.events")
+}
+
+/// For kernels without `cgroup.kill`. The deadline is `budget_ns` on `timer`.
+pub fn kill_all_pids(root: str, timer: std.time.Timer, budget_ns: u64) -> bool needs { std.sys.Fs, std.sys.Clock, Sys } fails { Error } {
+    let pending: Vec<str> = [root.clone()]
+    loop {
+        let path = pending.pop() catch { NotFound {} => break }
+        if timer.elapsed_ns() >= budget_ns {
+            return false
+        }
+        if read_optional(std.path.join(path, "cgroup.procs"))? is .Some(body) {
+            for line in text_lines(body) {
+                // The kernel lists a process of another pid namespace as 0, and
+                // kill(0) would end the daemon's own process group.
+                let .Some(pid) = signal_target(amber.trim_white_space(line)) else {
+                    continue
+                }
+                if timer.elapsed_ns() >= budget_ns {
+                    return false
+                }
+                let sent: Result<i32, std.os.Errno> = try Sys.kill(pid, SIGKILL_NUMBER)
+                if sent is .Err(e) {
+                    if e.code != ESRCH_CODE {
+                        fail os_error(e.code)
+                    }
+                }
+            }
+        }
+        for entry in list_dir(path)? {
+            if timer.elapsed_ns() >= budget_ns {
+                return false
+            }
+            if entry.kind is .Dir {
+                pending.push(std.path.join(path, entry.name))
+            }
+        }
+    }
+    timer.elapsed_ns() < budget_ns
+}
+
+/// A pid that may be signalled: one process, never a group or everything.
+pub fn signal_target(text: str) -> Option<i32> {
+    let .Some(pid) = parse_u64_text(text) else {
+        return .None
+    }
+    if pid == 0 || pid > 2147483647 {
+        return .None
+    }
+    .Some(pid.to_i32())
+}
+
+// File helpers with Rust's error answers.
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    match move read {
+        .Ok(bytes) => {
+            let text: Result<str, std.Malformed> = try std.text.from_utf8_slice(bytes.view_of())
+            match move text {
+                .Ok(found) => move found,
+                .Err(bad) => fail error_of(.InvalidData, "stream did not contain valid UTF-8"),
+            }
+        }
+        .Err(e) => fail fs_error(e),
+    }
+}
+
+/// `None` when there is no such file.
+priv fn read_optional(path: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let read: Result<str, Error> = try read_file(path)
+    match move read {
+        .Ok(body) => .Some(move body),
+        .Err(error) => {
+            if error.kind == .NotFound {
+                return .None
+            }
+            fail error
+        }
+    }
+}
+
+priv fn list_dir(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { Error } {
+    let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(path)
+    match move listed {
+        .Ok(entries) => move entries,
+        .Err(e) => fail fs_error(e),
+    }
+}
+
+/// `Path::exists`: follows links, and any failure is "no".
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok()
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let found: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    match found {
+        .Ok(stat) => stat.kind is .Dir,
+        .Err(e) => false,
+    }
+}
+
+priv fn make_dir(path: str) needs { std.os.Libc } fails { Error } {
+    // 511 = 0o777, less the umask.
+    let made: Result<(), std.os.Errno> = try std.os.mkdir(path, 511)
+    if made is .Err(e) {
+        fail os_error(e.code)
+    }
+}
+
+priv fn remove_dir(path: str) needs { std.os.Libc } fails { Error } {
+    let gone: Result<(), std.os.Errno> = try std.os.rmdir(path)
+    if gone is .Err(e) {
+        fail os_error(e.code)
+    }
+}
+
+priv fn make_dir_all(path: str) needs { std.sys.Fs } fails { Error } {
+    let made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(path)
+    if made is .Err(e) {
+        fail fs_error(e)
+    }
+}
+
+/// `fs::write`, for the plain files of a test root.
+priv fn plain_write(path: str, value: str) needs { std.sys.Fs } fails { Error } {
+    let wrote: Result<(), std.sys.IoError> = try std.sys.write_text(path, value)
+    if wrote is .Err(e) {
+        fail fs_error(e)
+    }
+}
+
+/// For a path that is known to be a file.
+priv fn remove_file(path: str) needs { std.sys.Fs } fails { Error } {
+    let gone: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path)
+    if gone is .Err(e) {
+        fail fs_error(e)
+    }
+}

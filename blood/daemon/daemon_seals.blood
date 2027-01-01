@@ -1,0 +1,8 @@
+/// A linear struct can only be taken apart in its own namespace, and the Pi
+/// bridge has no release for a registration.
+namespace amber.pi_bridge
+
+pub fn Registration.release(move r: Registration) {
+    let Registration { name: _, generation: _, rx } = move r
+    rx.close_drain { move _command => {} }
+}

@@ -1,0 +1,435 @@
+//! The rest of pty.rs's tests: backpressure, batching and exit.
+namespace amber.pty
+
+fn padding_script(sentinel: str) -> str {
+    "yes PADDING_LINE_TO_FILL_THE_PIPE | head -n 400000; : > '$sentinel'"
+}
+
+// A subscriber that never drains must throttle the child. With an unbounded
+// queue the producer would reach the sentinel.
+test "slow_subscriber_backpressures_producer" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let dir = std.r#test.TempDir.with_prefix("amber-pty")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let sentinel = "${dir.path()}/done"
+            let h = Harness.start()?
+            errdefer h.stop()
+            let s = h.spawn(shell(padding_script(sentinel)), 4096)?
+            // Subscribed but never read.
+            let r = attach(s)
+            pause_ms(700)
+            let finished = exists(sentinel)
+            r.release()
+            release(move s)
+            h.stop()
+            assert !finished
+        }
+    }
+}
+
+// One stalled subscriber must not backpressure the session while another is
+// healthy: the laggard is dropped after a bounded grace.
+test "stalled_subscriber_does_not_freeze_healthy_subscriber" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let dir = std.r#test.TempDir.with_prefix("amber-pty")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let sentinel = "${dir.path()}/done"
+            let h = Harness.start()?
+            errdefer h.stop()
+            let s = h.spawn(shell(padding_script(sentinel)), 4096)?
+            let stalled = attach(s)
+            let healthy = attach(s)
+            let waited = std.time.Timer.start()
+            let finished = false
+            while !finished && waited.elapsed_ns() < 20000000000 {
+                let _ = healthy.next(s, 50)
+                healthy.poll(s)
+                finished = exists(sentinel)
+            }
+            let pruned = std.time.Timer.start()
+            while users(s) > 1 && pruned.elapsed_ns() < 5000000000 {
+                healthy.poll(s)
+                pause_ms(5)
+            }
+            let left = users(s)
+            let drained = healthy.frames
+            stalled.release()
+            healthy.release()
+            release(move s)
+            h.stop()
+            assert finished
+            assert left <= 1
+            assert drained > 0
+        }
+    }
+}
+
+test "dead_subscriber_does_not_wedge_reader" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            let s = h.spawn(program("cat"), 4096)?
+            attach(s).release()
+            let wrote = type_in(s, b"AFTER_DROP\n")
+            let seen = wait_for(s, b"AFTER_DROP")
+            release(move s)
+            h.stop()
+            assert wrote && seen
+        }
+    }
+}
+
+// For any subscriber, backlog plus live bytes must be an exact suffix of the
+// final stream. Rust drained each on its own thread; one loop joins them as the
+// child runs and drains all of them.
+test "subscribe_backlog_and_live_never_duplicate_or_lose_bytes" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            let s = h.spawn(shell("seq 1 20000"), 8388608)?
+            let readers: Vec<Reader> = Vec.new_linear()
+            let waited = std.time.Timer.start()
+            let open: u64 = 16
+            while open > 0 && waited.elapsed_ns() < 10000000000 {
+                if readers.len_linear() < 16 && waited.elapsed_ns() >= readers.len_linear() * 3000000 {
+                    readers.push_linear(attach(s))
+                }
+                open = 16 - readers.len_linear()
+                for i in 0..readers.len_linear() {
+                    readers[i].poll(s)
+                    if !readers[i].closed {
+                        open += 1
+                    }
+                }
+                pause_ms(1)
+            }
+            let done = wait_exited(s, 10000)
+            let all = history(s)
+            let bad: u64 = 0
+            for i in 0..readers.len_linear() {
+                if !readers[i].closed || !ends_with(all.view_of(), readers[i].data.view_of()) {
+                    bad += 1
+                }
+            }
+            let joined = readers.len_linear()
+            readers.drain_with { move r => r.release() }
+            release(move s)
+            h.stop()
+            assert done
+            assert joined == 16
+            assert bad == 0
+        }
+    }
+}
+
+// When the child exits, subscribers see their channel close instead of blocking
+// for ever on a silent session.
+test "subscriber_channel_closes_when_child_exits" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            let s = h.spawn(shell("printf bye"), 4096)?
+            let r = attach(s)
+            r.drain(s, 5000)
+            let closed = r.closed
+            r.release()
+            release(move s)
+            h.stop()
+            assert closed
+        }
+    }
+}
+
+// Attaching after the child has died: a closed channel, backlog still readable.
+test "subscribe_after_child_exit_yields_closed_channel" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            let s = h.spawn(shell("printf gone"), 4096)?
+            let done = wait_exited(s, 5000)
+            let seen = wait_for(s, b"gone")
+            let torn = std.sync.Shared.with(s, { v => v.wait_for_exit(5000) })
+            let r = attach(s)
+            let in_backlog = has(r.data.view_of(), b"gone")
+            r.drain(s, 5000)
+            let closed = r.closed
+            r.release()
+            release(move s)
+            h.stop()
+            assert done && seen && torn
+            assert in_backlog
+            assert closed
+        }
+    }
+}
+
+// Many small writes close together share frames: 50 writes about 2 ms apart
+// arrive as about 7 frames, not 50. Judged by count, not by the clock.
+test "rapid_writes_coalesce_into_fewer_frames" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            let s = h.spawn(shell("sleep 0.1; for i in $$(seq 1 50); do printf '%s,' \"$$i\"; sleep 0.002; done"), 65536)?
+            let r = attach(s)
+            let raced = r.backlog_len
+            r.drain(s, 10000)
+            let expected: str = ""
+            for i in 1..51 {
+                expected.push("$i,")
+            }
+            let exact = r.data.view_of() == std.bytes.of_str(expected)
+            let frames = r.frames
+            r.release()
+            release(move s)
+            h.stop()
+            assert raced == 0
+            assert exact
+            assert frames <= 20
+            assert frames >= 2
+        }
+    }
+}
+
+// Bytes written just before the exit are flushed to subscribers BEFORE their
+// channels close: a pending batch is never dropped at EOF.
+test "tail_bytes_flush_on_child_exit" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            // A beat of silence first, so the tail sits in a fresh window.
+            let s = h.spawn(shell("sleep 0.1; printf tail-marker"), 4096)?
+            let r = attach(s)
+            r.drain(s, 10000)
+            let closed = r.closed
+            let seen = has(r.data.view_of(), b"tail-marker")
+            r.release()
+            release(move s)
+            h.stop()
+            assert closed
+            assert seen
+        }
+    }
+}
+
+// A write each 50 ms arrives as separate frames, not as one late clump.
+test "slow_trickle_is_not_held_hostage_by_the_batch_window" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            let s = h.spawn(shell("sleep 0.1; for i in a b c d e; do printf '%s' \"$$i\"; sleep 0.05; done"), 4096)?
+            let r = attach(s)
+            let raced = r.backlog_len
+            let started = std.time.Timer.start()
+            r.drain(s, 10000)
+            let elapsed = started.elapsed_ns()
+            let exact = r.data.view_of() == b"abcde"
+            let frames = r.frames
+            r.release()
+            release(move s)
+            h.stop()
+            assert raced == 0
+            assert exact
+            assert frames >= 4
+            assert elapsed < 5000000000
+        }
+    }
+}
+
+fn sort_ns(mut values: Vec<u64>) {
+    for i in 1..values.len() {
+        let at: u64 = i
+        while at > 0 && values[at - 1] > values[at] {
+            values.swap(at - 1, at)
+            at -= 1
+        }
+    }
+}
+
+/// `count` single keys into `cat`, each after 30 ms of quiet: the echo times,
+/// sorted. Empty if one went wrong.
+fn quiet_echoes(s: std.sync.Shared<PtySession>, r: view Reader, count: u64) -> Vec<u64> needs { std.sys.Clock } {
+    let samples: Vec<u64> = []
+    for _ in 0..count {
+        pause_ms(30)
+        let timer = std.time.Timer.start()
+        if !type_in(s, b"k") {
+            return []
+        }
+        let got: Result<Vec<u8>, std.sync.RecvTimeoutError> = r.rx.recv_timeout(5000000000)
+        let elapsed = timer.elapsed_ns()
+        match move got {
+            .Ok(chunk) => {
+                if chunk.view_of() != b"k" {
+                    return []
+                }
+                std.sync.Shared.with(s, { v => v.drained() })
+            },
+            .Err(_) => return [],
+        }
+        samples.push(elapsed)
+    }
+    sort_ns(mut samples)
+    samples
+}
+
+test "idle_first_byte_flushes" {
+    // The policy, with no clock.
+    assert batch_window_for_idle(0) == BATCH_WINDOW
+    assert batch_window_for_idle(IDLE_FLUSH_THRESHOLD_MS - 1) == BATCH_WINDOW
+    assert batch_window_for_idle(IDLE_FLUSH_THRESHOLD_MS) == QUIET_BATCH_WINDOW
+    assert batch_window_for_idle(60000) == QUIET_BATCH_WINDOW
+    assert QUIET_BATCH_WINDOW <= 2
+    // A quiet echo must not wait out the 16 ms bulk window. The median of 20,
+    // so one scheduling spike on a loaded machine can't fail it.
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            let s = h.spawn(program("cat"), 4096)?
+            let r = attach(s)
+            pause_ms(50)
+            let samples = quiet_echoes(s, r, 20)
+            r.release()
+            release(move s)
+            h.stop()
+            assert samples.len() == 20
+            assert samples[10] < 8000000
+        }
+    }
+}
+
+test "flood_respects_batch_bounds" {
+    assert !quiet_batch_wants_bulk_window(true, QUIET_FLUSH_MAX_BYTES)
+    assert quiet_batch_wants_bulk_window(true, QUIET_FLUSH_MAX_BYTES + 1)
+    assert !quiet_batch_wants_bulk_window(false, 18446744073709551615)
+    // About 1.3 MiB: delivered byte for byte, in far fewer frames than reads of
+    // 8 KiB, and no frame past the cap by more than one read.
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            let s = h.spawn(shell("seq 1 200000"), 8388608)?
+            let r = attach(s)
+            r.drain(s, 30000)
+            let closed = r.closed
+            let all = history(s)
+            let exact = r.data.view_of() == all.view_of()
+            let frames = r.frames
+            let largest = r.largest
+            let raw_reads = r.data.len() / 8192
+            r.release()
+            release(move s)
+            h.stop()
+            assert closed
+            assert largest <= BATCH_MAX_BYTES + 8192
+            assert exact
+            assert frames >= 2
+            assert frames * 2 < raw_reads
+        }
+    }
+}
+
+// Bytes of the child's last instant reach subscribers in ordinary frames BEFORE
+// their channel closes.
+test "final_bytes_precede_exit" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            let s = h.spawn(shell("sleep 0.1; printf final-marker; printf second-tail"), 4096)?
+            let r = attach(s)
+            r.drain(s, 10000)
+            let closed = r.closed
+            let final_at = find(r.data.view_of(), b"final-marker")
+            let tail_at = find(r.data.view_of(), b"second-tail")
+            r.release()
+            release(move s)
+            h.stop()
+            assert closed
+            assert final_at.is_some() && tail_at.is_some()
+            assert (final_at ?? 0) < (tail_at ?? 0)
+        }
+    }
+}
+
+@skip("manual benchmark probe; remove the attribute to run it")
+@timeout(ms: 120000)
+test "bench_batching_quiet_echo_and_flood" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            let s = h.spawn(program("cat"), 4096)?
+            let r = attach(s)
+            pause_ms(50)
+            let samples = quiet_echoes(s, r, 100)
+            r.release()
+            let killed = std.sync.Shared.with(s, { v => v.try_kill() })
+            release(move s)
+            assert killed
+            assert samples.len() == 100
+            std.sys.Stdio.eprintln("BENCH quiet-echo n=100 median=${samples[50]}ns p95=${samples[95]}ns max=${samples[99]}ns")
+            // The pty turns every `\n` into `\r\n`; switched off so every
+            // reader can be held to the exact stream.
+            let expected: str = ""
+            for i in 1..200001 {
+                expected.push("$i\n")
+            }
+            for consumers in [1u64, 4u64] {
+                let f = h.spawn(shell("stty -onlcr; seq 1 200000"), 8388608)?
+                let timer = std.time.Timer.start()
+                let readers: Vec<Reader> = Vec.new_linear()
+                for _ in 0..consumers {
+                    readers.push_linear(attach(f))
+                }
+                let open: u64 = consumers
+                while open > 0 && timer.elapsed_ns() < 30000000000 {
+                    open = 0
+                    for i in 0..readers.len_linear() {
+                        let _ = readers[i].next(f, 1)
+                        readers[i].poll(f)
+                        if !readers[i].closed {
+                            open += 1
+                        }
+                    }
+                }
+                let elapsed = timer.elapsed_ns()
+                let exact = true
+                for i in 0..readers.len_linear() {
+                    exact = exact && readers[i].data.view_of() == std.bytes.of_str(expected)
+                    std.sys.Stdio.eprintln("BENCH flood consumers=$consumers reader=$i bytes=${readers[i].data.len()} frames=${readers[i].frames}")
+                }
+                std.sys.Stdio.eprintln("BENCH flood consumers=$consumers elapsed=${elapsed}ns exact=$exact")
+                readers.drain_with { move x => x.release() }
+                release(move f)
+                assert exact
+            }
+            h.stop()
+        }
+    }
+}
+
+test "exit_code_observed_after_child_exits" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            let s = h.spawn(shell("exit 3"), 4096)?
+            let done = wait_exited(s, 5000)
+            let code = std.sync.Shared.with(s, { v => v.exit_code() })
+            release(move s)
+            h.stop()
+            assert done
+            assert (code ?? 0) == 3
+        }
+    }
+}

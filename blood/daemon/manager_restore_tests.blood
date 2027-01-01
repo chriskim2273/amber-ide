@@ -1,0 +1,193 @@
+namespace amber.manager
+
+fn config_of(m: SessionManager) -> amber.state.Config needs { std.sys.Fs } {
+    let read: Result<amber.state.Config, amber.Error> = try m.store.load_config()
+    match move read {
+        .Ok(c) => move c,
+        .Err(_) => { assert false }
+    }
+}
+
+fn set_budget(m: SessionManager, mb: Option<u64>) -> BudgetStatus needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let done: Result<BudgetStatus, amber.Error> = try m.set_memory_budget(mb)
+    match move done {
+        .Ok(s) => move s,
+        .Err(_) => { assert false }
+    }
+}
+
+test "budget_change_keeps_settings_edited_on_disk" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = open_manager(rig.dir())
+        let edited: amber.state.Config = config_of(m)
+        edited.memory.emergency_pause = false
+        let saved: Result<(), amber.Error> = try m.store.save_config(edited)
+        assert saved is .Ok(_)
+        let _ = set_budget(m, .Some(4096))
+        let after: amber.state.Config = config_of(m)
+        assert !after.memory.emergency_pause
+        assert after.memory.budget_mb == .Some(4096)
+        m.close()
+        rig.finish()
+    }
+}
+
+fn fake_cgroup_manager(state: str, cg: str) -> SessionManager needs { std.sys.Fs, std.sys.Clock } {
+    let groups: Result<amber.cgroup.CgroupManager, amber.cgroup.Error> = try amber.cgroup.CgroupManager.test_root(cg)
+    let cgroups: amber.cgroup.CgroupManager = match move groups {
+        .Ok(c) => move c,
+        .Err(_) => { assert false }
+    }
+    let made: Result<SessionManager, amber.Error> = try SessionManager.new_with_cgroups(state, amber.state.Config.default(), move cgroups)
+    match move made {
+        .Ok(m) => move m,
+        .Err(_) => { assert false }
+    }
+}
+
+test "set_memory_budget_persists_and_moves_the_live_handle_but_not_pane_limits" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let state: str = rig.path("state")
+        make_dir(state)
+        let groups: str = rig.path("cg")
+        make_dir(groups)
+        let shell: str = rig.script("shell.sh", "printf 'READY\\n'\nsleep 60")
+        let m: SessionManager = rig.attach(fake_cgroup_manager(state, groups)).with_test_shell(shell)
+        m.store_effective_budget_kb(.Some(4 * 1024 * 1024))
+        assert m.make("amber-1-1-0-a", "/tmp", .Shell)
+        m.await_output("amber-1-1-0-a", "READY")
+        let high: str = "$groups/session-1/memory.high"
+        assert path_exists(high)
+        assert std.text.trim(file_text(high)) == "max"
+        let status: BudgetStatus = set_budget(m, .Some(20_480))
+        assert status.configured_mb == .Some(20_480)
+        assert m.effective_budget_kb() == status.effective_budget_kb
+        assert std.text.trim(file_text(high)) == "max"
+        assert status.session_high_kb == (amber.pane_limit.configured_pane_max_kb(amber.state.Config.default().memory, amber.procinfo.total_memory_kb()) ?? 0)
+        let reloaded: SessionManager = open_manager(state)
+        let seen: Result<BudgetStatus, amber.Error> = try reloaded.get_memory_budget()
+        match seen {
+            .Ok(s) => assert s.configured_mb == .Some(20_480),
+            .Err(_) => assert false
+        }
+        reloaded.close()
+        let auto: BudgetStatus = set_budget(m, .None)
+        assert auto.configured_mb == .None
+        m.close()
+        rig.finish()
+    }
+}
+
+/// A shell session on disk whose history cannot be read, so its restore fails
+/// before anything is spawned.
+fn seed_unrestorable_session(root: str, name: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } {
+    let m: SessionManager = open_manager(root)
+    let meta: amber.state.SessionMeta = stored_meta(name, "/", .Shell, .None)
+    meta.updated = 0
+    meta.slot = 1
+    m.put_meta(meta)
+    let wrote: Result<(), amber.Error> = try m.store.write_scrollback(name, std.bytes.of_str("junk").view_of())
+    assert wrote is .Ok(_)
+    m.close()
+    let command = std.sys.command("chmod")
+    command.args = ["000", "$root/scrollback/$name.bin"]
+    let mode: Option<std.sys.Output> = try std.sys.Process.run(command)
+    assert mode.is_some()
+}
+
+fn restored(m: SessionManager) -> bool needs { pty.PtySys, std.sys.Fs, std.sys.Threads, std.sys.Clock, std.os.Libc, std.os.FdAtSys, std.sys.Env, std.sys.Process, std.sys.Stdio, amber.host.Native, amber.cgroup.Sys } {
+    let done: Result<(), amber.Error> = try m.restore()
+    done is .Ok(_)
+}
+
+fn mark_clean(m: SessionManager) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let done: Result<(), amber.Error> = try m.mark_clean_shutdown()
+    assert done is .Ok(_)
+}
+
+test "restore_writes_crash_report_after_unclean_shutdown_with_losses" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        seed_unrestorable_session(rig.dir(), "victim")
+        let m: SessionManager = rig.attach(open_manager(rig.dir()))
+        assert restored(m)
+        assert file_text(rig.path("last-crash-report.json")).contains("victim")
+        m.close()
+        rig.finish()
+    }
+}
+
+test "restore_stays_silent_after_a_clean_shutdown" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        seed_unrestorable_session(rig.dir(), "victim")
+        let m: SessionManager = rig.attach(open_manager(rig.dir()))
+        mark_clean(m)
+        assert restored(m)
+        assert !path_exists(rig.path("last-crash-report.json"))
+        m.close()
+        rig.finish()
+    }
+}
+
+test "clean_shutdown_marker_is_single_use" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.attach(open_manager(rig.dir()))
+        mark_clean(m)
+        assert path_exists(rig.path("clean-shutdown"))
+        assert restored(m)
+        assert !path_exists(rig.path("clean-shutdown"))
+        m.close()
+        rig.finish()
+    }
+}
+
+/// Create and snapshot the shells with one manager, and hand back a fresh one on
+/// the same directory to restore them.
+fn seeded_restore_manager(rig: Rig, names: [str]) -> SessionManager needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.os.FdAtSys, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Random, amber.host.Native, amber.cgroup.Sys } {
+    let shell: str = rig.script("display-shell.sh", "printf 'DISPLAY=%s READY\\n' \"$$DISPLAY\"\nsleep 60")
+    let first: SessionManager = rig.manager_at(rig.dir(), shell)
+    for i in 0..names.len() {
+        assert first.make(names[i], "/tmp", .Shell)
+    }
+    let done: Result<(), amber.Error> = try first.snapshot()
+    assert done is .Ok(_)
+    first.close()
+    rig.manager_at(rig.dir(), shell)
+}
+
+// restore_accounts_for_panicked_worker is not here: `blood test` counts a trap in
+// any thread as a failure. It needs a built binary (see the design's seam table).
+
+test "display_env_scoped_to_restore_wave" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let names: Vec<str> = ["wave-a", "wave-b"]
+        let m: SessionManager = seeded_restore_manager(rig, names.view_of())
+        let wave: Vec<(str, str)> = [("DISPLAY", ":99-wave"), ("WAYLAND_DISPLAY", "wayland-wave")]
+        let done: Result<(), amber.Error> = try m.restore_wave(wave.view_of())
+        assert done is .Ok(_)
+        for i in 0..names.len() {
+            m.await_output(names[i], "DISPLAY=:99-wave READY")
+        }
+        // A create after the wave asks again and must not inherit it.
+        assert m.make("later-one", "/tmp", .Shell)
+        m.await_output("later-one", "READY")
+        let later: Vec<u8> = m.on_pane("later-one", { p => p.scrollback() })
+        assert !holds_bytes(later.view_of(), std.bytes.of_str(":99-wave").view_of())
+        for i in 0..names.len() {
+            assert removed(m, names[i])
+        }
+        assert removed(m, "later-one")
+        m.close()
+        rig.finish()
+    }
+}
+
+test "hook_command_quotes_executable_paths_with_spaces" {
+    assert hook_command("C:\\Users\\Ada Lovelace\\amber.exe") == "\"C:\\Users\\Ada Lovelace\\amber.exe\" hook"
+    assert hook_command("/usr/local/bin/amber") == "/usr/local/bin/amber hook"
+}

@@ -1,0 +1,322 @@
+namespace amber.manager
+
+fn fake_cgroups(cg: str, cpu: bool) -> amber.cgroup.CgroupManager needs { std.sys.Fs } {
+    if cpu {
+        let groups: Result<amber.cgroup.CgroupManager, amber.cgroup.Error> = try amber.cgroup.CgroupManager.test_root_with_cpu(cg)
+        match move groups {
+            .Ok(c) => move c,
+            .Err(_) => { assert false }
+        }
+    } else {
+        let groups: Result<amber.cgroup.CgroupManager, amber.cgroup.Error> = try amber.cgroup.CgroupManager.test_root(cg)
+        match move groups {
+            .Ok(c) => move c,
+            .Err(_) => { assert false }
+        }
+    }
+}
+
+fn cgroup_rig(rig: Rig, cg: str, cpu: bool) -> SessionManager needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    make_dir(cg)
+    make_dir(rig.path("state"))
+    let cgroups: amber.cgroup.CgroupManager = fake_cgroups(cg, cpu)
+    let made: Result<SessionManager, amber.Error> = try SessionManager.new_with_cgroups(rig.path("state"), amber.state.Config.default(), move cgroups)
+    match move made {
+        .Ok(m) => rig.attach(move m).with_test_shell(rig.script("shell.sh", "printf 'READY\\n'\nexec /bin/sh")),
+        .Err(_) => { assert false }
+    }
+}
+
+fn reap(m: SessionManager) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, std.sys.Random, amber.cgroup.Sys } {
+    let done: Result<Vec<str>, amber.Error> = try m.reap()
+    match done {
+        .Ok(names) => names.clone(),
+        .Err(_) => { assert false }
+    }
+}
+
+fn focus(m: SessionManager, name: str) -> Option<bool> needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Random, amber.host.Native, amber.cgroup.Sys } {
+    let done: Result<bool, amber.Error> = try m.focus_session(name)
+    match done {
+        .Ok(changed) => .Some(changed),
+        .Err(_) => .None,
+    }
+}
+
+fn stored_slot(m: SessionManager, name: str) -> u32 needs { std.sys.Fs } {
+    m.meta_named(name).slot
+}
+
+fn kill_and_wait(m: SessionManager, name: str) needs { std.os.Libc, std.sys.Fs } {
+    m.on_pane(name, { p =>
+        let killed: Result<(), amber.Error> = try p.kill()
+        assert killed is .Ok(_)
+        assert p.wait_for_exit(10_000)
+    })
+}
+
+test "create_stores_absolute_cwd_for_relative_input" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        assert m.make("amber-1-1-0-a", ".", .Shell)
+        let cwd: str = infos_of(m)[0].cwd.clone()
+        let home: str = match std.sys.Env.var("HOME") {
+            .Some(value) => value,
+            .None => "",
+        }
+        assert cwd == home
+        assert cwd.starts_with("/")
+        m.close()
+        rig.finish()
+    }
+}
+
+test "reap_and_remove_clear_session_cgroups" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let cg: str = rig.path("cg")
+        let m: SessionManager = cgroup_rig(rig, cg, false)
+        assert m.make("removed", "/tmp", .Shell)
+        let gone: u32 = stored_slot(m, "removed")
+        assert path_exists("$cg/session-$gone")
+        assert removed(m, "removed")
+        assert !path_exists("$cg/session-$gone")
+        assert m.make("dies", "/tmp", .Shell)
+        assert m.make("lives", "/tmp", .Shell)
+        let dead: u32 = stored_slot(m, "dies")
+        assert m.send("dies", "exit\n")
+        m.await_dead("dies", 10_000)
+        assert reap(m) == ["dies"]
+        assert m.names() == ["lives"]
+        assert !path_exists(rig.path("state/sessions/dies.json"))
+        assert path_exists(rig.path("state/sessions/lives.json"))
+        assert !path_exists("$cg/session-$dead")
+        m.close()
+        rig.finish()
+    }
+}
+
+test "cpu_weight_failures_do_not_block_session_create_or_focus" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let cg: str = rig.path("cg")
+        let m: SessionManager = cgroup_rig(rig, cg, true)
+        assert m.make("background", "/tmp", .Shell)
+        assert m.make("foreground", "/tmp", .Shell)
+        assert file_text("$cg/session-1/cpu.weight") == "100"
+        assert focus(m, "foreground") == .Some(false)
+        assert file_text("$cg/session-2/cpu.weight") == "1000"
+        let gone = try std.sys.Fs.remove("$cg/session-2/cpu.weight")
+        assert gone is .Ok(_)
+        assert focus(m, "background").is_some()
+        assert m.foreground_slot() == 1
+        assert removed(m, "background")
+        assert removed(m, "foreground")
+        m.close()
+        rig.finish()
+    }
+}
+
+fn gate_log(gate: std.sync.Shared<Gate>) -> Vec<str> {
+    std.sync.Shared.with(gate, { g => g.log.with { mut log => log.clone() } })
+}
+
+struct Job {
+    m: std.sync.Shared<SessionManager>
+    name: str
+}
+
+fn run_focus(move job: Job) -> bool needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } {
+    let Job { m, name } = move job
+    let done: bool = std.sync.Shared.with(m, { manager =>
+        let focused: Result<bool, amber.Error> = try manager.focus_session(name)
+        focused is .Ok(false)
+    })
+    std.sync.Shared.release_with(move m) { move manager => manager.close() }
+    done
+}
+
+fn start_focus(m: std.sync.Shared<SessionManager>, name: str, mut threads: Vec<std.sys.Thread<bool>>) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys , std.sys.Threads } {
+    let job = Job { m: m.share(), name: name.clone() }
+    match std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, { move j => run_focus(move j) }) {
+        .Ok(thread) => threads.push_linear(move thread),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            assert false
+            let Job { m: held, name: unused } = move arg
+            std.sync.Shared.release_with(move held) { move manager => manager.close() }
+        }
+    }
+}
+
+test "concurrent_focus_reconciliation_uses_latest_slot_without_holding_transition_lock" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let cg: str = rig.path("cg")
+        let gate = std.sync.Shared.new(Gate {
+            log: std.sync.Mutex.new(Vec.new()),
+            blocked: std.sync.Atomic.new(false),
+            open: std.sync.WaitFlag.new(),
+            clear: ["$cg/session-1/cpu.weight", "$cg/session-2/cpu.weight"],
+        })
+        let m: SessionManager = cgroup_rig(rig, cg, true).with_cpu_gate(gate.share())
+        assert m.make("first", rig.dir(), .Shell)
+        assert m.make("second", rig.dir(), .Shell)
+        std.sync.Shared.with(gate, { g =>
+            g.log.with { mut log => log.clear() }
+            g.blocked.store(true, .SeqCst)
+        })
+        let shared = std.sync.Shared.new(move m)
+        let threads = Vec.new_linear<std.sys.Thread<bool>>()
+        start_focus(shared, "first", mut threads)
+        let waited = std.time.Timer.start()
+        while gate_log(gate).is_empty() {
+            assert waited.elapsed_ns() < 5_000_000_000u64
+            amber.real_pause(std.time.millis(10))
+        }
+        // The pass is stopped at its start. The pane's transition lock must be
+        // free: input to it goes through at once.
+        let input = std.time.Timer.start()
+        std.sync.Shared.with(shared, { manager => assert manager.send("first", "x\n") })
+        assert input.elapsed_ns() < 4_000_000_000u64
+        start_focus(shared, "second", mut threads)
+        amber.real_pause(std.time.millis(500))
+        std.sync.Shared.with(gate, { g =>
+            g.blocked.store(false, .SeqCst)
+            g.open.notify_all()
+        })
+        threads.drain_with { move thread => assert thread.join() }
+        std.sync.Shared.with(shared, { manager =>
+            assert manager.foreground_slot() == 2
+            assert gate_log(gate) == ["Start 1", "Finish 1", "Start 2", "Finish 2"]
+            assert file_text("$cg/session-1/cpu.weight") == "100"
+            assert file_text("$cg/session-2/cpu.weight") == "1000"
+            assert removed(manager, "first")
+            assert removed(manager, "second")
+        })
+        std.sync.Shared.release_with(move shared) { move manager => manager.close() }
+        release_gate(move gate)
+        rig.finish()
+    }
+}
+
+test "repeated_input_on_the_foreground_slot_skips_cpu_reconciliation" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let cg: str = rig.path("cg")
+        let gate = std.sync.Shared.new(Gate {
+            log: std.sync.Mutex.new(Vec.new()),
+            blocked: std.sync.Atomic.new(false),
+            open: std.sync.WaitFlag.new(),
+            clear: [],
+        })
+        let m: SessionManager = cgroup_rig(rig, cg, true).with_cpu_gate(gate.share())
+        assert m.make("foreground", rig.dir(), .Shell)
+        assert focus(m, "foreground") == .Some(false)
+        std.sync.Shared.with(gate, { g => g.log.with { mut log => log.clear() } })
+        for input in ["one\n", "two\n", "three\n"] {
+            assert m.send("foreground", input)
+        }
+        assert gate_log(gate).is_empty()
+        m.close()
+        release_gate(move gate)
+        rig.finish()
+    }
+}
+
+test "reap_returns_successes_while_failed_cleanup_stays_retryable" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let cg: str = rig.path("cg")
+        let m: SessionManager = cgroup_rig(rig, cg, false)
+        for name in ["blocked", "clean"] {
+            assert m.make(name, "/tmp", .Shell)
+        }
+        for name in ["blocked", "clean"] {
+            kill_and_wait(m, name)
+        }
+        let blocked: u32 = stored_slot(m, "blocked")
+        let clean: u32 = stored_slot(m, "clean")
+        let obstruction: str = "$cg/session-$blocked/workload/obstruction"
+        let command = std.sys.command("ln")
+        command.args = ["-s", rig.dir(), obstruction.clone()]
+        let linked: Option<std.sys.Output> = try std.sys.Process.run(command)
+        assert linked.is_some()
+        assert reap(m) == ["clean"]
+        assert m.names() == ["blocked"]
+        assert m.record_exists("blocked")
+        assert path_exists("$cg/session-$blocked")
+        assert !path_exists("$cg/session-$clean")
+        let gone = try std.sys.Fs.remove(obstruction)
+        assert gone is .Ok(_)
+        assert reap(m) == ["blocked"]
+        assert m.names().is_empty()
+        m.close()
+        rig.finish()
+    }
+}
+
+fn set_mode(mode: str, path: str) needs { std.sys.Process } {
+    let command = std.sys.command("chmod")
+    command.args = [mode.clone(), path.clone()]
+    let done: Option<std.sys.Output> = try std.sys.Process.run(command)
+    assert done.is_some()
+}
+
+test "create_allocates_slot_before_spawn_and_rolls_back_cgroup_on_persist_failure" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let cg: str = rig.path("cg")
+        let m: SessionManager = cgroup_rig(rig, cg, false)
+        let state: str = rig.path("state")
+        set_mode("555", state)
+        let made: bool = m.make("orphan", "/tmp", .Shell)
+        set_mode("755", state)
+        assert !made
+        assert m.names().is_empty()
+        assert !path_exists("$state/sessions/orphan.json")
+        assert !path_exists("$cg/session-1")
+        m.close()
+        rig.finish()
+    }
+}
+
+test "missing_shell_is_reaped_without_a_cgroup_leak" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let cg: str = rig.path("cg")
+        let m: SessionManager = cgroup_rig(rig, cg, false).with_test_shell(rig.path("missing-shell"))
+        if m.make("missing", "/tmp", .Shell) {
+            m.await_dead("missing", 5_000)
+            let _ = reap(m)
+        }
+        assert m.names().is_empty()
+        assert !path_exists(rig.path("state/sessions/missing.json"))
+        assert !path_exists("$cg/session-1")
+        m.close()
+        rig.finish()
+    }
+}
+
+// concurrent_creates_get_unique_slots_without_persisted_reservations is not
+// here: `create` needs `std.sys.Env`, which a test thread cannot be given. It
+// needs a thread started by amber.host.
+
+test "restore_reuses_the_persisted_slot" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let cg: str = rig.path("cg")
+        let first: SessionManager = cgroup_rig(rig, cg, false)
+        assert first.make("restored", "/tmp", .Shell)
+        let slot: u32 = stored_slot(first, "restored")
+        assert snap(first) == .None
+        first.close()
+        let m: SessionManager = cgroup_rig(rig, cg, false)
+        assert restored(m)
+        assert stored_slot(m, "restored") == slot
+        assert path_exists("$cg/session-$slot")
+        m.close()
+        rig.finish()
+    }
+}

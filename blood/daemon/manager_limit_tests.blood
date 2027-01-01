@@ -1,0 +1,245 @@
+namespace amber.manager
+
+fn workload_max(rig: Rig, slot: u32) -> str needs { std.sys.Fs } {
+    std.text.trim(file_text(rig.path("cg/session-$slot/workload/memory.max")))
+}
+
+fn default_limit_kb() -> u64 needs { std.sys.Fs, std.os.Libc } {
+    let .Some(total) = amber.procinfo.total_memory_kb() else {
+        assert false
+    }
+    amber.pane_limit.default_pane_max_kb(total)
+}
+
+fn info_of(m: SessionManager, name: str) -> amber.proto.SessionInfo needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let infos: Vec<amber.proto.SessionInfo> = infos_of(m)
+    for i in 0..infos.len() {
+        if infos[i].name == name {
+            return infos[i].clone()
+        }
+    }
+    assert false
+}
+
+fn limit_events(m: SessionManager, event: str) -> u64 needs { std.sys.Fs } {
+    let listed: Result<Vec<amber.proto.RecoveryEvent>, amber.Error> = try m.recovery_events(100)
+    let count: u64 = 0
+    match listed {
+        .Ok(events) => {
+            for i in 0..events.len() {
+                if events[i].event == event {
+                    assert events[i].level == "warning"
+                    count = count + 1
+                }
+            }
+        }
+        .Err(_) => assert false
+    }
+    count
+}
+
+fn set_limit(m: SessionManager, name: str, mb: Option<u64>) -> Result<amber.proto.SessionInfo, str> needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio } {
+    let done: Result<amber.proto.SessionInfo, amber.Error> = try m.set_pane_memory_limit(name, mb)
+    match move done {
+        .Ok(info) => .Ok(move info),
+        .Err(error) => .Err("$error"),
+    }
+}
+
+fn limited(m: SessionManager, name: str, mb: Option<u64>) -> amber.proto.SessionInfo needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio } {
+    match set_limit(m, name, mb) {
+        .Ok(info) => info.clone(),
+        .Err(_) => { assert false }
+    }
+}
+
+fn forget_group(rig: Rig, slot: u32) needs { std.sys.Fs } {
+    let gone = try std.sys.Fs.remove_tree(rig.path("cg/session-$slot"))
+    assert gone is .Ok(_)
+}
+
+fn kill_pane(m: SessionManager, name: str) needs { std.os.Libc, std.sys.Fs } {
+    m.on_pane(name, { p =>
+        let killed: Result<(), amber.Error> = try p.kill()
+        assert killed is .Ok(_)
+    })
+}
+
+test "every_way_of_starting_a_pane_applies_its_limit" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let expected: str = "${default_limit_kb() * 1024}"
+        let first: SessionManager = grouped(rig)
+        assert first.make("amber-1-1-0-lim", rig.dir(), .Claude)
+        let slot: u32 = stored_slot(first, "amber-1-1-0-lim")
+        assert workload_max(rig, slot) == expected
+        let info: amber.proto.SessionInfo = info_of(first, "amber-1-1-0-lim")
+        assert info.memory_limit_kb == default_limit_kb()
+        assert !info.memory_limit_custom
+        kill_pane(first, "amber-1-1-0-lim")
+        first.close()
+        // A fresh group starts without a limit, as after a reboot.
+        forget_group(rig, slot)
+        let m: SessionManager = grouped(rig)
+        assert restored(m)
+        assert workload_max(rig, slot) == expected
+        assert rename(m, "amber-1-1-0-lim", "amber-1-2-0-lim").is_some()
+        assert workload_max(rig, slot) == expected
+        write_text_file(rig.path(".fail-restore"), "")
+        assert rename(m, "amber-1-2-0-lim", "amber-1-3-0-lim").is_none()
+        assert workload_max(rig, slot) == expected
+        assert info_of(m, "amber-1-2-0-lim").memory_limit_kb == default_limit_kb()
+        assert removed(m, "amber-1-2-0-lim")
+        m.close()
+        rig.finish()
+    }
+}
+
+test "a_custom_limit_survives_rename_and_restart_and_default_clears_it" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let three_gib: str = "3221225472"
+        let first: SessionManager = grouped(rig)
+        assert first.make("amber-1-1-0-own", rig.dir(), .Shell)
+        let slot: u32 = stored_slot(first, "amber-1-1-0-own")
+        let updated: u64 = first.meta_named("amber-1-1-0-own").updated
+        let info: amber.proto.SessionInfo = limited(first, "amber-1-1-0-own", .Some(3072))
+        assert info.memory_limit_kb == 3 * 1024 * 1024
+        assert info.memory_limit_custom
+        assert info.updated == updated
+        assert workload_max(rig, slot) == three_gib
+        let .Some(renamed) = rename(first, "amber-1-1-0-own", "amber-1-2-0-own") else {
+            assert false
+        }
+        assert renamed.memory_limit_kb == 3 * 1024 * 1024
+        assert renamed.memory_limit_custom
+        kill_pane(first, "amber-1-2-0-own")
+        first.close()
+        forget_group(rig, slot)
+        let m: SessionManager = grouped(rig)
+        assert restored(m)
+        assert workload_max(rig, slot) == three_gib
+        assert info_of(m, "amber-1-2-0-own").memory_limit_custom
+        let cleared: amber.proto.SessionInfo = limited(m, "amber-1-2-0-own", .None)
+        assert !cleared.memory_limit_custom
+        assert cleared.memory_limit_kb == default_limit_kb()
+        assert workload_max(rig, slot) == "${default_limit_kb() * 1024}"
+        assert removed(m, "amber-1-2-0-own")
+        m.close()
+        rig.finish()
+    }
+}
+
+test "lowering_below_current_use_is_refused_and_changes_nothing" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = grouped(rig)
+        let name: str = "amber-1-1-0-low"
+        assert m.make(name, rig.dir(), .Shell)
+        let slot: u32 = stored_slot(m, name)
+        let before: str = workload_max(rig, slot)
+        write_text_file(rig.path("cg/session-$slot/workload/memory.current"), "3221225472\n")
+        match set_limit(m, name, .Some(2048)) {
+            .Ok(_) => assert false
+            .Err(error) => assert error.contains("3.0 GiB"),
+        }
+        assert workload_max(rig, slot) == before
+        assert m.meta_named(name).memory_limit_mb == .None
+        assert set_limit(m, "amber-1-1-9-none", .Some(2048)) is .Err(_)
+        assert removed(m, name)
+        m.close()
+        rig.finish()
+    }
+}
+
+test "an_unwritable_limit_never_blocks_the_pane" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = grouped(rig)
+        for slot in ["1", "2", "3"] {
+            write_text_file(rig.path("cg/.no-limit-$slot"), "")
+            let name: str = "amber-1-1-$slot-nol"
+            assert m.make(name, rig.dir(), .Shell)
+            assert info_of(m, name).memory_limit_kb == 0
+        }
+        assert limit_events(m, "memory.limit_unavailable") == 1
+        for slot in ["1", "2", "3"] {
+            assert removed(m, "amber-1-1-$slot-nol")
+        }
+        m.close()
+        rig.finish()
+    }
+}
+
+fn uses(rig: Rig, slot: u32, bytes: u64) needs { std.sys.Fs } {
+    write_text_file(rig.path("cg/session-$slot/workload/memory.current"), "$bytes\n")
+}
+
+test "a_lower_default_waits_for_panes_that_use_more" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = grouped(rig)
+        for name in ["amber-1-1-0-big", "amber-1-1-1-small"] {
+            assert m.make(name, rig.dir(), .Shell)
+        }
+        let before: str = workload_max(rig, 1)
+        uses(rig, 1, 3u64 * 1073741824u64)
+        uses(rig, 2, 1073741824u64)
+        let loaded: Result<amber.state.Config, amber.Error> = try m.store.load_config()
+        let config: amber.state.Config = match move loaded {
+            .Ok(c) => move c,
+            .Err(_) => { assert false }
+        }
+        config.memory.pane_max_mb = .Some(2048)
+        let saved: Result<(), amber.Error> = try m.store.save_config(config)
+        assert saved is .Ok(_)
+        for i in 0..3 {
+            m.reload_memory_settings()
+            assert workload_max(rig, 1) == before
+            assert info_of(m, "amber-1-1-0-big").memory_limit_kb == default_limit_kb()
+            assert workload_max(rig, 2) == "2147483648"
+            assert limit_events(m, "memory.limit_waiting") == 1
+        }
+        uses(rig, 1, 1073741824u64)
+        m.reload_memory_settings()
+        assert workload_max(rig, 1) == "2147483648"
+        assert info_of(m, "amber-1-1-0-big").memory_limit_kb == 2097152
+        // Switching limits on again is no different.
+        let off: amber.state.MemoryConfig = amber.state.Config.default().memory
+        off.pane_limit = false
+        m.reapply_pane_limits(off)
+        uses(rig, 1, 3u64 * 1073741824u64)
+        m.reapply_pane_limits(config.memory)
+        assert workload_max(rig, 1) == "max"
+        assert limit_events(m, "memory.limit_waiting") == 2
+        assert removed(m, "amber-1-1-0-big")
+        assert removed(m, "amber-1-1-1-small")
+        m.close()
+        rig.finish()
+    }
+}
+
+test "turning_pane_limits_off_writes_max_everywhere" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = grouped(rig)
+        assert m.make("amber-1-1-0-one", rig.dir(), .Shell)
+        assert m.make("amber-1-1-1-two", rig.dir(), .Shell)
+        let _ = limited(m, "amber-1-1-1-two", .Some(3072))
+        let on: amber.state.MemoryConfig = amber.state.Config.default().memory
+        let off: amber.state.MemoryConfig = on
+        off.pane_limit = false
+        m.reapply_pane_limits(off)
+        assert workload_max(rig, 1) == "max"
+        assert info_of(m, "amber-1-1-0-one").memory_limit_kb == 0
+        assert workload_max(rig, 2) == "max"
+        assert info_of(m, "amber-1-1-1-two").memory_limit_kb == 0
+        m.reapply_pane_limits(on)
+        assert workload_max(rig, 1) == "${default_limit_kb() * 1024}"
+        assert workload_max(rig, 2) == "3221225472"
+        assert removed(m, "amber-1-1-0-one")
+        assert removed(m, "amber-1-1-1-two")
+        m.close()
+        rig.finish()
+    }
+}

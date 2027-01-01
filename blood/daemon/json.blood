@@ -1,0 +1,486 @@
+//! What `serde_json::Value` is to the Rust daemon: read, change and write the
+//! JSON files of other programs. An object is sorted by key bytes with the last
+//! duplicate winning, and numbers come out as serde_json writes them, including
+//! its inexact float parsing (no `float_roundtrip`), so that a file Blood
+//! rewrites is byte for byte the file Rust would write.
+namespace amber.json
+
+pub enum Value {
+    Null
+    Bool { v: bool }
+    /// The text serde_json would write for the number.
+    Number { text: str }
+    Str { v: str }
+    List { items: Vec<Value> }
+    Object { members: std.BTreeMap<str, Value> }
+}
+
+/// serde_json refuses the 128th open array or object.
+priv const MAX_NEST: u64 = 127
+
+priv const I32_MAX: i64 = 2147483647
+
+priv fn bad(what: str, at: u64) -> amber.Error {
+    amber.Error { message: "$what at byte $at" }
+}
+
+pub fn object() -> Value {
+    .Object { members: std.BTreeMap.new<str, Value>() }
+}
+
+pub fn string(s: str) -> Value {
+    .Str { v: s.clone() }
+}
+
+/// The member `key`, when `v` is an object that has it.
+pub fn Value.get(v: Value, key: str) -> Option<Value> {
+    match v {
+        .Object { members } => members.get_cloned(key.clone()),
+        _ => .None,
+    }
+}
+
+pub fn Value.as_str(v: Value) -> Option<str> {
+    match v {
+        .Str { v: s } => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+/// Only a number serde_json holds as `u64`: never a float or a negative one.
+pub fn Value.as_u64(v: Value) -> Option<u64> {
+    match v {
+        .Number { text } => {
+            let n: Option<u64> = try std.num.parse_u64(text)
+            n
+        }
+        _ => .None,
+    }
+}
+
+pub fn Value.as_bool(v: Value) -> Option<bool> {
+    match v {
+        .Bool { v: b } => .Some(b),
+        _ => .None,
+    }
+}
+
+pub fn Value.is_object(v: Value) -> bool {
+    match v {
+        .Object { .. } => true,
+        _ => false,
+    }
+}
+
+// ---- reading ---------------------------------------------------------------
+
+/// The byte at `at`, or 0 past the end (0 is never valid JSON).
+priv fn peek(b: [u8], at: u64) -> u8 {
+    if at < b.len() { b[at] } else { 0 }
+}
+
+priv fn skip_space(b: [u8], mut at: u64) {
+    while at < b.len() {
+        let c = b[at]
+        if c != ' ' && c != '\n' && c != '\t' && c != '\r' {
+            return
+        }
+        at += 1
+    }
+}
+
+priv fn hex_digit(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' {
+        .Some((c - '0').to_u32())
+    } else if c >= 'a' && c <= 'f' {
+        .Some((c - 'a').to_u32() + 10)
+    } else if c >= 'A' && c <= 'F' {
+        .Some((c - 'A').to_u32() + 10)
+    } else {
+        .None
+    }
+}
+
+priv fn hex4(b: [u8], mut at: u64) -> u32 fails { amber.Error } {
+    let value: u32 = 0
+    for _ in 0..4 {
+        match hex_digit(peek(b, at)) {
+            .Some(d) => value = (value << 4) | d,
+            .None => fail bad("invalid escape", at),
+        }
+        at += 1
+    }
+    value
+}
+
+/// A string, `at` on its opening quote. A lone surrogate is refused, as
+/// serde_json refuses it when it reads into a `String`.
+priv fn read_string(b: [u8], mut at: u64) -> str fails { amber.Error } {
+    if peek(b, at) != '"' {
+        fail bad("expected a string", at)
+    }
+    let start = at
+    at += 1
+    loop {
+        if at >= b.len() {
+            fail bad("EOF while parsing a string", at)
+        }
+        let c = b[at]
+        if c == '"' {
+            at += 1
+            break
+        }
+        if c < 32 {
+            fail bad("control character found while parsing a string", at)
+        }
+        at += 1
+        if c != '\\' {
+            continue
+        }
+        let e = peek(b, at)
+        at += 1
+        if e == 'u' {
+            let first = hex4(b, mut at)?
+            if first >= 0xDC00 && first <= 0xDFFF {
+                fail bad("lone surrogate in hex escape", at)
+            }
+            if first >= 0xD800 && first <= 0xDBFF {
+                if peek(b, at) != '\\' || peek(b, at + 1) != 'u' {
+                    fail bad("unexpected end of hex escape", at)
+                }
+                at += 2
+                let second = hex4(b, mut at)?
+                if second < 0xDC00 || second > 0xDFFF {
+                    fail bad("lone surrogate in hex escape", at)
+                }
+            }
+        } else if e != '"' && e != '\\' && e != '/' && e != 'b' && e != 'f' && e != 'n' && e != 'r' && e != 't' {
+            fail bad("invalid escape", at)
+        }
+    }
+    let from = start
+    std.json.get_str(b, mut from) catch { std.json.Bad { .. } => fail bad("invalid string", start) }
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+/// serde_json's `f64_from_parts`: one multiplication or division, which is not
+/// always the nearest float.
+priv fn from_parts(positive: bool, significand: u64, exponent: i64, at: u64) -> f64 fails { amber.Error } {
+    let f = significand.to_f64()
+    let e = exponent
+    loop {
+        let magnitude: i64 = if e < 0 { 0 - e } else { e }
+        if magnitude <= 308 {
+            let pow = std.num.parse_f64("1e$magnitude") catch { std.Malformed { .. } => fail bad("invalid number", at) }
+            if e >= 0 {
+                f = f * pow
+                if f - f != 0.0 {
+                    fail bad("number out of range", at)
+                }
+            } else {
+                f = f / pow
+            }
+            break
+        }
+        if f == 0.0 {
+            break
+        }
+        if e >= 0 {
+            fail bad("number out of range", at)
+        }
+        f = f / 1e308
+        e += 308
+    }
+    if positive { f } else { -f }
+}
+
+priv fn float_text(f: f64) -> str {
+    std.json.encode(f)
+}
+
+/// Whether `significand * 10 + digit` still fits in a u64.
+priv fn fits(significand: u64, digit: u64) -> bool {
+    significand < 1844674407370955161 || (significand == 1844674407370955161 && digit <= 5)
+}
+
+/// A number, as serde_json reads it into a `Value`.
+priv fn read_number(b: [u8], mut at: u64) -> str fails { amber.Error } {
+    let positive = true
+    if peek(b, at) == '-' {
+        positive = false
+        at += 1
+    }
+    let significand: u64 = 0
+    // Digits of the integer part that no longer fit.
+    let dropped: i64 = 0
+    if peek(b, at) == '0' {
+        at += 1
+        if is_digit(peek(b, at)) {
+            fail bad("invalid number", at)
+        }
+    } else {
+        if !is_digit(peek(b, at)) {
+            fail bad("invalid number", at)
+        }
+        while is_digit(peek(b, at)) {
+            let digit = (peek(b, at) - '0').to_u64()
+            if dropped == 0 && fits(significand, digit) {
+                significand = significand * 10 + digit
+            } else {
+                dropped += 1
+            }
+            at += 1
+        }
+    }
+    let exponent = dropped
+    let float = dropped > 0
+    if peek(b, at) == '.' {
+        float = true
+        at += 1
+        if !is_digit(peek(b, at)) {
+            fail bad("invalid number", at)
+        }
+        // Once a digit does not fit, the rest of the fraction is ignored.
+        let full = false
+        while is_digit(peek(b, at)) {
+            let digit = (peek(b, at) - '0').to_u64()
+            if !full && fits(significand, digit) {
+                significand = significand * 10 + digit
+                exponent -= 1
+            } else {
+                full = true
+            }
+            at += 1
+        }
+    }
+    if peek(b, at) == 'e' || peek(b, at) == 'E' {
+        float = true
+        at += 1
+        let up = true
+        if peek(b, at) == '+' || peek(b, at) == '-' {
+            up = peek(b, at) == '+'
+            at += 1
+        }
+        if !is_digit(peek(b, at)) {
+            fail bad("invalid number", at)
+        }
+        let exp: i64 = 0
+        let huge = false
+        while is_digit(peek(b, at)) {
+            let digit = (peek(b, at) - '0').to_i64()
+            if !huge {
+                exp = exp * 10 + digit
+                huge = exp > I32_MAX
+            }
+            at += 1
+        }
+        if huge {
+            if significand != 0 && up {
+                fail bad("number out of range", at)
+            }
+            return float_text(if positive { 0.0 } else { -0.0 })
+        }
+        exponent = if up { exponent + exp } else { exponent - exp }
+        // serde_json saturates in i32.
+        if exponent > I32_MAX {
+            exponent = I32_MAX
+        }
+        if exponent < 0 - I32_MAX - 1 {
+            exponent = 0 - I32_MAX - 1
+        }
+    }
+    if !float {
+        if positive {
+            return "$significand"
+        }
+        // `-0` and what is below i64 become floats.
+        if significand != 0 && significand <= 9223372036854775808 {
+            return "-$significand"
+        }
+    }
+    float_text(from_parts(positive, significand, exponent, at)?)
+}
+
+priv fn read_word(b: [u8], mut at: u64, word: str) fails { amber.Error } {
+    for i in 0..word.len() {
+        if peek(b, at) != word.byte(i) {
+            fail bad("expected ident", at)
+        }
+        at += 1
+    }
+}
+
+priv fn read_value(b: [u8], mut at: u64, depth: u64) -> Value fails { amber.Error } {
+    skip_space(b, mut at)
+    let c = peek(b, at)
+    if c == '"' {
+        let s = read_string(b, mut at)?
+        return .Str { v: s }
+    }
+    if c == '-' || is_digit(c) {
+        let text = read_number(b, mut at)?
+        return .Number { text: text }
+    }
+    if c == 't' {
+        read_word(b, mut at, "true")?
+        return .Bool { v: true }
+    }
+    if c == 'f' {
+        read_word(b, mut at, "false")?
+        return .Bool { v: false }
+    }
+    if c == 'n' {
+        read_word(b, mut at, "null")?
+        return .Null
+    }
+    if c != '{' && c != '[' {
+        fail bad("expected value", at)
+    }
+    if depth >= MAX_NEST {
+        fail bad("recursion limit exceeded", at)
+    }
+    at += 1
+    skip_space(b, mut at)
+    if c == '[' {
+        let items: Vec<Value> = []
+        if peek(b, at) == ']' {
+            at += 1
+            return .List { items: items }
+        }
+        loop {
+            let item = read_value(b, mut at, depth + 1)?
+            items.push(move item)
+            skip_space(b, mut at)
+            let next = peek(b, at)
+            at += 1
+            if next == ']' {
+                break
+            }
+            if next != ',' {
+                fail bad("expected `,` or `]`", at - 1)
+            }
+        }
+        return .List { items: items }
+    }
+    let members = std.BTreeMap.new<str, Value>()
+    if peek(b, at) == '}' {
+        at += 1
+        return .Object { members: members }
+    }
+    loop {
+        skip_space(b, mut at)
+        let key = read_string(b, mut at)?
+        skip_space(b, mut at)
+        if peek(b, at) != ':' {
+            fail bad("expected `:`", at)
+        }
+        at += 1
+        let value = read_value(b, mut at, depth + 1)?
+        members.insert(move key, move value)
+        skip_space(b, mut at)
+        let next = peek(b, at)
+        at += 1
+        if next == '}' {
+            break
+        }
+        if next != ',' {
+            fail bad("expected `,` or `}`", at - 1)
+        }
+    }
+    .Object { members: members }
+}
+
+/// The whole of `b` as one JSON value, or why it is not one.
+pub fn parse(b: [u8]) -> Value fails { amber.Error } {
+    std.bytes.validate_utf8(b) catch { std.Malformed { at } => fail bad("invalid unicode code point", at) }
+    let at: u64 = 0
+    let value = read_value(b, mut at, 0)?
+    skip_space(b, mut at)
+    if at != b.len() {
+        fail bad("trailing characters", at)
+    }
+    value
+}
+
+pub fn parse_str(text: str) -> Value fails { amber.Error } {
+    let b = std.bytes.of_str(text)
+    parse(b)?
+}
+
+// ---- writing ---------------------------------------------------------------
+
+priv fn newline(mut out: std.bytes.Bytes, pretty: bool, depth: u64) {
+    if !pretty {
+        return
+    }
+    out.push_byte('\n')
+    for _ in 0..depth {
+        out.push_str("  ")
+    }
+}
+
+priv fn write(v: Value, mut out: std.bytes.Bytes, pretty: bool, depth: u64) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool { v: b } => out.push_str(if b { "true" } else { "false" }),
+        .Number { text } => out.push_str(text),
+        .Str { v: s } => std.json.push_str(mut out, s),
+        .List { items } => {
+            out.push_byte('[')
+            let first = true
+            for item in items {
+                if !first {
+                    out.push_byte(',')
+                }
+                first = false
+                newline(mut out, pretty, depth + 1)
+                write(item, mut out, pretty, depth + 1)
+            }
+            if !first {
+                newline(mut out, pretty, depth)
+            }
+            out.push_byte(']')
+        }
+        .Object { members } => {
+            out.push_byte('{')
+            let first = true
+            members.for_each { key, value =>
+                if !first {
+                    out.push_byte(',')
+                }
+                first = false
+                newline(mut out, pretty, depth + 1)
+                std.json.push_str(mut out, key)
+                out.push_byte(':')
+                if pretty {
+                    out.push_byte(' ')
+                }
+                write(value, mut out, pretty, depth + 1)
+            }
+            if !first {
+                newline(mut out, pretty, depth)
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+priv fn render(v: Value, pretty: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    write(v, mut out, pretty, 0)
+    // Every piece written is UTF-8.
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// `serde_json::to_string`.
+pub fn Value.to_compact(v: Value) -> str {
+    render(v, false)
+}
+
+/// `serde_json::to_string_pretty`.
+pub fn Value.to_pretty(v: Value) -> str {
+    render(v, true)
+}

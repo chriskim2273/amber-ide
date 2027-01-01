@@ -1,0 +1,295 @@
+//! What runs inside a pane: which process is the agent (or the shell), and
+//! which job uses the most memory. Pure except for `sample` and `stop`.
+//!
+//! Only program names are ever read, never arguments or environments: those
+//! can hold passwords and end up in notifications and logs.
+//!
+//! Deferred: the macOS `sample` (pane_jobs.rs:73-76, an empty list).
+namespace amber.pane_jobs
+
+/// Trees smaller than this are ordinary helpers, not worth stopping.
+const MIN_JOB_KB: u64 = 262144
+
+const SIGKILL: i32 = 9
+
+/// Kill every process of a job at once. An id that belongs to another process
+/// by now is left alone, and `pty.c` refuses 0, 1 and this program itself.
+pub fn stop(job: JobTree) needs { std.os.Libc, pty.PtySys } {
+    for i in 0..job.pids.len() {
+        let (pid, start_time): (u32, u64) = job.pids[i]
+        if pid <= 1 || pid > 2147483647 {
+            continue
+        }
+        let now: Option<u64> = amber.procinfo.process_start_time(pid)
+        if !(now is .Some(_)) || (now ?? 0) != start_time {
+            continue
+        }
+        let _: i32 = pty.PtySys.kill(pid.to_i64().to_i32(), SIGKILL)
+    }
+}
+
+fn holds(pids: [(u32, u64)], pid: u32, start_time: u64) -> bool {
+    for i in 0..pids.len() {
+        if pids[i].0 == pid && pids[i].1 == start_time {
+            return true
+        }
+    }
+    false
+}
+
+/// The job with everything its processes have started by now.
+pub fn with_new_children(move job: JobTree, members: [JobProcess]) -> JobTree {
+    let parents: Vec<u32> = []
+    for i in 0..members.len() {
+        if holds(job.pids.view_of(), members[i].pid, members[i].start_time) {
+            parents.push(members[i].pid)
+        }
+    }
+    loop {
+        let .Some(parent) = parents.try_pop() else { break }
+        for i in 0..members.len() {
+            if members[i].ppid == parent && !holds(job.pids.view_of(), members[i].pid, members[i].start_time) {
+                job.pids.push((members[i].pid, members[i].start_time))
+                parents.push(members[i].pid)
+            }
+        }
+    }
+    job
+}
+
+/// Look up processes by id. Ones that ended, or are ending, are left out.
+pub fn sample(pids: [u32]) -> Vec<JobProcess> needs { std.os.Libc } {
+    let found: Vec<amber.proc_facts.ProcSample> = amber.proc_facts.sample(pids)
+    let out: Vec<JobProcess> = Vec.with_capacity(found.len())
+    for i in 0..found.len() {
+        out.push(JobProcess {
+            pid: found[i].pid,
+            ppid: found[i].ppid,
+            start_time: found[i].start_time,
+            comm: found[i].name.clone(),
+            rss_kb: found[i].rss_kb,
+        })
+    }
+    out
+}
+
+/// Which job was killed, judging by who is gone since the last look. Linux
+/// doesn't tell ordinary users, so this is only certain when exactly one
+/// process of real size disappeared.
+pub fn killed_job(before: [JobProcess], after: [JobProcess], kills: u64) -> amber.proto.JobInfo {
+    let missing: u64 = 0
+    let largest: Option<u64> = .None
+    for i in 0..before.len() {
+        let there: bool = for j in 0..after.len() {
+            if after[j].pid == before[i].pid && after[j].start_time == before[i].start_time {
+                break true
+            }
+        } else {
+            false
+        }
+        if there {
+            continue
+        }
+        missing += 1
+        if largest is .None || before[i].rss_kb >= before[largest ?? i].rss_kb {
+            largest = .Some(i)
+        }
+    }
+    match largest {
+        .Some(at) => amber.proto.JobInfo {
+            label: before[at].comm.clone(),
+            rss_kb: before[at].rss_kb,
+            certain: kills == 1 && missing == 1 && before[at].rss_kb >= MIN_JOB_KB,
+        },
+        .None => amber.proto.JobInfo { label: "a job", rss_kb: 0, certain: false },
+    }
+}
+
+fn is_agent(comm: str) -> bool {
+    for i in 0..amber.manager.AGENT_PROCESS_NAMES.len() {
+        if amber.manager.AGENT_PROCESS_NAMES[i] == comm {
+            return true
+        }
+    }
+    amber.muse.is_muse_process(comm)
+}
+
+fn find_pid(members: [JobProcess], pid: u32) -> Option<u64> {
+    for i in 0..members.len() {
+        if members[i].pid == pid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn copy_of(members: [JobProcess], at: u64) -> JobProcess {
+    JobProcess {
+        pid: members[at].pid,
+        ppid: members[at].ppid,
+        start_time: members[at].start_time,
+        comm: members[at].comm.clone(),
+        rss_kb: members[at].rss_kb,
+    }
+}
+
+/// The process a pane exists for, which must outlive its jobs.
+///
+/// In an agent pane that is the agent `amber run` started. In a shell pane it
+/// is the shell, or the agent the user started in it.
+pub fn principal_pid(session_pid: u32, members: [JobProcess]) -> Option<u32> {
+    if find_pid(members, session_pid) is .Some(_) {
+        return .Some(agent_below(session_pid, members) ?? session_pid)
+    }
+    match supervised_agent(session_pid, members) {
+        .Some(agent) => .Some(agent.pid),
+        .None => .None,
+    }
+}
+
+/// The agent `amber run` started, which it will start again if it dies.
+/// `None` in a shell pane.
+///
+/// `amber run` itself lives outside the workload. A process whose parent is
+/// elsewhere for any other reason lost its parent: it's a job, not the agent.
+pub fn supervised_agent(session_pid: u32, members: [JobProcess]) -> Option<JobProcess> {
+    if find_pid(members, session_pid) is .Some(_) {
+        return .None
+    }
+    let child: Option<u64> = .None
+    for i in 0..members.len() {
+        if members[i].ppid == session_pid {
+            child = .Some(i)
+            break
+        }
+    }
+    let .Some(at) = child else { return .None }
+    if is_agent(members[at].comm) {
+        return .Some(copy_of(members, at))
+    }
+    // Some agents are installed as a small script that starts the real one.
+    let below: Option<u32> = agent_below(members[at].pid, members)
+    if below is .Some(pid) {
+        if find_pid(members, pid) is .Some(real) {
+            return .Some(copy_of(members, real))
+        }
+    }
+    .Some(copy_of(members, at))
+}
+
+fn agent_below(pid: u32, members: [JobProcess]) -> Option<u32> {
+    let table: Vec<amber.procinfo.ProcEntry> = Vec.with_capacity(members.len())
+    for i in 0..members.len() {
+        table.push(amber.procinfo.ProcEntry {
+            pid: members[i].pid,
+            ppid: members[i].ppid,
+            comm: members[i].comm.clone(),
+            rss_kb: members[i].rss_kb,
+        })
+    }
+    match amber.procinfo.nearest_matching_descendant(table.view_of(), pid, { comm => is_agent(comm) }) {
+        .Some(found) => .Some(found.0),
+        .None => .None,
+    }
+}
+
+fn parents_of(members: [JobProcess]) -> Map<u32, u32> {
+    let parents: Map<u32, u32> = Map.with_capacity(members.len())
+    for i in 0..members.len() {
+        let _ = parents.insert(members[i].pid, members[i].ppid)
+    }
+    parents
+}
+
+/// The principal and whatever it runs under inside the pane, such as the shell
+/// an agent was started from. Ending any of these ends the principal.
+fn core_pids(principal: u32, members: [JobProcess]) -> Set<u32> {
+    let parents: Map<u32, u32> = parents_of(members)
+    let core: Set<u32> = Set.new()
+    let _ = core.insert(principal)
+    let current: u32 = principal
+    loop {
+        let .Some(parent) = parents.lookup(current) else { break }
+        if !parents.contains(parent) || core.contains(parent) {
+            break
+        }
+        let _ = core.insert(parent)
+        current = parent
+    }
+    core
+}
+
+/// Every process in the pane that isn't the principal or above it.
+pub fn jobs(principal: u32, members: [JobProcess]) -> Vec<JobProcess> {
+    let core: Set<u32> = core_pids(principal, members)
+    let out: Vec<JobProcess> = []
+    for i in 0..members.len() {
+        if !core.contains(members[i].pid) {
+            out.push(copy_of(members, i))
+        }
+    }
+    out
+}
+
+/// A tree starts where the parent is not itself a job. `None` in a cycle.
+fn root_of(parents: Map<u32, u32>, pid: u32) -> Option<u32> {
+    let seen: Set<u32> = Set.new()
+    let _ = seen.insert(pid)
+    let current: u32 = pid
+    loop {
+        let .Some(parent) = parents.lookup(current) else { break }
+        if !parents.contains(parent) {
+            return .Some(current)
+        }
+        if seen.contains(parent) {
+            return .None
+        }
+        let _ = seen.insert(parent)
+        current = parent
+    }
+    .None
+}
+
+/// The job using the most memory, as a whole tree, named after its largest
+/// process. `None` when nothing is big enough to be worth stopping.
+pub fn biggest_job(principal: u32, members: [JobProcess]) -> Option<JobTree> {
+    let found: Vec<JobProcess> = jobs(principal, members)
+    let parents: Map<u32, u32> = parents_of(found.view_of())
+    let roots: Vec<u32> = []
+    let labels: Vec<u64> = []
+    let sizes: Vec<u64> = []
+    let trees: Map<u32, u64> = Map.with_capacity(found.len())
+    for i in 0..found.len() {
+        let .Some(root) = root_of(parents, found[i].pid) else { continue }
+        match trees.lookup(root) {
+            .Some(at) => {
+                sizes[at] = sizes[at].saturating_add(found[i].rss_kb)
+                if found[i].rss_kb >= found[labels[at]].rss_kb {
+                    labels[at] = i
+                }
+            },
+            .None => {
+                let _ = trees.insert(root, roots.len())
+                roots.push(root)
+                labels.push(i)
+                sizes.push(found[i].rss_kb)
+            },
+        }
+    }
+    let best: Option<u64> = .None
+    for at in 0..roots.len() {
+        if sizes[at] >= MIN_JOB_KB && (best is .None || sizes[at] >= sizes[best ?? at]) {
+            best = .Some(at)
+        }
+    }
+    let .Some(at) = best else { return .None }
+    let pids: Vec<(u32, u64)> = []
+    for i in 0..found.len() {
+        if root_of(parents, found[i].pid) is .Some(root) {
+            if root == roots[at] {
+                pids.push((found[i].pid, found[i].start_time))
+            }
+        }
+    }
+    .Some(JobTree { label: found[labels[at]].comm.clone(), rss_kb: sizes[at], pids: pids })
+}

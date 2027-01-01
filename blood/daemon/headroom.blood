@@ -1,0 +1,393 @@
+/// Decides when the machine is so short of memory that a pane must be paused,
+/// and which one. Pure: the caller supplies the time and the measurements and
+/// carries out the decision.
+///
+/// What counts is who is *growing*. A pane that holds a lot but stands still
+/// isn't what is about to take the machine down.
+///
+/// Arithmetic wraps where the Rust release build wraps, so nothing here traps.
+namespace amber.headroom
+
+/// Growth is judged over each of these, so that neither a burst nor a slow leak
+/// is missed.
+const SHORT_WINDOW_MS: u64 = 3_000
+const LONG_WINDOW_MS: u64 = 30_000
+/// Less growth than this within a window is normal work, as long as there is
+/// enough left for it: see [[min_growth_kb]].
+const MIN_GROWTH_KB: u64 = 262_144
+const PAUSE_GAP_MS: u64 = 2_000
+const RESUME_GAP_MS: u64 = 2_000
+/// How long memory has to stay above the clear line before panes resume.
+const CLEAR_FOR_MS: u64 = 10_000
+const CONTINUE_PROTECTS_MS: u64 = 60_000
+const OUTSIDE_NOTICE_GAP_MS: u64 = 60_000
+const AUTO_RESUMES: u64 = 3
+const AUTO_RESUME_WINDOW_MS: u64 = 600_000
+/// Look four times a second below this share of free memory.
+const WATCHFUL_BELOW_PCT: u64 = 25
+/// Enough for the long window at that pace.
+const RING_LEN: u64 = 128
+
+@derive(Copy, std.Eq, std.Show)
+pub struct HostMemory {
+    pub total_kb: u64
+    pub available_kb: u64
+}
+
+pub fn parse_meminfo(body: str) -> Option<HostMemory> {
+    let .Some(total_kb) = amber.procinfo.parse_meminfo_kb(body, "MemTotal") else { return .None }
+    if total_kb == 0 {
+        return .None
+    }
+    let .Some(available_kb) = amber.procinfo.parse_meminfo_kb(body, "MemAvailable") else { return .None }
+    .Some(HostMemory { total_kb, available_kb })
+}
+
+@overflow(wrap)
+fn HostMemory.is_below(host: HostMemory, percent: u64) -> bool {
+    host.available_kb * 100 < host.total_kb * percent
+}
+
+@derive(Copy)
+pub struct PaneSample {
+    pub slot: u32
+    /// Memory that only goes away when the pane gives it up, in RAM or swap.
+    /// Cached files don't belong here.
+    pub private_kb: u64
+    pub paused: bool
+    /// The user said to leave this pane alone.
+    pub protected: bool
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum GuardAction {
+    None,
+    Pause { slot: u32, grew_kb: u64, over_ms: u64 }
+    Resume { slot: u32 }
+    /// Memory is running out because of something outside Amber.
+    Outside,
+}
+
+/// How much growth within a window calls for a pause. An eighth of what is left
+/// in half a minute means that nothing is left in four.
+fn min_growth_kb(available_kb: u64) -> u64 {
+    std.num.min(MIN_GROWTH_KB, available_kb / 8)
+}
+
+@derive(Copy)
+struct Point {
+    at: u64
+    kb: u64
+}
+
+/// The last half minute of one figure.
+struct Ring {
+    points: Vec<Point>
+    /// Where the oldest point is once the ring is full.
+    oldest: u64
+}
+
+fn Ring.new() -> Ring {
+    Ring { points: Vec.with_capacity(RING_LEN), oldest: 0 }
+}
+
+fn Ring.push(mut r: Ring, now_ms: u64, kb: u64) {
+    if r.points.len() < RING_LEN {
+        r.points.push(Point { at: now_ms, kb })
+    } else {
+        r.points[r.oldest] = Point { at: now_ms, kb }
+        r.oldest = (r.oldest + 1) % RING_LEN
+    }
+}
+
+/// How much the figure rose since the first sample at or after `since_ms`, and
+/// over how long.
+@overflow(wrap)
+fn Ring.rise_since(r: Ring, since_ms: u64) -> (i64, u64) {
+    let len = r.points.len()
+    for i in 0..len {
+        let first = r.points[(r.oldest + i) % len]
+        if first.at >= since_ms {
+            let last = r.points[(r.oldest + len - 1) % len]
+            return (std.u64.cast_signed(last.kb) - std.u64.cast_signed(first.kb), last.at - first.at)
+        }
+    }
+    (0, 0)
+}
+
+struct Pane {
+    slot: u32
+    private: Ring
+    paused: bool
+    protected_until_ms: u64
+    auto_resumes: Vec<u64>
+    /// Resumed by itself too often: only the user can continue it.
+    waits_for_user: bool
+}
+
+pub struct HeadroomGuard {
+    priv pause_below_pct: u64
+    priv clear_above_pct: u64
+    priv available: Ring
+    priv panes: Vec<Pane>
+    priv last_pause_ms: Option<u64>
+    priv last_resume_ms: Option<u64>
+    priv last_outside_ms: Option<u64>
+    priv clear_since_ms: Option<u64>
+}
+
+pub fn HeadroomGuard.new(pause_below_pct: u8, clear_above_pct: u8) -> HeadroomGuard {
+    HeadroomGuard {
+        pause_below_pct: pause_below_pct.to_u64(),
+        clear_above_pct: clear_above_pct.to_u64(),
+        available: Ring.new(),
+        panes: [],
+        last_pause_ms: .None,
+        last_resume_ms: .None,
+        last_outside_ms: .None,
+        clear_since_ms: .None,
+    }
+}
+
+pub fn HeadroomGuard.poll_interval(g: HeadroomGuard, host: HostMemory) -> std.time.Duration {
+    if host.is_below(WATCHFUL_BELOW_PCT) {
+        std.time.millis(250i64)
+    } else {
+        std.time.seconds(1i64)
+    }
+}
+
+fn HeadroomGuard.index_of(g: HeadroomGuard, slot: u32) -> Option<u64> {
+    for i in 0..g.panes.len() {
+        if g.panes[i].slot == slot {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn HeadroomGuard.tick(mut g: HeadroomGuard, now_ms: u64, host: HostMemory, panes: [PaneSample]) -> GuardAction {
+    g.available.push(now_ms, host.available_kb)
+    for sample in panes {
+        let i: u64 = g.panes.len()
+        if g.index_of(sample.slot) is .Some(known) {
+            i = known
+        } else {
+            g.panes.push(Pane {
+                slot: sample.slot,
+                private: Ring.new(),
+                paused: false,
+                protected_until_ms: 0,
+                auto_resumes: [],
+                waits_for_user: false,
+            })
+        }
+        g.panes[i].private.push(now_ms, sample.private_kb)
+        g.panes[i].paused = sample.paused
+        if !sample.paused {
+            g.panes[i].waits_for_user = false
+        }
+    }
+
+    // Paused before the user protected it.
+    for sample in panes {
+        if sample.paused && sample.protected {
+            return GuardAction.Resume { slot: sample.slot }
+        }
+    }
+    if host.is_below(g.clear_above_pct) {
+        g.clear_since_ms = .None
+    } else {
+        let clear_since = g.clear_since_ms ?? now_ms
+        g.clear_since_ms = .Some(clear_since)
+        return g.resume_one(now_ms, clear_since, panes)
+    }
+    if host.is_below(g.pause_below_pct) {
+        return g.pause_or_blame(now_ms, min_growth_kb(host.available_kb), panes)
+    }
+    GuardAction.None
+}
+
+/// Less than `gap_ms` after `at`.
+@overflow(wrap)
+fn lately_at(at: Option<u64>, now_ms: u64, gap_ms: u64) -> bool {
+    if at is .Some(then) {
+        now_ms - then < gap_ms
+    } else {
+        false
+    }
+}
+
+@overflow(wrap)
+fn HeadroomGuard.resume_one(mut g: HeadroomGuard, now_ms: u64, clear_since: u64, panes: [PaneSample]) -> GuardAction {
+    let resumed_lately = lately_at(g.last_resume_ms, now_ms, RESUME_GAP_MS)
+    if now_ms - clear_since < CLEAR_FOR_MS || resumed_lately {
+        return GuardAction.None
+    }
+    // The smallest first: it is the least likely to use it all up again.
+    let next: Option<PaneSample> = .None
+    for sample in panes {
+        if !sample.paused {
+            continue
+        }
+        let .Some(i) = g.index_of(sample.slot) else { continue }
+        if g.panes[i].waits_for_user {
+            continue
+        }
+        let smaller = if next is .Some(best) { sample.private_kb < best.private_kb } else { true }
+        if smaller {
+            next = .Some(sample)
+        }
+    }
+    let .Some(chosen) = next else { return GuardAction.None }
+    if g.index_of(chosen.slot) is .Some(i) {
+        g.panes[i].auto_resumes.push(now_ms)
+    }
+    g.last_resume_ms = .Some(now_ms)
+    GuardAction.Resume { slot: chosen.slot }
+}
+
+/// The fastest growing pane that may be paused.
+@derive(Copy)
+struct Fastest {
+    slot: u32
+    lasts_kb: u64
+    grew_kb: u64
+    over_ms: u64
+}
+
+@overflow(wrap)
+fn since(now_ms: u64, window_ms: u64, last_pause: u64) -> u64 {
+    std.num.max(now_ms.saturating_sub(window_ms), last_pause)
+}
+
+/// How much less is available than at `from`.
+@overflow(wrap)
+fn HeadroomGuard.drop_since(g: HeadroomGuard, from: u64) -> i64 {
+    let (rise, _) = g.available.rise_since(from)
+    -rise
+}
+
+@overflow(wrap)
+fn HeadroomGuard.pause_or_blame(mut g: HeadroomGuard, now_ms: u64, min_growth: u64, panes: [PaneSample]) -> GuardAction {
+    // Before the last pause, memory was falling because of that pane.
+    let last_pause = g.last_pause_ms ?? 0
+    if g.drop_since(since(now_ms, SHORT_WINDOW_MS, last_pause)) <= 0 {
+        return GuardAction.None // Low, but no longer falling.
+    }
+
+    let outside: Option<bool> = .None
+    let pause: Option<Fastest> = .None
+    for window_ms in [SHORT_WINDOW_MS, LONG_WINDOW_MS] {
+        let signed_drop = g.drop_since(since(now_ms, window_ms, last_pause))
+        if signed_drop <= 0 {
+            continue
+        }
+        let drop_kb = std.i64.cast_unsigned(signed_drop)
+        // Several panes can bring the machine down together, so it is their
+        // growth taken together that has to be large and explain the drop.
+        let grown_kb: u64 = 0
+        let pausable_kb: u64 = 0
+        let lasting_kb: u64 = 0
+        let fastest: Option<Fastest> = .None
+        for sample in panes {
+            if sample.paused {
+                continue
+            }
+            let .Some(i) = g.index_of(sample.slot) else { continue }
+            let (rise, over_ms) = g.panes[i].private.rise_since(since(now_ms, window_ms, last_pause))
+            if rise <= 0 {
+                continue
+            }
+            let grew_kb = std.i64.cast_unsigned(rise)
+            grown_kb += grew_kb
+            // The user knows about this one. Nobody else pays for it.
+            if sample.protected || now_ms < g.panes[i].protected_until_ms {
+                continue
+            }
+            pausable_kb += grew_kb
+            // Growth in the long window may be over by now. Only what would come
+            // again at the latest pace counts.
+            let (recent, _) = g.panes[i].private.rise_since(since(now_ms, SHORT_WINDOW_MS, last_pause))
+            let lately = std.i64.cast_unsigned(std.num.max(recent, 0i64))
+            let lasts_kb = std.num.min(grew_kb, lately * window_ms / SHORT_WINDOW_MS)
+            lasting_kb += lasts_kb
+            let faster = if fastest is .Some(best) { lasts_kb > best.lasts_kb } else { true }
+            if lasts_kb > 0 && faster {
+                fastest = .Some(Fastest { slot: sample.slot, lasts_kb, grew_kb, over_ms })
+            }
+        }
+        if pausable_kb * 2 >= drop_kb && lasting_kb >= min_growth && fastest.is_some() {
+            pause = fastest
+            break
+        }
+        if drop_kb >= min_growth && outside.is_none() {
+            outside = .Some(grown_kb * 2 < drop_kb)
+        }
+    }
+
+    if pause is .Some(found) {
+        if lately_at(g.last_pause_ms, now_ms, PAUSE_GAP_MS) {
+            return GuardAction.None
+        }
+        return g.pause(now_ms, found.slot, found.grew_kb, found.over_ms)
+    }
+    let told_lately = lately_at(g.last_outside_ms, now_ms, OUTSIDE_NOTICE_GAP_MS)
+    if outside == .Some(true) && !told_lately {
+        g.last_outside_ms = .Some(now_ms)
+        return GuardAction.Outside
+    }
+    GuardAction.None
+}
+
+@overflow(wrap)
+fn HeadroomGuard.pause(mut g: HeadroomGuard, now_ms: u64, slot: u32, grew_kb: u64, over_ms: u64) -> GuardAction {
+    g.last_pause_ms = .Some(now_ms)
+    let told_kb = grew_kb
+    let told_ms = over_ms
+    if g.index_of(slot) is .Some(i) {
+        let recent: Vec<u64> = []
+        for at in g.panes[i].auto_resumes {
+            if now_ms - at < AUTO_RESUME_WINDOW_MS {
+                recent.push(at)
+            }
+        }
+        g.panes[i].waits_for_user = recent.len() >= AUTO_RESUMES
+        g.panes[i].auto_resumes = move recent
+        // The longer story says more than its last three seconds.
+        let (rise, long_ms) = g.panes[i].private.rise_since(now_ms.saturating_sub(LONG_WINDOW_MS))
+        if rise > std.u64.cast_signed(grew_kb) {
+            told_kb = std.i64.cast_unsigned(rise)
+            told_ms = long_ms
+        }
+    }
+    GuardAction.Pause { slot, grew_kb: told_kb, over_ms: told_ms }
+}
+
+/// The user wants this pane to go on, so leave it alone for a while.
+@overflow(wrap)
+pub fn HeadroomGuard.user_continued(mut g: HeadroomGuard, slot: u32, now_ms: u64) {
+    if g.index_of(slot) is .Some(i) {
+        g.panes[i].protected_until_ms = now_ms + CONTINUE_PROTECTS_MS
+        g.panes[i].auto_resumes.clear()
+        g.panes[i].waits_for_user = false
+    }
+}
+
+/// Whether a paused pane goes on by itself once there is memory again.
+pub fn HeadroomGuard.will_auto_resume(g: HeadroomGuard, slot: u32) -> bool {
+    let .Some(i) = g.index_of(slot) else { return true }
+    !g.panes[i].waits_for_user
+}
+
+/// The pane is gone. The next one in this slot starts clean.
+pub fn HeadroomGuard.forget(mut g: HeadroomGuard, slot: u32) {
+    let rest: Vec<Pane> = []
+    while !g.panes.is_empty() {
+        let pane = g.panes.pop() catch { NotFound { .. } => break }
+        if pane.slot != slot {
+            rest.push(move pane)
+        }
+    }
+    g.panes = move rest
+}

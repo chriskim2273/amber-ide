@@ -1,0 +1,602 @@
+namespace amber.manager
+
+fn base_meta(name: str, cwd: str, kind: amber.state.SessionKind, slot: u32) -> amber.state.SessionMeta {
+    let meta: amber.state.SessionMeta = stored_meta(name, cwd, kind, .None)
+    meta.slot = slot
+    move meta
+}
+
+/// A manager over fake cgroups on the rig's own directory.
+fn grouped(rig: Rig) -> SessionManager needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let cgroups: amber.cgroup.CgroupManager = fake_cgroups(rig.path("cg"), false)
+    let made: Result<SessionManager, amber.Error> = try SessionManager.new_with_cgroups(rig.dir(), amber.state.Config.default(), move cgroups)
+    match move made {
+        .Ok(m) => rig.attach(move m).with_test_shell(rig.script("shell.sh", "printf 'READY\\n'\nsleep 60")),
+        .Err(_) => { assert false }
+    }
+}
+
+fn plain(rig: Rig) -> SessionManager needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    rig.attach(open_manager(rig.dir())).with_test_shell(rig.script("shell.sh", "printf 'READY\\n'\nsleep 60"))
+}
+
+/// The old and new names both stored, the journal between them, and a directory
+/// where the old recording would be so the cleanup cannot finish.
+fn half_renamed(rig: Rig, from: str, to: str, source: amber.state.SessionMeta) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } {
+    let seed: SessionManager = open_manager(rig.dir())
+    seed.put_meta(source.clone())
+    let moved: amber.state.SessionMeta = source.clone()
+    moved.name = to.clone()
+    seed.put_meta(moved)
+    seed.close()
+    write_rename_journal(rig.dir(), from, to, source)
+    let obstruction: str = rig.path("claude/$from.json")
+    make_dir(obstruction)
+    move obstruction
+}
+
+fn finish_rename(m: SessionManager) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let done: Result<(), amber.Error> = try m.finish_pending_rename()
+    assert done is .Ok(_)
+}
+
+fn effective_slot(m: SessionManager, name: str) -> u32 needs { std.sys.Fs, std.os.Libc } {
+    let id: u64 = m.on_pane(name, { p => p.id() })
+    let found: Result<Option<amber.state.SessionMeta>, amber.Error> = try m.effective_meta_for(name, id)
+    match found {
+        .Ok(meta) => match meta {
+            .Some(value) => value.slot,
+            .None => { assert false }
+        },
+        .Err(_) => { assert false }
+    }
+}
+
+fn stop_pane(m: SessionManager, slot: u32, name: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, amber.cgroup.Sys } {
+    match move m.session(name) {
+        .Some(session) => {
+            std.sync.Shared.with(session, { p =>
+                let stopped: Result<(), amber.Error> = try m.stop_session(slot, p)
+                assert stopped is .Ok(_)
+            })
+            amber.pty.PtySession.release(move session)
+        }
+        .None => assert false,
+    }
+}
+
+fn no_deferred(m: SessionManager) -> bool {
+    m.deferred_meta.with { mut deferred => deferred.is_empty() }
+}
+
+test "manual_restore_suspension_is_only_a_recorded_agent_freeze" {
+    let meta: amber.state.SessionMeta = base_meta("pane", "/tmp", .Pi, 1)
+    meta.run_state = .Some("suspended")
+    assert manual_restore_suspension(meta)
+    meta.run_state = .None
+    assert !manual_restore_suspension(meta)
+    meta.run_state = .Some("resource-suspended")
+    assert !manual_restore_suspension(meta)
+    meta.run_state = .Some("suspended")
+    meta.kind = .Shell
+    assert !manual_restore_suspension(meta)
+}
+
+test "restore_parks_a_manually_frozen_agent_and_leaves_a_shell_running" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = plain(rig)
+        for row in [("parked-agent", amber.state.SessionKind.Pi, 1u32), ("marked-shell", amber.state.SessionKind.Shell, 2u32)] {
+            let meta: amber.state.SessionMeta = base_meta(row.0, rig.dir(), row.1, row.2)
+            meta.run_state = .Some("suspended")
+            m.put_meta(meta)
+        }
+        assert restored(m)
+        assert m.on_pane("parked-agent", { p => p.run_state() }) == .Some("suspended")
+        assert m.on_pane("parked-agent", { p => p.suspend_origin() }) == .Manual
+        assert m.meta_named("parked-agent").run_state == .Some("suspended")
+        assert m.on_pane("marked-shell", { p => p.suspend_origin() }) == .None
+        assert m.on_pane("marked-shell", { p => p.run_state() }) != .Some("suspended")
+        assert removed(m, "parked-agent")
+        assert removed(m, "marked-shell")
+        m.close()
+        rig.finish()
+    }
+}
+
+test "restore_starts_the_authoritative_name_while_rename_cleanup_is_pending" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let from: str = "amber-1-1-0-pending"
+        let to: str = "amber-1-2-0-pending"
+        let obstruction: str = half_renamed(rig, from, to, base_meta(from, "/tmp", .Shell, 1))
+        let m: SessionManager = grouped(rig)
+        assert restored(m)
+        assert m.names() == [to.clone()]
+        assert !m.record_exists(from)
+        assert m.record_exists(to)
+        assert path_exists(rig.path("rename.json"))
+        let gone = try std.sys.Fs.remove(obstruction)
+        assert gone is .Ok(_)
+        assert removed(m, to)
+        assert !path_exists(rig.path("rename.json"))
+        m.close()
+        rig.finish()
+    }
+}
+
+test "second_restore_recovers_after_pending_cleanup_deferred_slot_repair" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let from: str = "amber-1-1-0-slot"
+        let to: str = "amber-1-2-0-slot"
+        let obstruction: str = half_renamed(rig, from, to, base_meta(from, "/tmp", .Shell, 0))
+        let first: SessionManager = grouped(rig)
+        assert restored(first)
+        assert first.names() == [to.clone()]
+        assert first.meta_named(to).slot == 0
+        stop_pane(first, 1, to)
+        let gone = try std.sys.Fs.remove(obstruction)
+        assert gone is .Ok(_)
+        let second: SessionManager = grouped(rig)
+        assert restored(second)
+        assert second.names() == [to.clone()]
+        assert second.meta_named(to).slot == 1
+        assert !path_exists(rig.path("rename.json"))
+        assert removed(second, to)
+        second.close()
+        first.close()
+        rig.finish()
+    }
+}
+
+test "pending_repaired_slot_remains_live_authority_for_sampling_and_remove" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let other: str = "amber-1-1-0-other"
+        let from: str = "amber-1-1-1-from"
+        let to: str = "amber-1-2-0-moved"
+        let source: amber.state.SessionMeta = base_meta(from, "/tmp", .Shell, 1)
+        let obstruction: str = half_renamed(rig, from, to, source.clone())
+        let m: SessionManager = grouped(rig)
+        let third: amber.state.SessionMeta = source.clone()
+        third.name = other.clone()
+        m.put_meta(third)
+        assert restored(m)
+        let infos: Vec<amber.proto.SessionInfo> = infos_of(m)
+        let seen: u64 = 0
+        for i in 0..infos.len() {
+            if infos[i].name == other {
+                assert infos[i].slot == 1
+                seen = seen + 1
+            }
+            if infos[i].name == to {
+                assert infos[i].slot == 2
+                seen = seen + 1
+            }
+        }
+        assert seen == 2
+        assert effective_slot(m, to) == 2
+        let gone = try std.sys.Fs.remove(obstruction)
+        assert gone is .Ok(_)
+        finish_rename(m)
+        assert m.meta_named(to).slot == 2
+        assert no_deferred(m)
+        assert removed(m, to)
+        assert m.contains(other)
+        assert path_exists(rig.path("cg/session-1"))
+        assert !path_exists(rig.path("cg/session-2"))
+        assert !m.record_exists(to)
+        assert removed(m, other)
+        m.close()
+        rig.finish()
+    }
+}
+
+test "second_restore_recovers_after_pending_cleanup_deferred_resume_normalization" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let from: str = "amber-1-1-0-resume"
+        let to: str = "amber-1-2-0-resume"
+        let source: amber.state.SessionMeta = base_meta(from, rig.dir(), .Shell, 1)
+        source.resume_as_claude = true
+        let obstruction: str = half_renamed(rig, from, to, source)
+        let first: SessionManager = grouped(rig)
+        assert restored(first)
+        assert first.names() == [to.clone()]
+        let unchanged: amber.state.SessionMeta = first.meta_named(to)
+        assert unchanged.kind == .Shell && unchanged.resume_as_claude
+        assert infos_of(first)[0].kind == "claude"
+        assert first.session_kind(to) == .Some(.Claude)
+        let reported: Result<(), amber.Error> = try first.set_run_state(to, "claude")
+        assert reported is .Ok(_)
+        let charge: Map<str, u64> = Map.new()
+        charge.insert(to.clone(), 1)
+        let candidates: Vec<amber.memory_guardian.Candidate> = first.memory_candidates(charge)
+        assert candidates[0].is_agent
+        let gone = try std.sys.Fs.remove(obstruction)
+        assert gone is .Ok(_)
+        finish_rename(first)
+        let flushed: amber.state.SessionMeta = first.meta_named(to)
+        assert flushed.kind == .Claude && !flushed.resume_as_claude
+        assert no_deferred(first)
+        stop_pane(first, 1, to)
+        let second: SessionManager = grouped(rig)
+        assert restored(second)
+        assert second.names() == [to.clone()]
+        let normalized: amber.state.SessionMeta = second.meta_named(to)
+        assert normalized.kind == .Claude && !normalized.resume_as_claude
+        assert !path_exists(rig.path("rename.json"))
+        assert removed(second, to)
+        second.close()
+        first.close()
+        rig.finish()
+    }
+}
+
+test "deferred_metadata_does_not_follow_a_reused_name" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = plain(rig)
+        let name: str = "reused"
+        rig.fake_agent(m, name)
+        let repaired: amber.state.SessionMeta = m.meta_named(name)
+        repaired.slot = 9
+        repaired.kind = .Grok
+        let old_id: u64 = m.on_pane(name, { p => p.id() })
+        m.deferred_meta.with { mut deferred =>
+            deferred.insert(name.clone(), LiveMetaOverride { session_id: old_id, meta: repaired.clone() })
+        }
+        rig.fake_agent(m, name)
+        let id: u64 = m.on_pane(name, { p => p.id() })
+        assert id != old_id
+        let found: Result<Option<amber.state.SessionMeta>, amber.Error> = try m.effective_meta_for(name, id)
+        match found {
+            .Ok(meta) => match meta {
+                .Some(value) => assert value.slot == 1 && value.kind == .Claude,
+                .None => assert false
+            },
+            .Err(_) => assert false
+        }
+        assert m.deferred_meta.with { mut deferred => !deferred.contains(name) }
+        m.close()
+        rig.finish()
+    }
+}
+
+fn normalized(m: SessionManager, meta: amber.state.SessionMeta) -> amber.state.SessionMeta needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let done: Result<amber.state.SessionMeta, amber.Error> = try m.normalize_restored_meta(meta, true)
+    match move done {
+        .Ok(value) => move value,
+        .Err(_) => { assert false }
+    }
+}
+
+test "restore_normalizes_a_hand_started_claude_to_persisted_agent_truth" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = plain(rig)
+        let name: str = "restored-agent"
+        let meta: amber.state.SessionMeta = base_meta(name, rig.dir(), .Shell, 1)
+        meta.resume_as_claude = true
+        m.put_meta(meta)
+        assert restored(m)
+        let kept: amber.state.SessionMeta = m.meta_named(name)
+        assert kept.kind == .Claude && !kept.resume_as_claude
+        assert infos_of(m)[0].kind == "claude"
+        m.close()
+        rig.finish()
+    }
+}
+
+test "restore_normalizes_a_hand_started_codex_with_its_recorded_cwd" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = plain(rig)
+        let project: str = rig.path("codex-project")
+        make_dir(project)
+        let meta: amber.state.SessionMeta = base_meta("manual-codex", rig.dir(), .Shell, 0)
+        meta.resume_as_codex = true
+        m.put_meta(meta.clone())
+        m.put_record("manual-codex", amber.state.ClaudeMeta { session_id: "exact-codex-conversation", cwd: project.clone(), updated: 2, session_file: .None, agent_kind: .None })
+        let value: amber.state.SessionMeta = normalized(m, meta)
+        assert value.kind == .Codex && value.cwd == project
+        assert m.meta_named("manual-codex") == value
+        let .Some(record) = m.record_of("manual-codex") else {
+            assert false
+        }
+        assert record.session_id == "exact-codex-conversation"
+        m.close()
+        rig.finish()
+    }
+}
+
+fn entry(pid: u32, ppid: u32, comm: str) -> amber.procinfo.ProcEntry {
+    amber.procinfo.ProcEntry { pid, ppid, comm: comm.clone(), rss_kb: 0 }
+}
+
+/// One periodic (or final) look at a pane's directory and hand-started agent.
+fn look(m: SessionManager, name: str, is_final: bool, table: [amber.procinfo.ProcEntry]) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process } {
+    let meta: amber.state.SessionMeta = m.meta_named(name)
+    m.on_pane(name, { p =>
+        let _ = m.persist_live_cwd(name, p, is_final, table, meta)
+    })
+}
+
+fn root_pid(m: SessionManager, name: str) -> u32 needs { std.os.Libc } {
+    match m.on_pane(name, { p => p.pid() }) {
+        .Some(pid) => pid,
+        .None => { assert false }
+    }
+}
+
+test "periodic_snapshot_flags_only_primary_codex_and_preserves_shutdown_truth" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = plain(rig)
+        let name: str = "manual-codex"
+        assert m.make(name, rig.dir(), .Shell)
+        let root: u32 = root_pid(m, name)
+        let running: Vec<amber.procinfo.ProcEntry> = [entry(root, 1, "bash"), entry(4294967294, root, "codex")]
+        look(m, name, false, running.view_of())
+        assert m.meta_named(name).resume_as_codex
+        assert !m.meta_named(name).resume_as_claude
+        assert m.session_kind(name) == .Some(.Shell)
+        let none: Vec<amber.procinfo.ProcEntry> = []
+        look(m, name, true, none.view_of())
+        assert m.meta_named(name).resume_as_codex
+        let gone: Vec<amber.procinfo.ProcEntry> = [entry(root, 1, "bash")]
+        look(m, name, false, gone.view_of())
+        assert m.meta_named(name).resume_as_codex
+        look(m, name, false, gone.view_of())
+        assert !m.meta_named(name).resume_as_codex
+        look(m, name, false, running.view_of())
+        assert m.meta_named(name).resume_as_codex
+        let nested: Vec<amber.procinfo.ProcEntry> = [entry(root, 1, "bash"), entry(4294967293, root, "claude"), entry(4294967294, 4294967293, "codex")]
+        look(m, name, false, nested.view_of())
+        assert !m.meta_named(name).resume_as_codex
+        assert removed(m, name)
+        m.close()
+        rig.finish()
+    }
+}
+
+test "shell_fallback_recaptures_a_manually_started_replacement_agent" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = plain(rig)
+        rig.fake_agent(m, "agent")
+        let root: u32 = root_pid(m, "agent")
+        let table: Vec<amber.procinfo.ProcEntry> = [entry(root, 1, "bash"), entry(4294967294, root, "codex")]
+        m.on_pane("agent", { p => p.set_run_state(.Some("claude")) })
+        look(m, "agent", false, table.view_of())
+        assert !m.meta_named("agent").resume_as_codex
+        m.on_pane("agent", { p => p.set_run_state(.Some("shell-fallback")) })
+        look(m, "agent", false, table.view_of())
+        let meta: amber.state.SessionMeta = m.meta_named("agent")
+        assert meta.resume_as_codex
+        assert !meta.resume_as_claude
+        assert meta.kind == .Claude
+        let value: amber.state.SessionMeta = normalized(m, meta)
+        assert value.kind == .Codex
+        assert !value.resume_as_codex && !value.resume_as_claude
+        m.close()
+        rig.finish()
+    }
+}
+
+test "switching_agents_in_a_shell_clears_the_old_flag_immediately" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = plain(rig)
+        assert m.make("switcher", rig.dir(), .Shell)
+        let first: amber.state.SessionMeta = m.meta_named("switcher")
+        first.resume_as_claude = true
+        m.put_meta(first)
+        let root: u32 = root_pid(m, "switcher")
+        let table: Vec<amber.procinfo.ProcEntry> = [entry(root, 1, "bash"), entry(4294967294, root, "codex")]
+        look(m, "switcher", false, table.view_of())
+        let meta: amber.state.SessionMeta = m.meta_named("switcher")
+        assert !meta.resume_as_claude
+        assert meta.resume_as_codex
+        assert normalized(m, meta).kind == .Codex
+        assert removed(m, "switcher")
+        m.close()
+        rig.finish()
+    }
+}
+
+test "restore_normalizes_a_hand_started_muse_to_persisted_agent_truth" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = plain(rig)
+        for row in [("promote-me", amber.state.SessionKind.Shell), ("already-muse", amber.state.SessionKind.Muse)] {
+            let meta: amber.state.SessionMeta = base_meta(row.0, rig.dir(), row.1, 1)
+            meta.resume_as_muse = true
+            m.put_meta(meta)
+        }
+        let promoted: amber.state.SessionMeta = normalized(m, m.meta_named("promote-me"))
+        assert promoted.kind == .Muse && !promoted.resume_as_muse
+        assert m.meta_named("promote-me").kind == .Muse
+        let kept: amber.state.SessionMeta = normalized(m, m.meta_named("already-muse"))
+        assert kept.kind == .Muse && !kept.resume_as_muse
+        m.close()
+        rig.finish()
+    }
+}
+
+test "periodic_snapshot_flags_a_hand_started_muse_without_touching_claude" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = plain(rig)
+        let name: str = "shell-with-muse"
+        assert m.make(name, rig.dir(), .Shell)
+        let root: u32 = root_pid(m, name)
+        let table: Vec<amber.procinfo.ProcEntry> = [entry(root, 1, "bash"), entry(4294967294, root, "muse-bin-1.1.1-R2514.1")]
+        assert m.on_pane(name, { p => p.is_running_muse_in(table.view_of()) })
+        assert !m.on_pane(name, { p => p.is_running_claude_in(table.view_of()) })
+        look(m, name, false, table.view_of())
+        let meta: amber.state.SessionMeta = m.meta_named(name)
+        assert meta.resume_as_muse
+        assert !meta.resume_as_claude
+        let gone: Vec<amber.procinfo.ProcEntry> = [entry(root, 1, "bash")]
+        look(m, name, false, gone.view_of())
+        assert m.meta_named(name).resume_as_muse
+        look(m, name, false, gone.view_of())
+        assert !m.meta_named(name).resume_as_muse
+        m.close()
+        rig.finish()
+    }
+}
+
+fn snapshot_one(m: SessionManager, name: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.os.FdAtSys, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let done: Result<(), amber.Error> = try m.snapshot_session(name)
+    match done {
+        .Ok(_) => .None,
+        .Err(e) => .Some("$e"),
+    }
+}
+
+fn history_exists(m: SessionManager, name: str) -> bool needs { std.sys.Fs } {
+    history_of(m, name).is_some()
+}
+
+test "snapshot_session_captures_one_session_and_records_health" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = plain(rig)
+        assert m.make("solo", rig.dir(), .Shell)
+        assert snapshot_one(m, "solo") == .None
+        let .Some(health) = disk_health(m) else {
+            assert false
+        }
+        assert health.sessions.contains("solo")
+        assert health.failures == 0
+        assert snapshot_one(m, "nope").is_some()
+        assert removed(m, "solo")
+        m.close()
+        rig.finish()
+    }
+}
+
+/// A request as `snapshot_session` enrolls it, for batches built by hand: the
+/// queue itself is covered by capture_queue_tests.
+fn item(name: str, session_id: u64, incarnation: u64, generation: u64) -> amber.capture_queue.CapturedItem {
+    amber.capture_queue.CapturedItem {
+        key: amber.capture_queue.CaptureKey { incarnation, generation },
+        distinct: "$name\n$incarnation",
+        payload: amber.capture_queue.CapturePayload { name: name.clone(), session_id, incarnation },
+    }
+}
+
+fn live_item(m: SessionManager, name: str, generation: u64) -> amber.capture_queue.CapturedItem needs { std.os.Libc } {
+    let id: u64 = m.on_pane(name, { p => p.id() })
+    let epoch: u64 = m.on_pane(name, { p => p.scrollback_epoch() })
+    item(name, id, epoch, generation)
+}
+
+fn answer_at(answers: Map<u64, Result<str, str>>, generation: u64) -> Result<str, str> {
+    match answers.get_cloned(generation) {
+        .Some(value) => move value,
+        .None => { assert false }
+    }
+}
+
+test "coalesced_capture_isolates_one_failing_pane" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = plain(rig)
+        assert m.make("good", rig.dir(), .Shell)
+        assert m.make("bad", rig.dir(), .Shell)
+        make_dir(rig.path("scrollback/bad.bin"))
+        let batch: Vec<amber.capture_queue.CapturedItem> = [live_item(m, "good", 1), live_item(m, "bad", 2)]
+        let answers: Map<u64, Result<str, str>> = m.execute_capture_batch(batch.view_of())
+        assert answer_at(answers, 1) is .Ok(_)
+        assert answer_at(answers, 2) is .Err(_)
+        let .Some(health) = disk_health(m) else {
+            assert false
+        }
+        assert health.sessions.contains("good")
+        assert !health.sessions.contains("bad")
+        assert health.failures >= 1
+        assert removed(m, "good")
+        unblock(rig.path("scrollback/bad.bin"))
+        assert removed(m, "bad")
+        m.close()
+        rig.finish()
+    }
+}
+
+test "coalesced_capture_refuses_a_replaced_incarnation" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = plain(rig)
+        assert m.make("dup", rig.dir(), .Shell)
+        let stale: Vec<amber.capture_queue.CapturedItem> = [live_item(m, "dup", 1)]
+        let old_epoch: u64 = m.on_pane("dup", { p => p.scrollback_epoch() })
+        assert removed(m, "dup")
+        assert m.make("dup", rig.dir(), .Shell)
+        assert m.on_pane("dup", { p => p.scrollback_epoch() }) != old_epoch
+        let answers: Map<u64, Result<str, str>> = m.execute_capture_batch(stale.view_of())
+        match answer_at(answers, 1) {
+            .Ok(_) => assert false
+            .Err(error) => assert error.contains("incarnation"),
+        }
+        assert !history_exists(m, "dup")
+        assert snapshot_one(m, "dup") == .None
+        assert history_exists(m, "dup")
+        assert removed(m, "dup")
+        m.close()
+        rig.finish()
+    }
+}
+
+test "a_failing_session_does_not_block_the_rest_of_a_snapshot" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = plain(rig)
+        assert m.make("good", rig.dir(), .Shell)
+        assert m.make("bad", rig.dir(), .Shell)
+        make_dir(rig.path("scrollback/bad.bin"))
+        assert (snap(m) ?? "").contains("bad")
+        let .Some(health) = disk_health(m) else {
+            assert false
+        }
+        assert health.sessions.contains("good")
+        assert !health.sessions.contains("bad")
+        assert health.failures >= 1
+        assert removed(m, "good")
+        unblock(rig.path("scrollback/bad.bin"))
+        assert removed(m, "bad")
+        m.close()
+        rig.finish()
+    }
+}
+
+// Rust drives this with six threads. A thread here cannot be given `Env`, so
+// the batch they would coalesce into is built by hand, duplicates included.
+test "snapshot_session_coalesces_a_concurrent_hook_burst" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = plain(rig)
+        for name in ["burst-a", "burst-b", "burst-c"] {
+            assert m.make(name, rig.dir(), .Shell)
+        }
+        let batch: Vec<amber.capture_queue.CapturedItem> = [live_item(m, "burst-a", 1), live_item(m, "burst-b", 2), live_item(m, "burst-c", 3), live_item(m, "burst-a", 4), live_item(m, "burst-a", 5), live_item(m, "burst-b", 6)]
+        let answers: Map<u64, Result<str, str>> = m.execute_capture_batch(batch.view_of())
+        for ticket in 1..7 {
+            assert answer_at(answers, ticket) is .Ok(_)
+        }
+        let .Some(health) = disk_health(m) else {
+            assert false
+        }
+        assert health.failures == 0
+        for name in ["burst-a", "burst-b", "burst-c"] {
+            assert health.sessions.contains(name)
+            assert history_exists(m, name)
+            assert removed(m, name)
+        }
+        m.close()
+        rig.finish()
+    }
+}

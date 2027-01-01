@@ -1,0 +1,58 @@
+/// Plain records the manager fills in for the guardian and memory details.
+namespace amber.memory_guardian
+
+pub struct Candidate {
+    pub name: str
+    pub memory_kb: u64
+    pub last_used_ms: u64
+    pub is_agent: bool
+    pub running: bool
+    pub has_resume_id: bool
+    pub suspended: bool
+    pub protected: bool
+    pub slot: u32
+    pub incarnation: u64
+    pub pid: Option<u32>
+    pub pid_start_time: Option<u64>
+    pub foreground: bool
+}
+
+pub struct BoundCandidate {
+    pub name: str
+    pub slot: u32
+    pub incarnation: u64
+    pub pid: Option<u32>
+    pub pid_start_time: Option<u64>
+}
+
+pub struct ShadowCandidate {
+    pub name: str
+    pub slot: u32
+    pub incarnation: u64
+    pub memory_kb: u64
+    pub anon_kb: Option<u64>
+    pub last_user_ms: u64
+    pub last_used_ms: u64
+    pub foreground: bool
+    pub viewed: bool
+    pub protected: bool
+    pub manually_frozen: bool
+    pub is_agent: bool
+    pub shell_fallback: bool
+    pub pending_transition: bool
+    pub reading_complete: bool
+    pub snapshot_ok: bool
+    pub recording_valid: bool
+    pub agent_idle_verified: bool
+    pub child_work_outstanding: bool
+}
+
+namespace amber.memory_details
+
+pub struct ObservationKey {
+    pub name: str
+    pub slot: u32
+    pub incarnation: u64
+    pub pid: Option<u32>
+    pub pid_start_time: Option<u64>
+}

@@ -1,0 +1,706 @@
+//! A record of who used the machine's memory, kept so that the next slow
+//! afternoon or crash can be explained.
+//!
+//! One JSON object per line, one file per day. Only names of programs, panes
+//! and system groups are stored, never command lines.
+//!
+//! The Windows branch (memory_history.rs:381-382, no file modes) is deferred.
+namespace amber.memory_history
+
+const KEEP_DAYS: u64 = 14
+const MAX_TOTAL_BYTES: u64 = 67108864
+/// A day that fills this continues in a new file, so that its oldest part can
+/// be dropped instead of its newest.
+const MAX_FILE_BYTES: u64 = 16777216
+/// During an incident the machine may need a hard reset at any moment.
+const SYNC_EVERY_SECS: u64 = 5
+/// Records that may wait for the disk. More than that are dropped.
+const MAX_WAITING: u64 = 32
+
+// O_RDWR | O_CREAT | O_APPEND
+const OPEN_DAY_FLAGS: i32 = 1090
+const LF: u8 = '\n'
+const DOT: u8 = '.'
+const SPACE: u8 = '!'
+const TILDE: u8 = '~'
+
+/// Memory of a group of processes outside Amber, such as one app.
+@derive(std.Json, Eq)
+pub struct GroupSample {
+    pub label: str
+    pub kb: u64
+}
+
+@derive(std.Json, Eq)
+pub struct PaneRecord {
+    pub slot: u32
+    pub name: str
+    /// Everything the kernel charges to the pane, cached files included.
+    pub kb: u64
+    pub swap_kb: u64
+}
+
+@derive(std.Json, Eq)
+pub struct HistoryRecord {
+    /// Unix seconds.
+    pub at: u64
+    pub total_kb: u64
+    pub available_kb: u64
+    pub swap_free_kb: u64
+    /// Share of the last 10 s in which nothing could run for lack of memory.
+    pub memory_full_avg10: Option<f64>
+    pub panes: Vec<PaneRecord>
+    pub outside: Vec<GroupSample>
+}
+
+/// What a group of processes outside Amber uses now.
+pub struct OutsideUsage {
+    pub path: str
+    pub label: str
+    pub kb: u64
+    /// CPU time used so far. `None` when the system doesn't count it.
+    pub cpu_usec: Option<u64>
+}
+
+priv fn larger_first(a: GroupSample, b: GroupSample) -> std.Ordering {
+    match b.kb.cmp(a.kb) {
+        .Equal => a.label.cmp(b.label),
+        other => other,
+    }
+}
+
+/// The largest groups of `outside_usage`.
+pub fn outside_groups(cgroup_mount: str, own_root: str, uid: u32, limit: u64) -> Vec<GroupSample> needs { std.sys.Fs } {
+    let samples: Vec<GroupSample> = []
+    for found in outside_memory(cgroup_mount, own_root, uid) {
+        let (_path, label, kb) = found
+        samples.push(GroupSample { label: label.clone(), kb })
+    }
+    samples.sort_by(larger_first)
+    if samples.len() <= limit {
+        return move samples
+    }
+    let largest: Vec<GroupSample> = []
+    for i in 0..limit {
+        largest.push(GroupSample { label: samples[i].label.clone(), kb: samples[i].kb })
+    }
+    largest
+}
+
+/// Every group on this machine that isn't Amber's: the user's apps and login
+/// sessions, and system services including containers.
+pub fn outside_usage(cgroup_mount: str, own_root: str, uid: u32) -> Vec<OutsideUsage> needs { std.sys.Fs } {
+    let usage: Vec<OutsideUsage> = []
+    for found in outside_memory(cgroup_mount, own_root, uid) {
+        let (path, label, kb) = found
+        let cpu_usec = amber.cgroup.cpu_usec(path)
+        usage.push(OutsideUsage { path: path.clone(), label: label.clone(), kb, cpu_usec })
+    }
+    usage
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let found: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    match found {
+        .Ok(stat) => stat.kind is .Dir,
+        .Err(e) => false,
+    }
+}
+
+/// The directories in `dir`; none when it can't be listed.
+priv fn children(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir)
+    let .Ok(entries) = move listed else {
+        return move out
+    }
+    for entry in entries {
+        let path = std.path.join(dir, entry.name)
+        if is_dir(path) {
+            out.push(path)
+        }
+    }
+    out
+}
+
+/// `Path::extension`: the part after the last dot, unless that starts the name.
+priv fn has_extension(path: str, wanted: str) -> bool {
+    let .Some(name) = amber.cgroup.path_file_name(path) else {
+        return false
+    }
+    let suffix = ".$wanted"
+    name.len() > suffix.len() && name.ends_with(suffix)
+}
+
+/// (path, label, kB). Cached files are left out: a service that read a large
+/// file isn't what fills the machine.
+priv fn outside_memory(cgroup_mount: str, own_root: str, uid: u32) -> Vec<(str, str, u64)> needs { std.sys.Fs } {
+    let user = std.path.join(cgroup_mount, "user.slice/user-$uid.slice")
+
+    let groups = children(std.path.join(cgroup_mount, "system.slice"))
+    for path in children(user) {
+        if has_extension(path, "scope") {
+            groups.push(path.clone())
+        }
+    }
+    for slice in children(std.path.join(user, "user@$uid.service")) {
+        if has_extension(slice, "slice") {
+            for path in children(slice) {
+                groups.push(path.clone())
+            }
+        }
+    }
+
+    let found: Vec<(str, str, u64)> = []
+    for path in groups {
+        if amber.cgroup.path_starts_with(own_root, path) {
+            continue
+        }
+        let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(std.path.join(path, "memory.current"))
+        let .Ok(raw) = move read else {
+            continue
+        }
+        let text: Result<str, std.Malformed> = try std.text.from_utf8_slice(raw.view_of())
+        let .Ok(value) = move text else {
+            continue
+        }
+        let .Some(bytes) = amber.cgroup.parse_u64_text(amber.trim_white_space(value)) else {
+            continue
+        }
+        let cached = amber.cgroup.cached_bytes(path)
+        let .Some(name) = amber.cgroup.path_file_name(path) else {
+            continue
+        }
+        found.push((path.clone(), group_label(name), std.u64.saturating_sub(bytes, cached) / 1024))
+    }
+    found
+}
+
+/// A readable name for a systemd unit's group.
+pub fn group_label(dir_name: str) -> str {
+    let name: str = dir_name.clone()
+    let is_scope: bool = false
+    let dot: Option<u64> = last_index(dir_name, DOT)
+    if dot is .Some(at) {
+        let kind = dir_name[at + 1..dir_name.len()].clone()
+        if kind == "scope" || kind == "service" || kind == "slice" {
+            name = dir_name[0..at].clone()
+            is_scope = kind == "scope"
+        }
+    }
+    if name.starts_with("docker-") {
+        let id = name[7..name.len()].clone()
+        if id.len() == 64 && all_hex(id) {
+            return "docker ${id[0..12]}"
+        }
+    }
+    let first: u64 = name.find("@") catch { NotFound {} => 0 }
+    if first > 0 {
+        name = name[0..first].clone()
+    }
+    // Desktop apps: app-<launcher>-<app>-<number>.scope or app-<launcher>-<app>.
+    if name.starts_with("app-") {
+        let rest = name[4..name.len()].clone()
+        let parts = rest.split("-")
+        let count = parts.len()
+        let skip: u64 = if is_scope && count > 1 { 1 } else { 0 }
+        if count > skip {
+            return unescape(parts[count - 1 - skip])
+        }
+    }
+    unescape(name)
+}
+
+priv fn last_index(s: str, byte: u8) -> Option<u64> {
+    let at: u64 = s.len()
+    while at > 0 {
+        at -= 1
+        if s.byte(at) == byte {
+            return .Some(at)
+        }
+    }
+    .None
+}
+
+priv fn hex_digit(byte: u8) -> Option<u8> {
+    let c: u32 = byte.to_u32()
+    if c >= 48 && c <= 57 {
+        .Some((c - 48).to_u8())
+    } else if c >= 97 && c <= 102 {
+        .Some((c - 87).to_u8())
+    } else if c >= 65 && c <= 70 {
+        .Some((c - 55).to_u8())
+    } else {
+        .None
+    }
+}
+
+priv fn all_hex(s: str) -> bool {
+    for i in 0..s.len() {
+        if hex_digit(s.byte(i)).is_none() {
+            return false
+        }
+    }
+    true
+}
+
+/// The visible ASCII character that the two characters at `at` spell in hex.
+/// `u8::from_str_radix` also takes "+f", which is never visible.
+priv fn escaped_byte(s: str, at: u64) -> Option<u8> {
+    if s.len() < 2 || at > s.len() - 2 {
+        return .None
+    }
+    let .Some(high) = hex_digit(s.byte(at)) else {
+        return .None
+    }
+    let .Some(low) = hex_digit(s.byte(at + 1)) else {
+        return .None
+    }
+    let byte: u8 = high * 16 + low
+    if byte >= SPACE && byte <= TILDE {
+        .Some(byte)
+    } else {
+        .None
+    }
+}
+
+/// systemd writes special characters as `\xNN`. Anything that isn't a plain
+/// visible character stays escaped.
+priv fn unescape(name: str) -> str {
+    let out: str = ""
+    let from: u64 = 0
+    loop {
+        let at: u64 = name.find_from("\\x", from) catch { NotFound {} => break }
+        out.push(name[from..at])
+        if escaped_byte(name, at + 2) is .Some(byte) {
+            // `byte` is visible ASCII, so this can't fail.
+            let one: Vec<u8> = [byte]
+            let text: Result<str, std.Malformed> = try std.text.from_utf8_slice(one.view_of())
+            if text is .Ok(character) {
+                out.push(character)
+            }
+            from = at + 4
+        } else {
+            out.push("\\x")
+            from = at + 2
+        }
+    }
+    out.push(name[from..name.len()])
+    out
+}
+
+/// `YYYY-MM-DD` in UTC. (Howard Hinnant's days-to-civil algorithm.)
+pub fn day_name(days_since_1970: u64) -> str {
+    let z = std.u64.saturating_add(days_since_1970, 719468)
+    let era = z / 146097
+    let doe = z % 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    "${padded(year, 4)}-${padded(month, 2)}-${padded(day, 2)}"
+}
+
+priv fn padded(value: u64, width: u64) -> str {
+    let digits: str = "$value"
+    let out: str = ""
+    let len = digits.len()
+    while len < width {
+        out.push("0")
+        len += 1
+    }
+    out.push(digits)
+    out
+}
+
+/// The day and part number of a history file. The part still being written has
+/// no number, and names sort oldest first.
+pub fn parse_file_name(name: str) -> Option<(str, Option<u32>)> {
+    if !name.ends_with(".jsonl") {
+        return .None
+    }
+    let stem = name[0..name.len() - 6].clone()
+    let day: str = stem.clone()
+    let part: Option<u32> = .None
+    let dot: u64 = stem.find(".") catch { NotFound {} => stem.len() }
+    if dot < stem.len() {
+        let .Some(number) = amber.cgroup.parse_u32_text(stem[dot + 1..stem.len()].clone()) else {
+            return .None
+        }
+        day = stem[0..dot].clone()
+        part = .Some(number)
+    }
+    if day.len() != 10 {
+        return .None
+    }
+    for i in 0..10u64 {
+        let byte: u32 = day.byte(i).to_u32()
+        // 45 is "-".
+        let fits: bool = if i == 4 || i == 7 { byte == 45 } else { byte >= 48 && byte <= 57 }
+        if !fits {
+            return .None
+        }
+    }
+    .Some((day, part))
+}
+
+/// The day being written and its file.
+priv struct OpenDay {
+    day: u64
+    file: std.os.Fd
+}
+
+pub struct HistoryWriter {
+    priv dir: str
+    priv open: Option<OpenDay>
+    priv synced_at: Option<u64>
+}
+
+pub fn HistoryWriter.new(dir: str) -> HistoryWriter {
+    HistoryWriter { dir: dir.clone(), open: .None, synced_at: .None }
+}
+
+pub fn HistoryWriter.close(move w: HistoryWriter) needs { std.sys.Fs } {
+    let HistoryWriter { dir, open, synced_at } = move w
+    close_day(move open)
+}
+
+priv fn close_day(move open: Option<OpenDay>) needs { std.sys.Fs } {
+    match move open {
+        .Some(day) => {
+            let OpenDay { day: number, file } = move day
+            std.sys.Fs.close_quiet(move file)
+        }
+        .None => {}
+    }
+}
+
+/// Add a record. During an `incident` it is also forced to disk now and then.
+/// After an error the next call starts over.
+pub fn HistoryWriter.append(mut w: HistoryWriter, record: HistoryRecord, incident: bool) needs { std.sys.Fs, std.os.Libc, amber.cgroup.Sys } fails { amber.cgroup.Error } {
+    let day = record.at / 86400
+    let line = std.bytes.of_str(std.json.encode(record))
+    line.push(LF)
+
+    // A file that fails is closed and not kept.
+    let reused: Option<std.os.Fd> = match move std.mem.replace(mut w.open, .None) {
+        .Some(open) => {
+            let OpenDay { day: open_day, file } = move open
+            if open_day == day {
+                .Some(move file)
+            } else {
+                std.sys.Fs.close_quiet(move file)
+                .None
+            }
+        }
+        .None => .None,
+    }
+    let file: std.os.Fd = match move reused {
+        .Some(found) => move found,
+        .None => open_history_day(w.dir, day)?,
+    }
+    let size: Result<u64, amber.cgroup.Error> = try file_size(file)
+    let len: u64 = match move size {
+        .Ok(found) => found,
+        .Err(error) => {
+            std.sys.Fs.close_quiet(move file)
+            fail error
+        }
+    }
+    let current: std.os.Fd = if len >= MAX_FILE_BYTES {
+        std.sys.Fs.close_quiet(move file)
+        set_aside(w.dir, day)?
+        open_history_day(w.dir, day)?
+    } else {
+        move file
+    }
+    let written: Result<Option<u64>, amber.cgroup.Error> = try write_line(current, line.view_of(), record.at, incident, w.synced_at)
+    match move written {
+        .Ok(synced_at) => {
+            w.synced_at = synced_at
+            close_day(std.mem.replace(mut w.open, .Some(OpenDay { day, file: move current })))
+        }
+        .Err(error) => {
+            std.sys.Fs.close_quiet(move current)
+            fail error
+        }
+    }
+}
+
+/// Write one line and answer when the file was last forced to disk.
+priv fn write_line(file: std.os.Fd, line: [u8], at: u64, incident: bool, synced_at: Option<u64>) -> Option<u64> needs { std.sys.Fs } fails { amber.cgroup.Error } {
+    let wrote: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(file, line)
+    if wrote is .Err(e) {
+        fail amber.cgroup.fs_error(e)
+    }
+    if !incident {
+        return .None
+    }
+    let due: bool = match synced_at {
+        .Some(last) => {
+            let apart: u64 = if at >= last { at - last } else { last - at }
+            apart >= SYNC_EVERY_SECS
+        }
+        .None => true,
+    }
+    if !due {
+        return synced_at
+    }
+    // fdatasync
+    let synced: Result<(), std.sys.IoError> = try std.sys.Fs.sync(file, .Ordered)
+    if synced is .Err(e) {
+        fail amber.cgroup.fs_error(e)
+    }
+    .Some(at)
+}
+
+priv fn file_size(file: std.os.Fd) -> u64 needs { std.sys.Fs } fails { amber.cgroup.Error } {
+    let size: Result<u64, std.sys.IoError> = try std.sys.Fs.size(file)
+    match move size {
+        .Ok(len) => len,
+        .Err(e) => fail amber.cgroup.fs_error(e),
+    }
+}
+
+/// Keep other users out. Which programs run is nobody else's business.
+priv fn restrict(path: str, mode: u32) needs { amber.cgroup.Sys } fails { amber.cgroup.Error } {
+    let path_c = amber.cgroup.c_path(path)?
+    let done: Result<i32, std.os.Errno> = try amber.cgroup.Sys.chmod(path_c.view_of(), mode)
+    if done is .Err(e) {
+        fail amber.cgroup.os_error(e.code)
+    }
+}
+
+priv fn open_history_day(dir: str, day: u64) -> std.os.Fd needs { std.sys.Fs, std.os.Libc, amber.cgroup.Sys } fails { amber.cgroup.Error } {
+    let made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(dir)
+    if made is .Err(e) {
+        fail amber.cgroup.fs_error(e)
+    }
+    // 448 = 0o700, 384 = 0o600
+    restrict(dir, 448)?
+    prune(dir, day)?
+    let path = std.path.join(dir, "${day_name(day)}.jsonl")
+    let opened: Result<std.os.Fd, std.os.Errno> = try std.os.open(path, OPEN_DAY_FLAGS, 384)
+    let file: std.os.Fd = match move opened {
+        .Ok(found) => move found,
+        .Err(e) => fail amber.cgroup.os_error(e.code),
+    }
+    let ready: Result<(), amber.cgroup.Error> = try make_ready(path, file)
+    match move ready {
+        .Ok(done) => move file,
+        .Err(error) => {
+            std.sys.Fs.close_quiet(move file)
+            fail error
+        }
+    }
+}
+
+priv fn make_ready(path: str, file: std.os.Fd) needs { std.sys.Fs, amber.cgroup.Sys } fails { amber.cgroup.Error } {
+    restrict(path, 384)?
+    // A crash can cut the last line short. Don't continue on that line.
+    let len = file_size(file)?
+    if len > 0 {
+        let last = std.bytes.Bytes.new()
+        let read: Result<u64, std.sys.IoError> = try std.sys.Fs.read_at(file, len - 1, 1, mut last)
+        if read is .Err(e) {
+            fail amber.cgroup.fs_error(e)
+        }
+        if last.len() != 1 {
+            fail amber.cgroup.error_of(.Other, "failed to fill whole buffer")
+        }
+        if last.view_of()[0] != LF {
+            let end: Vec<u8> = [LF]
+            let wrote: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(file, end.view_of())
+            if wrote is .Err(e) {
+                fail amber.cgroup.fs_error(e)
+            }
+        }
+    }
+}
+
+/// Give today's full file a number, so that a new one can start.
+priv fn set_aside(dir: str, day_number: u64) needs { std.sys.Fs } fails { amber.cgroup.Error } {
+    let day = day_name(day_number)
+    let last: u32 = 0
+    for name in history_files(dir)? {
+        if parse_file_name(name) is .Some(found) {
+            let (named_day, part) = found
+            if named_day == day {
+                if part is .Some(number) {
+                    last = std.num.max(last, number)
+                }
+            }
+        }
+    }
+    let from = std.path.join(dir, "$day.jsonl")
+    let next = std.u32.saturating_add(last, 1)
+    let to = std.path.join(dir, "$day.${padded(next.to_u64(), 3)}.jsonl")
+    let moved: Result<(), std.sys.IoError> = try std.sys.Fs.rename(from, to)
+    if moved is .Err(e) {
+        fail amber.cgroup.fs_error(e)
+    }
+}
+
+/// `unlink`. `std.sys.Fs.remove` also removes an empty directory, which is not
+/// a history file.
+priv fn unlink(path: str) needs { std.sys.Fs } fails { amber.cgroup.Error } {
+    let found: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(path)
+    match move found {
+        .Ok(stat) => {
+            if stat.kind is .Dir {
+                fail amber.cgroup.os_error(21)
+            }
+        }
+        .Err(e) => fail amber.cgroup.fs_error(e),
+    }
+    let gone: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path)
+    if gone is .Err(e) {
+        fail amber.cgroup.fs_error(e)
+    }
+}
+
+/// Drop what is too old, then the oldest files until a full new one fits.
+priv fn prune(dir: str, today: u64) needs { std.sys.Fs } fails { amber.cgroup.Error } {
+    let oldest_kept = day_name(std.u64.saturating_sub(today, KEEP_DAYS - 1))
+    let current = "${day_name(today)}.jsonl"
+    let kept: Vec<(u64, str)> = []
+    for name in history_files(dir)? {
+        let path = std.path.join(dir, name)
+        // A history file name starts with its ten-character day. A year after
+        // 9999 makes `oldest_kept` longer; Rust compares its first ten bytes.
+        if name[0..10].cmp(oldest_kept[0..10]) == .Less {
+            unlink(path)?
+        } else if name != current {
+            let found: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+            match move found {
+                .Ok(stat) => kept.push((stat.len, path)),
+                .Err(e) => fail amber.cgroup.fs_error(e),
+            }
+        }
+    }
+    let total: u64 = 0
+    for file in kept {
+        let (size, _path) = file
+        total = std.u64.saturating_add(total, size)
+    }
+    for file in kept {
+        let (size, path) = file
+        if total <= MAX_TOTAL_BYTES - MAX_FILE_BYTES {
+            break
+        }
+        unlink(path)?
+        total = std.u64.saturating_sub(total, size)
+    }
+}
+
+/// History files, oldest first. Anything else in the folder is not ours.
+priv fn history_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { amber.cgroup.Error } {
+    let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir)
+    let entries: Vec<std.sys.DirEntry> = match move listed {
+        .Ok(found) => move found,
+        .Err(e) => fail amber.cgroup.fs_error(e),
+    }
+    let names: Vec<str> = []
+    for entry in entries {
+        if parse_file_name(entry.name).is_some() {
+            names.push(entry.name.clone())
+        }
+    }
+    names.sort()
+    names
+}
+
+/// What the writer thread is asked to do.
+priv enum Request {
+    Append { record: HistoryRecord, incident: bool }
+    /// Answered, once everything before it is written, with whether that failed.
+    Flush
+}
+
+/// Writes the history on a thread of its own. When the machine is swapping, a
+/// write can take seconds, and the caller has panes to look after.
+///
+/// `new` answers this handle and the job. The program runs `HistoryJob.run` on a
+/// thread of `amber.host`; when it can't be started it says so and calls
+/// `HistoryJob.discard`.
+pub struct HistoryThread {
+    priv tell: std.sync.Sink<Request>
+    priv answers: std.sync.Channel<bool>
+}
+
+pub struct HistoryJob {
+    priv requests: std.sync.Channel<Request>
+    priv reply: std.sync.Sink<bool>
+    priv writer: HistoryWriter
+}
+
+pub fn HistoryThread.new(dir: str) -> (HistoryThread, HistoryJob) {
+    let requests: std.sync.Channel<Request> = std.sync.Channel.new(MAX_WAITING)
+    let answers: std.sync.Channel<bool> = std.sync.Channel.new(1)
+    let tell = requests.sink()
+    let reply = answers.sink()
+    let thread = HistoryThread { tell: move tell, answers: move answers }
+    let job = HistoryJob { requests: move requests, reply: move reply, writer: HistoryWriter.new(dir) }
+    (move thread, move job)
+}
+
+/// See `HistoryWriter.append`. Never waits for the disk.
+pub fn HistoryThread.append(h: HistoryThread, move record: HistoryRecord, incident: bool) {
+    let _ = h.tell.try_send(.Append { record: move record, incident })
+}
+
+/// Waits until everything asked so far is written; true when the last write
+/// failed or nothing writes any more. For tests.
+pub fn HistoryThread.flush(h: HistoryThread) -> bool {
+    if h.tell.send(.Flush).is_err() {
+        return true
+    }
+    h.answers.recv() catch { std.sync.ChannelClosed {} => true }
+}
+
+/// The job ends once it has written what is still waiting.
+pub fn HistoryThread.close(move h: HistoryThread) {
+    let HistoryThread { tell, answers } = move h
+    tell.release()
+    answers.release()
+}
+
+pub fn HistoryJob.discard(move job: HistoryJob) needs { std.sys.Fs } {
+    let HistoryJob { requests, reply, writer } = move job
+    reply.release()
+    requests.release()
+    writer.close()
+}
+
+/// The writer thread: ends when the handle is closed.
+pub fn HistoryJob.run(move job: HistoryJob) needs { std.sys.Fs, std.os.Libc, std.sys.Stdio, amber.cgroup.Sys } {
+    let HistoryJob { requests, reply, writer } = move job
+    // So that a full disk is logged once.
+    let failed: bool = false
+    loop {
+        let request: Request = requests.recv() catch { std.sync.ChannelClosed {} => break }
+        match move request {
+            .Append { record, incident } => {
+                let appended: Result<(), amber.cgroup.Error> = try writer.append(record, incident)
+                match move appended {
+                    .Ok(done) => {
+                        failed = false
+                    }
+                    .Err(error) => {
+                        if !std.mem.replace(mut failed, true) {
+                            std.sys.Stdio.eprintln("amber daemon: could not record memory history: ${error}")
+                        }
+                    }
+                }
+            }
+            .Flush => {
+                let _ = reply.try_send(failed)
+            }
+        }
+    }
+    reply.release()
+    requests.release()
+    writer.close()
+}

@@ -1,0 +1,661 @@
+/// One control message, one arm. The order of replies, broadcasts and journal
+/// lines is the Rust build's, frame for frame.
+namespace amber.daemon
+
+priv fn send(ctx: Ctx, move msg: amber.proto.ControlMsg) needs {
+    pty.PtySys, std.sys.Clock, std.sys.Net, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.os.FdAtSys,
+    amber.cgroup.Sys, amber.host.Native,
+} {
+    reply(ctx.conn, move msg)
+}
+
+priv fn send_error(ctx: Ctx, move message: str) needs {
+    pty.PtySys, std.sys.Clock, std.sys.Net, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.os.FdAtSys,
+    amber.cgroup.Sys, amber.host.Native,
+} {
+    reply_error(ctx.conn, move message)
+}
+
+priv fn send_or_error(ctx: Ctx, move answer: Result<amber.proto.ControlMsg, amber.Error>) needs {
+    pty.PtySys, std.sys.Clock, std.sys.Net, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.os.FdAtSys,
+    amber.cgroup.Sys, amber.host.Native,
+} {
+    match move answer {
+        .Ok(msg) => send(ctx, move msg),
+        .Err(e) => send_error(ctx, e.message.clone()),
+    }
+}
+
+priv fn broadcast(ctx: Ctx, move msg: amber.proto.ControlMsg) {
+    ctx.watchers.with { w => w.broadcast(msg.clone()) }
+}
+
+priv fn broadcast_pi(ctx: Ctx, move msg: amber.proto.ControlMsg) {
+    ctx.watchers.with { w => w.broadcast_pi(msg.clone()) }
+}
+
+priv fn changed(ctx: Ctx, move info: amber.proto.SessionInfo) {
+    broadcast(ctx, amber.proto.ControlMsg.SessionsChanged { added: [info], removed: [] })
+}
+
+priv fn journal(ctx: Ctx, level: str, event: str, session: Option<str>, detail: str) needs {
+    pty.PtySys, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.os.Libc,
+    std.os.FdAtSys, amber.cgroup.Sys, amber.host.Native,
+} {
+    ctx.manager.with { m => m.record_recovery_event(level, event, session.clone(), detail, .None) }
+}
+
+priv fn infos(ctx: Ctx) -> Result<Vec<amber.proto.SessionInfo>, amber.Error> needs {
+    pty.PtySys, std.sys.Fs, std.sys.Clock, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, amber.cgroup.Sys,
+    amber.host.Native,
+} {
+    ctx.manager.with { m => try m.session_infos() }
+}
+
+/// The listed state of `name`, if it can be read and the session is listed.
+priv fn info_of(ctx: Ctx, name: str) -> Option<amber.proto.SessionInfo> needs {
+    pty.PtySys, std.sys.Fs, std.sys.Clock, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, amber.cgroup.Sys,
+    amber.host.Native,
+} {
+    match infos(ctx) {
+        .Ok(all) => {
+            for i in 0..all.len() {
+                if all[i].name == name {
+                    return .Some(all[i].clone())
+                }
+            }
+            .None
+        }
+        .Err(_) => .None,
+    }
+}
+
+priv fn snapshot_later(ctx: Ctx, name: str) needs {
+    pty.PtySys, std.sys.Fs, std.sys.Threads, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.os.FdAtSys,
+    amber.cgroup.Sys, amber.host.Native,
+} {
+    let args: SnapshotArgs = SnapshotArgs { manager: ctx.manager.share(), name: name.clone() }
+    let _ = start_job("snapshot", ctx.conn, ConnJob.Snapshot { args: move args }, ctx.started)
+}
+
+priv fn create(ctx: Ctx, name: str, cwd: str, kind: str, title: Option<str>) needs {
+    pty.PtySys, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Env, std.sys.Process, std.sys.ProcSys,
+    std.sys.Stdio, std.os.Libc, std.os.FdAtSys, amber.cgroup.Sys, amber.host.Native,
+} {
+    let parsed: Result<amber.state.SessionKind, amber.Error> = try parse_kind(kind)
+    let failed: Option<str> = match parsed {
+        .Ok(k) => {
+            let made: Result<std.sync.Shared<amber.pty.PtySession>, amber.Error> = ctx.manager.with { m =>
+                try m.create_with_title(name, cwd.clone(), k, title.clone())
+            }
+            match move made {
+                .Ok(session) => {
+                    amber.pty.PtySession.release(move session)
+                    .None
+                }
+                .Err(e) => .Some(e.message.clone()),
+            }
+        }
+        .Err(e) => .Some(e.message.clone()),
+    }
+    match move failed {
+        .Some(message) => {
+            send_error(ctx, move message)
+            return
+        }
+        .None => {}
+    }
+    send(ctx, amber.proto.ControlMsg.Created { name: name.clone() })
+    // A create with a title is confirmed twice: Created, then TitleSet once the
+    // persisted metadata has been read back. A plain Create keeps one reply.
+    let info: Option<amber.proto.SessionInfo> = info_of(ctx, name)
+    if title.is_some() {
+        if info is .Some(found) {
+            send(ctx, amber.proto.ControlMsg.TitleSet { name: name.clone(), title: found.title.clone() })
+        }
+    }
+    // Publish before the journal append, which syncs: a watcher subscribing
+    // after the Created reply would otherwise get an added-only delta after its
+    // full snapshot.
+    if info is .Some(found) {
+        changed(ctx, found.clone())
+    }
+    journal(ctx, "info", "session.created", .Some(name.clone()), "created $kind session in $cwd")
+}
+
+priv fn report_run_state(ctx: Ctx, name: str, state: str, seq: Option<u64>) needs {
+    pty.PtySys, std.sys.Fs, std.sys.Threads, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.ProcSys,
+    std.sys.Stdio, std.os.Libc, std.os.FdAtSys, amber.cgroup.Sys, amber.host.Native,
+} {
+    let applied: Result<bool, amber.Error> = ctx.manager.with { m => try m.set_run_state_report(name, state, seq ?? 0u64) }
+    match applied {
+        .Ok(newer) => {
+            if newer {
+                if info_of(ctx, name) is .Some(found) {
+                    changed(ctx, found.clone())
+                }
+            }
+            // Stale and repeated reports are acknowledged too: the retries must
+            // stop once the number is known not to be newer.
+            send(ctx, amber.proto.ControlMsg.RunStateAck { name: name.clone(), seq: seq ?? 0u64 })
+            // An agent (re)start or a drop to a shell changes what a reboot
+            // must restore.
+            if newer && (state == "shell-fallback" || state == "claude") {
+                snapshot_later(ctx, name)
+            }
+        }
+        .Err(e) => send_error(ctx, e.message.clone()),
+    }
+}
+
+priv fn kill(ctx: Ctx, name: str) needs {
+    pty.PtySys, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.ProcSys, std.sys.Random,
+    std.sys.Stdio, std.os.Libc, std.os.FdAtSys, amber.cgroup.Sys, amber.host.Native,
+} {
+    let existing: Option<std.sync.Shared<amber.pty.PtySession>> = ctx.manager.with { m => m.session(name) }
+    let existed: bool = match move existing {
+        .Some(session) => {
+            amber.pty.PtySession.release(move session)
+            true
+        }
+        .None => false,
+    }
+    let removed: Result<(), amber.Error> = ctx.manager.with { m => try m.remove(name) }
+    match removed {
+        .Ok(_) => {
+            if existed {
+                if (ctx.daemon.with { d => d.pi_bridges.remove(name) }) {
+                    broadcast_pi(ctx, amber.proto.ControlMsg.PiBridgeStatus { name: name.clone(), available: false })
+                }
+                broadcast(ctx, amber.proto.ControlMsg.SessionsChanged { added: [], removed: [name.clone()] })
+                journal(ctx, "info", "session.killed", .Some(name.clone()), "session killed by client request")
+            }
+        }
+        .Err(e) => send_error(ctx, e.message.clone()),
+    }
+}
+
+priv fn rename(ctx: Ctx, from: str, to: str) needs {
+    pty.PtySys, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Env, std.sys.Process, std.sys.ProcSys,
+    std.sys.Stdio, std.os.Libc, std.os.FdAtSys, amber.cgroup.Sys, amber.host.Native,
+} {
+    // The tab is part of the session name, so moving a pane IS a rename.
+    let renamed: Result<amber.proto.SessionInfo, amber.Error> = ctx.manager.with { m => try m.rename(from, to) }
+    let info: amber.proto.SessionInfo = match move renamed {
+        .Ok(found) => move found,
+        .Err(e) => {
+            send_error(ctx, e.message.clone())
+            return
+        }
+    }
+    // The forwarder puts the session name into its frames, so the
+    // subscriptions under the old name go; the client attaches again on the
+    // SessionsChanged below.
+    ctx.state.with { s => s.unsubscribe(.Some(from.clone())) }
+    if (ctx.daemon.with { d => d.pi_bridges.remove(from) }) {
+        broadcast_pi(ctx, amber.proto.ControlMsg.PiBridgeStatus { name: from.clone(), available: false })
+    }
+    broadcast(ctx, amber.proto.ControlMsg.SessionsChanged { added: [info], removed: [from.clone()] })
+    journal(ctx, "info", "session.renamed", .Some(to.clone()), "renamed from $from")
+    // `Created` doubles as the success reply, so the wire is unchanged.
+    send(ctx, amber.proto.ControlMsg.Created { name: to.clone() })
+}
+
+priv fn budget_reply(answer: Result<amber.manager.BudgetStatus, amber.Error>) -> amber.proto.ControlMsg {
+    match answer {
+        .Ok(status) => amber.proto.ControlMsg.BudgetApplied {
+            mb: status.configured_mb ?? 0u64,
+            effective_budget_kb: status.effective_budget_kb ?? 0u64,
+            cgroup_limit_kb: status.cgroup_limit_kb ?? 0u64,
+            session_high_kb: status.session_high_kb,
+        },
+        .Err(e) => amber.proto.ControlMsg.Error { msg: e.message.clone() },
+    }
+}
+
+priv fn watch_sessions(ctx: Ctx) needs {
+    pty.PtySys, std.sys.Fs, std.sys.Threads, std.sys.Clock, std.sys.ProcSys, std.sys.Stdio, std.os.Libc,
+    std.os.FdAtSys, amber.cgroup.Sys, amber.host.Native,
+} {
+    amber.watchers.Watchers.register_sessions(ctx.watchers, ctx.conn, ctx.started, { =>
+        match infos(ctx) {
+            .Ok(all) => all.clone(),
+            .Err(_) => {
+                let none: Vec<amber.proto.SessionInfo> = []
+                move none
+            }
+        }
+    })
+}
+
+priv fn register(ctx: Ctx, grant: amber.watchers.Grant) needs {
+    pty.PtySys, std.sys.Fs, std.sys.Threads, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.os.FdAtSys,
+    amber.cgroup.Sys, amber.host.Native,
+} {
+    amber.watchers.Watchers.register(ctx.watchers, ctx.conn, grant, ctx.started)
+}
+
+priv fn watch_pi(ctx: Ctx, version: u16) needs {
+    pty.PtySys, std.sys.Fs, std.sys.Threads, std.sys.Clock, std.sys.Net, std.sys.ProcSys, std.sys.Stdio,
+    std.os.Libc, std.os.FdAtSys, amber.cgroup.Sys, amber.host.Native,
+} {
+    register(ctx, .Pi { version })
+    // Changes alone are not enough after a gap in the transport: a watcher that
+    // reconnects needs the current availability at once.
+    if version >= 1u16 {
+        if infos(ctx) is .Ok(all) {
+            let pi_kind: str = amber.state.SessionKind.as_str(.Pi)
+            for i in 0..all.len() {
+                if all[i].kind == pi_kind {
+                    let name: str = all[i].name.clone()
+                    let available: bool = ctx.daemon.with { d => d.pi_bridges.contains(name) }
+                    send(ctx, amber.proto.ControlMsg.PiBridgeStatus { name: move name, available })
+                }
+            }
+        }
+    }
+}
+
+priv fn reopen(ctx: Ctx, id: str, name: str) needs {
+    pty.PtySys, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Env, std.sys.Process, std.sys.ProcSys,
+    std.sys.Stdio, std.os.Libc, std.os.FdAtSys, amber.cgroup.Sys, amber.host.Native,
+} {
+    let opened: Result<std.sync.Shared<amber.pty.PtySession>, amber.Error> = ctx.manager.with { m => try m.reopen_closed(id, name) }
+    let failed: Option<str> = match move opened {
+        .Ok(session) => {
+            amber.pty.PtySession.release(move session)
+            .None
+        }
+        .Err(e) => .Some(e.message.clone()),
+    }
+    match move failed {
+        .Some(message) => {
+            send_error(ctx, move message)
+            return
+        }
+        .None => {}
+    }
+    send(ctx, amber.proto.ControlMsg.Created { name: name.clone() })
+    let info: Option<amber.proto.SessionInfo> = info_of(ctx, name)
+    if info is .Some(found) {
+        if found.title.is_some() {
+            send(ctx, amber.proto.ControlMsg.TitleSet { name: name.clone(), title: found.title.clone() })
+        }
+    }
+    if info is .Some(found) {
+        changed(ctx, found.clone())
+    }
+    send(ctx, closed_list(ctx))
+    journal(ctx, "info", "session.reopened", .Some(name.clone()), "reopened closed session $id as $name")
+}
+
+priv fn closed_list(ctx: Ctx) -> amber.proto.ControlMsg needs {
+    pty.PtySys, std.sys.Fs, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, amber.cgroup.Sys, amber.host.Native,
+} {
+    let listed: Result<Vec<amber.proto.ClosedSessionInfo>, amber.Error> = ctx.manager.with { m => try m.list_closed() }
+    match listed {
+        .Ok(sessions) => amber.proto.ControlMsg.ClosedSessions { sessions: sessions.clone() },
+        .Err(e) => amber.proto.ControlMsg.Error { msg: e.message.clone() },
+    }
+}
+
+pub fn handle_control(ctx: Ctx, move msg: amber.proto.ControlMsg) needs {
+    pty.PtySys, std.sys.Fs, std.sys.Threads, std.sys.Clock, std.sys.Net, std.sys.Env, std.sys.Process, std.sys.ProcSys,
+    std.sys.Random, std.sys.Stdio, std.os.Libc, std.os.FdAtSys, amber.cgroup.Sys, amber.host.Native,
+} {
+    match msg {
+        .Create { name, cwd, kind, title } => create(ctx, name, cwd, kind, title),
+        .ListSessions => {
+            let names: Vec<str> = ctx.manager.with { m => m.names() }
+            send(ctx, amber.proto.ControlMsg.SessionList { names: move names })
+        }
+        .Attach { name, raw_client, preview: _, resume } => handle_attach(ctx, name, raw_client, resume),
+        .PiHook { name, event, session_id, session_file, cwd, pid, pid_start_time } => {
+            // Not fire and forget: a just spawned supervisor may not be
+            // registered yet, and the hook client retries only that error.
+            let recorded: Result<(), amber.Error> = ctx.manager.with { m =>
+                try m.record_pi_hook(name, event, session_id, session_file.clone(), cwd, pid, pid_start_time)
+            }
+            match recorded {
+                .Ok(_) => {
+                    send(ctx, amber.proto.ControlMsg.PiHookAck { name: name.clone() })
+                    // A validated start or shutdown changes the restore record.
+                    snapshot_later(ctx, name)
+                    if info_of(ctx, name) is .Some(found) {
+                        changed(ctx, found.clone())
+                    }
+                }
+                .Err(e) => send_error(ctx, e.message.clone()),
+            }
+        }
+        .ReportRunState { name, state, seq } => report_run_state(ctx, name, state, seq),
+        // Deferred with Windows: daemon.rs registers the supervisor's command
+        // queue here. Elsewhere the message does nothing.
+        .SupervisorHello { name: _ } => {}
+        // Only a registered supervisor receives commands; from a client it is
+        // inert.
+        .SupervisorCommand { name: _, command: _ } => {}
+        // Park or un-park an agent. The supervisor reports the new phase itself,
+        // so success has no reply.
+        .Suspend { name } => {
+            let done: Result<(), amber.Error> = ctx.manager.with { m => try m.suspend(name, .Manual) }
+            match done {
+                .Ok(_) => journal(ctx, "info", "session.suspended", .Some(name.clone()), "manually suspended"),
+                .Err(e) => send_error(ctx, e.message.clone()),
+            }
+        }
+        .Resume { name } => {
+            let done: Result<bool, amber.Error> = ctx.manager.with { m => try m.resume(name, .Manual) }
+            match done {
+                .Ok(resumed) => {
+                    if resumed {
+                        journal(ctx, "info", "session.resumed", .Some(name.clone()), "manually resumed")
+                    }
+                }
+                .Err(e) => send_error(ctx, e.message.clone()),
+            }
+        }
+        // mb == 0 means "auto".
+        .SetMemoryBudget { mb } => {
+            let wanted: Option<u64> = if mb != 0 { .Some(mb) } else { .None }
+            let answer: Result<amber.manager.BudgetStatus, amber.Error> = ctx.manager.with { m => try m.set_memory_budget(wanted) }
+            send(ctx, budget_reply(answer))
+        }
+        .GetMemoryBudget => {
+            let answer: Result<amber.manager.BudgetStatus, amber.Error> = ctx.manager.with { m => try m.get_memory_budget() }
+            send(ctx, budget_reply(answer))
+        }
+        .GetCapabilities => send(ctx, amber.proto.ControlMsg.Capabilities { features: amber.proto.supported_features() }),
+        .GetMemoryDetails => {
+            let report: Result<amber.proto.MemoryDetailsReport, amber.Error> = ctx.manager.with { m => try m.memory_details() }
+            match report {
+                .Ok(found) => send(ctx, amber.proto.ControlMsg.MemoryDetails { report: found.clone() }),
+                .Err(e) => send_error(ctx, e.message.clone()),
+            }
+        }
+        .GetTasks { request_id, open, history } => get_tasks(ctx, request_id, open, history),
+        .TaskAction { request_id, pane, pid, start_time, whole_tree, action } => {
+            let request: amber.task_actions.Request = amber.task_actions.Request {
+                pane: pane.clone(),
+                pid,
+                start_time,
+                whole_tree,
+                action: signal_name(action),
+            }
+            task_request(ctx, request_id, move request)
+        }
+        .Focus { name } => {
+            let focused: Result<bool, amber.Error> = ctx.manager.with { m => try m.focus_session(name) }
+            if focused is .Err(e) {
+                send_error(ctx, e.message.clone())
+            }
+        }
+        .DumpBacklog { name } => {
+            let found: Option<std.sync.Shared<amber.pty.PtySession>> = ctx.manager.with { m => m.session(name) }
+            match move found {
+                // Up to the whole ring: copied and written off the read loop.
+                .Some(session) => {
+                    let args: DumpArgs = DumpArgs { conn: ctx.conn.share(), session: move session, name: name.clone() }
+                    if !start_job("dump", ctx.conn, ConnJob.Dump { args: move args }, ctx.started) {
+                        ctx.conn.with { c => c.shutdown() }
+                    }
+                }
+                .None => send_error(ctx, "no such session: $name"),
+            }
+        }
+        .SearchScrollback { request_id, query, names, limit } => search_request(ctx, request_id, query, names, limit),
+        // A SessionStart hook recorded a conversation: capture it on this
+        // hook's own connection and reply once it is on disk.
+        .AgentHook { name } => {
+            let done: Result<(), amber.Error> = ctx.manager.with { m => try m.snapshot_session(name) }
+            send_or_error(ctx, done.map { move _x => amber.proto.ControlMsg.SnapshotOk })
+        }
+        .Snapshot => {
+            let done: Result<(), amber.Error> = ctx.manager.with { m => try m.snapshot() }
+            match done {
+                .Ok(_) => {
+                    journal(ctx, "info", "snapshot.completed", .None, "explicit snapshot completed")
+                    send(ctx, amber.proto.ControlMsg.SnapshotOk)
+                }
+                .Err(e) => {
+                    journal(ctx, "error", "snapshot.failed", .None, e.message)
+                    send_error(ctx, e.message.clone())
+                }
+            }
+        }
+        .ListRecoveryEvents { limit } => {
+            let listed: Result<Vec<amber.proto.RecoveryEvent>, amber.Error> = ctx.manager.with { m => try m.recovery_events(limit) }
+            match listed {
+                .Ok(events) => send(ctx, amber.proto.ControlMsg.RecoveryEvents { events: events.clone() }),
+                .Err(e) => send_error(ctx, e.message.clone()),
+            }
+        }
+        .ClearRecoveryEvents => {
+            let done: Result<(), amber.Error> = ctx.manager.with { m => try m.clear_recovery_events() }
+            send_or_error(ctx, done.map { move _x => amber.proto.ControlMsg.RecoveryEventsCleared })
+        }
+        // A stale name is not fatal to the connection.
+        .Resize { name, cols, rows } => {
+            let done: Result<(), amber.Error> = ctx.manager.with { m => try m.resize(name, rows, cols) }
+            if done is .Err(e) {
+                std.sys.Stdio.eprintln("amber daemon: resize of session $name failed: ${e.message}")
+            }
+        }
+        .Kill { name } => kill(ctx, name),
+        .WatchSessions => watch_sessions(ctx),
+        .WatchMemoryPressure { version } => register(ctx, .Pressure { version }),
+        .WatchMemoryGuard { version } => register(ctx, .Guard { version }),
+        .WatchPiEvents { version } => watch_pi(ctx, version),
+        .PiBridgeHello { name } => pi_hello(ctx, name),
+        .PiBridgeCommand { name, command } => pi_command(ctx, name, command.clone()),
+        .PiEvent { name, seq, event } => pi_event(ctx, name, seq, event),
+        // Daemon to client only.
+        .PiBridgeStatus { name: _, available: _ } => {}
+        .ListSessionsDetailed => {
+            let sessions: Vec<amber.proto.SessionInfo> = match infos(ctx) {
+                .Ok(all) => all.clone(),
+                .Err(_) => {
+                    let none: Vec<amber.proto.SessionInfo> = []
+                    move none
+                }
+            }
+            send(ctx, amber.proto.ControlMsg.Sessions { sessions: move sessions })
+        }
+        // Cancelled before it is unsubscribed, so the forwarder writes nothing
+        // more even if this connection attaches again at once.
+        .Detach { name } => ctx.state.with { s => s.unsubscribe(.Some(name.clone())) },
+        .Rename { from, to } => rename(ctx, from, to),
+        .SetTitle { name, title } => {
+            let done: Result<amber.proto.SessionInfo, amber.Error> = ctx.manager.with { m => try m.set_title(name, title.clone()) }
+            match move done {
+                .Ok(info) => {
+                    // The direct reply is how a client tells this daemon from an
+                    // older one that skipped the request.
+                    send(ctx, amber.proto.ControlMsg.TitleSet { name: name.clone(), title: info.title.clone() })
+                    changed(ctx, move info)
+                }
+                .Err(e) => send_error(ctx, e.message.clone()),
+            }
+        }
+        .SetProtected { name, protected } => {
+            let done: Result<amber.proto.SessionInfo, amber.Error> = ctx.manager.with { m => try m.set_protected(name, protected) }
+            match move done {
+                .Ok(info) => {
+                    let event: str = if protected { "session.protected" } else { "session.unprotected" }
+                    let detail: str = if protected {
+                        "manually protected from automatic suspend"
+                    } else {
+                        "automatic suspend protection cleared"
+                    }
+                    journal(ctx, "info", event, .Some(name.clone()), detail)
+                    changed(ctx, move info)
+                }
+                .Err(e) => send_error(ctx, e.message.clone()),
+            }
+        }
+        .SetPaneMemoryLimit { name, mb } => {
+            let done: Result<amber.proto.SessionInfo, amber.Error> = ctx.manager.with { m => try m.set_pane_memory_limit(name, mb) }
+            match move done {
+                .Ok(info) => {
+                    let size: str = amber.pane_limit.format_memory(info.memory_limit_kb)
+                    let origin: str = if info.memory_limit_custom { "custom" } else { "default" }
+                    journal(ctx, "info", "memory.limit_changed", .Some(name.clone()), "memory limit $size ($origin)")
+                    changed(ctx, move info)
+                }
+                .Err(e) => send_error(ctx, e.message.clone()),
+            }
+        }
+        .ResolvePause { name, action, since } => {
+            let done: Result<(), amber.Error> = ctx.manager.with { m => try m.resolve_pause(name, action, since) }
+            match done {
+                .Ok(_) => {
+                    let kind: Option<amber.proto.MemoryGuardKind> = if action == .Freeze { .None } else { .Some(.Resumed) }
+                    ctx.manager.with { m =>
+                        ctx.watchers.with { w => amber.memory_guard.publish_pause_change(m, w, name, kind, .None) }
+                    }
+                }
+                .Err(e) => send_error(ctx, e.message.clone()),
+            }
+        }
+        .ListClosed => send(ctx, closed_list(ctx)),
+        .ForgetClosed { id } => {
+            let forgot: Result<(), amber.Error> = ctx.manager.with { m => try m.forget_closed(id) }
+            match forgot {
+                .Ok(_) => send(ctx, closed_list(ctx)),
+                .Err(e) => send_error(ctx, e.message.clone()),
+            }
+        }
+        .ReopenClosed { id, name } => reopen(ctx, id, name),
+        // Only the one background collector talks to a provider, never this
+        // read loop.
+        .GetUsage => send_usage(ctx),
+        .RefreshUsage => {
+            ctx.daemon.with { d => d.usage.with { u => u.request_refresh() } }
+            send_usage(ctx)
+        }
+        // Hello and the daemon to client variants: well formed, meaningless.
+        _ => {}
+    }
+}
+
+priv fn send_usage(ctx: Ctx) needs {
+    pty.PtySys, std.sys.Clock, std.sys.Net, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.os.FdAtSys,
+    amber.cgroup.Sys, amber.host.Native,
+} {
+    let providers: Vec<amber.proto.ProviderUsage> = ctx.daemon.with { d => d.usage.with { u => u.snapshot() } }
+    send(ctx, amber.proto.ControlMsg.Usage { providers: move providers })
+}
+
+/// The wire spelling of a task action.
+priv fn signal_name(signal: amber.tasks.TaskSignal) -> str {
+    match signal {
+        .Interrupt => "interrupt",
+        .Pause => "pause",
+        .Continue => "continue",
+        .End => "end",
+        .ForceEnd => "force-end",
+    }
+}
+
+priv fn admit(ctx: Ctx) -> Option<amber.pane_tasks.Permit> {
+    let id: u64 = ctx.conn.with { c => c.id }
+    ctx.daemon.with { d =>
+        match d.tasks {
+            .Some(tasks) => tasks.with { t => t.admit(id) },
+            .None => .None,
+        }
+    }
+}
+
+// A client asks again when it gets no reply.
+priv fn get_tasks(ctx: Ctx, request_id: u64, open: Vec<str>, history: bool) needs {
+    pty.PtySys, std.sys.Fs, std.sys.Threads, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.os.FdAtSys,
+    amber.cgroup.Sys, amber.host.Native,
+} {
+    let .Some(permit) = admit(ctx) else { return }
+    let args: TaskQueryArgs = TaskQueryArgs {
+        daemon: ctx.daemon.share(),
+        conn: ctx.conn.share(),
+        request_id,
+        open: open.clone(),
+        history,
+        permit: move permit,
+    }
+    let _ = start_job("tasks", ctx.conn, ConnJob.TaskQuery { args: move args }, ctx.started)
+}
+
+priv fn refuse(ctx: Ctx, request_id: u64, why: str) needs {
+    pty.PtySys, std.sys.Clock, std.sys.Net, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.os.FdAtSys,
+    amber.cgroup.Sys, amber.host.Native,
+} {
+    let error: str = "$why Nothing was done."
+    send(ctx, amber.proto.ControlMsg.TaskActionDone { request_id, reached: 0u32, error: .Some(move error) })
+}
+
+priv fn task_request(ctx: Ctx, request_id: u64, move request: amber.task_actions.Request) needs {
+    pty.PtySys, std.sys.Fs, std.sys.Threads, std.sys.Clock, std.sys.Net, std.sys.ProcSys, std.sys.Stdio,
+    std.os.Libc, std.os.FdAtSys, amber.cgroup.Sys, amber.host.Native,
+} {
+    match move admit(ctx) {
+        .Some(permit) => {
+            let args: TaskActionArgs = TaskActionArgs {
+                daemon: ctx.daemon.share(),
+                conn: ctx.conn.share(),
+                request_id,
+                request: move request,
+                permit: move permit,
+            }
+            if !start_job("action", ctx.conn, ConnJob.TaskAction { args: move args }, ctx.started) {
+                refuse(ctx, request_id, "Too many threads are running for Amber to start another one.")
+            }
+        }
+        .None => refuse(ctx, request_id, "Amber is busy right now."),
+    }
+}
+
+priv fn search_request(ctx: Ctx, request_id: u32, query: str, names: Vec<str>, limit: u16) needs {
+    pty.PtySys, std.sys.Fs, std.sys.Threads, std.sys.Clock, std.sys.Net, std.sys.ProcSys, std.sys.Stdio,
+    std.os.Libc, std.os.FdAtSys, amber.cgroup.Sys, amber.host.Native,
+} {
+    let valid: Result<str, amber.Error> = try amber.search.validate_query(query)
+    let too_long: bool = {
+        let found: bool = false
+        for i in 0..names.len() {
+            if names[i].len() > 512u64 {
+                found = true
+            }
+        }
+        found
+    }
+    if valid is .Err(_) || names.len() > 1000u64 || too_long {
+        send_error(ctx, "invalid scrollback search request")
+        return
+    }
+    // The newest request supersedes the earlier ones even if it is refused
+    // below.
+    let cancel: std.sync.Shared<std.sync.Atomic<bool>> = ctx.state.with { s => s.next_search() }
+    // A superseded search counts until its thread has noticed, so quick typing
+    // can see the busy reply for a moment.
+    let admitted: Option<u64> = ctx.daemon.with { d => d.search_gate.try_admit() }
+    let permit: u64 = match admitted {
+        .Some(p) => p,
+        .None => {
+            drop_flag(move cancel)
+            send_error(ctx, SEARCH_BUSY_MSG.clone())
+            return
+        }
+    }
+    let args: SearchArgs = SearchArgs {
+        daemon: ctx.daemon.share(),
+        conn: ctx.conn.share(),
+        request_id,
+        query: query.clone(),
+        names: names.clone(),
+        limit,
+        permit,
+        cancel: move cancel,
+    }
+    if !start_job("search-$permit", ctx.conn, ConnJob.Search { args: move args }, ctx.started) {
+        ctx.conn.with { c => c.shutdown() }
+    }
+}

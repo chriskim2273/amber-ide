@@ -1,0 +1,116 @@
+/// crates/amber/tests/restart.rs and slots.rs, which call the manager
+/// directly and so can't be run against a built daemon.
+namespace amber.manager
+
+fn gone(move m: SessionManager, names: [str]) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, std.sys.Random, amber.cgroup.Sys } {
+    for i in 0..names.len() {
+        let done: Result<(), amber.Error> = try m.remove(names[i])
+        assert done is .Ok(_)
+    }
+    m.close()
+}
+
+fn slots_of(m: SessionManager) -> str needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let infos: Vec<amber.proto.SessionInfo> = infos_of(m)
+    let out: str = ""
+    for i in 0..infos.len() {
+        out.push("${infos[i].name}=${infos[i].slot} ")
+    }
+    move out
+}
+
+test "sessions_and_scrollback_survive_manager_restart" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        // The first daemon: output, a snapshot, and gone.
+        let first: SessionManager = rig.manager("exec /bin/sh")
+        assert first.make("work", "/tmp", .Shell)
+        assert first.send("work", "echo PERSIST_ME_42\n")
+        first.await_output("work", "PERSIST_ME_42")
+        assert snap(first) == .None
+        first.close()
+
+        let second: SessionManager = rig.manager("exec /bin/sh")
+        assert restored(second)
+        assert second.names() == ["work"]
+        second.await_output("work", "PERSIST_ME_42")
+        assert second.on_pane("work", { p => p.is_alive() })
+        gone(move second, ["work"])
+        rig.finish()
+    }
+}
+
+// A session nobody is attached to, as at boot, has a real pty size, never 0x0.
+test "detached_session_has_a_real_pty_size" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.manager("exec /bin/sh")
+        assert m.make("t", "/tmp", .Shell)
+        assert m.send("t", "stty size\n")
+        m.await_output("t", "24 80")
+        gone(move m, ["t"])
+        rig.finish()
+    }
+}
+
+test "slots_survive_a_daemon_restart_against_the_same_state_dir" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let first: SessionManager = rig.quiet()
+        for n in ["a", "b", "c"] {
+            assert first.make(n, "/tmp", .Shell)
+        }
+        // Killing the middle one must not renumber the others.
+        let killed: Result<(), amber.Error> = try first.remove("b")
+        assert killed is .Ok(_)
+        assert slots_of(first) == "a=1 c=3 "
+        assert snap(first) == .None
+        first.close()
+
+        let second: SessionManager = rig.quiet()
+        assert restored(second)
+        assert slots_of(second) == "a=1 c=3 "
+        assert second.make("d", "/tmp", .Shell)
+        assert slots_of(second) == "a=1 c=3 d=2 "
+        gone(move second, ["a", "c", "d"])
+        rig.finish()
+    }
+}
+
+fn starts_with_bytes(all: [u8], head: [u8]) -> bool {
+    all.len() >= head.len() && holds_bytes(all[0..head.len()], head)
+}
+
+// A restored shell prints as soon as it starts. The saved history must already be
+// in the ring by then, or the new output lands before it (and a full history
+// evicts it).
+test "restored_history_precedes_the_new_childs_output" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let first: SessionManager = rig.manager("printf 'OLD-HISTORY\\n'\nsleep 60")
+        let names: Vec<str> = []
+        for i in 0..32 {
+            names.push("order-${i}")
+            assert first.make(names[i], "/tmp", .Shell)
+        }
+        for i in 0..names.len() {
+            first.await_output(names[i], "OLD-HISTORY")
+        }
+        assert snap(first) == .None
+        first.close()
+
+        let second: SessionManager = rig.manager("printf 'NEW-OUTPUT\\n'\nsleep 60")
+        assert restored(second)
+        let wrong: u64 = 0
+        for i in 0..names.len() {
+            second.await_output(names[i], "NEW-OUTPUT")
+            let all: Vec<u8> = second.on_pane(names[i], { p => p.scrollback() })
+            if !starts_with_bytes(all.view_of(), std.bytes.of_str("OLD-HISTORY").view_of()) {
+                wrong = wrong + 1
+            }
+        }
+        assert wrong == 0
+        gone(move second, names.view_of())
+        rig.finish()
+    }
+}

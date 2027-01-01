@@ -59,11 +59,8 @@ kills() { # writer, recoverer, number of this part
     clean python3 "$here/store_kill.py" "$work/store-$1" "$work/store-$2" "$work/k$3" 40 "$((seed + $3))"
 }
 config() {
-    core "$work/c"
-    cp "$root/blood/package.blood" "$work/c/"
-    mkdir "$work/c/host" "$work/repos"
-    cp "$root"/blood/host/{host,selftest}.blood "$root/blood/host/shim.c" "$work/c/host/"
-    cp "$root/blood/main.blood" "$work/c/"
+    mkdir "$work/c" "$work/repos"
+    cp -r "$root"/blood/{core,daemon,host,pty,main.blood,package.blood,package.lock} "$work/c/"
     for t in config git; do sed "s#@WORK@#$work#" "$here/drivers/${t}_parity_tests.blood" > "$work/c/core/${t}_parity_tests.blood"; done
     clean bash "$here/mkrepos.sh" "$work/repos" > /dev/null 2>&1
     clean "$work/config-rust" "$seed" 3000 > "$work/config.json"

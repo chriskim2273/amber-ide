@@ -1,0 +1,111 @@
+/// Bounded admission for scrollback searches: at most two scans run at once and
+/// at most sixteen are admitted in total.
+namespace amber.daemon
+
+const MAX_CONCURRENT_SEARCHES: u64 = 2
+const MAX_PENDING_SEARCHES: u64 = 16
+pub const SEARCH_BUSY_MSG: str = "scrollback search busy: too many concurrent searches, try again"
+
+priv struct GateState {
+    /// Admitted permits and whether each one is scanning.
+    permits: Vec<(u64, bool)>
+    next: u64
+}
+
+pub struct SearchGate {
+    priv state: std.sync.Mutex<GateState>
+}
+
+pub fn SearchGate.new() -> SearchGate {
+    SearchGate { state: std.sync.Mutex.new(GateState { permits: [], next: 0u64 }) }
+}
+
+pub fn SearchGate.close(move g: SearchGate) {
+    let SearchGate { state } = move g
+    let _ = state.into_inner()
+}
+
+/// A permit number, or `.None` when too many are already waiting.
+pub fn SearchGate.try_admit(g: SearchGate) -> Option<u64> {
+    g.state.with { mut state =>
+        if state.permits.len() >= MAX_PENDING_SEARCHES {
+            Option<u64>.None
+        } else {
+            state.next = state.next.saturating_add(1u64)
+            state.permits.push((state.next, false))
+            Option<u64>.Some(state.next)
+        }
+    }
+}
+
+priv fn position(permits: [(u64, bool)], permit: u64) -> Option<u64> {
+    for i in 0..permits.len() {
+        let (id, _) = permits[i]
+        if id == permit {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn try_run(g: SearchGate, permit: u64) -> bool {
+    g.state.with { mut state =>
+        let running: u64 = 0u64
+        for i in 0..state.permits.len() {
+            let (_, scanning) = state.permits[i]
+            if scanning {
+                running += 1
+            }
+        }
+        match position(state.permits.view_of(), permit) {
+            .Some(i) => {
+                let (id, scanning) = state.permits[i]
+                if !scanning && running >= MAX_CONCURRENT_SEARCHES {
+                    false
+                } else {
+                    state.permits[i] = (id, true)
+                    true
+                }
+            }
+            .None => false,
+        }
+    }
+}
+
+/// Waits for one of the scan slots. False if `cancel` is set first, in which
+/// case no slot was taken.
+pub fn SearchGate.acquire_running(g: SearchGate, permit: u64, cancel: std.sync.Atomic<bool>) -> bool needs { std.sys.Clock } {
+    g.acquire_running_with(permit, cancel, { _ => std.time.sleep(std.time.millis(10)) })
+}
+
+/// `pause` is what happens between two looks; tests change the gate there.
+fn SearchGate.acquire_running_with(g: SearchGate, permit: u64, cancel: std.sync.Atomic<bool>, pause: |u64| -> () from { pause }) -> bool {
+    loop {
+        if cancel.load(.SeqCst) {
+            return false
+        }
+        if try_run(g, permit) {
+            return true
+        }
+        pause(0u64)
+    }
+}
+
+/// Gives the permit and its slot back. Safe to repeat.
+pub fn SearchGate.release(g: SearchGate, permit: u64) {
+    g.state.with { mut state =>
+        if position(state.permits.view_of(), permit) is .Some(i) {
+            let _gone = try state.permits.swap_remove(i)
+        }
+    }
+}
+
+/// The permit in the name of a search thread, `search-<permit>-<connection>`:
+/// all that is left of a thread that trapped.
+fn permit_in_name(name: str) -> Option<u64> {
+    let parts: Vec<str> = name.split("-")
+    if parts.len() != 3 || parts[0] != "search" {
+        return .None
+    }
+    amber.cgroup.parse_u64_text(parts[1])
+}

@@ -1,0 +1,192 @@
+/// `Attach`: the subscription, the replay and the forwarder of one pane.
+namespace amber.daemon
+
+pub linear struct ForwardJob {
+    conn: std.sync.Shared<amber.watchers.Conn>
+    session: std.sync.Shared<amber.pty.PtySession>
+    name: str
+    id: u64
+    preamble: Vec<u8>
+    backlog: Vec<u8>
+    rx: std.sync.Channel<Vec<u8>>
+    skip_backlog: bool
+    has_resume: bool
+    cancelled: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+pub fn forward_discard(move job: ForwardJob) needs { std.os.Libc } {
+    let ForwardJob { conn, session, name: _, id: _, preamble: _, backlog: _, rx, skip_backlog: _, has_resume: _, cancelled } = move job
+    rx.close_drain { move _chunk => {} }
+    amber.watchers.Conn.release(move conn)
+    amber.pty.PtySession.release(move session)
+    drop_flag(move cancelled)
+}
+
+priv fn send_current(
+    conn: view std.sync.Shared<amber.watchers.Conn>,
+    move frame: amber.proto.Frame,
+    cancelled: view std.sync.Shared<std.sync.Atomic<bool>>,
+) -> amber.watchers.Written needs {
+    pty.PtySys, std.sys.Clock, std.sys.Net, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.os.FdAtSys,
+    amber.cgroup.Sys, amber.host.Native,
+} {
+    conn.with { c => cancelled.with { flag => write_frame_if_current(c, move frame.clone(), flag) } }
+}
+
+priv fn send_replay(job: ForwardJob, move replay: Vec<u8>) -> amber.watchers.Written needs {
+    pty.PtySys, std.sys.Clock, std.sys.Net, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.os.FdAtSys,
+    amber.cgroup.Sys, amber.host.Native,
+} {
+    send_current(job.conn, amber.proto.Frame.Data { session: job.name.clone(), bytes: move replay }, job.cancelled)
+}
+
+/// The channel closed: the child exited, or this subscriber was dropped as a
+/// laggard. If the child is gone, tell the client the pane ended; its exit code
+/// is recorded by another thread, so give it a moment.
+priv fn report_exit(job: ForwardJob) needs {
+    pty.PtySys, std.sys.Clock, std.sys.Net, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.os.FdAtSys,
+    amber.cgroup.Sys, amber.host.Native,
+} {
+    let timer: std.time.Timer = std.time.Timer.start()
+    loop {
+        // A superseded forwarder leaves the report to the live attach.
+        if (job.cancelled.with { flag => flag.load(.SeqCst) }) {
+            return
+        }
+        if (job.session.with { s => s.exit_code() } is .Some(code)) {
+            let wire: i32 = (code & 0x7fffffffu32).to_i32()
+            let _ = send_current(job.conn, amber.proto.Frame.Control(amber.proto.ControlMsg.Exit { name: job.name.clone(), code: wire }), job.cancelled)
+            return
+        }
+        if timer.elapsed_ms() > 2000u64 {
+            return // dropped while the child is still alive
+        }
+        std.time.sleep(std.time.millis(20))
+    }
+}
+
+/// Everything after the attach runs here, off the connection's read loop: the
+/// replay can be megabytes, and a client is only as fast as it renders, so
+/// writing it there froze every control frame behind the `Attach`.
+priv fn forward(move job: ForwardJob) needs {
+    pty.PtySys, std.sys.Clock, std.sys.Net, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.os.FdAtSys,
+    amber.cgroup.Sys, amber.host.Native,
+} {
+    run_forwarder(job)
+    forward_discard(move job)
+}
+
+priv fn run_forwarder(job: ForwardJob) needs {
+    pty.PtySys, std.sys.Clock, std.sys.Net, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.os.FdAtSys,
+    amber.cgroup.Sys, amber.host.Native,
+} {
+    // ONE frame: the app settles stale mouse modes after the first message.
+    // The replay leads with the mode preamble, because the capped ring may no
+    // longer hold the program's own mode switches.
+    let replay: Vec<u8> = job.preamble.clone()
+    replay.append_copy(job.backlog)
+    // A client that gave a watermark is always answered, even with nothing: it
+    // expects the next Data frame to be the replay. Others get no empty frame.
+    if !job.skip_backlog && (job.has_resume || !replay.is_empty()) {
+        match send_replay(job, move replay) {
+            .Ok => {}
+            .Skipped => return,
+            .Failed => {
+                job.session.with { s => s.unsubscribe(job.id) }
+                return
+            }
+        }
+    }
+    loop {
+        let received = try job.rx.recv()
+        let chunk: Vec<u8> = match move received {
+            .Ok(bytes) => move bytes,
+            .Err(_) => break,
+        }
+        job.session.with { s => s.drained() }
+        // Superseded chunks are dropped: the replacement replays from the ring.
+        if !(send_current(job.conn, amber.proto.Frame.Data { session: job.name.clone(), bytes: move chunk }, job.cancelled) is .Ok) {
+            return
+        }
+    }
+    report_exit(job)
+}
+
+priv fn announce(ctx: Ctx, move msg: amber.proto.ControlMsg, cancelled: view std.sync.Shared<std.sync.Atomic<bool>>) -> bool needs {
+    pty.PtySys, std.sys.Clock, std.sys.Net, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.os.FdAtSys,
+    amber.cgroup.Sys, amber.host.Native,
+} {
+    send_current(ctx.conn, amber.proto.Frame.Control(move msg), cancelled) is .Ok
+}
+
+pub fn handle_attach(ctx: Ctx, name: str, raw_client: bool, resume: Option<amber.proto.AttachResume>) needs {
+    pty.PtySys, std.sys.Fs, std.sys.Threads, std.sys.Clock, std.sys.Net, std.sys.ProcSys, std.sys.Stdio,
+    std.os.Libc, std.os.FdAtSys, amber.cgroup.Sys, amber.host.Native,
+} {
+    let found: Option<std.sync.Shared<amber.pty.PtySession>> = ctx.manager.with { m => m.session(name) }
+    let session: std.sync.Shared<amber.pty.PtySession> = match move found {
+        .Some(s) => move s,
+        .None => {
+            reply_error(ctx.conn, "no such session: $name")
+            return
+        }
+    }
+    // Attaching again REPLACES this connection's subscription; a second one
+    // would deliver every byte twice.
+    ctx.state.with { s => s.unsubscribe(.Some(name.clone())) }
+    // A valid watermark gets only the bytes it has not seen.
+    let (epoch, offset) = match resume {
+        .Some(r) => (r.epoch.value, r.offset),
+        .None => (0u64, 0u64),
+    }
+    let sub: amber.pty.Subscription = session.with { s => s.subscribe_from(epoch, offset) }
+    let amber.pty.Subscription { id, full, backlog, preamble, end_offset, rx } = move sub
+    let kind: Option<amber.state.SessionKind> = ctx.manager.with { m => m.session_kind(name) }
+    let skip_backlog: bool = suppress_backlog(raw_client, kind)
+    // Registered before the forwarder starts, so that the connection's end
+    // always releases it.
+    let cancelled: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new(std.sync.Atomic.new(false))
+    let kept = Sub { name: name.clone(), session: session.share(), id, cancelled: cancelled.share() }
+    ctx.subs.with_mutex { mut subs => subs.push_linear(move kept) }
+    if skip_backlog {
+        // One column away and back: two real size changes, which a full-screen
+        // program answers with a repaint. Best effort.
+        session.with { s =>
+            let (rows, cols) = s.size()
+            let _nudged = try s.resize(rows, if cols > 1u16 { cols - 1u16 } else { 1u16 })
+            let _restored = try s.resize(rows, cols)
+        }
+    }
+    // Tells a client that gave a watermark whether the one Data frame to come
+    // is the whole scrollback or the missing tail. Sent before the forwarder
+    // exists, and never to other clients, which can't decode it.
+    let job: ForwardJob = ForwardJob {
+        conn: ctx.conn.share(),
+        session: move session,
+        name: name.clone(),
+        id,
+        preamble,
+        backlog,
+        rx: move rx,
+        skip_backlog,
+        has_resume: resume.is_some(),
+        cancelled: move cancelled,
+    }
+    if resume.is_some() && !skip_backlog {
+        let head: amber.proto.ControlMsg = amber.proto.ControlMsg.AttachBacklog {
+            name: name.clone(),
+            epoch: job.session.with { s => amber.proto.Epoch { value: s.scrollback_epoch() } },
+            end_offset,
+            full,
+        }
+        if !announce(ctx, move head, job.cancelled) {
+            ctx.state.with { s => s.unsubscribe(.Some(name.clone())) }
+            forward_discard(move job)
+            return
+        }
+    }
+    if !start_job("forwarder", ctx.conn, ConnJob.Forwarder { args: move job }, ctx.started) {
+        // As Rust, where this panics the connection's thread.
+        ctx.conn.with { c => c.shutdown() }
+    }
+}

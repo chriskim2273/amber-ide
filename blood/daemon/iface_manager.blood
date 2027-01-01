@@ -1,0 +1,20 @@
+/// Types and constants that cross from amber.manager to the daemon and guards.
+namespace amber.manager
+
+/// Process names of the supported agents; amber.pane_jobs reads it too.
+pub const AGENT_PROCESS_NAMES: [str; 6] = ["claude", "pi", "codex", "opencode", "hermes", "grok"]
+
+@derive(Copy, Eq)
+pub enum ResumeCause {
+    Manual
+    Focus
+}
+
+pub struct BudgetStatus {
+    pub configured_mb: Option<u64>
+    pub effective_budget_kb: Option<u64>
+    pub cgroup_limit_kb: Option<u64>
+    pub session_high_kb: u64
+    pub physical_kb: Option<u64>
+    pub enabled: bool
+}

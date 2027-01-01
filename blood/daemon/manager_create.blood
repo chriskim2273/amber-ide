@@ -1,0 +1,363 @@
+/// Spawning, creating, removing and reopening.
+namespace amber.manager
+
+/// Spawn with a caller-supplied graphical-session env snapshot.
+fn SessionManager.spawn_with_display_env(
+    m: SessionManager,
+    kind: amber.state.SessionKind,
+    name: str,
+    cwd: str,
+    slot: u32,
+    start_suspended: bool,
+    display: [(str, str)],
+) -> std.sync.Shared<amber.pty.PtySession> needs { pty.PtySys, std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Process, amber.host.Native } fails { amber.Error } {
+    let dir: str = resolve_cwd(cwd)
+    let spec: amber.pty.SpawnSpec = m.command_for(kind, name, dir, slot, start_suspended)?
+    // The daemon may run under systemd, which has no TERM.
+    let vars: Vec<(str, str)> = terminal_env(slot)
+    for i in 0..vars.len() {
+        spec.env.push((vars[i].0.clone(), vars[i].1.clone()))
+    }
+    if m.login_path() is .Some(path) {
+        spec.env.push(("PATH", path.clone()))
+    }
+    for i in 0..display.len() {
+        spec.env.push((display[i].0.clone(), display[i].1.clone()))
+    }
+    let session: std.sync.Shared<amber.pty.PtySession> = m.spawn_on_host(move spec, [])?
+    // Rate-limited output-activity notice (background-activity dots).
+    if m.watchers.len_linear() > 0 {
+        std.sync.Shared.with(session, { p => p.set_activity(m.watchers[0].share(), name.clone()) })
+    }
+    move session
+}
+
+fn SessionManager.spawn_on_host(m: SessionManager, move spec: amber.pty.SpawnSpec, history: [u8]) -> std.sync.Shared<amber.pty.PtySession> needs { pty.PtySys, std.os.Libc, amber.host.Native } fails { amber.Error } {
+    let mine: Vec<amber.pty.PtyHost> = m.host_handle()
+    if mine.len_linear() == 0 {
+        mine.drain_with { move h => h.release() }
+        fail amber.Error { message: "no pty host" }
+    }
+    let spawned: Result<std.sync.Shared<amber.pty.PtySession>, amber.Error> = try amber.pty.PtySession.spawn_seeded(mine[0], move spec, DEFAULT_ROWS, DEFAULT_COLS, m.cfg.scrollback_bytes, history)
+    mine.drain_with { move h => h.release() }
+    match move spawned {
+        .Ok(session) => move session,
+        .Err(error) => fail amber.Error { message: error.message.clone() },
+    }
+}
+
+/// An ordinary spawn reads the graphical session fresh, so a login or X restart
+/// since boot reaches the next pane.
+fn SessionManager.spawn(
+    m: SessionManager,
+    kind: amber.state.SessionKind,
+    name: str,
+    cwd: str,
+    slot: u32,
+    start_suspended: bool,
+) -> std.sync.Shared<amber.pty.PtySession> needs { pty.PtySys, std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Process, amber.host.Native } fails { amber.Error } {
+    let display: Vec<(str, str)> = fresh_display_env()
+    m.spawn_with_display_env(kind, name, cwd, slot, start_suspended, display.view_of())?
+}
+
+/// Create a new session, persist its metadata and track it live.
+pub fn SessionManager.create(m: SessionManager, name: str, cwd: str, kind: amber.state.SessionKind) -> std.sync.Shared<amber.pty.PtySession> needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, amber.host.Native, amber.cgroup.Sys } fails { amber.Error } {
+    m.create_with_title(name, cwd, kind, .None)?
+}
+
+/// The title is stored in the same record as name, cwd and kind, and is
+/// independent of the name that carries the workspace grouping.
+pub fn SessionManager.create_with_title(m: SessionManager, name: str, cwd: str, kind: amber.state.SessionKind, title: Option<str>) -> std.sync.Shared<amber.pty.PtySession> needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, amber.host.Native, amber.cgroup.Sys } fails { amber.Error } {
+    validate_name(name)?
+    let checked: Option<str> = SessionManager.validate_title(title)?
+    // An absolute cwd, so an agent resume works from any launch context.
+    let dir: str = resolve_cwd(cwd)
+    m.maintenance.with { mut _g => m.create_locked(name, dir, kind, checked, .None)? }
+}
+
+/// `maintenance` is held. `resume` is written before the spawn (the supervisor
+/// reads that file, not argv) and removed again if the create fails.
+fn SessionManager.create_locked(
+    m: SessionManager,
+    name: str,
+    cwd: str,
+    kind: amber.state.SessionKind,
+    title: Option<str>,
+    resume: Option<amber.state.ClaudeMeta>,
+) -> std.sync.Shared<amber.pty.PtySession> needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, amber.host.Native, amber.cgroup.Sys } fails { amber.Error } {
+    m.finish_pending_rename()?
+    if m.contains(name) {
+        fail amber.Error { message: "session $name already exists" }
+    }
+    let stored: Vec<amber.state.SessionMeta> = m.store.list_sessions()?
+    for i in 0..stored.len() {
+        if stored[i].name == name {
+            fail amber.Error { message: "session $name already exists" }
+        }
+    }
+    // A second create must never drop a live handle and orphan its child.
+    if m.contains(name) {
+        fail amber.Error { message: "session $name already exists" }
+    }
+    let seeded: bool = false
+    if resume is .Some(seed) {
+        let mine: amber.state.ClaudeMeta = seed.clone()
+        mine.cwd = cwd.clone()
+        m.store.write_claude(name, mine)?
+        seeded = true
+    }
+    let slot: u32 = alloc_slot(used_slots(stored.view_of()))
+    let prepared: Result<(), amber.cgroup.Error> = try m.cgroups.prepare_session(slot)
+    if prepared is .Err(error) {
+        m.drop_seed(name, seeded)
+        fail amber.Error { message: error.message.clone() }
+    }
+    m.apply_pane_limit(slot, .None)
+    let spawned: Result<std.sync.Shared<amber.pty.PtySession>, amber.Error> = try m.spawn(kind, name, cwd, slot, false)
+    let session: std.sync.Shared<amber.pty.PtySession> = match move spawned {
+        .Ok(s) => move s,
+        .Err(error) => {
+            m.drop_seed(name, seeded)
+            let cleaned: Result<(), amber.Error> = try m.stop_slot(slot)
+            if cleaned is .Err(cleanup) {
+                std.sys.Stdio.eprintln("amber daemon: failed-create cleanup for slot $slot: ${cleanup}")
+            }
+            fail amber.Error { message: error.message.clone() }
+        }
+    }
+    let meta = amber.state.SessionMeta {
+        name: name.clone(),
+        cwd: cwd.clone(),
+        kind,
+        updated: now(),
+        title: title.clone(),
+        run_state: .None,
+        slot,
+        protected: false,
+        memory_limit_mb: .None,
+    }
+    let written: Result<(), amber.Error> = try m.store.write_session(meta)
+    if written is .Err(error) {
+        m.drop_seed(name, seeded)
+        let cleaned: Result<(), amber.Error> = std.sync.Shared.with(session, { p => try m.stop_session(slot, p) })
+        release_handle(move session)
+        if cleaned is .Err(cleanup) {
+            std.sys.Stdio.eprintln("amber daemon: failed-create cleanup for slot $slot: ${cleanup}")
+        }
+        fail amber.Error { message: error.message.clone() }
+    }
+    // A fresh incarnation under a reused name has no saved stamp: nothing on
+    // disk describes this ring yet.
+    m.clear_persist_state(name)
+    m.insert(name, session.share())
+    m.reconcile_cpu_weights()
+    move session
+}
+
+fn SessionManager.drop_seed(m: SessionManager, name: str, seeded: bool) needs { std.sys.Fs } {
+    if seeded {
+        let _ = (try m.store.remove_claude(name)).is_ok()
+    }
+}
+
+/// Kill and forget a session, removing its persisted artifacts.
+pub fn SessionManager.remove(m: SessionManager, name: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, std.sys.Random, amber.cgroup.Sys } fails { amber.Error } {
+    // Held across the whole removal, so a snapshot that is writing cannot
+    // recreate the artifacts this deletes.
+    m.maintenance.with { mut _g => m.remove_locked(name)? }
+}
+
+fn SessionManager.remove_locked(m: SessionManager, name: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, std.sys.Random, amber.cgroup.Sys } fails { amber.Error } {
+    m.finish_pending_rename()?
+    match move m.session(name) {
+        .Some(session) => {
+            let removed: Result<(), amber.Error> = std.sync.Shared.with(session, { p => try m.remove_live(name, p) })
+            release_handle(move session)
+            removed?
+        }
+        .None => {
+            let meta: Option<amber.state.SessionMeta> = m.store.read_session(name)?
+            if meta is .Some(found) {
+                m.archive_removed(found)?
+            }
+            m.store.remove_session(name)?
+            m.discard_entry(name)
+            if meta is .Some(found) {
+                m.clear_foreground_slot(found.slot)
+            }
+        }
+    }
+    // A later session reusing this name inherits no stamp or clock.
+    m.clear_persist_state(name)
+    m.reconcile_cpu_weights()
+}
+
+fn SessionManager.remove_live(m: SessionManager, name: str, p: amber.pty.PtySession) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Random, amber.cgroup.Sys } fails { amber.Error } {
+    let meta: Option<amber.state.SessionMeta> = m.effective_meta_for(name, p.id())?
+    // Archive before the child stops and before artifacts are deleted: a
+    // journal failure leaves the live session untouched. A pane with no
+    // metadata has nothing honest to reopen.
+    if meta is .Some(found) {
+        m.archive_removed(found)?
+    }
+    p.transition.with { mut _g => m.remove_locked_pane(name, meta, p)? }
+}
+
+fn SessionManager.remove_locked_pane(m: SessionManager, name: str, meta: Option<amber.state.SessionMeta>, p: amber.pty.PtySession) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, amber.cgroup.Sys } fails { amber.Error } {
+    match meta {
+        .Some(found) => m.stop_session_locked(found.slot, p)?,
+        .None => {
+            p.kill()?
+            if !p.wait_for_exit(CHILD_EXIT_TIMEOUT_MS) {
+                fail amber.Error { message: "session child $name did not exit after termination" }
+            }
+        }
+    }
+    m.store.remove_session(name)?
+    m.discard_entry(name)
+    if meta is .Some(found) {
+        m.clear_foreground_slot(found.slot)
+    }
+}
+
+fn usable_resume_id(id: str) -> Option<str> {
+    if id.is_empty() || id.len() > 200 || id.contains("/") || id.contains("\\") || has_control(id) {
+        .None
+    } else {
+        .Some(id.clone())
+    }
+}
+
+fn usable_session_file(path: Option<str>) -> Option<str> {
+    let .Some(text) = path else { return .None }
+    if text.is_empty() || text.len() > 4096 || has_control(text) {
+        .None
+    } else {
+        .Some(text.clone())
+    }
+}
+
+fn has_control(text: str) -> bool {
+    let at: u64 = 0
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        if amber.is_control(decoded.c) {
+            return true
+        }
+        at += decoded.len
+    }
+    false
+}
+
+fn SessionManager.archive_removed(m: SessionManager, meta: amber.state.SessionMeta) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { amber.Error } {
+    let recording: Option<amber.state.ClaudeMeta> = if meta.kind.is_agent() {
+        m.store.read_claude(meta.name)?
+    } else {
+        .None
+    }
+    let bytes: Vec<u8> = Vec.filled(16, 0u8)
+    amber.platform.random_bytes(mut bytes)?
+    let digits: str = "0123456789abcdef"
+    let id: str = ""
+    for i in 0..bytes.len() {
+        let high: u64 = (bytes[i] >> 4u8).to_u64()
+        let low: u64 = (bytes[i] & 15u8).to_u64()
+        id.push(digits[high..high + 1])
+        id.push(digits[low..low + 1])
+    }
+    let record = amber.state.ClosedSession {
+        id,
+        closed_at: now(),
+        name: meta.name.clone(),
+        cwd: meta.cwd.clone(),
+        kind: meta.kind,
+        title: safe_title(meta),
+        session_id: .None,
+        session_file: .None,
+        agent_kind: .None,
+    }
+    if recording is .Some(found) {
+        record.session_id = usable_resume_id(found.session_id)
+        record.session_file = usable_session_file(found.session_file)
+        record.agent_kind = found.agent_kind
+    }
+    m.store.archive_closed(record)?
+}
+
+/// Rows whose name is still a live or stored session stay hidden: after an
+/// archive that succeeded and a delete that did not, the pane is still there.
+pub fn SessionManager.list_closed(m: SessionManager) -> Vec<amber.proto.ClosedSessionInfo> needs { std.sys.Fs } fails { amber.Error } {
+    let stored: Vec<amber.state.SessionMeta> = m.store.list_sessions()?
+    let taken: Set<str> = Set.new()
+    for name in m.names() {
+        let _ = taken.insert(name.clone())
+    }
+    for i in 0..stored.len() {
+        let _ = taken.insert(stored[i].name.clone())
+    }
+    let rows: Vec<amber.state.ClosedSession> = m.store.list_closed()?
+    let listed: Vec<amber.proto.ClosedSessionInfo> = []
+    for i in 0..rows.len() {
+        if taken.contains(rows[i].name.clone()) {
+            continue
+        }
+        listed.push(amber.proto.ClosedSessionInfo {
+            id: rows[i].id.clone(),
+            closed_at: rows[i].closed_at,
+            name: rows[i].name.clone(),
+            cwd: rows[i].cwd.clone(),
+            kind: rows[i].kind.as_str().clone(),
+            title: rows[i].title.clone(),
+            resumable: rows[i].kind.is_agent() && rows[i].session_id.is_some(),
+        })
+    }
+    listed
+}
+
+pub fn SessionManager.forget_closed(m: SessionManager, id: str) needs { std.sys.Fs, std.sys.Process } fails { amber.Error } {
+    m.store.forget_closed(id)?
+}
+
+/// Consume one archived pane and create `name` from it. `maintenance` spans the
+/// take and the create, so a second reopen cannot consume the same row; a
+/// failed create puts the row back.
+pub fn SessionManager.reopen_closed(m: SessionManager, id: str, name: str) -> std.sync.Shared<amber.pty.PtySession> needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, amber.host.Native, amber.cgroup.Sys } fails { amber.Error } {
+    validate_name(name)?
+    m.maintenance.with { mut _g => m.reopen_locked(id, name)? }
+}
+
+fn SessionManager.reopen_locked(m: SessionManager, id: str, name: str) -> std.sync.Shared<amber.pty.PtySession> needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, amber.host.Native, amber.cgroup.Sys } fails { amber.Error } {
+    m.finish_pending_rename()?
+    let .Some(record) = m.store.take_closed(id)? else {
+        fail amber.Error { message: "no closed session $id" }
+    }
+    let reopened: Result<std.sync.Shared<amber.pty.PtySession>, amber.Error> = try m.reopen_taken(name, record)
+    match move reopened {
+        .Ok(session) => move session,
+        .Err(error) => {
+            let restored: Result<(), amber.Error> = try m.store.restore_closed(record)
+            if restored is .Err(restore) {
+                std.sys.Stdio.eprintln("amber daemon: reopen failed and the closed session could not be restored: ${restore}")
+            }
+            fail amber.Error { message: error.message.clone() }
+        }
+    }
+}
+
+fn SessionManager.reopen_taken(m: SessionManager, name: str, record: amber.state.ClosedSession) -> std.sync.Shared<amber.pty.PtySession> needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, amber.host.Native, amber.cgroup.Sys } fails { amber.Error } {
+    let cwd: str = resolve_cwd(record.cwd)
+    let title: Option<str> = SessionManager.validate_title(record.title)?
+    let resume: Option<amber.state.ClaudeMeta> = .None
+    if record.kind.is_agent() {
+        if record.session_id is .Some(session_id) {
+            resume = .Some(amber.state.ClaudeMeta {
+                session_id: session_id.clone(),
+                cwd: cwd.clone(),
+                updated: now(),
+                session_file: record.session_file.clone(),
+                agent_kind: record.agent_kind,
+            })
+        }
+    }
+    m.create_locked(name, cwd, record.kind, title, resume)?
+}

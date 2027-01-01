@@ -1,0 +1,371 @@
+namespace amber.manager
+
+fn snap(m: SessionManager) -> Option<str> needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.os.FdAtSys, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Random, amber.host.Native, amber.cgroup.Sys } {
+    let done: Result<(), amber.Error> = try m.snapshot()
+    match done {
+        .Ok(_) => .None,
+        .Err(e) => .Some("$e"),
+    }
+}
+
+fn history_path(root: str, name: str) -> str {
+    "$root/scrollback/$name.bin"
+}
+
+fn inode(path: str) -> u64 needs { std.sys.Fs } {
+    let read = try std.sys.Fs.stat(path)
+    match read {
+        .Ok(st) => st.inode,
+        .Err(_) => { assert false }
+    }
+}
+
+fn same_bytes(path: str, want: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let read = try std.sys.Fs.read(path)
+    match read {
+        .Ok(got) => got.view_of() == want.view_of(),
+        .Err(_) => false,
+    }
+}
+
+fn history_now(m: SessionManager, name: str) -> Vec<u8> needs { std.os.Libc } {
+    m.on_pane(name, { p => p.scrollback() })
+}
+
+fn written(m: SessionManager, name: str) -> u64 needs { std.os.Libc } {
+    m.on_pane(name, { p => p.scrollback_written() })
+}
+
+fn make_unwritable(path: str) needs { std.sys.Fs } {
+    let gone = try std.sys.Fs.remove(path)
+    assert gone is .Ok(_)
+    make_dir(path)
+}
+
+fn unblock(path: str) needs { std.sys.Fs } {
+    let gone = try std.sys.Fs.remove_tree(path)
+    assert gone is .Ok(_)
+}
+
+fn component(m: SessionManager, name: str) -> amber.state.SessionComponentHealth needs { std.sys.Clock } {
+    let health: amber.state.SnapshotHealth = m.snapshot_health()
+    match health.components.get_cloned(name) {
+        .Some(c) => c,
+        .None => { assert false }
+    }
+}
+
+fn disk_health(m: SessionManager) -> Option<amber.state.SnapshotHealth> needs { std.sys.Fs } {
+    let read = m.store.read_snapshot_health()
+    read
+}
+
+test "snapshot_persists_a_shells_live_cwd_after_cd" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.attach(open_manager(rig.dir())).with_test_shell("/bin/sh")
+        assert m.make("sh", "/tmp", .Shell)
+        let target: str = rig.path("target")
+        make_dir(target)
+        assert m.send("sh", "cd '$target'\n")
+        m.await_cwd("sh", target)
+        assert snap(m) == .None
+        assert m.meta_named("sh").cwd == target
+        m.close()
+        rig.finish()
+    }
+}
+
+test "periodic_snapshot_does_not_mutate_metadata_while_rename_cleanup_is_pending" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.attach(open_manager(rig.dir())).with_test_shell("/bin/sh")
+        let from: str = "amber-1-1-0-snapshot"
+        let to: str = "amber-1-2-0-snapshot"
+        assert m.make(to, "/tmp", .Shell)
+        let expected: amber.state.SessionMeta = m.meta_named(to)
+        let old: amber.state.SessionMeta = expected.clone()
+        old.name = from.clone()
+        m.put_meta(old.clone())
+        write_rename_journal(rig.dir(), from, to, old)
+        let obstruction: str = rig.path("claude/$from.json")
+        make_dir(obstruction)
+        let target: str = rig.path("target")
+        make_dir(target)
+        assert m.send(to, "cd '$target'\n")
+        m.await_cwd(to, target)
+        assert snap(m).is_some()
+        assert m.meta_named(to) == expected
+        assert path_exists(rig.path("rename.json"))
+        unblock(obstruction)
+        assert snap(m) == .None
+        assert m.meta_named(to).cwd == target
+        assert !path_exists(rig.path("rename.json"))
+        m.close()
+        rig.finish()
+    }
+}
+
+test "snapshot_skips_a_session_whose_scrollback_did_not_change" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        assert m.make("idle", "/tmp", .Shell)
+        m.await_quiet("idle", 250)
+        assert snap(m) == .None
+        let path: str = history_path(rig.dir(), "idle")
+        assert path_exists(path)
+        let first: u64 = inode(path)
+        let before: u64 = written(m, "idle")
+        assert snap(m) == .None
+        assert before == written(m, "idle")
+        assert inode(path) == first
+        // Missing file with an unchanged ring: recapture and rewrite.
+        let gone = try std.sys.Fs.remove(path)
+        assert gone is .Ok(_)
+        assert snap(m) == .None
+        assert before == written(m, "idle")
+        assert path_exists(path)
+        assert same_bytes(path, history_now(m, "idle"))
+        // Real output is still persisted.
+        let quiet: u64 = written(m, "idle")
+        assert m.send("idle", "printf SNAPSHOT_MARKER\n")
+        let waited = std.time.Timer.start()
+        while written(m, "idle") == quiet {
+            assert waited.elapsed_ns() < 5_000_000_000u64
+            amber.real_pause(std.time.millis(20))
+        }
+        assert snap(m) == .None
+        assert path_exists(path)
+        m.close()
+        rig.finish()
+    }
+}
+
+test "skipped_history_stamp_is_rechecked_when_the_file_vanishes_during_the_skip" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        assert m.make("sh", "/tmp", .Shell)
+        m.await_quiet("sh", 100)
+        assert snap(m) == .None
+        let path: str = history_path(rig.dir(), "sh")
+        assert path_exists(path)
+        let saved: amber.ring.HistoryStamp = m.on_pane("sh", { p => p.history_stamp() })
+        match move m.session("sh") {
+            .Some(session) => {
+                let skipped: bool = std.sync.Shared.with(session, { p =>
+                    m.capture_history_rechecking("sh", p, .Some(saved)).is_none()
+                })
+                assert skipped
+                // The file goes away under a still-matching stamp.
+                let gone = try std.sys.Fs.remove(path)
+                assert gone is .Ok(_)
+                let capture = std.sync.Shared.with(session, { p =>
+                    m.capture_history_rechecking("sh", p, .Some(saved))
+                })
+                let .Some(taken) = move capture else {
+                    assert false
+                }
+                assert taken.0.epoch == saved.epoch && taken.0.written == saved.written
+                assert taken.1.view_of() == history_now(m, "sh").view_of()
+                amber.pty.PtySession.release(move session)
+            }
+            .None => assert false
+        }
+        assert removed(m, "sh")
+        m.close()
+        rig.finish()
+    }
+}
+
+fn saved_stamp(m: SessionManager, name: str) -> Option<amber.ring.HistoryStamp> {
+    m.persisted_scrollback.with { mut saved => saved.get_cloned(name) }
+}
+
+fn preload(m: SessionManager, name: str, text: str) needs { std.os.Libc } {
+    m.on_pane(name, { p => p.preload(std.bytes.of_str(text).view_of()) })
+}
+
+test "same_name_same_length_new_epoch_persists" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        let path: str = history_path(rig.dir(), "dup")
+        assert m.make("dup", "/tmp", .Shell)
+        m.await_quiet("dup", 100)
+        preload(m, "dup", "aaa")
+        let first: Vec<u8> = history_now(m, "dup")
+        assert first.view_of().ends_with(std.bytes.of_str("aaa").view_of())
+        assert snap(m) == .None
+        assert same_bytes(path, first.clone())
+        let stamp: amber.ring.HistoryStamp = m.on_pane("dup", { p => p.history_stamp() })
+        assert removed(m, "dup")
+        assert !path_exists(path)
+        assert m.make("dup", "/tmp", .Shell)
+        m.await_quiet("dup", 100)
+        preload(m, "dup", "xyz")
+        let second: Vec<u8> = history_now(m, "dup")
+        assert second.view_of().ends_with(std.bytes.of_str("xyz").view_of())
+        assert first.len() == second.len()
+        assert first.view_of() != second.view_of()
+        assert written(m, "dup") == stamp.written
+        let now: amber.ring.HistoryStamp = m.on_pane("dup", { p => p.history_stamp() })
+        assert now.epoch != stamp.epoch
+        assert snap(m) == .None
+        assert same_bytes(path, second.clone())
+        let .Some(kept) = saved_stamp(m, "dup") else {
+            assert false
+        }
+        assert kept.epoch == now.epoch && kept.written == now.written
+        let quiet: u64 = inode(path)
+        assert snap(m) == .None
+        assert inode(path) == quiet
+        assert removed(m, "dup")
+        m.close()
+        rig.finish()
+    }
+}
+
+test "failed_history_still_saves_cwd" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.attach(open_manager(rig.dir())).with_test_shell("/bin/sh")
+        assert m.make("sh", "/tmp", .Shell)
+        let target: str = rig.path("target")
+        make_dir(target)
+        assert m.send("sh", "cd '$target'\n")
+        m.await_cwd("sh", target)
+        assert snap(m) == .None
+        assert m.meta_named("sh").cwd == target
+        // A directory on the scrollback path breaks only the history write.
+        let path: str = history_path(rig.dir(), "sh")
+        make_unwritable(path)
+        assert m.send("sh", "cd /\n")
+        m.await_cwd("sh", "/")
+        let failed: Option<str> = snap(m)
+        assert (failed ?? "").contains("sh")
+        assert m.meta_named("sh").cwd == "/"
+        let health: amber.state.SnapshotHealth = m.snapshot_health()
+        let after: amber.state.SessionComponentHealth = component(m, "sh")
+        assert after.metadata > 0
+        assert after.error.is_some()
+        assert health.last_pass_failed_sessions == ["sh"]
+        let listed = try std.sys.Fs.list(rig.path("scrollback"))
+        match listed {
+            .Ok(names) => {
+                for i in 0..names.len() {
+                    assert !names[i].name.ends_with(".tmp")
+                }
+            }
+            .Err(_) => assert false
+        }
+        unblock(path)
+        assert snap(m) == .None
+        assert path_exists(path)
+        assert m.meta_named("sh").cwd == "/"
+        let repaired: amber.state.SessionComponentHealth = component(m, "sh")
+        assert repaired.history > 0
+        assert repaired.error.is_none()
+        assert removed(m, "sh")
+        m.close()
+        rig.finish()
+    }
+}
+
+test "corrupt_live_meta_fails_snapshot" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        assert m.make("victim", "/tmp", .Shell)
+        m.await_quiet("victim", 100)
+        assert snap(m) == .None
+        let meta: str = rig.path("sessions/victim.json")
+        let garbage: str = "{ this is not session metadata at all, deliberately long"
+        write_text_file(meta, garbage)
+        let path: str = history_path(rig.dir(), "victim")
+        let gone = try std.sys.Fs.remove(path)
+        assert gone is .Ok(_)
+        assert (snap(m) ?? "").contains("victim")
+        assert file_text(meta) == garbage
+        assert path_exists(path)
+        let health: amber.state.SnapshotHealth = m.snapshot_health()
+        assert component(m, "victim").error.is_some()
+        assert !health.sessions.contains("victim") || health.last_pass_failed_sessions.contains("victim")
+        m.close()
+        rig.finish()
+    }
+}
+
+test "one_bad_pane_does_not_block_siblings" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        assert m.make("bad", "/tmp", .Shell)
+        assert m.make("good", "/tmp", .Shell)
+        m.await_quiet("good", 100)
+        m.await_quiet("bad", 100)
+        write_text_file(rig.path("sessions/bad.json"), "{ nope, corrupt metadata, definitely seventeen bytes longer than valid")
+        assert (snap(m) ?? "").contains("bad")
+        assert same_bytes(history_path(rig.dir(), "good"), history_now(m, "good"))
+        let health: amber.state.SnapshotHealth = m.snapshot_health()
+        assert health.sessions.contains("good")
+        assert health.last_pass_failed_sessions == ["bad"]
+        assert component(m, "good").error.is_none()
+        assert component(m, "bad").error.is_some()
+        let _ = removed(m, "bad")
+        let _ = removed(m, "good")
+        m.close()
+        rig.finish()
+    }
+}
+
+fn final_shutdown(m: SessionManager) -> bool needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.os.FdAtSys, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Random, amber.host.Native, amber.cgroup.Sys } {
+    let done: Result<(), amber.Error> = try m.shutdown_after_final_snapshot()
+    done is .Ok(_)
+}
+
+test "partial_final_snapshot_has_no_clean_marker" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        assert m.make("pane", "/tmp", .Shell)
+        m.await_quiet("pane", 100)
+        assert snap(m) == .None
+        let path: str = history_path(rig.dir(), "pane")
+        make_unwritable(path)
+        preload(m, "pane", "zz")
+        let marker: str = rig.path("clean-shutdown")
+        assert !final_shutdown(m)
+        assert !path_exists(marker)
+        unblock(path)
+        assert final_shutdown(m)
+        assert path_exists(marker)
+        assert removed(m, "pane")
+        m.close()
+        rig.finish()
+    }
+}
+
+test "advisory_health_write_failure_is_visible" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        assert m.make("pane", "/tmp", .Shell)
+        m.await_quiet("pane", 100)
+        let path: str = rig.path("snapshot-health.json")
+        make_dir(path)
+        assert snap(m) == .None
+        assert m.snapshot_health().health_write_failures >= 1
+        assert disk_health(m).is_none()
+        unblock(path)
+        assert snap(m) == .None
+        let .Some(on_disk) = disk_health(m) else {
+            assert false
+        }
+        assert on_disk.health_write_failures >= 1
+        assert removed(m, "pane")
+        m.close()
+        rig.finish()
+    }
+}

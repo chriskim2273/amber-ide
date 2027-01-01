@@ -1,0 +1,497 @@
+/// Session table + save/restore. Owns the live panes and mediates between them
+/// and the state store. This is the piece that replaces tmux-resurrect
+/// (restore) and tmux-continuum (snapshot).
+///
+/// Locks, taken only downwards (design section 2): `maintenance`, a session's
+/// `transition`, `cpu_reconciliation`, `sessions`, the maps, per-session locks,
+/// leaves. Blood locks are not re-entrant, so no method is called from inside a
+/// closure that already holds its lock.
+namespace amber.manager
+
+const DEFAULT_ROWS: u16 = 24
+const DEFAULT_COLS: u16 = 80
+const CHILD_EXIT_TIMEOUT_MS: u64 = 5000
+/// Friendly titles are persisted metadata, not terminal control sequences.
+/// Bounded in UTF-8 bytes, without controls, so every client can render one.
+const MAX_TITLE_BYTES: u64 = 120
+/// A just-spawned supervisor can beat its registration to the first Pi hook.
+/// The hook client retries only this condition.
+pub const PI_HOOK_NOT_REGISTERED: str = "Pi hook session is not registered yet"
+/// Consecutive absent periodic snapshots before `resume_as_claude` downgrades.
+/// At the default 10 s cadence this is about 20 s of a shell with no claude.
+const CLAUDE_ABSENT_THRESHOLD: u32 = 2
+/// How long a "not a repository" answer is trusted.
+const BRANCH_NEGATIVE_TTL_MS: u64 = 30000
+
+/// One row of the session table: the only long-lived handle of a pane.
+pub struct Entry {
+    pub name: str
+    pub session: std.sync.Shared<amber.pty.PtySession>
+}
+
+/// Effective metadata that could not yet be persisted because a retained
+/// rename journal still validates the pre-repair bytes. `session_id` keeps a
+/// later session of the same name from inheriting it.
+struct LiveMetaOverride {
+    session_id: u64
+    meta: amber.state.SessionMeta
+}
+
+/// A resolved branch plus the identity of the `HEAD` that produced it. A found
+/// repository is revalidated by one `stat`; "not a repository" is probed again
+/// after a while, so that `git init` eventually shows up.
+struct BranchEntry {
+    head: Option<str>
+    mtime: i64
+    len: u64
+    branch: Option<str>
+    probed_ms: u64
+}
+
+/// Hard memory limits: the settings they follow and what is in force.
+struct PaneLimits {
+    config: amber.state.MemoryConfig
+    /// The config file those settings came from, to notice edits.
+    config_stamp: Option<(i64, u64)>
+    /// By slot. Missing or 0 means the pane runs without a limit.
+    in_force_kb: Map<u32, u64>
+    /// Slots that use more than their new limit and keep the old one for now.
+    waiting: Set<u32>
+    /// One journal entry per daemon run is enough.
+    failure_reported: bool
+}
+
+/// A point a test can stop a thread at and look around.
+pub struct Gate {
+    /// Slot and point of every call, in order.
+    pub log: std.sync.Mutex<Vec<str>>
+    pub blocked: std.sync.Atomic<bool>
+    pub open: std.sync.WaitFlag
+    /// Files emptied at each "Start". A plain file keeps the tail of a longer
+    /// old value, which a real control file does not.
+    pub clear: Vec<str>
+}
+
+pub struct SessionManager {
+    priv store: amber.state.StateStore
+    priv cfg: amber.state.Config
+    priv root: str
+    priv sessions: std.sync.Mutex<Vec<Entry>>
+    /// Stable slot of the terminal most recently focused or written to. Zero
+    /// means none; slots keep a rename from dropping the protection.
+    priv foreground_slot: std.sync.Atomic<u32>
+    /// Serializes each CPU-weight pass. The pass reads the latest foreground
+    /// slot only after it has this, so the last queued pass repairs the whole
+    /// tree to one generation.
+    priv cpu_reconciliation: std.sync.Mutex<u8>
+    /// Test-only observation point around the cgroup reconciliation.
+    priv cpu_gate: Vec<std.sync.Shared<Gate>>
+    /// The guardian's LIVE aggregate budget in KiB (0 = none).
+    priv budget_kb: std.sync.Atomic<u64>
+    priv deferred_meta: std.sync.Mutex<Map<str, LiveMetaOverride>>
+    /// Per-cwd git branch; `session_infos` runs on every control gesture.
+    priv branch_cache: std.sync.Mutex<Map<str, BranchEntry>>
+    priv branch_clock: std.sync.Mutex<Vec<std.time.Timer>>
+    /// The daemon socket, handed to supervisors as `AMBER_SOCK`.
+    priv socket: Option<str>
+    /// Empty or one.
+    priv watchers: Vec<std.sync.Shared<amber.watchers.Watchers>>
+    /// Empty or one; required before any spawn.
+    priv pty_host: std.sync.Mutex<Vec<amber.pty.PtyHost>>
+    /// Consecutive periodic snapshots without a hand-started claude, per shell
+    /// session. One transient miss must not drop a live pane back to a shell.
+    priv claude_absent: std.sync.Mutex<Map<str, u32>>
+    /// A separate streak for muse: a shared one would let one agent's absence
+    /// consume the other's presence.
+    priv muse_absent: std.sync.Mutex<Map<str, u32>>
+    priv codex_absent: std.sync.Mutex<Map<str, u32>>
+    /// Stamp (ring epoch + byte counter) of the last scrollback written for
+    /// each name. Cleared whenever a name changes which ring it means.
+    priv persisted_scrollback: std.sync.Mutex<Map<str, amber.ring.HistoryStamp>>
+    /// Unix time of the last SUCCESSFUL persist per session.
+    priv last_snapshot: std.sync.Mutex<Map<str, u64>>
+    priv component_snapshot: std.sync.Mutex<Map<str, amber.state.SessionComponentHealth>>
+    priv last_pass_failed: std.sync.Mutex<Vec<str>>
+    priv snapshot_failures: std.sync.Atomic<u64>
+    /// The health file cannot attest to its own failed update, so the count
+    /// lives here and goes into every later successful write.
+    priv health_write_failures: std.sync.Atomic<u64>
+    priv cgroups: amber.cgroup.CgroupManager
+    priv pane_limits: std.sync.Mutex<PaneLimits>
+    priv details: amber.memory_details.Cache
+    /// The login shell's PATH, asked for once.
+    priv login: std.sync.Mutex<Map<u8, str>>
+    /// Tests: spawn this instead of the user's shell.
+    priv test_shell: Option<str>
+    /// Tests: agent creates spawn `test_shell` too, with `AMBER_SESSION` set.
+    priv reopen_probe: bool
+    /// Leader-coalesced queue for event-driven captures.
+    priv capture_queue: amber.capture_queue.CaptureQueue
+    /// Serialises snapshot against the operations that MOVE a session's stored
+    /// artifacts. The snapshot writes with `sessions` released (holding it
+    /// there froze typing), so without this it could write scrollback for a
+    /// session removed a moment earlier. Outermost, and never on the
+    /// write/resize path.
+    priv maintenance: std.sync.Mutex<u8>
+}
+
+/// Open a manager rooted at `root`, loading config (defaults if absent).
+pub fn SessionManager.new(root: str) -> SessionManager needs { std.sys.Fs, std.sys.Clock } fails { amber.Error } {
+    let store = amber.state.StateStore.new(root)
+    let loaded: Result<amber.state.Config, amber.Error> = try store.load_config()
+    store.close()
+    let cfg: amber.state.Config = loaded?
+    SessionManager.new_with_cgroups(root, move cfg, amber.cgroup.CgroupManager.disabled())?
+}
+
+pub fn SessionManager.new_with_cgroups(root: str, move cfg: amber.state.Config, move cgroups: amber.cgroup.CgroupManager) -> SessionManager needs { std.sys.Fs, std.sys.Clock } fails { amber.Error } {
+    let store = amber.state.StateStore.new(root)
+    let pane_limits = PaneLimits {
+        config: cfg.memory,
+        config_stamp: store.config_stamp(),
+        in_force_kb: Map.new(),
+        waiting: Set.new(),
+        failure_reported: false,
+    }
+    let sessions: Vec<Entry> = Vec.new_linear()
+    let gate: Vec<std.sync.Shared<Gate>> = Vec.new_linear()
+    let watchers: Vec<std.sync.Shared<amber.watchers.Watchers>> = Vec.new_linear()
+    let host: Vec<amber.pty.PtyHost> = Vec.new_linear()
+    let clock: Vec<std.time.Timer> = [std.time.Timer.start()]
+    SessionManager {
+        store: move store,
+        cfg: move cfg,
+        root: root.clone(),
+        sessions: std.sync.Mutex.new(move sessions),
+        foreground_slot: std.sync.Atomic.new(0u32),
+        cpu_reconciliation: std.sync.Mutex.new(0u8),
+        cpu_gate: move gate,
+        budget_kb: std.sync.Atomic.new(0u64),
+        deferred_meta: std.sync.Mutex.new(Map.new()),
+        branch_cache: std.sync.Mutex.new(Map.new()),
+        branch_clock: std.sync.Mutex.new(move clock),
+        socket: .None,
+        watchers: move watchers,
+        pty_host: std.sync.Mutex.new(move host),
+        claude_absent: std.sync.Mutex.new(Map.new()),
+        muse_absent: std.sync.Mutex.new(Map.new()),
+        codex_absent: std.sync.Mutex.new(Map.new()),
+        persisted_scrollback: std.sync.Mutex.new(Map.new()),
+        last_snapshot: std.sync.Mutex.new(Map.new()),
+        component_snapshot: std.sync.Mutex.new(Map.new()),
+        last_pass_failed: std.sync.Mutex.new([]),
+        snapshot_failures: std.sync.Atomic.new(0u64),
+        health_write_failures: std.sync.Atomic.new(0u64),
+        cgroups: move cgroups,
+        pane_limits: std.sync.Mutex.new(move pane_limits),
+        details: amber.memory_details.Cache.new(),
+        login: std.sync.Mutex.new(Map.new()),
+        test_shell: .None,
+        reopen_probe: false,
+        capture_queue: amber.capture_queue.CaptureQueue.new(),
+        maintenance: std.sync.Mutex.new(0u8),
+    }
+}
+
+/// Wire the watcher registry so spawned sessions report output activity.
+pub fn SessionManager.with_watchers(move m: SessionManager, move watchers: std.sync.Shared<amber.watchers.Watchers>) -> SessionManager {
+    let manager: SessionManager = move m
+    if manager.watchers.len_linear() == 0 {
+        manager.watchers.push_linear(move watchers)
+    } else {
+        amber.watchers.Watchers.release(move watchers)
+    }
+    manager
+}
+
+pub fn SessionManager.with_pty_host(move m: SessionManager, move host: amber.pty.PtyHost) -> SessionManager {
+    let manager: SessionManager = move m
+    let spare: Vec<amber.pty.PtyHost> = Vec.new_linear()
+    spare.push_linear(move host)
+    manager.pty_host.with { mut hosts =>
+        if hosts.len_linear() == 0 {
+            spare.drain_with { move h => hosts.push_linear(move h) }
+        } else {
+            spare.drain_with { move h => h.release() }
+        }
+    }
+    move manager
+}
+
+/// A handle of one's own on the pty host, so that no lock is held over a spawn.
+fn SessionManager.host_handle(m: SessionManager) -> Vec<amber.pty.PtyHost> {
+    m.pty_host.with { mut hosts =>
+        let mine: Vec<amber.pty.PtyHost> = Vec.new_linear()
+        if hosts.len_linear() > 0 {
+            mine.push_linear(hosts[0].share())
+        }
+        move mine
+    }
+}
+
+/// Record the daemon socket path so supervisors learn where to report.
+/// Test seam: run this instead of the user's shell.
+pub fn SessionManager.with_test_shell(move m: SessionManager, shell: str) -> SessionManager {
+    let manager: SessionManager = move m
+    manager.test_shell = .Some(shell.clone())
+    move manager
+}
+
+/// Test seam: an agent create runs the probe script instead of `amber run`, so
+/// that a test can see what exists before the spawn.
+pub fn SessionManager.with_reopen_probe(move m: SessionManager, shell: str) -> SessionManager {
+    let manager: SessionManager = move m
+    manager.test_shell = .Some(shell.clone())
+    manager.reopen_probe = true
+    move manager
+}
+
+/// Test seam: a gate around each CPU-weight pass.
+pub fn SessionManager.with_cpu_gate(move m: SessionManager, move gate: std.sync.Shared<Gate>) -> SessionManager {
+    let manager: SessionManager = move m
+    manager.cpu_gate.push_linear(move gate)
+    move manager
+}
+
+pub fn SessionManager.with_socket(move m: SessionManager, socket: str) -> SessionManager {
+    let manager: SessionManager = move m
+    manager.socket = .Some(socket.clone())
+    manager
+}
+
+pub fn SessionManager.release(move m: std.sync.Shared<SessionManager>) needs { std.os.Libc } {
+    std.sync.Shared.release_with(move m) { move manager => manager.close() }
+}
+
+/// Give up every handle. The panes themselves live on in the `pty` thread.
+pub fn SessionManager.close(move m: SessionManager) needs { std.os.Libc } {
+    let SessionManager {
+        store, cfg, root, sessions, foreground_slot, cpu_reconciliation, cpu_gate, budget_kb, deferred_meta,
+        branch_cache, branch_clock, socket, watchers, pty_host, claude_absent, muse_absent, codex_absent,
+        persisted_scrollback, last_snapshot, component_snapshot, last_pass_failed, snapshot_failures,
+        health_write_failures, cgroups, pane_limits, details, login, test_shell, reopen_probe, capture_queue,
+        maintenance,
+    } = move m
+    release_entries(std.sync.Mutex.into_inner(move sessions))
+    store.close()
+    capture_queue.close()
+    cpu_gate.drain_with { move gate => release_gate(move gate) }
+    watchers.drain_with { move w => amber.watchers.Watchers.release(move w) }
+    std.sync.Mutex.into_inner(move pty_host).drain_with { move h => amber.pty.PtyHost.release(move h) }
+    let _ = std.sync.Mutex.into_inner(move cpu_reconciliation)
+    let _ = std.sync.Mutex.into_inner(move deferred_meta)
+    let _ = std.sync.Mutex.into_inner(move branch_cache)
+    let _ = std.sync.Mutex.into_inner(move branch_clock)
+    let _ = std.sync.Mutex.into_inner(move claude_absent)
+    let _ = std.sync.Mutex.into_inner(move muse_absent)
+    let _ = std.sync.Mutex.into_inner(move codex_absent)
+    let _ = std.sync.Mutex.into_inner(move persisted_scrollback)
+    let _ = std.sync.Mutex.into_inner(move last_snapshot)
+    let _ = std.sync.Mutex.into_inner(move component_snapshot)
+    let _ = std.sync.Mutex.into_inner(move last_pass_failed)
+    let _ = std.sync.Mutex.into_inner(move pane_limits)
+    let _ = std.sync.Mutex.into_inner(move login)
+    let _ = std.sync.Mutex.into_inner(move maintenance)
+    amber.memory_details.Cache.release(move details)
+    let _ = (cfg, root, foreground_slot, budget_kb, socket, snapshot_failures, health_write_failures, cgroups, test_shell, reopen_probe)
+}
+
+pub fn release_gate(move gate: std.sync.Shared<Gate>) {
+    std.sync.Shared.release_with(move gate) { move g =>
+        let Gate { log, blocked, open } = move g
+        let _ = std.sync.Mutex.into_inner(move log)
+        let _ = blocked
+        std.sync.WaitFlag.close(move open)
+    }
+}
+
+/// True when a thread died holding one of the daemon's locks. Never waits.
+pub fn SessionManager.poisoned(m: SessionManager) -> bool {
+    if m.sessions.is_poisoned() || m.maintenance.is_poisoned() || m.cpu_reconciliation.is_poisoned()
+        || m.deferred_meta.is_poisoned() || m.branch_cache.is_poisoned() || m.persisted_scrollback.is_poisoned()
+        || m.claude_absent.is_poisoned() || m.muse_absent.is_poisoned() || m.codex_absent.is_poisoned()
+        || m.last_snapshot.is_poisoned() || m.component_snapshot.is_poisoned() || m.last_pass_failed.is_poisoned()
+        || m.pane_limits.is_poisoned() || m.login.is_poisoned() || m.pty_host.is_poisoned() {
+        return true
+    }
+    // The table is held across store reads: skip this turn when it is busy.
+    let found: Option<bool> = m.sessions.try_with { mut table =>
+        let bad: bool = false
+        for i in 0..table.len_linear() {
+            if std.sync.Shared.with(table[i].session, { p => p.poisoned() }) {
+                bad = true
+            }
+        }
+        bad
+    }
+    found ?? false
+}
+
+/// The state directory this manager (and its supervisors) is rooted at.
+pub fn SessionManager.root(m: SessionManager) -> str {
+    m.root.clone()
+}
+
+/// Configured snapshot cadence in seconds.
+pub fn SessionManager.snapshot_interval_secs(m: SessionManager) -> u64 {
+    m.cfg.snapshot_interval_secs
+}
+
+/// Session names become file names, so the portable grammar applies.
+fn validate_name(name: str) fails { amber.Error } {
+    amber.platform.validate_session_name(name)?
+}
+
+fn now() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.time.wall_ns()
+    if ns < 0 { 0u64 } else { (ns / 1_000_000_000i64).to_u64() }
+}
+
+// ---- The session table ----
+
+fn release_handle(move s: std.sync.Shared<amber.pty.PtySession>) needs { std.os.Libc } {
+    amber.pty.PtySession.release(move s)
+}
+
+pub fn release_entries(move entries: Vec<Entry>) needs { std.os.Libc } {
+    entries.drain_with { move entry =>
+        let Entry { name, session } = move entry
+        let _ = name
+        release_handle(move session)
+    }
+}
+
+fn position(table: [Entry], name: str) -> Option<u64> {
+    for i in 0..table.len() {
+        if table[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// A new share of the pane's handle; release it with `PtySession.release`.
+pub fn SessionManager.session(m: SessionManager, name: str) -> Option<std.sync.Shared<amber.pty.PtySession>> {
+    m.sessions.with { mut table =>
+        match position(table.view_of(), name) {
+            .Some(i) => .Some(table[i].session.share()),
+            .None => .None,
+        }
+    }
+}
+
+fn SessionManager.require(m: SessionManager, name: str) -> std.sync.Shared<amber.pty.PtySession> fails { amber.Error } {
+    match move m.session(name) {
+        .Some(s) => move s,
+        .None => fail amber.Error { message: "no such session: $name" },
+    }
+}
+
+fn SessionManager.contains(m: SessionManager, name: str) -> bool {
+    m.sessions.with { mut table => position(table.view_of(), name).is_some() }
+}
+
+/// Whether the table still maps `name` to the pane with this identity.
+fn SessionManager.holds(m: SessionManager, name: str, id: u64) -> bool {
+    m.sessions.with { mut table =>
+        match position(table.view_of(), name) {
+            .Some(i) => std.sync.Shared.with(table[i].session, { p => p.id() == id }),
+            .None => false,
+        }
+    }
+}
+
+/// Every row of the table with its own share of each handle, copied while the
+/// lock is held for as short as that takes. Release with `release_entries`.
+fn SessionManager.handles(m: SessionManager) -> Vec<Entry> {
+    m.sessions.with { mut table =>
+        let copies: Vec<Entry> = Vec.new_linear()
+        for i in 0..table.len_linear() {
+            copies.push_linear(Entry { name: table[i].name.clone(), session: table[i].session.share() })
+        }
+        move copies
+    }
+}
+
+/// Take `name` out of the table.
+fn SessionManager.take(m: SessionManager, name: str) -> Vec<Entry> needs { std.os.Libc } {
+    m.sessions.with { mut table =>
+        let taken: Vec<Entry> = Vec.new_linear()
+        let kept: Vec<Entry> = Vec.new_linear()
+        let all: Vec<Entry> = std.mem.replace(mut table, Vec.new_linear())
+        all.drain_with { move entry =>
+            if entry.name == name {
+                taken.push_linear(move entry)
+            } else {
+                kept.push_linear(move entry)
+            }
+        }
+        let placeholder: Vec<Entry> = std.mem.replace(mut table, move kept)
+        release_entries(move placeholder)
+        move taken
+    }
+}
+
+/// Install `name`, releasing whatever handle held that name before.
+fn SessionManager.insert(m: SessionManager, name: str, move session: std.sync.Shared<amber.pty.PtySession>) needs { std.os.Libc } {
+    let displaced: Vec<Entry> = m.take(name)
+    m.sessions.with { mut table => table.push_linear(Entry { name: name.clone(), session: move session }) }
+    release_entries(move displaced)
+}
+
+fn SessionManager.discard_entry(m: SessionManager, name: str) needs { std.os.Libc } {
+    release_entries(m.take(name))
+}
+
+pub fn SessionManager.names(m: SessionManager) -> Vec<str> {
+    let names: Vec<str> = m.sessions.with { mut table =>
+        let v: Vec<str> = []
+        for i in 0..table.len_linear() {
+            v.push(table[i].name.clone())
+        }
+        v
+    }
+    names.sort()
+    names
+}
+
+/// (name, child pid) for every session with a pid.
+pub fn SessionManager.live_pids(m: SessionManager) -> Vec<(str, u32)> {
+    m.sessions.with { mut table =>
+        let pids: Vec<(str, u32)> = []
+        for i in 0..table.len_linear() {
+            if std.sync.Shared.with(table[i].session, { p => p.pid() }) is .Some(pid) {
+                pids.push((table[i].name.clone(), pid))
+            }
+        }
+        pids
+    }
+}
+
+// ---- The recovery journal ----
+
+/// Best-effort lifecycle journal append. Once a session mutation has
+/// succeeded, a diagnostic-file failure must never turn it into a failure.
+pub fn SessionManager.record_recovery_event(m: SessionManager, level: str, event: str, session: Option<str>, detail: str, code: Option<i32>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let record = amber.proto.RecoveryEvent {
+        at: now(),
+        sequence: 0,
+        level: level.clone(),
+        event: event.clone(),
+        session: session.clone(),
+        detail: detail.clone(),
+        code,
+    }
+    let stored: Result<amber.proto.RecoveryEvent, amber.Error> = try m.store.append_recovery_event(record)
+    if stored is .Err(error) {
+        std.sys.Stdio.eprintln("amber daemon: could not append recovery event: ${error}")
+    }
+}
+
+pub fn SessionManager.recovery_events(m: SessionManager, limit: u16) -> Vec<amber.proto.RecoveryEvent> needs { std.sys.Fs } fails { amber.Error } {
+    m.store.list_recovery_events(limit)?
+}
+
+pub fn SessionManager.clear_recovery_events(m: SessionManager) needs { std.sys.Fs, std.sys.Process } fails { amber.Error } {
+    m.store.clear_recovery_events()?
+}

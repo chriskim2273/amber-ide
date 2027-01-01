@@ -1,0 +1,242 @@
+//! The decisions of `amber run`: which way to start an agent, what an exit
+//! means, and what makes a death something other than a crash. The rules come
+//! from real incidents; the order the loop applies them in matters.
+namespace amber.supervisor
+
+/// How many consecutive launches may try to `--resume` grok's recorded
+/// conversation before the ladder gives up and starts a new one: a just-killed
+/// session can 404 once and then resume fine.
+pub const GROK_RESUME_ATTEMPTS: u32 = 2u32
+/// A large process can take seconds to go away after it was killed.
+pub const KILL_IS_RECENT_MS: u64 = 5000u64
+pub const FREE_MEMORY_RETRIES: u64 = 3u64
+pub const FREE_MEMORY_RETRY_WINDOW_MS: u64 = 600000u64
+/// An agent that quits this soon after it was asked to end did so for that
+/// reason. Later, the user has quit it in the pane.
+pub const END_IS_RECENT_MS: u64 = 10000u64
+
+const SIGINT_NUMBER: i32 = 2i32
+const SIGKILL_NUMBER: i32 = 9i32
+
+/// A recorded id on the first attempt is resumed, everything else starts fresh.
+/// Deliberately not `--continue`: it takes the most recent conversation in the
+/// cwd, which can be an unrelated one.
+pub fn select_start(session_id: Option<str>, escalation: u32) -> amber.claude.ClaudeStart {
+    match session_id {
+        .Some(id) if escalation == 0u32 => amber.claude.ClaudeStart.Resume { id: id.clone() },
+        _ => amber.claude.ClaudeStart.Fresh,
+    }
+}
+
+pub fn select_codex_start(session_id: Option<str>, escalation: u32) -> amber.codex.CodexStart {
+    match session_id {
+        .Some(id) if escalation == 0u32 && amber.codex.is_session_id(id) => {
+            amber.codex.CodexStart.Resume { id: id.clone() }
+        }
+        _ => amber.codex.CodexStart.Fresh,
+    }
+}
+
+pub fn select_opencode_start(session_id: Option<str>, escalation: u32) -> amber.opencode.OpenCodeStart {
+    match session_id {
+        .Some(id) if escalation == 0u32 && amber.opencode.is_session_id(id) => {
+            amber.opencode.OpenCodeStart.Resume { id: id.clone() }
+        }
+        _ => amber.opencode.OpenCodeStart.Fresh,
+    }
+}
+
+pub fn select_muse_start(session_id: Option<str>, escalation: u32) -> amber.muse.MuseStart {
+    match session_id {
+        .Some(id) if escalation == 0u32 && amber.muse.is_session_id(id) => {
+            amber.muse.MuseStart.Resume { id: id.clone() }
+        }
+        _ => amber.muse.MuseStart.Fresh,
+    }
+}
+
+/// Only the exact recorded file, on every attempt: never `pi -c`.
+pub fn select_pi_start(session_file: Option<str>, _escalation: u32) -> amber.pi.PiStart {
+    match session_file {
+        .Some(file) if amber.pi.is_session_file(file) => amber.pi.PiStart.Resume { id: file.clone() },
+        _ => amber.pi.PiStart.Fresh,
+    }
+}
+
+/// grok has no hook to tell us its id, so a fresh start mints one and records
+/// it. It must be new every time: `--session-id` is refused for an id that
+/// exists. `--resume` only ever gets a uuid, because its value is optional and
+/// a blank one resumes whatever ran last in the cwd.
+pub fn select_grok_start(store: amber.state.StateStore, name: str, cwd: str, session_id: Option<str>, escalation: u32) -> amber.grok.GrokStart needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { amber.Error } {
+    if session_id is .Some(id) {
+        if escalation < GROK_RESUME_ATTEMPTS && amber.grok.is_session_id(id) {
+            return amber.grok.GrokStart.Resume { id: id.clone() }
+        }
+    }
+    let id = amber.grok.new_session_id()?
+    store.write_claude(
+        name,
+        amber.state.ClaudeMeta {
+            session_id: id.clone(),
+            cwd: cwd.clone(),
+            updated: unix_seconds(),
+            session_file: .None,
+            agent_kind: .None,
+        },
+    )?
+    amber.grok.GrokStart.Fresh { id }
+}
+
+pub fn unix_seconds() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns < 0i64 { 0u64 } else { (ns / 1000000000i64).to_u64() }
+}
+
+/// How a single run terminated.
+@derive(Eq, Copy)
+pub enum RunClass {
+    /// Exited 0 (clean exit / user quit).
+    Success
+    /// A ^C quit: death by SIGINT, or (the common case) exit code 130, since a
+    /// TUI in raw mode gets ^C as a byte and exits that way itself.
+    UserInterrupt
+    Nonzero
+    /// Killed by some other signal.
+    Signaled
+    /// The child could not be launched or watched at all.
+    LaunchFailed
+}
+
+/// A run that ends supervision without retrying.
+pub fn RunClass.is_user_quit(c: RunClass) -> bool {
+    match c {
+        .Success | .UserInterrupt => true,
+        _ => false,
+    }
+}
+
+pub fn classify_run(outcome: Result<Status, str>) -> RunClass {
+    match outcome {
+        .Ok(status) => match status {
+            .Exited { code } => {
+                if code == 0i32 {
+                    RunClass.Success
+                } else if code == 130i32 {
+                    RunClass.UserInterrupt
+                } else {
+                    RunClass.Nonzero
+                }
+            }
+            .Signaled { signal } => {
+                if signal == SIGINT_NUMBER { RunClass.UserInterrupt } else { RunClass.Signaled }
+            }
+        },
+        .Err(_) => RunClass.LaunchFailed,
+    }
+}
+
+/// Whether the run ended the way Linux ends a process to free memory. A shell
+/// script that wraps the agent reports the same as exit code 137.
+pub fn was_killed(outcome: Result<Status, str>) -> bool {
+    match outcome {
+        .Ok(status) => match status {
+            .Exited { code } => code == 128i32 + SIGKILL_NUMBER,
+            .Signaled { signal } => signal == SIGKILL_NUMBER,
+        },
+        .Err(_) => false,
+    }
+}
+
+/// When the user last ended this agent from the task manager. Times here are
+/// milliseconds on one monotonic clock.
+pub struct EndRequest {
+    pub at: Option<u64>
+}
+
+pub fn EndRequest.observe(mut e: EndRequest, requested: bool, now: u64) {
+    if requested {
+        e.at = .Some(now)
+    }
+}
+
+/// Whether the run ended because of that request. An agent killed by a signal
+/// did, however long ago (a paused one only reacts when it goes on). One that
+/// left by itself did only if it left soon.
+pub fn EndRequest.explains(e: EndRequest, class: RunClass, now: u64) -> bool {
+    let .Some(at) = e.at else { return false }
+    match class {
+        .Success => now.saturating_sub(at) <= END_IS_RECENT_MS,
+        .UserInterrupt | .LaunchFailed => false,
+        _ => true,
+    }
+}
+
+/// What this pane's control group says Linux has killed.
+pub struct RecentKills {
+    pub count: Option<u64>
+    pub rose_at: Option<u64>
+}
+
+pub fn RecentKills.new() -> RecentKills {
+    RecentKills { count: .None, rose_at: .None }
+}
+
+pub fn RecentKills.observe(mut k: RecentKills, count: Option<u64>, now: u64) {
+    let .Some(count) = count else { return }
+    if k.count is .Some(previous) {
+        if count > previous {
+            k.rose_at = .Some(now)
+        }
+    }
+    k.count = .Some(count)
+}
+
+/// True once for a kill that just happened.
+pub fn RecentKills.take_recent(mut k: RecentKills, now: u64) -> bool {
+    let rose = k.rose_at
+    k.rose_at = .None
+    match rose {
+        .Some(at) => now.saturating_sub(at) <= KILL_IS_RECENT_MS,
+        .None => false,
+    }
+}
+
+/// Deaths from lack of memory do not use up the crash budget, up to a point: an
+/// agent that needs more than the pane may have would come back for ever.
+pub struct MemoryDeaths {
+    pub at: Vec<u64>
+}
+
+pub fn MemoryDeaths.new() -> MemoryDeaths {
+    MemoryDeaths { at: [] }
+}
+
+pub fn MemoryDeaths.allow_free_retry(mut d: MemoryDeaths, now: u64) -> bool {
+    let kept: Vec<u64> = []
+    for at in d.at {
+        if now.saturating_sub(at) < FREE_MEMORY_RETRY_WINDOW_MS {
+            kept.push(at)
+        }
+    }
+    let allowed = kept.len() < FREE_MEMORY_RETRIES
+    if allowed {
+        kept.push(now)
+    }
+    d.at = move kept
+    allowed
+}
+
+/// `None` once `max_attempts` is used up, else the backoff in milliseconds.
+pub fn retry_decision(attempts: u32, max_attempts: u32) -> Option<u64> {
+    if attempts >= max_attempts { .None } else { .Some(backoff_delay(attempts)) }
+}
+
+/// 200 ms, 400 ms, 800 ms, …
+pub fn backoff_delay(attempts: u32) -> u64 {
+    let steps = std.num.min(attempts.saturating_sub(1u32), 20u32)
+    let delay = 200u64
+    for _ in 0u32..steps {
+        delay = delay * 2u64
+    }
+    delay
+}

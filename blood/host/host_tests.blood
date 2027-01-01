@@ -28,7 +28,7 @@ priv fn open_on(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError }
 }
 
 test "a worker's status arrives and its descriptors are closed" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         provide { std.sys.Threads.Live, Native } {
             let dir: std.r#test.TempDir = std.test.TempDir.with_prefix("amber-host")?
             let kept: str = std.test.TempDir.keep(move dir)

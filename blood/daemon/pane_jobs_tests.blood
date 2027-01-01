@@ -1,0 +1,217 @@
+//! The tests of pane_jobs.rs.
+namespace amber.pane_jobs
+
+const MIB: u64 = 1024
+
+fn p(pid: u32, ppid: u32, comm: str, rss_kb: u64) -> JobProcess {
+    JobProcess { pid: pid, ppid: ppid, start_time: pid.to_u64() * 10, comm: comm.clone(), rss_kb: rss_kb }
+}
+
+fn label_of(job: Option<JobTree>) -> str {
+    match job {
+        .Some(j) => j.label.clone(),
+        .None => "<none>",
+    }
+}
+
+fn sorted_pids(job: JobTree) -> str {
+    let pids: Vec<(u32, u64)> = []
+    for i in 0..job.pids.len() {
+        let at: u64 = pids.len()
+        pids.push(job.pids[i])
+        while at > 0 && pids[at - 1].0 > pids[at].0 {
+            let low = pids[at]
+            pids[at] = pids[at - 1]
+            pids[at - 1] = low
+            at -= 1
+        }
+    }
+    let out: str = ""
+    for i in 0..pids.len() {
+        out.push("(${pids[i].0},${pids[i].1})")
+    }
+    out
+}
+
+fn agent_pid(session_pid: u32, members: [JobProcess]) -> u32 {
+    match supervised_agent(session_pid, members) {
+        .Some(agent) => agent.pid,
+        .None => 0,
+    }
+}
+
+test "the_agent_is_the_supervisors_child" {
+    // 100 is `amber run`, which lives outside the workload.
+    let members = [p(11, 1, "node", 9), p(10, 100, "claude", 5), p(12, 10, "bash", 1)]
+    assert (principal_pid(100, members) ?? 0) == 10
+    assert principal_pid(999, members) is .None
+    let none: Vec<JobProcess> = []
+    assert principal_pid(100, none.view_of()) is .None
+}
+
+test "a_shell_pane_is_its_own_principal" {
+    let members = [p(20, 100, "bash", 5), p(21, 20, "cargo", 900)]
+    assert (principal_pid(20, members) ?? 0) == 20
+}
+
+test "an_agent_started_by_hand_is_protected_like_a_supervised_one" {
+    let members = [
+        p(20, 100, "bash", 5),
+        p(21, 20, "claude", 700 * MIB),
+        p(22, 21, "node (vitest)", 5000 * MIB),
+        p(23, 20, "make", 300 * MIB),
+    ]
+    assert (principal_pid(20, members) ?? 0) == 21
+    let .Some(job) = biggest_job(21, members) else {
+        assert false
+        return
+    }
+    // Neither the agent nor its shell is a job.
+    assert sorted_pids(job) == "(22,220)"
+}
+
+test "an_orphan_is_a_job_not_the_agent" {
+    let members = [p(10, 100, "claude", 500 * MIB), p(30, 1, "node", 3000 * MIB)]
+    assert (principal_pid(100, members) ?? 0) == 10
+    let .Some(job) = biggest_job(10, members) else {
+        assert false
+        return
+    }
+    assert job.label == "node"
+    assert sorted_pids(job) == "(30,300)"
+}
+
+/// Between showing a job and stopping it, it may have started something.
+test "a_job_includes_what_it_started_since" {
+    let job = JobTree { label: "make", rss_kb: 9, pids: [(11, 110), (12, 119)] }
+    let members = [
+        p(10, 100, "claude", 9),
+        p(11, 10, "make", 9),
+        p(15, 14, "cc1", 9),
+        p(14, 11, "cc", 9),
+        // Another process than the one shown, so its child isn't the job's.
+        p(12, 10, "node", 9),
+        p(13, 12, "node", 9),
+    ]
+    assert sorted_pids(with_new_children(move job, members)) == "(11,110)(12,119)(14,140)(15,150)"
+}
+
+test "the_biggest_job_is_a_whole_tree_named_after_its_largest_process" {
+    let members = [
+        p(10, 100, "claude", 900 * MIB),
+        p(11, 10, "bash", 4 * MIB),
+        p(12, 11, "node", 5 * 1024 * MIB),
+        p(13, 10, "rg", 600 * MIB),
+    ]
+    let .Some(job) = biggest_job(10, members) else {
+        assert false
+        return
+    }
+    assert job.label == "node"
+    assert job.rss_kb == 5 * 1024 * MIB + 4 * MIB
+    assert sorted_pids(job) == "(11,110)(12,120)"
+}
+
+test "small_helpers_are_never_offered" {
+    let members = [p(10, 100, "claude", 900 * MIB), p(11, 10, "rg", 255 * MIB)]
+    assert label_of(biggest_job(10, members)) == "<none>"
+}
+
+test "a_parent_cycle_ends" {
+    let members = [p(10, 100, "claude", 1), p(11, 12, "a", 300 * MIB), p(12, 11, "b", 300 * MIB)]
+    assert label_of(biggest_job(10, members)) == "<none>"
+}
+
+test "an_agent_behind_a_wrapper_is_the_one_to_protect" {
+    let members = [
+        p(10, 100, "node", 40 * MIB),
+        p(11, 10, "codex", 300 * MIB),
+        p(12, 11, "cargo", 900 * MIB),
+    ]
+    assert (principal_pid(100, members) ?? 0) == 11
+    assert agent_pid(100, members) == 11
+    assert label_of(biggest_job(11, members)) == "cargo"
+}
+
+test "an_agent_started_by_hand_is_not_a_supervised_one" {
+    let members = [p(100, 1, "bash", MIB), p(10, 100, "claude", 300 * MIB)]
+    assert supervised_agent(100, members) is .None
+}
+
+/// Polls `sample` until `pid` is gone. Bounded.
+fn wait_unsampled(pid: u32) -> bool needs { std.os.Libc, std.sys.Clock } {
+    let waited = std.time.Timer.start()
+    while waited.elapsed_ns() < 5000000000 {
+        let one: Vec<u32> = [pid]
+        if sample(one.view_of()).is_empty() {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+test "a_killed_process_nobody_collected_yet_is_gone" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let cmd = std.sys.command("sleep")
+        cmd.args.push("30")
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        let pid: u32 = child.pid()
+        let one: Vec<u32> = [pid]
+        let before: u64 = sample(one.view_of()).len()
+        let _ = std.sys.ProcSys.send_signal(pid.to_i32(), std.sys.SIGKILL) catch { std.os.Errno { .. } => -1i32 }
+        // It stays a zombie until it's waited for.
+        let gone: bool = wait_unsampled(pid)
+        child.abort()
+        assert before == 1
+        assert gone
+    }
+}
+
+test "one_missing_process_is_named_with_certainty" {
+    let before = [p(10, 100, "claude", 300 * MIB), p(11, 10, "node (vitest)", 5000000)]
+    let after = [p(10, 100, "claude", 300 * MIB)]
+    let k = killed_job(before, after, 1)
+    assert k.label == "node (vitest)" && k.rss_kb == 5000000 && k.certain
+}
+
+test "several_missing_processes_name_the_largest_as_likely" {
+    let two = [p(11, 10, "node", 900), p(12, 10, "cc1plus", 400000)]
+    let none: Vec<JobProcess> = []
+    let k = killed_job(two, none.view_of(), 1)
+    assert k.label == "cc1plus" && !k.certain
+    let one = [p(12, 10, "cc1plus", 400000)]
+    // Two kills but one known process.
+    assert !killed_job(one, none.view_of(), 2).certain
+}
+
+test "growth_too_fast_to_sample_still_produces_a_report" {
+    let none: Vec<JobProcess> = []
+    let k = killed_job(none.view_of(), none.view_of(), 1)
+    assert k.label == "a job" && k.rss_kb == 0 && !k.certain
+    // A small command that merely ended in that second is not the culprit.
+    let small = [p(11, 10, "rg", 5 * MIB)]
+    assert !killed_job(small, none.view_of(), 1).certain
+}
+
+test "a_reused_process_id_counts_as_missing" {
+    let reused = p(11, 10, "bash", 1)
+    reused.start_time += 1
+    let before = [p(11, 10, "node", 900 * MIB)]
+    let after = [move reused]
+    let k = killed_job(before, after, 1)
+    assert k.label == "node" && k.certain
+}
+
+test "sampling_reads_live_processes_and_skips_the_rest" {
+    provide { std.sys.Host, std.os.Libc } {
+            let me: u32 = std.sys.Process.pid()
+            let pids: Vec<u32> = [me, 4294967294]
+            let sampled = sample(pids.view_of())
+            assert sampled.len() == 1
+            assert sampled[0].pid == me
+            assert (amber.procinfo.process_start_time(me) ?? 0) == sampled[0].start_time
+            assert sampled[0].rss_kb > 1024
+        assert !sampled[0].comm.is_empty()
+    }
+}

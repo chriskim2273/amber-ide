@@ -1,0 +1,255 @@
+//! The daemon's cached snapshot and the one thread that fills it. A `GetUsage`
+//! handler reads the cache and replies: it never fetches, so a control frame can
+//! never wait on curl or on disk.
+namespace amber.usage
+
+/// How often the daemon refreshes, in nanoseconds. A 5h window moves about
+/// 0.33%/min at full burn, so 60 s is finer than the number's own resolution.
+priv const POLL_INTERVAL_NS: u64 = 60000000000
+/// One fetch at most in this time, however often a refresh is asked for.
+priv const MIN_SPACING_NS: u64 = 10000000000
+
+/// Steady claude cadence, in seconds: the endpoint is undocumented.
+priv const CLAUDE_POLL_SECS: i64 = 300
+/// After a 429, no claude fetch for this long, not even a manual refresh.
+priv const CLAUDE_BACKOFF_SECS: i64 = 600
+priv const ANTIGRAVITY_POLL_SECS: i64 = 300
+/// Independent of the claude backoff: one provider must not silence the other.
+priv const ANTIGRAVITY_BACKOFF_SECS: i64 = 600
+
+/// The scheduling of one rate-limited provider.
+priv struct Gate {
+    /// Next unix second a steady fetch is due.
+    next: std.sync.Atomic<i64>
+    /// No fetch before this instant, even forced: set on HTTP 429.
+    backoff: std.sync.Atomic<i64>
+    /// A manual refresh asked for a fresh sample; the next poll consumes it.
+    force: std.sync.Atomic<bool>
+}
+
+pub struct UsageCache {
+    priv rows: std.sync.Mutex<Vec<amber.proto.ProviderUsage>>
+    /// Holds one item while a refresh is asked for.
+    priv wake: std.sync.Channel<u8>
+    priv claude: Gate
+    priv antigravity: Gate
+}
+
+priv fn new_gate() -> Gate {
+    Gate {
+        next: std.sync.Atomic.new(0i64),
+        backoff: std.sync.Atomic.new(0i64),
+        force: std.sync.Atomic.new(false),
+    }
+}
+
+pub fn UsageCache.new() -> std.sync.Shared<UsageCache> {
+    let rows: Vec<amber.proto.ProviderUsage> = []
+    std.sync.Shared.new(UsageCache {
+        rows: std.sync.Mutex.new(rows),
+        wake: std.sync.Channel.new<u8>(1),
+        claude: new_gate(),
+        antigravity: new_gate(),
+    })
+}
+
+pub fn UsageCache.release(move c: std.sync.Shared<UsageCache>) {
+    std.sync.Shared.release_with(c, { move cache =>
+        let UsageCache { rows, wake, claude, antigravity } = move cache
+        std.sync.Channel.release(move wake)
+        let _ = std.sync.Mutex.into_inner(move rows)
+    })
+}
+
+pub fn UsageCache.poisoned(c: UsageCache) -> bool {
+    c.rows.is_poisoned()
+}
+
+priv fn wall_seconds() -> i64 needs { std.sys.Clock } {
+    let seconds = std.time.wall_ns() / 1000000000
+    if seconds < 0 { 0 } else { seconds }
+}
+
+pub fn UsageCache.snapshot(c: UsageCache) -> Vec<amber.proto.ProviderUsage> needs { std.sys.Clock } {
+    c.snapshot_at(wall_seconds().to_u64())
+}
+
+priv fn UsageCache.stored(c: UsageCache) -> Vec<amber.proto.ProviderUsage> {
+    c.rows.with({ mut rows => rows.clone() })
+}
+
+priv fn mark_stale(mut gauges: Vec<amber.proto.Gauge>) {
+    for i in 0..gauges.len() {
+        gauges[i].stale = true
+    }
+}
+
+pub fn UsageCache.snapshot_at(c: UsageCache, now: u64) -> Vec<amber.proto.ProviderUsage> {
+    let rows = c.stored()
+    for i in 0..rows.len() {
+        if rows[i].provider == "codex" && rows[i].state == "ok" && now > rows[i].updated && now - rows[i].updated > 180 {
+            rows[i].state = "error"
+            rows[i].detail = .Some("Live Codex quota is stale; refresh to retry")
+            mark_stale(mut rows[i].gauges)
+        }
+    }
+    rows
+}
+
+pub fn UsageCache.store(c: UsageCache, move fresh: Vec<amber.proto.ProviderUsage>) {
+    let previous = c.stored()
+    for i in 0..fresh.len() {
+        if fresh[i].provider != "codex" || fresh[i].state == "ok" {
+            continue
+        }
+        // Only the poller stores, so `previous` is still what is there.
+        for j in 0..previous.len() {
+            if previous[j].provider == "codex" && previous[j].updated > 0 {
+                fresh[i].updated = previous[j].updated
+                fresh[i].plan = previous[j].plan.clone()
+                fresh[i].gauges = previous[j].gauges.clone()
+                mark_stale(mut fresh[i].gauges)
+                break
+            }
+        }
+    }
+    c.rows.with({ mut rows =>
+        rows.clear()
+        for row in fresh {
+            rows.push(row.clone())
+        }
+    })
+}
+
+/// The last stored row of `provider`, sample time intact: a reused number must
+/// never be re-stamped with a poll time that did not sample it.
+priv fn UsageCache.reuse(c: UsageCache, provider: str, now: i64) -> amber.proto.ProviderUsage {
+    for row in c.stored() {
+        if row.provider == provider {
+            return row.clone()
+        }
+    }
+    unavailable(provider, "waiting for next poll", now)
+}
+
+/// Coalesced wake only: socket handlers never spawn a process or wait on IO.
+pub fn UsageCache.request_refresh(c: UsageCache) {
+    c.claude.force.store(true, .SeqCst)
+    c.antigravity.force.store(true, .SeqCst)
+    // Full means a wake is already waiting.
+    let _sent = c.wake.try_send(1u8)
+}
+
+pub fn UsageCache.wait_for_refresh(c: UsageCache) {
+    let _woken = c.wake.recv_timeout(POLL_INTERVAL_NS)
+}
+
+/// Whether to fetch now. A forced request is consumed even during a backoff.
+priv fn due(gate: Gate, now: i64) -> bool {
+    let backed_off: bool = now < gate.backoff.load(.SeqCst)
+    let forced: bool = gate.force.swap(false, .SeqCst)
+    let elapsed: bool = now >= gate.next.load(.SeqCst)
+    !backed_off && (elapsed || forced)
+}
+
+priv fn fetched(gate: Gate, now: i64, limited: bool, poll_secs: i64, backoff_secs: i64) {
+    gate.next.store(now.saturating_add(poll_secs), .SeqCst)
+    if limited {
+        gate.backoff.store(now.saturating_add(backoff_secs), .SeqCst)
+    }
+}
+
+/// The gated claude fetch: at most one per `CLAUDE_POLL_SECS`, silence after a
+/// 429, and the last stored row otherwise. `dir` is the test seam.
+priv fn claude_poll(cache: UsageCache, move dir: Option<str>, now: i64, run: [str] -> Result<RunOutput, str>) -> amber.proto.ProviderUsage needs { std.sys.Fs, std.sys.Env } {
+    if !due(cache.claude, now) {
+        return cache.reuse("claude", now)
+    }
+    let (row, limited) = fetch_claude(dir, now, run)
+    fetched(cache.claude, now, limited, CLAUDE_POLL_SECS, CLAUDE_BACKOFF_SECS)
+    row
+}
+
+/// As `claude_poll`, with its own gate.
+priv fn antigravity_poll(cache: UsageCache, move dir: Option<str>, now: i64, run: [str] -> Result<RunOutput, str>) -> amber.proto.ProviderUsage needs { std.sys.Fs, std.sys.Env } {
+    if !due(cache.antigravity, now) {
+        return cache.reuse("antigravity", now)
+    }
+    let (row, limited) = fetch_antigravity(dir, now, run)
+    fetched(cache.antigravity, now, limited, ANTIGRAVITY_POLL_SECS, ANTIGRAVITY_BACKOFF_SECS)
+    row
+}
+
+/// One snapshot per provider, always in this order, always all five rows.
+pub fn collect_all(
+    now: i64,
+    run: [str] -> Result<RunOutput, str>,
+    codex_path: Option<str>,
+    cache: UsageCache,
+) -> Vec<amber.proto.ProviderUsage> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
+    let began = std.time.Timer.start()
+    let claude = claude_poll(cache, .None, now, run)
+    let antigravity = antigravity_poll(cache, .None, now, run)
+    let quota_now = now.saturating_add((began.elapsed_ns() / 1000000000).to_i64())
+    let codex = match codex_path {
+        .Some(path) => amber.codex_usage.collect(path, quota_now),
+        .None => unavailable("codex", "Codex not installed; live quota unavailable", 0),
+    }
+    [claude, codex, grok_usage(now), muse_usage(now), antigravity]
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let found: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    match move found {
+        .Ok(st) => st.kind is .File,
+        .Err(_) => false,
+    }
+}
+
+// ---- the poller thread -----------------------------------------------------
+
+pub struct UsageArgs {
+    pub cache: std.sync.Shared<UsageCache>
+    pub codex_path: Option<str>
+}
+
+pub fn usage_discard(move args: UsageArgs) {
+    let UsageArgs { cache, codex_path } = move args
+    UsageCache.release(cache)
+}
+
+pub fn usage_main(move args: UsageArgs, scope: amber.host.Scope) -> u32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
+    let UsageArgs { cache, codex_path } = move args
+    defer { UsageCache.release(move cache) }
+    let configured: Option<str> = match move codex_path {
+        .Some(path) => if is_file(path) { .Some(path) } else { .None },
+        .None => .None,
+    }
+    let codex: Option<str> = match move configured {
+        .Some(path) => .Some(path),
+        .None => amber.codex.resolve_codex(),
+    }
+    while true {
+        let began = std.time.Timer.start()
+        cache.with({ c =>
+            let rows = collect_all(wall_seconds(), { args => run_curl(args) }, codex, c)
+            c.store(rows)
+            c.wait_for_refresh()
+        })
+        // A held refresh button or many clients must not spawn unbounded status
+        // requests.
+        let spent = began.elapsed_ns()
+        if spent < MIN_SPACING_NS {
+            std.time.sleep(std.time.Duration { ns: (MIN_SPACING_NS - spent).to_i64() })
+        }
+    }
+    0
+}
+
+/// Start the poller on its own thread, never a connection read thread.
+pub fn start(cache: view std.sync.Shared<UsageCache>, move codex_path: Option<str>, started: view std.sync.Sink<amber.crew.Started>) needs { std.sys.Threads, std.sys.Fs, std.os.Libc, amber.host.Native } fails { amber.Error } {
+    let args = UsageArgs { cache: cache.share(), codex_path }
+    let fds: Vec<i32> = []
+    let worker = amber.host.spawn("amber-usage", amber.host.Work.Usage { args }, fds)?
+    let _sent = started.send(amber.crew.Started { worker, on_trap: .Restart { which: .Usage } })
+}

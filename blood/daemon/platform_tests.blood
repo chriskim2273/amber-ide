@@ -1,0 +1,75 @@
+namespace amber.platform
+
+test "explicit_root_and_socket_are_resolved_together" {
+    provide { std.sys.Host } {
+        let (root, socket) = resolve_paths(.Some("chosen-state"), .Some("chosen-endpoint"))
+        assert root == "chosen-state"
+        assert socket == "chosen-endpoint"
+    }
+}
+
+test "unix_socket_for_root_matches_the_shared_default_rule" {
+    provide { std.sys.Host } {
+        let expected = match std.sys.Env.var("XDG_RUNTIME_DIR") {
+            .Some(dir) => if dir.is_empty() { "selected-state/amberd.sock" } else { std.path.join(std.path.join(dir, "amber-ide"), "amberd.sock") },
+            .None => "selected-state/amberd.sock",
+        }
+        assert socket_name_for_root("selected-state") == expected
+    }
+}
+
+test "rejects_windows_device_and_trailing_names" {
+    for name in ["CON", "aux", "COM1", "LPT9", "CON.txt", "a:b", "name.", "name "] {
+        let checked = try validate_session_name(name)
+        // $name
+        assert checked.is_err()
+    }
+    assert (try validate_session_name("amber-1-1-0-safe")).is_ok()
+}
+
+test "user_home_falls_back_to_windows_profile" {
+    assert user_home_from(.Some("/home/alice"), .Some("C:\\Users\\alice")) == .Some("/home/alice")
+    assert user_home_from(.None, .Some("C:\\Users\\alice")) == .Some("C:\\Users\\alice")
+    assert user_home_from(.Some(""), .Some("")) == .None
+}
+
+// Blood only: other programs' files must get the mode `std::fs::write` gives.
+test "write_file_creates_with_the_same_mode_as_a_shell_redirect" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("amber-mode")?
+        let dir = std.r#test.TempDir.keep(move temp)
+        let ours = std.path.join(dir, "ours")
+        write_file(ours, "x")?
+        let theirs = std.path.join(dir, "theirs")
+        let shell = std.sys.command("sh")
+        shell.args = ["-c", ": > \"$$1\"", "sh", theirs.clone()]
+        let _done = std.sys.Process.run_status(shell)?
+        assert (std.sys.Fs.stat(ours)?.mode & 511) == (std.sys.Fs.stat(theirs)?.mode & 511)
+    }
+}
+
+// Blood only: the messages are compared word for word with Rust's `{:?}`.
+test "invalid_names_are_quoted_as_rust_debug_prints_them" {
+    let zero_width = try validate_session_name("a\u{200b}b")
+    match zero_width {
+        .Ok(_) => std.test.fail_msg("accepted"),
+        .Err(e) => assert e.message == "invalid session name: \"a\\u{200b}b\"",
+    }
+}
+
+// Blood only: a token written over a readable file must end up private.
+test "write_user_private_restricts_a_new_and_an_existing_file" {
+    provide { std.sys.Host, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("amber-private")?
+        let dir = std.r#test.TempDir.keep(move temp)
+        let fresh = std.path.join(dir, "fresh")
+        write_user_private(fresh, "token")?
+        assert is_user_private(fresh)?
+        let open = std.path.join(dir, "open")
+        write_file(open, "a longer old text")?
+        assert !is_user_private(open)?
+        write_user_private(open, "new")?
+        assert is_user_private(open)?
+        assert std.sys.Fs.read_text(open)? == "new"
+    }
+}

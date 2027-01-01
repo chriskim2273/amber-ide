@@ -1,0 +1,710 @@
+/// The daemon's one resource-pressure guardian: watches Amber's own memory
+/// against its budget and the host's PSI, and parks at most one idle agent.
+namespace amber.memory_guardian
+
+pub const RECENT_USE_MS: u64 = 120_000
+const SUSPEND_STALL_MS: u64 = 10_000
+const PRESSURE_REFRESH_MS: u64 = 3_000
+const PSI_ERROR_LOG_MS: u64 = 60_000
+const WINDOW: u64 = 5
+const MIN_GROWTH_KB: u64 = 100_000
+const NOISE_KB: u64 = 20_000
+/// Minimum silence before the advisory shadow policy may even name a pane:
+/// fifteen minutes with neither user input nor PTY output. The live policies
+/// keep their existing 120-second windows; this longer gate is the experiment's
+/// conservatism, not a new live threshold.
+pub const SHADOW_MIN_IDLE_MS: u64 = 900_000
+
+@derive(Copy, std.Eq, std.Show)
+pub enum PressureLevel {
+    Normal,
+    Warning,
+    Critical,
+}
+
+// `BoundCandidate` (iface_guard.blood) is a selection bound to one live
+// incarnation: name for the manager recheck plus the slot, scrollback
+// incarnation and child pid/start identity observed at selection.
+// `incarnation == 0` is unbound (only pure-policy test fixtures construct it)
+// and the manager recheck refuses it: a bound automatic suspend must always
+// name a proved live incarnation.
+
+priv fn bind_memory(candidate: Candidate) -> BoundCandidate {
+    BoundCandidate {
+        name: candidate.name.clone(),
+        slot: candidate.slot,
+        incarnation: candidate.incarnation,
+        pid: candidate.pid,
+        pid_start_time: candidate.pid_start_time,
+    }
+}
+
+priv fn bind_host(candidate: amber.host_pressure.HostPressureCandidate) -> BoundCandidate {
+    BoundCandidate {
+        name: candidate.name.clone(),
+        slot: candidate.slot,
+        incarnation: candidate.incarnation,
+        pid: candidate.pid,
+        pid_start_time: candidate.pid_start_time,
+    }
+}
+
+pub fn pressure_level(previous: PressureLevel, current_kb: u64, budget_kb: u64) -> PressureLevel {
+    if budget_kb == 0 {
+        return .Normal
+    }
+    let percent = current_kb.saturating_mul(100) / budget_kb
+    match previous {
+        .Normal => if percent >= 80 { .Critical } else if percent >= 70 { .Warning } else { .Normal },
+        .Warning => if percent >= 80 { .Critical } else if percent < 65 { .Normal } else { .Warning },
+        .Critical => if percent < 65 { .Normal } else if percent < 80 { .Warning } else { .Critical },
+    }
+}
+
+/// Oldest use first, then the largest, then by name.
+priv fn goes_before(a: Candidate, b: Candidate) -> bool {
+    if a.last_used_ms != b.last_used_ms {
+        return a.last_used_ms < b.last_used_ms
+    }
+    if a.memory_kb != b.memory_kb {
+        return a.memory_kb > b.memory_kb
+    }
+    a.name.cmp(b.name) == std.Ordering.Less
+}
+
+/// The position of the pane to park.
+pub fn select_candidate(now_ms: u64, candidates: [Candidate]) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..candidates.len {
+        let eligible = candidates[i].is_agent
+            && candidates[i].running
+            && candidates[i].has_resume_id
+            && !candidates[i].suspended
+            && !candidates[i].protected
+            && !candidates[i].foreground
+            && now_ms.saturating_sub(candidates[i].last_used_ms) >= RECENT_USE_MS
+        if !eligible {
+            continue
+        }
+        let first = if best is .Some(other) { goes_before(candidates[i], candidates[other]) } else { true }
+        if first {
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+pub struct StepDecision {
+    pub level: PressureLevel
+    pub candidate: Option<BoundCandidate>
+    pub blocked: bool
+}
+
+pub fn step(
+    previous: PressureLevel,
+    now_ms: u64,
+    current_kb: u64,
+    budget_kb: u64,
+    pending_since_ms: Option<u64>,
+    candidates: [Candidate],
+) -> StepDecision {
+    let level = pressure_level(previous, current_kb, budget_kb)
+    if level != PressureLevel.Critical {
+        return StepDecision { level, candidate: .None, blocked: false }
+    }
+    if pending_since_ms is .Some(started) {
+        return StepDecision { level, candidate: .None, blocked: now_ms.saturating_sub(started) >= SUSPEND_STALL_MS }
+    }
+    let candidate: Option<BoundCandidate> = if select_candidate(now_ms, candidates) is .Some(i) {
+        .Some(bind_memory(candidates[i]))
+    } else {
+        .None
+    }
+    let blocked = candidate.is_none()
+    StepDecision { level, blocked, candidate: move candidate }
+}
+
+priv fn copy_bound(b: BoundCandidate) -> BoundCandidate {
+    BoundCandidate { name: b.name.clone(), slot: b.slot, incarnation: b.incarnation, pid: b.pid, pid_start_time: b.pid_start_time }
+}
+
+/// Snapshot, then suspend. Either failing leaves the episode blocked.
+pub fn apply_action(
+    mut decision: StepDecision,
+    snapshot: || -> Result<(), amber.Error> from { snapshot },
+    suspend: |BoundCandidate| -> Result<(), amber.Error> from { suspend },
+) fails { amber.Error } {
+    let candidate: Option<BoundCandidate> = if decision.candidate is .Some(found) { .Some(copy_bound(found)) } else { .None }
+    let .Some(bound) = candidate else { return }
+    let first = snapshot()
+    let result: Result<(), amber.Error> = match move first {
+        .Ok(done) => suspend(bound),
+        .Err(error) => .Err(error),
+    }
+    if move result is .Err(error) {
+        decision.blocked = true
+        fail error
+    }
+}
+
+pub fn should_broadcast(
+    previous_level: PressureLevel,
+    previous_blocked: bool,
+    last_broadcast_ms: Option<u64>,
+    now_ms: u64,
+    decision: StepDecision,
+) -> bool {
+    let due = if last_broadcast_ms is .Some(last) { now_ms.saturating_sub(last) >= PRESSURE_REFRESH_MS } else { true }
+    decision.level != previous_level || decision.blocked != previous_blocked || due
+}
+
+pub struct ResourcePressureStatus {
+    pub level: amber.proto.ResourcePressureLevel
+    pub causes: Vec<amber.proto.ResourcePressureCause>
+    pub blocked: bool
+}
+
+priv fn copy_causes(causes: Vec<amber.proto.ResourcePressureCause>) -> Vec<amber.proto.ResourcePressureCause> {
+    let out: Vec<amber.proto.ResourcePressureCause> = []
+    for i in 0..causes.len() {
+        out.push(causes[i])
+    }
+    out
+}
+
+priv fn same_status(a: ResourcePressureStatus, b: ResourcePressureStatus) -> bool {
+    if a.level != b.level || a.blocked != b.blocked || a.causes.len() != b.causes.len() {
+        return false
+    }
+    for i in 0..a.causes.len() {
+        if a.causes[i] != b.causes[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub struct HostStepDecision {
+    pub status: Option<ResourcePressureStatus>
+    pub candidate: Option<BoundCandidate>
+    pub blocked: bool
+}
+
+priv fn resource_pressure_cause(cause: amber.host_pressure.HostPressureCause) -> amber.proto.ResourcePressureCause {
+    match cause {
+        .Cpu => .Cpu,
+        .Io => .Io,
+        .Memory => .Memory,
+    }
+}
+
+/// Read PSI first, then timestamp that observation. Earlier memory sampling,
+/// process-table work, snapshots, or other slow work must not backdate the
+/// beginning of a sustained-pressure episode.
+pub fn sample_host_pressure(
+    mut state: amber.host_pressure.HostPressureState,
+    sample: || -> Option<amber.host_pressure.HostPressureSample> from { sample },
+    now_ms: || -> u64 from { now_ms },
+) -> (u64, amber.host_pressure.HostPressureDecision) {
+    let sampled = sample()
+    let sampled_at_ms = now_ms()
+    let decision = state.step(sampled_at_ms, sampled)
+    (sampled_at_ms, move decision)
+}
+
+pub fn host_step(
+    now_ms: u64,
+    move pressure: amber.host_pressure.HostPressureDecision,
+    pending_since_ms: Option<u64>,
+    candidates: view [amber.host_pressure.HostPressureCandidate],
+) -> HostStepDecision {
+    match move pressure {
+        .Unavailable => HostStepDecision { status: .None, candidate: .None, blocked: false },
+        .Normal => HostStepDecision {
+            status: .Some(ResourcePressureStatus { level: .Normal, causes: [], blocked: false }),
+            candidate: .None,
+            blocked: false,
+        },
+        .Critical { causes, can_park } => {
+            let blocked = false
+            let candidate: Option<BoundCandidate> = .None
+            if can_park {
+                if pending_since_ms is .Some(started) {
+                    blocked = now_ms.saturating_sub(started) >= SUSPEND_STALL_MS
+                } else {
+                    if amber.host_pressure.select_candidate(candidates) is .Some(found) {
+                        candidate = .Some(bind_host(found))
+                    }
+                    blocked = candidate.is_none()
+                }
+            }
+            let told: Vec<amber.proto.ResourcePressureCause> = []
+            for i in 0..causes.len() {
+                told.push(resource_pressure_cause(causes[i]))
+            }
+            HostStepDecision {
+                status: .Some(ResourcePressureStatus { level: .Critical, causes: move told, blocked }),
+                candidate: move candidate,
+                blocked,
+            }
+        }
+    }
+}
+
+fn HostStepDecision.block(mut d: HostStepDecision) {
+    d.blocked = true
+    if std.mem.replace(mut d.status, .None) is .Some(status) {
+        d.status = .Some(ResourcePressureStatus { level: status.level, causes: copy_causes(status.causes), blocked: true })
+    }
+}
+
+/// Snapshot immediately before the manager's locked final recheck. A returned
+/// timestamp means the signal succeeded and records that completion instant,
+/// which is the sole authorization and correct origin for host cooldown.
+pub fn apply_host_action(
+    mut decision: HostStepDecision,
+    snapshot: || -> Result<(), amber.Error> from { snapshot },
+    suspend: |BoundCandidate| -> Result<u64, amber.Error> from { suspend },
+) -> Option<u64> fails { amber.Error } {
+    let candidate: Option<BoundCandidate> = if decision.candidate is .Some(found) { .Some(copy_bound(found)) } else { .None }
+    let .Some(bound) = candidate else { return .None }
+    let first = snapshot()
+    let result: Result<u64, amber.Error> = match move first {
+        .Ok(done) => suspend(bound),
+        .Err(error) => .Err(error),
+    }
+    match move result {
+        .Ok(at) => .Some(at),
+        .Err(error) => {
+            decision.block()
+            fail error
+        }
+    }
+}
+
+pub fn should_broadcast_resource(
+    previous: Option<ResourcePressureStatus>,
+    last_broadcast_ms: Option<u64>,
+    now_ms: u64,
+    next: ResourcePressureStatus,
+) -> bool {
+    let changed = if previous is .Some(old) { !same_status(old, next) } else { true }
+    let due = if last_broadcast_ms is .Some(last) { now_ms.saturating_sub(last) >= PRESSURE_REFRESH_MS } else { true }
+    changed || due
+}
+
+pub fn record_rss_stat(
+    mut histories: Map<str, Vec<u64>>,
+    name: str,
+    rss_kb: u64,
+) -> amber.proto.ControlMsg {
+    let history: Vec<u64> = histories.remove(name.clone()) ?? []
+    history.push(rss_kb)
+    while history.len() > WINDOW {
+        history.remove(0) catch { NotFound {} => break }
+    }
+    let growing = amber.procinfo.is_growing(history.view_of(), MIN_GROWTH_KB, NOISE_KB)
+    histories.insert(name.clone(), move history)
+    amber.proto.ControlMsg.MemoryStat { name: name.clone(), rss_kb, growing }
+}
+
+pub fn select_pressure_sample(
+    cgroup_enabled: bool,
+    move cgroup_sample: Option<(u64, Map<str, u64>)>,
+    move rss_sample: Option<(u64, Map<str, u64>)>,
+) -> Option<(u64, Map<str, u64>)> {
+    if cgroup_enabled {
+        cgroup_sample
+    } else {
+        rss_sample
+    }
+}
+
+pub enum RecommendationConfidence {
+    /// Estimated from a measured reduction for this slot's workload.
+    Measured,
+    /// No measurement yet; the estimate is the pane's current charge.
+    LowEstimate,
+}
+
+pub struct Recommendation {
+    pub name: str
+    pub slot: u32
+    pub incarnation: u64
+    pub estimated_reclaimable_kb: u64
+    pub confidence: RecommendationConfidence
+    pub idle_ms: u64
+}
+
+/// Measured outcomes of earlier confirmed parks, keyed by stable slot.
+pub struct ShadowHistory {
+    pub measured_reduction_kb: Map<u32, u64>
+}
+
+/// Pure advisory recommendation: which panes *would* be parked to bring
+/// `current_kb` under 80% of `budget_kb`, without any signal path. The smallest
+/// set reaching the headroom is returned, ranked by expected recovery, then
+/// longest idle, then stable slot. Estimates are capped at the pane's current
+/// anonymous bytes (or charge when anon is unknown). This function takes no
+/// manager, snapshot or suspend callback, so computing a recommendation cannot
+/// park anything.
+pub fn recommend(
+    now_ms: u64,
+    current_kb: u64,
+    budget_kb: u64,
+    candidates: [ShadowCandidate],
+    history: ShadowHistory,
+) -> Vec<Recommendation> {
+    if budget_kb == 0 {
+        return []
+    }
+    let needed_kb = current_kb.saturating_sub(budget_kb.saturating_mul(80) / 100)
+    if needed_kb == 0 {
+        return []
+    }
+    let eligible: Vec<Recommendation> = []
+    for i in 0..candidates.len {
+        let safe = candidates[i].slot >= 1
+            && candidates[i].is_agent
+            && !candidates[i].shell_fallback
+            && !candidates[i].foreground
+            && !candidates[i].viewed
+            && !candidates[i].protected
+            && !candidates[i].manually_frozen
+            && !candidates[i].pending_transition
+            && candidates[i].reading_complete
+            && candidates[i].snapshot_ok
+            && candidates[i].recording_valid
+            && candidates[i].agent_idle_verified
+            && !candidates[i].child_work_outstanding
+            && now_ms.saturating_sub(candidates[i].last_user_ms) >= SHADOW_MIN_IDLE_MS
+            && now_ms.saturating_sub(candidates[i].last_used_ms) >= SHADOW_MIN_IDLE_MS
+        if !safe {
+            continue
+        }
+        let cap_kb = candidates[i].anon_kb ?? candidates[i].memory_kb
+        let estimated: u64 = cap_kb
+        let measured = false
+        if history.measured_reduction_kb.lookup(candidates[i].slot) is .Some(found) {
+            estimated = std.num.min(cap_kb, found)
+            measured = true
+        }
+        if estimated > 0 {
+            eligible.push(Recommendation {
+                name: candidates[i].name.clone(),
+                slot: candidates[i].slot,
+                incarnation: candidates[i].incarnation,
+                estimated_reclaimable_kb: estimated,
+                confidence: if measured { .Measured } else { .LowEstimate },
+                idle_ms: now_ms.saturating_sub(std.num.max(candidates[i].last_user_ms, candidates[i].last_used_ms)),
+            })
+        }
+    }
+    eligible.sort_by { left, right =>
+        if left.estimated_reclaimable_kb != right.estimated_reclaimable_kb {
+            right.estimated_reclaimable_kb.cmp(left.estimated_reclaimable_kb)
+        } else if left.idle_ms != right.idle_ms {
+            right.idle_ms.cmp(left.idle_ms)
+        } else if left.slot != right.slot {
+            left.slot.cmp(right.slot)
+        } else {
+            left.name.cmp(right.name)
+        }
+    }
+    let wanted: u64 = 0
+    let projected_kb: u64 = 0
+    for i in 0..eligible.len() {
+        if projected_kb >= needed_kb {
+            break
+        }
+        projected_kb = projected_kb.saturating_add(eligible[i].estimated_reclaimable_kb)
+        wanted += 1
+    }
+    eligible.truncate(wanted)
+    eligible
+}
+
+pub struct GuardianArgs {
+    pub manager: std.sync.Shared<amber.manager.SessionManager>
+    pub watchers: std.sync.Shared<amber.watchers.Watchers>
+    pub config: amber.state.MemoryConfig
+    pub pressure: amber.state.PressureConfig
+}
+
+/// Start the daemon's single resource-pressure guardian thread. Cgroup charge is
+/// sampled every second when available; per-session telemetry comes from the
+/// same sample and the process-table walk survives only as the no-containment
+/// fallback. Host PSI is sampled on this same worker, never from a connection or
+/// PTY thread.
+pub fn start(
+    manager: view std.sync.Shared<amber.manager.SessionManager>,
+    watchers: view std.sync.Shared<amber.watchers.Watchers>,
+    started: view std.sync.Sink<amber.crew.Started>,
+    config: amber.state.MemoryConfig,
+    pressure: amber.state.PressureConfig,
+) needs { std.sys.Threads, std.sys.Fs, std.os.Libc, amber.host.Native } fails { amber.Error } {
+    let args = GuardianArgs { manager: manager.share(), watchers: watchers.share(), config, pressure }
+    let worker = amber.host.spawn("guardian", amber.host.Work.Guardian { args: move args }, [])?
+    match started.send(amber.crew.Started { worker: move worker, on_trap: .Restart { which: .Guardian } }) {
+        .Ok(done) => {}
+        .Err(back) => {
+            // Main is gone, and with it the daemon.
+            amber.host.die("nobody to hand the guardian to")
+            let item = match move back {
+                .Full { item } => move item,
+                .Closed { item } => move item,
+            }
+            let amber.crew.Started { worker: unreachable, on_trap } = move item
+            let _ = amber.host.join(move unreachable)
+        }
+    }
+}
+
+pub fn guardian_discard(move args: GuardianArgs) needs { std.os.Libc } {
+    let GuardianArgs { manager, watchers, config, pressure } = move args
+    amber.manager.SessionManager.release(move manager)
+    amber.watchers.Watchers.release(move watchers)
+}
+
+/// What one run of the guardian remembers between ticks.
+struct Guardian {
+    level: PressureLevel
+    blocked: bool
+    last_pressure_broadcast_ms: Option<u64>
+    host_pressure: amber.host_pressure.HostPressureState
+    last_resource_status: Option<ResourcePressureStatus>
+    last_resource_broadcast_ms: Option<u64>
+    last_psi_error_log_ms: Option<u64>
+    last_per_session_kb: Map<str, u64>
+    samples: Map<str, Vec<u64>>
+    tick: u64
+}
+
+/// The budget is read FRESH from the manager every tick, not captured here:
+/// `SetMemoryBudget` moves it on a live daemon (`amber ctl budget`, the app's
+/// memory dialog), and a restart would defeat the point.
+pub fn guardian_main(move args: GuardianArgs, scope: amber.host.Scope) -> u32 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Random, std.os.Libc, std.os.FdAtSys, amber.cgroup.Sys } {
+    let GuardianArgs { manager, watchers, config, pressure } = move args
+    let budget: Option<u64> = std.sync.Shared.with(manager, { m => m.effective_budget_kb() })
+    match budget {
+        .Some(kb) => std.sys.Stdio.eprintln("amber daemon: memory guardian budget $kb KiB"),
+        .None => std.sys.Stdio.eprintln("amber daemon: memory guardian has no aggregate budget; automatic parking disabled"),
+    }
+    let cgroup_enabled = std.sync.Shared.with(manager, { m => m.cgroup_memory_enabled() })
+    let g = Guardian {
+        level: .Normal,
+        blocked: false,
+        last_pressure_broadcast_ms: .None,
+        host_pressure: amber.host_pressure.HostPressureState.new(pressure),
+        last_resource_status: .None,
+        last_resource_broadcast_ms: .None,
+        last_psi_error_log_ms: .None,
+        last_per_session_kb: Map.new(),
+        samples: Map.new(),
+        tick: 0,
+    }
+    // Runs as long as the daemon does.
+    let running = true
+    while running {
+        std.time.sleep(std.time.seconds(1i64))
+        let _: () = std.sync.Shared.with(manager, { m =>
+            std.sync.Shared.with(watchers, { w => guardian_tick(mut g, m, w, config, cgroup_enabled) })
+        })
+    }
+    amber.manager.SessionManager.release(move manager)
+    amber.watchers.Watchers.release(move watchers)
+    0u32
+}
+
+/// Per-session telemetry (MemoryStat) plus the no-containment fallback
+/// aggregate, every third tick. WITH containment the cgroup leaf sample IS the
+/// per-session truth — the same numbers the pressure math and parking decisions
+/// consume — so deriving the events from it retires the periodic full
+/// process-table walk. A leaf's memory.current charges page cache too, so a
+/// pane's MB label matches `systemd-cgtop` rather than the sum of smaps RSS.
+priv fn session_sample(
+    mut g: Guardian,
+    manager: amber.manager.SessionManager,
+    watchers: amber.watchers.Watchers,
+    cgroup_enabled: bool,
+    move cgroup_sample: Option<(u64, Map<str, u64>)>,
+) -> (Option<(u64, Map<str, u64>)>, Option<(u64, Map<str, u64>)>) needs { std.os.Libc, std.os.FdAtSys } {
+    if g.tick % 3 != 0 {
+        return (move cgroup_sample, .None)
+    }
+    if cgroup_enabled {
+        // A transient read failure skips this tick.
+        let .Some((total, per_session)) = move cgroup_sample else { return (.None, .None) }
+        forget_gone(mut g.samples, per_session.keys())
+        for name in per_session.keys() {
+            let kb = per_session.lookup(name.clone()) ?? 0
+            watchers.broadcast(record_rss_stat(mut g.samples, name, kb))
+        }
+        return (.None, .Some((total, move per_session)))
+    }
+    let table = amber.procinfo.process_table()
+    if table.is_empty() {
+        return (move cgroup_sample, .None)
+    }
+    let pids = manager.live_pids()
+    let names: Vec<str> = []
+    for i in 0..pids.len() {
+        let (name, _) = pids[i]
+        names.push(name.clone())
+    }
+    forget_gone(mut g.samples, move names)
+    let per_session: Map<str, u64> = Map.new()
+    let total: u64 = 0
+    for i in 0..pids.len() {
+        let (name, pid) = pids[i]
+        let rss_kb = amber.procinfo.subtree_rss_kb(table.view_of(), pid)
+        per_session.insert(name.clone(), rss_kb)
+        total = total.saturating_add(rss_kb)
+        watchers.broadcast(record_rss_stat(mut g.samples, name, rss_kb))
+    }
+    (move cgroup_sample, .Some((total, move per_session)))
+}
+
+priv fn forget_gone(mut samples: Map<str, Vec<u64>>, move live: Vec<str>) {
+    let known: Set<str> = Set.new()
+    for name in live {
+        known.insert(name.clone())
+    }
+    for name in samples.keys() {
+        if !known.contains(name) {
+            let _ = samples.remove(name.clone())
+        }
+    }
+}
+
+priv fn copy_sizes(sizes: Map<str, u64>) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for name in sizes.keys() {
+        out.insert(name.clone(), sizes.lookup(name.clone()) ?? 0)
+    }
+    out
+}
+
+priv fn level_name(level: PressureLevel) -> str {
+    match level {
+        .Normal => "normal",
+        .Warning => "warning",
+        .Critical => "critical",
+    }
+}
+
+priv fn guardian_tick(
+    mut g: Guardian,
+    manager: amber.manager.SessionManager,
+    watchers: amber.watchers.Watchers,
+    config: amber.state.MemoryConfig,
+    cgroup_enabled: bool,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Random, std.os.Libc, std.os.FdAtSys, amber.cgroup.Sys } {
+    g.tick = g.tick.wrapping_add(1)
+    let budget_kb = manager.effective_budget_kb()
+    let sampled: Result<Option<(u64, Map<str, u64>)>, amber.Error> = try manager.cgroup_memory_sample()
+    let cgroup_sample: Option<(u64, Map<str, u64>)> = match move sampled {
+        .Ok(sample) => move sample,
+        .Err(error) => {
+            std.sys.Stdio.eprintln("amber daemon: cgroup memory sample failed: ${error.message}")
+            .None
+        }
+    }
+    let (cgroup_left, rss_sample) = session_sample(mut g, manager, watchers, cgroup_enabled, move cgroup_sample)
+
+    let now_ms = amber.pty.monotonic_ms()
+    let selected = select_pressure_sample(cgroup_enabled, move cgroup_left, move rss_sample)
+    if budget_kb is .Some(budget) {
+        if move selected is .Some((current_kb, per_session_kb)) {
+            g.last_per_session_kb = copy_sizes(per_session_kb)
+            let pending_since: Option<u64> = if config.enabled { manager.pressure_suspend_pending_since() } else { .None }
+            let next_level = pressure_level(g.level, current_kb, budget)
+            let candidates: Vec<Candidate> = []
+            if config.enabled && next_level == PressureLevel.Critical && pending_since.is_none() {
+                candidates = manager.memory_candidates(per_session_kb)
+            }
+            let decision = step(g.level, now_ms, current_kb, budget, pending_since, candidates.view_of())
+            if config.enabled {
+                let applied: Result<(), amber.Error> = try apply_action(
+                    mut decision,
+                    || try manager.snapshot(),
+                    { bound => try manager.suspend_for_memory_bound(bound, now_ms) },
+                )
+                if applied is .Err(error) {
+                    std.sys.Stdio.eprintln("amber daemon: automatic memory suspend failed: ${error.message}")
+                }
+            } else {
+                decision.candidate = .None
+                decision.blocked = false
+            }
+            if should_broadcast(g.level, g.blocked, g.last_pressure_broadcast_ms, now_ms, decision) {
+                watchers.broadcast_pressure(amber.proto.ControlMsg.MemoryPressure {
+                    level: level_name(decision.level).clone(),
+                    current_kb,
+                    budget_kb: budget,
+                    blocked: decision.blocked,
+                })
+                g.last_pressure_broadcast_ms = .Some(now_ms)
+            }
+            g.level = decision.level
+            g.blocked = decision.blocked
+        }
+    }
+
+    if !amber.host_pressure.polling_supported() {
+        return
+    }
+    let sample = amber.host_pressure.sample_linux()
+    let host_now_ms = amber.pty.monotonic_ms()
+    let host_decision = g.host_pressure.step(host_now_ms, sample)
+    if host_decision is .Unavailable {
+        let due = if g.last_psi_error_log_ms is .Some(last) { host_now_ms.saturating_sub(last) >= PSI_ERROR_LOG_MS } else { true }
+        if due {
+            std.sys.Stdio.eprintln("amber daemon: host PSI sample unavailable; host parking skipped")
+            g.last_psi_error_log_ms = .Some(host_now_ms)
+        }
+    }
+    let pending_since: Option<u64> = if config.enabled { manager.pressure_suspend_pending_since() } else { .None }
+    let can_park: bool = match host_decision {
+        .Critical { causes, can_park } => can_park,
+        _ => false,
+    }
+    let host_candidates: Vec<amber.host_pressure.HostPressureCandidate> = []
+    if config.enabled && can_park && pending_since.is_none() {
+        host_candidates = manager.host_pressure_candidates(host_now_ms, copy_sizes(g.last_per_session_kb))
+    }
+    let action = host_step(host_now_ms, move host_decision, pending_since, host_candidates.view_of())
+    if config.enabled {
+        let applied: Result<Option<u64>, amber.Error> = try apply_host_action(
+            mut action,
+            || try manager.snapshot(),
+            { bound => try manager.suspend_for_pressure_bound(bound) },
+        )
+        match move applied {
+            .Ok(signaled) => {
+                if signaled is .Some(at) {
+                    g.host_pressure.record_parked(at)
+                }
+            }
+            .Err(error) => std.sys.Stdio.eprintln("amber daemon: automatic host-pressure suspend failed: ${error.message}"),
+        }
+    } else {
+        action.candidate = .None
+        action.blocked = false
+        if std.mem.replace(mut action.status, .None) is .Some(status) {
+            action.status = .Some(ResourcePressureStatus { level: status.level, causes: copy_causes(status.causes), blocked: false })
+        }
+    }
+
+    if std.mem.replace(mut action.status, .None) is .Some(status) {
+        if should_broadcast_resource(g.last_resource_status, g.last_resource_broadcast_ms, host_now_ms, status) {
+            watchers.broadcast_resource_pressure(amber.proto.ControlMsg.ResourcePressure {
+                level: status.level,
+                causes: copy_causes(status.causes),
+                blocked: status.blocked,
+            })
+            g.last_resource_broadcast_ms = .Some(host_now_ms)
+        }
+        g.last_resource_status = .Some(status)
+    }
+}

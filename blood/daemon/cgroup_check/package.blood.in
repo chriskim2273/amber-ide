@@ -1,0 +1,10 @@
+Package {
+    name: "amber"
+    version: "0.0.2"
+    toolchain: "0.0.29"
+    entry: "main.blood"
+    deps: [Dep { name: "toml", source: .Blood }]
+    ffi: Ffi {
+        symbols: ["chmod", "getxattr", "kill", "setxattr"]
+    }
+}

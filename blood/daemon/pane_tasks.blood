@@ -1,0 +1,775 @@
+/// Collects what the task manager shows.
+///
+/// All the time: every five seconds, two small files per pane for its history.
+/// Only while someone is watching: every process of every pane, at most every
+/// two seconds and shared by all clients.
+///
+/// None of this may run on a connection's read thread, and reading `/proc` never
+/// happens while the manager's session table is locked. A script can be on a
+/// drive that doesn't answer, so looking there holds no lock at all.
+namespace amber.pane_tasks
+
+/// One point of a pane's history.
+pub const RECORD_EVERY_NS: u64 = 5_000_000_000
+pub const LIST_MAX_AGE_NS: u64 = 2_000_000_000
+/// Nobody is watching once this has passed since the last request.
+pub const WATCH_FOR_NS: u64 = 10_000_000_000
+/// CPU use needs two looks. The first list doesn't make anyone wait for long.
+pub const SECOND_LOOK_AFTER_NS: u64 = 250_000_000
+pub const MAX_LISTED: u64 = 500
+pub const MAX_FOLDER_CHARS: u64 = 512
+pub const LARGEST_APPS: u64 = 8
+pub const BUSIEST_APPS: u64 = 4
+pub const MAX_REQUESTS: u64 = 64
+/// One connection can serve several browsers, but not take all places.
+pub const MAX_PER_CONNECTION: u64 = 16
+
+struct Reading {
+    epoch: u64
+    cpu_usec: u64
+    at: u64
+}
+
+/// Two looks at the same things. The difference is what was used in between.
+struct List {
+    before: Look
+    now: Look
+    asked_at: u64
+    /// Value of `Tasks.actions` before looking.
+    actions: u64
+}
+
+struct Look {
+    at: u64
+    at_ms: u64
+    machine: Option<MachineCpu>
+    panes: Vec<PaneLook>
+    outside: Vec<amber.memory_history.OutsideUsage>
+}
+
+struct PaneLook {
+    name: str
+    slot: u32
+    epoch: u64
+    session_pid: Option<u32>
+    members: Vec<amber.proc_facts.ProcSample>
+    cpu: PaneCpu
+    memory_kb: Option<u64>
+    swap_kb: Option<u64>
+}
+
+enum PaneCpu {
+    /// Microseconds used so far. `None` when the system doesn't count them.
+    Counted { usec: Option<u64> }
+    /// Without control groups: whatever its processes use.
+    SumOfProcesses
+}
+
+/// A place among the requests being worked on. Give it back with `Tasks.done`.
+pub struct Permit {
+    priv connection: u64
+}
+
+pub struct Tasks {
+    priv manager: std.sync.Shared<amber.manager.SessionManager>
+    priv meminfo: str
+    /// Whether each pane has a control group. Otherwise a pane is its own
+    /// process and everything below it.
+    priv grouped: bool
+    /// By slot, so that it follows a rename.
+    priv histories: std.sync.Mutex<Map<u32, amber.task_model.History>>
+    /// Last CPU reading of each pane, for its history.
+    priv readings: std.sync.Mutex<Map<u32, Reading>>
+    priv list: std.sync.Mutex<Option<List>>
+    /// How many times something was done to a process.
+    priv actions: std.sync.Atomic<u64>
+    priv lookups: std.sync.Shared<Lookups>
+    /// The lookup threads, which this is the owner of.
+    priv workers: std.sync.Mutex<Vec<amber.host.Worker>>
+    /// Requests being worked on, by connection.
+    priv requests: std.sync.Mutex<Map<u64, u64>>
+}
+
+fn Tasks.make(manager: view std.sync.Shared<amber.manager.SessionManager>, meminfo: str, grouped: bool, move find: Find) -> Tasks {
+    let histories: Map<u32, amber.task_model.History> = Map.new()
+    let readings: Map<u32, Reading> = Map.new()
+    let requests: Map<u64, u64> = Map.new()
+    let workers: Vec<amber.host.Worker> = Vec.new_linear()
+    Tasks {
+        workers: std.sync.Mutex.new(move workers),
+        manager: manager.share(),
+        meminfo: meminfo.clone(),
+        grouped,
+        histories: std.sync.Mutex.new(move histories),
+        readings: std.sync.Mutex.new(move readings),
+        list: std.sync.Mutex.new(.None),
+        actions: std.sync.Atomic.new(0u64),
+        lookups: std.sync.Shared.new(Lookups.new(move find)),
+        requests: std.sync.Mutex.new(move requests),
+    }
+}
+
+pub fn Tasks.new(manager: view std.sync.Shared<amber.manager.SessionManager>, meminfo: str) -> std.sync.Shared<Tasks> {
+    let grouped = std.sync.Shared.with(manager, { m => m.cgroup_memory_enabled() })
+    std.sync.Shared.new(Tasks.make(manager, meminfo, grouped, Find.Process))
+}
+
+/// Like `Tasks.new`, and records the history of every pane from now on.
+pub fn Tasks.start(manager: view std.sync.Shared<amber.manager.SessionManager>, meminfo: str, started: view std.sync.Sink<amber.crew.Started>) -> std.sync.Shared<Tasks> needs { std.sys.Threads, std.sys.Fs, std.os.Libc, std.sys.Stdio, amber.host.Native } fails { amber.Error } {
+    let tasks = Tasks.new(manager, meminfo)
+    let recording: Result<(), amber.Error> = try record_in_background(tasks, started)
+    if recording is .Err(error) {
+        std.sys.Stdio.eprintln("amber daemon: could not start recording pane history: ${error.message}")
+    }
+    tasks
+}
+
+/// The thread that records. Main starts it again after a trap.
+pub fn record_in_background(tasks: view std.sync.Shared<Tasks>, started: view std.sync.Sink<amber.crew.Started>) needs { std.sys.Threads, std.sys.Fs, std.os.Libc, amber.host.Native } fails { amber.Error } {
+    let work = amber.host.Work.TaskRecorder { args: RecorderArgs { tasks: tasks.share() } }
+    let worker = amber.host.spawn("pane-tasks", move work, [])?
+    match started.send(amber.crew.Started { worker: move worker, on_trap: amber.crew.OnTrap.Restart { which: .TaskRecorder } }) {
+        .Ok(done) => {}
+        .Err(back) => {
+            // Main is gone, and with it the daemon.
+            amber.host.die("nobody to hand the task recorder to")
+            let item = match move back {
+                .Full { item } => move item,
+                .Closed { item } => move item,
+            }
+            let amber.crew.Started { worker: unreachable, on_trap: trap } = move item
+            let _ = amber.host.join(move unreachable)
+        }
+    }
+}
+
+pub struct RecorderArgs {
+    tasks: std.sync.Shared<Tasks>
+}
+
+pub fn recorder_main(move args: RecorderArgs, scope: amber.host.Scope) -> u32 needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.os.FdAtSys, amber.host.Native } {
+    let RecorderArgs { tasks } = move args
+    // Ends only if a trap elsewhere left the daemon's state unusable.
+    while !std.sync.Shared.with(tasks, { t => t.poisoned() }) {
+        std.time.sleep(std.time.nanos(RECORD_EVERY_NS))
+        std.sync.Shared.with(tasks, { t =>
+            t.forget_unwatched(std.sys.Clock.now())
+            t.record_history()
+        })
+    }
+    Tasks.release(move tasks)
+    0u32
+}
+
+pub fn recorder_discard(move args: RecorderArgs) needs { std.os.Libc, amber.host.Native } {
+    let RecorderArgs { tasks } = move args
+    Tasks.release(move tasks)
+}
+
+/// Gives up one share. The last one joins the lookup threads, so it waits for a
+/// drive that doesn't answer: the daemon holds its share for good.
+pub fn Tasks.release(move t: std.sync.Shared<Tasks>) needs { std.os.Libc, amber.host.Native } {
+    std.sync.Shared.release_with(move t, { move tasks => tasks.close() })
+}
+
+fn Tasks.close(move t: Tasks) needs { std.os.Libc, amber.host.Native } {
+    let Tasks { manager, meminfo, grouped, histories, readings, list, actions, lookups, workers, requests } = move t
+    let running: Vec<amber.host.Worker> = Vec.new_linear()
+    std.sync.Mutex.with(workers, { mut held => std.mem.swap(mut held, mut running) })
+    let _ = std.sync.Mutex.into_inner(move workers)
+    let _ = std.sync.Mutex.into_inner(move histories)
+    let _ = std.sync.Mutex.into_inner(move readings)
+    let _ = std.sync.Mutex.into_inner(move list)
+    let _ = std.sync.Mutex.into_inner(move requests)
+    Vec.drain_with(move running) { move worker => let _ = amber.host.join(move worker) }
+    std.sync.Shared.release_with(move lookups, { move l => l.close() })
+    amber.manager.SessionManager.release(move manager)
+}
+
+pub fn Tasks.poisoned(t: Tasks) -> bool {
+    std.sync.Mutex.is_poisoned(t.list) || std.sync.Mutex.is_poisoned(t.histories)
+        || std.sync.Mutex.is_poisoned(t.readings) || std.sync.Mutex.is_poisoned(t.requests)
+}
+
+/// `None` when too many requests are being worked on already. `connection` is
+/// any number that stays the same for one connection.
+pub fn Tasks.admit(t: Tasks, connection: u64) -> Option<Permit> {
+    let admitted: bool = std.sync.Mutex.with(t.requests, { mut requests =>
+        let own = requests.lookup(connection) ?? 0
+        let all: u64 = 0
+        for count in requests.values_view() {
+            all += count
+        }
+        if own >= MAX_PER_CONNECTION || all >= MAX_REQUESTS {
+            false
+        } else {
+            requests.insert(connection, own + 1)
+            true
+        }
+    })
+    if admitted { .Some(Permit { connection }) } else { .None }
+}
+
+pub fn Tasks.done(t: Tasks, move permit: Permit) {
+    let Permit { connection } = move permit
+    t.give_back_one(connection)
+}
+
+/// For a worker that trapped, and so never called `done`. A place is held until
+/// its work ends, also when the connection that asked is gone.
+pub fn Tasks.give_back_one(t: Tasks, connection: u64) {
+    std.sync.Mutex.with(t.requests, { mut requests =>
+        if requests.lookup(connection) is .Some(count) {
+            if count <= 1 {
+                let _ = requests.remove(connection)
+            } else {
+                requests.insert(connection, count - 1)
+            }
+        }
+    })
+}
+
+/// All panes, with the processes of those in `open`.
+pub fn Tasks.answer(t: Tasks, open: Vec<str>, history: bool) -> amber.tasks.TasksReport needs { std.sys.Fs, std.sys.Clock, std.sys.Threads, std.os.Libc, std.os.FdAtSys, amber.host.Native } {
+    let wanted: Set<str> = Set.new()
+    for i in 0..open.len() {
+        wanted.insert(open[i].clone())
+    }
+    let sampled_at: u64 = 0
+    let report: amber.tasks.TasksReport = std.sync.Mutex.with(t.list, { mut locked =>
+        t.refresh(mut locked)
+        let taken: Option<List> = std.mem.replace(mut locked, .None)
+        if move taken is .Some(list) {
+            let mine: List = move list
+            mine.asked_at = std.sys.Clock.now()
+            locked = .Some(move mine)
+        }
+        if locked is .Some(list) {
+            sampled_at = list.now.at
+            let report = t.report(list, wanted)
+            if history {
+                t.add_history(mut report, list.now)
+            }
+            move report
+        } else {
+            empty_report(t.source())
+        }
+    })
+    t.add_details(mut report, sampled_at)
+    report
+}
+
+priv fn empty_report(source: str) -> amber.tasks.TasksReport {
+    amber.tasks.TasksReport {
+        sampled_at_ms: 0,
+        source: source.clone(),
+        machine: std.Default.default(),
+        panes: [],
+        outside: [],
+    }
+}
+
+fn Tasks.source(t: Tasks) -> str {
+    if t.grouped { amber.tasks.TASKS_SOURCE_CGROUP2 } else { amber.tasks.TASKS_SOURCE_PROCESS_TREE }
+}
+
+fn Tasks.add_history(t: Tasks, mut report: amber.tasks.TasksReport, now: Look) {
+    std.sync.Mutex.with(t.histories, { mut histories =>
+        for i in 0..std.num.min(report.panes.len(), now.panes.len()) {
+            let points: amber.tasks.PaneHistory = std.Default.default()
+            if histories.get_view(now.panes[i].slot) is .Some(own) {
+                if own.epoch() == now.panes[i].epoch {
+                    points = own.points()
+                }
+            }
+            report.panes[i].history = .Some(move points)
+        }
+    })
+}
+
+/// A list that isn't older than `LIST_MAX_AGE_NS` or the last action.
+fn Tasks.refresh(t: Tasks, mut slot: Option<List>) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.os.FdAtSys } {
+    let recent: Option<List> = std.mem.replace(mut slot, .None)
+    let now_ns = std.sys.Clock.now()
+    if recent is .Some(list) {
+        if now_ns.saturating_sub(list.now.at) >= WATCH_FOR_NS {
+            recent = .None
+        }
+    }
+    if recent is .Some(list) {
+        if t.is_current(list) {
+            slot = move recent
+            return
+        }
+    }
+    let actions = t.actions.load(std.sync.Ordering.SeqCst)
+    let asked_at: Option<u64> = .None
+    let before: Option<Look> = .None
+    if move recent is .Some(list) {
+        let List { before: older, now: last, asked_at: asked, actions: seen } = move list
+        asked_at = .Some(asked)
+        // Too short ago to measure CPU use from there.
+        before = .Some(if std.sys.Clock.now().saturating_sub(last.at) < SECOND_LOOK_AFTER_NS { move older } else { move last })
+    }
+    let first: Look = match move before {
+        .Some(look) => move look,
+        .None => {
+            let look = t.look()
+            std.time.sleep(std.time.nanos(SECOND_LOOK_AFTER_NS))
+            move look
+        }
+    }
+    let now = t.look()
+    let asked = asked_at ?? now.at
+    slot = .Some(List { before: move first, now: move now, asked_at: asked, actions })
+}
+
+fn Tasks.is_current(t: Tasks, list: List) -> bool needs { std.sys.Clock } {
+    list.actions == t.actions.load(std.sync.Ordering.SeqCst) && std.sys.Clock.now().saturating_sub(list.now.at) < LIST_MAX_AGE_NS
+}
+
+/// Something was done to a process: the next list has to show it.
+pub fn Tasks.look_again(t: Tasks) {
+    let _ = t.actions.fetch_add(1, std.sync.Ordering.SeqCst)
+}
+
+fn Tasks.forget_unwatched(t: Tasks, now: u64) {
+    std.sync.Mutex.with(t.list, { mut list =>
+        let unwatched = if list is .Some(l) { now.saturating_sub(l.asked_at) >= WATCH_FOR_NS } else { false }
+        if unwatched {
+            list = .None
+        }
+    })
+}
+
+struct Point {
+    slot: u32
+    epoch: u64
+    /// CPU share and memory in KiB.
+    measured: Option<(u32, u64)>
+}
+
+/// Add one point to the history of every pane.
+fn Tasks.record_history(t: Tasks) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.os.FdAtSys } {
+    let points: Vec<Point> = if t.grouped { t.read_counters() } else { t.points_from_list() }
+    std.sync.Mutex.with(t.histories, { mut histories =>
+        let kept: Map<u32, amber.task_model.History> = Map.new()
+        for i in 0..points.len() {
+            let slot = points[i].slot
+            let own: Option<amber.task_model.History> = histories.remove(slot)
+            if own.is_none() {
+                own = kept.remove(slot)
+            }
+            if points[i].measured is .Some(measured) {
+                let (cpu, memory_kb) = measured
+                let memory_mb: u32 = std.u64.to_u32(std.num.min(memory_kb / 1024, std.u32.MAX.to_u64()))
+                let history: amber.task_model.History = match move own {
+                    .Some(found) => move found,
+                    .None => amber.task_model.History.default(),
+                }
+                history.push(points[i].epoch, cpu, memory_mb)
+                kept.insert(slot, move history)
+            } else if move own is .Some(found) {
+                kept.insert(slot, move found)
+            }
+        }
+        histories = move kept
+    })
+}
+
+/// From each pane's control group.
+fn Tasks.read_counters(t: Tasks) -> Vec<Point> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    std.sync.Mutex.with(t.readings, { mut readings =>
+        let last: Map<u32, Reading> = std.mem.replace(mut readings, Map.new())
+        let (points, seen) = std.sync.Shared.with(t.manager, { manager => read_panes(manager, last) })
+        readings = move seen
+        move points
+    })
+}
+
+fn read_panes(manager: amber.manager.SessionManager, readings: Map<u32, Reading>) -> (Vec<Point>, Map<u32, Reading>) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let panes = manager.guard_panes()
+    let points: Vec<Point> = Vec.with_capacity(panes.len())
+    let seen: Map<u32, Reading> = Map.new()
+    for i in 0..panes.len() {
+        let slot = panes[i].slot
+        let epoch: u64 = std.sync.Shared.with(panes[i].session, { s => s.scrollback_epoch() })
+        let at = std.sys.Clock.now()
+        let cpu_usec = manager.pane_cpu_usec(slot)
+        let memory_kb = manager.pane_held_kb(slot)
+        let cpu: Option<u32> = .None
+        if cpu_usec is .Some(used) {
+            if last_reading(readings, slot) is .Some(last) {
+                if last.0 == epoch {
+                    cpu = amber.task_model.cpu_share(last.1, used, 1_000_000, at.saturating_sub(last.2))
+                }
+            }
+            seen.insert(slot, Reading { epoch, cpu_usec: used, at })
+        }
+        let measured: Option<(u32, u64)> = match (cpu, memory_kb) {
+            (.Some(c), .Some(kb)) => .Some((c, kb)),
+            _ => .None,
+        }
+        points.push(Point { slot, epoch, measured })
+    }
+    amber.memory_guard.release_panes(move panes)
+    (points, seen)
+}
+
+/// `(epoch, cpu_usec, at)` of the last reading.
+fn last_reading(readings: Map<u32, Reading>, slot: u32) -> Option<(u64, u64, u64)> {
+    let .Some(last) = readings.get_view(slot) else { return .None }
+    .Some((last.epoch, last.cpu_usec, last.at))
+}
+
+/// Without control groups this means reading every process on the machine, so
+/// only while someone is watching anyway.
+fn Tasks.points_from_list(t: Tasks) -> Vec<Point> needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.os.FdAtSys } {
+    std.sync.Mutex.with(t.list, { mut locked =>
+        let points: Vec<Point> = []
+        if locked.is_some() {
+            t.refresh(mut locked)
+        }
+        if locked is .Some(list) {
+            let elapsed = list.now.at.saturating_sub(list.before.at)
+            for i in 0..list.now.panes.len() {
+                let cpu: Option<u32> = .None
+                for j in 0..list.before.panes.len() {
+                    if list.before.panes[j].slot == list.now.panes[i].slot && list.before.panes[j].epoch == list.now.panes[i].epoch {
+                        cpu = pane_cpu(list.before.panes[j], list.now.panes[i], elapsed)
+                        break
+                    }
+                }
+                let measured: Option<(u32, u64)> = match (cpu, list.now.panes[i].memory_kb) {
+                    (.Some(c), .Some(kb)) => .Some((c, kb)),
+                    _ => .None,
+                }
+                points.push(Point { slot: list.now.panes[i].slot, epoch: list.now.panes[i].epoch, measured })
+            }
+        }
+        move points
+    })
+}
+
+fn Tasks.look(t: Tasks) -> Look needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.os.FdAtSys } {
+    let table: Vec<amber.procinfo.ProcEntry> = if t.grouped { [] } else { amber.procinfo.process_table_lite() }
+    let index = amber.procinfo.ProcessIndex.new(table.view_of())
+    let panes: Vec<PaneLook> = []
+    let outside: Vec<amber.memory_history.OutsideUsage> = []
+    std.sync.Shared.with(t.manager, { manager =>
+        let found = manager.guard_panes()
+        panes.reserve(found.len())
+        for i in 0..found.len() {
+            let slot = found[i].slot
+            let session_pid: Option<u32> = std.sync.Shared.with(found[i].session, { s => s.pid() })
+            let epoch: u64 = std.sync.Shared.with(found[i].session, { s => s.scrollback_epoch() })
+            let processes: Vec<amber.proc_facts.ProcSample> = []
+            if t.grouped {
+                processes = members_of_group(manager, slot)
+            } else if session_pid is .Some(pid) {
+                processes = members_below(pid, index)
+            }
+            let memory_kb: Option<u64> = .None
+            if t.grouped {
+                memory_kb = manager.pane_held_kb(slot)
+            } else {
+                let sum: u64 = 0
+                for j in 0..processes.len() {
+                    sum = sum.saturating_add(processes[j].rss_kb)
+                }
+                memory_kb = .Some(sum)
+            }
+            let cpu: PaneCpu = if t.grouped { PaneCpu.Counted { usec: manager.pane_cpu_usec(slot) } } else { PaneCpu.SumOfProcesses }
+            let swap_kb: Option<u64> = .None
+            if manager.pane_usage_kb(slot) is .Some(usage) {
+                swap_kb = .Some(usage.1)
+            }
+            panes.push(PaneLook { name: found[i].name.clone(), slot, epoch, session_pid, members: move processes, cpu, memory_kb, swap_kb })
+        }
+        amber.memory_guard.release_panes(move found)
+        if manager.cgroup_location() is .Some(location) {
+            let (mount, own) = location
+            outside = amber.memory_history.outside_usage(mount, own, amber.memory_guard.current_uid())
+        }
+    })
+    panes.sort_by { a, b =>
+        if a.slot != b.slot {
+            if a.slot < b.slot { std.Ordering.Less } else { std.Ordering.Greater }
+        } else {
+            std.text.cmp(a.name, b.name)
+        }
+    }
+    Look { at: std.sys.Clock.now(), at_ms: amber.memory_details.now_ms(), machine: machine_cpu(), panes: move panes, outside: move outside }
+}
+
+fn Tasks.report(t: Tasks, list: List, open: Set<str>) -> amber.tasks.TasksReport needs { std.sys.Fs, std.os.Libc } {
+    let elapsed = list.now.at.saturating_sub(list.before.at)
+    let cpu_before: Map<str, Option<u64>> = Map.new()
+    for i in 0..list.before.outside.len() {
+        cpu_before.insert(list.before.outside[i].path.clone(), list.before.outside[i].cpu_usec)
+    }
+    let apps: Vec<amber.tasks.OutsideLoad> = Vec.with_capacity(list.now.outside.len())
+    for i in 0..list.now.outside.len() {
+        let cpu: Option<u32> = .None
+        if cpu_before.lookup(list.now.outside[i].path) is .Some(.Some(before)) {
+            if list.now.outside[i].cpu_usec is .Some(used) {
+                cpu = amber.task_model.cpu_share(before, used, 1_000_000, elapsed)
+            }
+        }
+        apps.push(amber.tasks.OutsideLoad { label: amber.proc_facts.printable(list.now.outside[i].label), cpu, memory_kb: list.now.outside[i].kb })
+    }
+    let outside = largest_and_busiest(move apps)
+    let panes: Vec<amber.tasks.PaneTasks> = Vec.with_capacity(list.now.panes.len())
+    for i in 0..list.now.panes.len() {
+        let earlier: Option<u64> = .None
+        for j in 0..list.before.panes.len() {
+            if list.before.panes[j].slot == list.now.panes[i].slot && list.before.panes[j].epoch == list.now.panes[i].epoch {
+                earlier = .Some(j)
+                break
+            }
+        }
+        let is_open = open.contains(list.now.panes[i].name)
+        if earlier is .Some(j) {
+            panes.push(describe(list.now.panes[i], .Some(list.before.panes[j]), elapsed, is_open))
+        } else {
+            panes.push(describe(list.now.panes[i], .None, elapsed, is_open))
+        }
+    }
+    amber.tasks.TasksReport {
+        sampled_at_ms: list.now.at_ms,
+        source: t.source().clone(),
+        machine: t.machine_load(list.before.machine, list.now.machine),
+        panes: move panes,
+        outside: move outside,
+    }
+}
+
+fn Tasks.machine_load(t: Tasks, before: Option<MachineCpu>, now: Option<MachineCpu>) -> amber.tasks.MachineLoad needs { std.sys.Fs, std.os.Libc } {
+    let read: Option<str> = try std.sys.Fs.read_text(t.meminfo)
+    let meminfo: str = move read ?? ""
+    let cpu: Option<u32> = .None
+    if before is .Some(first) {
+        if now is .Some(second) {
+            if second.total > first.total && second.busy >= first.busy {
+                let busy = second.busy - first.busy
+                let share = busy.saturating_mul(1000) / (second.total - first.total)
+                cpu = .Some(std.u64.to_u32(std.num.min(share, 1000u64)))
+            }
+        }
+    }
+    let cores: u32 = 0
+    if now is .Some(second) {
+        cores = second.cores
+    }
+    let total_kb = amber.procinfo.parse_meminfo_kb(meminfo, "MemTotal")
+    amber.tasks.MachineLoad {
+        cores,
+        cpu,
+        total_kb: if total_kb.is_some() { total_kb } else { amber.procinfo.total_memory_kb() },
+        available_kb: amber.procinfo.parse_meminfo_kb(meminfo, "MemAvailable"),
+        swap_total_kb: amber.procinfo.parse_meminfo_kb(meminfo, "SwapTotal"),
+        swap_free_kb: amber.procinfo.parse_meminfo_kb(meminfo, "SwapFree"),
+    }
+}
+
+/// The processes of one pane.
+pub fn members(manager: amber.manager.SessionManager, slot: u32, session_pid: u32) -> Vec<amber.proc_facts.ProcSample> needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys } {
+    if manager.cgroup_memory_enabled() {
+        members_of_group(manager, slot)
+    } else {
+        let table = amber.procinfo.process_table_lite()
+        members_below(session_pid, amber.procinfo.ProcessIndex.new(table.view_of()))
+    }
+}
+
+fn members_of_group(manager: amber.manager.SessionManager, slot: u32) -> Vec<amber.proc_facts.ProcSample> needs { std.sys.Fs, std.os.Libc } {
+    let pids = manager.pane_pids(slot)
+    amber.proc_facts.sample(pids.view_of())
+}
+
+/// The processes of a pane without control groups. `amber run` isn't one of
+/// them: with control groups it's outside too.
+fn members_below(session_pid: u32, index: amber.procinfo.ProcessIndex) -> Vec<amber.proc_facts.ProcSample> needs { std.os.Libc } {
+    let pids: Vec<u32> = []
+    for pid in index.descendants_of(session_pid) {
+        if pid != session_pid {
+            pids.push(pid)
+        }
+    }
+    let own = amber.proc_facts.sample([session_pid])
+    let is_supervisor = !own.is_empty() && own[0].name == "amber"
+    let members: Vec<amber.proc_facts.ProcSample> = if is_supervisor { [] } else { move own }
+    let below = amber.proc_facts.sample(pids.view_of())
+    members.append_move(move below)
+    members
+}
+
+fn process_cpu(before: PaneLook, process: amber.proc_facts.ProcSample, elapsed: u64) -> Option<u32> needs { std.os.Libc } {
+    // One that wasn't there yet has used everything since then.
+    let ticks: u64 = 0
+    for i in 0..before.members.len() {
+        if before.members[i].pid == process.pid && before.members[i].start_time == process.start_time {
+            ticks = before.members[i].cpu_ticks
+            break
+        }
+    }
+    amber.task_model.cpu_share(ticks, process.cpu_ticks, amber.proc_facts.ticks_per_second(), elapsed)
+}
+
+fn pane_cpu(before: PaneLook, now: PaneLook, elapsed: u64) -> Option<u32> needs { std.os.Libc } {
+    if before.cpu is .Counted { usec: first } {
+        if now.cpu is .Counted { usec: second } {
+            let .Some(a) = first else { return .None }
+            let .Some(b) = second else { return .None }
+            return amber.task_model.cpu_share(a, b, 1_000_000, elapsed)
+        }
+    }
+    let total: u32 = 0
+    for i in 0..now.members.len() {
+        if process_cpu(before, now.members[i], elapsed) is .Some(share) {
+            total = total.saturating_add(share)
+        }
+    }
+    .Some(total)
+}
+
+fn describe(pane: PaneLook, before: Option<view PaneLook>, elapsed: u64, open: bool) -> amber.tasks.PaneTasks needs { std.os.Libc } {
+    let main: Option<amber.tasks.MainProcess> = .None
+    let left_behind: Set<u32> = Set.new()
+    if pane.session_pid is .Some(pid) {
+        main = amber.task_model.main_process(pid, pane.members.view_of())
+        left_behind = amber.task_model.left_behind(pid, pane.members.view_of())
+    }
+    let cpu: Option<u32> = .None
+    if before is .Some(earlier) {
+        cpu = pane_cpu(earlier, pane, elapsed)
+    }
+    let paused: u32 = 0
+    for i in 0..pane.members.len() {
+        if pane.members[i].paused {
+            paused += 1
+        }
+    }
+    let tasks = amber.tasks.PaneTasks {
+        name: pane.name.clone(),
+        slot: pane.slot,
+        cpu,
+        memory_kb: pane.memory_kb,
+        swap_kb: pane.swap_kb,
+        process_count: std.u64.to_u32(pane.members.len()),
+        paused_count: paused,
+        left_behind_count: std.u64.to_u32(left_behind.len()),
+        main,
+        history: .None,
+        processes: .None,
+        not_listed: 0,
+    }
+    if !open {
+        return tasks
+    }
+    let processes: Vec<amber.tasks.TaskProcess> = Vec.with_capacity(pane.members.len())
+    for i in 0..pane.members.len() {
+        let own: Option<u32> = .None
+        if before is .Some(earlier) {
+            own = process_cpu(earlier, pane.members[i], elapsed)
+        }
+        processes.push(amber.tasks.TaskProcess {
+            pid: pane.members[i].pid,
+            parent: pane.members[i].ppid,
+            start_time: pane.members[i].start_time,
+            name: pane.members[i].name.clone(),
+            script: .None,
+            folder: .None,
+            ports: [],
+            age_s: .None,
+            cpu: own,
+            memory_kb: pane.members[i].rss_kb,
+            paused: pane.members[i].paused,
+            left_behind: left_behind.contains(pane.members[i].pid),
+        })
+    }
+    let main_pid: Option<u32> = .None
+    if main is .Some(m) {
+        main_pid = .Some(m.pid)
+    }
+    let (listed, not_listed) = amber.task_model.largest(move processes, main_pid, MAX_LISTED)
+    tasks.processes = .Some(move listed)
+    tasks.not_listed = not_listed
+    tasks
+}
+
+/// The largest apps, and the busiest ones among the rest.
+fn largest_and_busiest(move apps: Vec<amber.tasks.OutsideLoad>) -> Vec<amber.tasks.OutsideLoad> {
+    apps.sort_by { a, b =>
+        if a.memory_kb != b.memory_kb {
+            if a.memory_kb > b.memory_kb { std.Ordering.Less } else { std.Ordering.Greater }
+        } else {
+            std.text.cmp(a.label, b.label)
+        }
+    }
+    let kept: Vec<amber.tasks.OutsideLoad> = []
+    let busy: Vec<amber.tasks.OutsideLoad> = []
+    Vec.drain_with(move apps) { move app =>
+        if kept.len() < LARGEST_APPS {
+            kept.push(move app)
+        } else if (app.cpu ?? 0) > 0 {
+            busy.push(move app)
+        }
+    }
+    busy.sort_by { a, b =>
+        let first = a.cpu ?? 0
+        let second = b.cpu ?? 0
+        if first > second { std.Ordering.Less } else if first < second { std.Ordering.Greater } else { std.Ordering.Equal }
+    }
+    busy.truncate(BUSIEST_APPS)
+    kept.append_move(move busy)
+    kept
+}
+
+@derive(Copy)
+struct MachineCpu {
+    busy: u64
+    total: u64
+    cores: u32
+}
+
+/// The first lines of `/proc/stat`: time spent by all cores together, then by
+/// each core.
+fn parse_machine_cpu(stat: str) -> Option<MachineCpu> {
+    let lines = std.text.split(stat, "\n")
+    if lines.is_empty() || !lines[0].starts_with("cpu ") {
+        return .None
+    }
+    // user nice system idle iowait irq softirq steal. Guests are part of user.
+    let total: u64 = 0
+    let times: Vec<u64> = []
+    let first = true
+    for word in std.text.split_whitespace(lines[0]) {
+        if first {
+            first = false
+        } else if times.len() < 8 {
+            if amber.procinfo.parse_u64(std.bytes.of_str(word).view_of()) is .Some(time) {
+                times.push(time)
+                total = total.saturating_add(time)
+            }
+        }
+    }
+    if times.len() < 5 {
+        return .None
+    }
+    let idle = times[3].saturating_add(times[4])
+    let cores: u32 = 0
+    for i in 1..lines.len() {
+        if !lines[i].starts_with("cpu") {
+            break
+        }
+        cores += 1
+    }
+    .Some(MachineCpu { busy: total.saturating_sub(idle), total, cores })
+}
+
+fn machine_cpu() -> Option<MachineCpu> needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text("/proc/stat")
+    let .Some(text) = read else { return .None }
+    parse_machine_cpu(text)
+}

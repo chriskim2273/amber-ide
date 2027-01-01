@@ -1,0 +1,252 @@
+namespace amber.supervisor
+
+// The tests of crates/amber/tests/{claude,codex,pi}_supervise.rs that run the
+// loop itself: real fake agents, no daemon, no control group.
+
+fn fake(dir: str, body: str) -> str needs { std.sys.Fs, std.os.Libc, amber.cgroup.Sys } {
+    let path = std.path.join(dir, "agent")
+    let text: str = "#!/bin/sh\n$body"
+    let written: Result<(), std.sys.IoError> = try std.sys.write_text(path, text)
+    assert written.is_ok()
+    assert (try amber.cgroup.Sys.chmod(std.bytes.of_str("$path\0").view_of(), 493u32)).is_ok()
+    path
+}
+
+fn logged(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let lines: Vec<str> = []
+    let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    if move read is .Ok(bytes) {
+        for line in std.text.from_utf8_lossy(bytes.view_of()).split("\n") {
+            if !line.is_empty() {
+                lines.push(line.clone())
+            }
+        }
+    }
+    lines
+}
+
+fn remember_id(dir: str, id: str) needs { std.sys.Fs, std.sys.Process } {
+    record(dir, amber.state.ClaudeMeta { session_id: id.clone(), cwd: dir.clone(), updated: 1u64, session_file: .None, agent_kind: .None })
+}
+
+const LOG_ARGV: str = "echo \"$$@\" >> \"$$AMBER_STATE_DIR/claude_argv.log\"\n"
+
+test "resume_after_first_run" {
+    provide { std.sys.Host, std.os.Libc, amber.cgroup.Sys, pty.PtySys, amber.supervisor.Sys } {
+        let dir = temp()?
+        let agent = fake(dir, "${LOG_ARGV}exit 0\n")
+        let settings = std.path.join(dir, "settings.json")
+        let log = std.path.join(dir, "claude_argv.log")
+
+        // Nothing recorded: a brand-new conversation, never --continue.
+        let states: Vec<str> = []
+        let ctl = SupervisorControl.new()
+        let first: Result<SuperviseOutcome, amber.Error> = try supervise(.Claude { settings: settings.clone() }, agent, dir, 3u32, { state => states.push(state.clone()) }, ctl)
+        assert outcome_is(first, .CleanExit)
+        assert states.len() == 1u64 && states[0u64] == "claude"
+        let lines = logged(log)
+        assert lines.len() == 1u64
+        assert !lines[0u64].contains("--continue")
+        assert !lines[0u64].contains("--resume")
+
+        // The SessionStart hook records a rotated id.
+        remember_id(dir, "sid-9")
+        let second: Result<SuperviseOutcome, amber.Error> = try supervise(.Claude { settings: settings.clone() }, agent, dir, 3u32, { _state => {} }, ctl)
+        ctl.release()
+        assert outcome_is(second, .CleanExit)
+        let lines = logged(log)
+        assert lines.len() == 2u64
+        assert lines[1u64].contains("--resume")
+        assert lines[1u64].contains("sid-9")
+        remove(dir)
+    }
+}
+
+test "an_agent_ended_on_purpose_resumes_its_conversation" {
+    provide { std.sys.Host, std.os.Libc, amber.cgroup.Sys, pty.PtySys, amber.supervisor.Sys } {
+        let dir = temp()?
+        // Each run ends as end-<run> says.
+        let agent = fake(dir, "${LOG_ARGV}how=\"$$AMBER_STATE_DIR/end-$$(($$(wc -l < \"$$AMBER_STATE_DIR/claude_argv.log\")))\"\nhow=$$(cat \"$$how\")\n[ \"$$how\" = kill ] && kill -9 $$$$\nexit \"$$how\"\n")
+        // Some agents clean up and then report that all is well. After five
+        // ends on purpose, one crash is a crash again.
+        let ends: Vec<str> = ["143", "kill", "0", "kill", "143", "143", "0"]
+        for i in 0u64..ends.len() {
+            let number = i + 1u64
+            let how: str = ends[i].clone()
+            let written: Result<(), std.sys.IoError> = try std.sys.write_text(std.path.join(dir, "end-$number"), how)
+            assert written.is_ok()
+        }
+        remember_id(dir, "the-conversation")
+        let ctl = SupervisorControl.new()
+        let starts = 0u64
+        let settings = std.path.join(dir, "settings.json")
+        let outcome: Result<SuperviseOutcome, amber.Error> = try supervise(.Claude { settings }, agent, dir, 3u32, { state =>
+            if state == "claude" {
+                starts += 1u64
+                if starts <= 5u64 {
+                    ctl.request_ending()
+                }
+            }
+        }, ctl)
+        ctl.release()
+        assert outcome_is(outcome, .CleanExit)
+        let lines = logged(std.path.join(dir, "claude_argv.log"))
+        assert lines.len() == 7u64
+        for i in 0u64..6u64 {
+            assert lines[i].contains("--resume the-conversation")
+        }
+        assert !lines[6u64].contains("--resume the-conversation")
+        remove(dir)
+    }
+}
+
+test "crash_exhausts_to_outcome" {
+    provide { std.sys.Host, std.os.Libc, amber.cgroup.Sys, pty.PtySys, amber.supervisor.Sys } {
+        let dir = temp()?
+        let agent = fake(dir, "${LOG_ARGV}exit 1\n")
+        let states: Vec<str> = []
+        let ctl = SupervisorControl.new()
+        let settings = std.path.join(dir, "settings.json")
+        let outcome: Result<SuperviseOutcome, amber.Error> = try supervise(.Claude { settings }, agent, dir, 3u32, { state => states.push(state.clone()) }, ctl)
+        ctl.release()
+        assert outcome_is(outcome, .Exhausted)
+        assert logged(std.path.join(dir, "claude_argv.log")).len() == 3u64
+        // "shell-fallback" is run_session's, not the loop's.
+        assert std.text.join(states, ",") == "claude,claude-retrying,claude,claude-retrying,claude"
+        remove(dir)
+    }
+}
+
+test "suspend_then_resume_parks_and_relaunches_claude" {
+    provide { std.sys.Host, std.os.Libc, amber.cgroup.Sys, pty.PtySys, amber.supervisor.Sys } {
+        let dir = temp()?
+        let agent = fake(dir, "${LOG_ARGV}sleep 1\nexit 0\n")
+        remember_id(dir, "sid-frozen")
+        let states: Vec<str> = []
+        let ctl = SupervisorControl.new()
+        let settings = std.path.join(dir, "settings.json")
+        let outcome: Result<SuperviseOutcome, amber.Error> = try supervise(.Claude { settings }, agent, dir, 3u32, { state =>
+            states.push(state.clone())
+            if states.len() == 1u64 {
+                // Let the fake write its line, then park it mid-run.
+                amber.real_pause(std.time.millis(400i64))
+                ctl.apply(.Suspend)
+            } else if state == "suspended" {
+                ctl.apply(.Resume)
+            }
+        }, ctl)
+        ctl.release()
+        assert outcome_is(outcome, .CleanExit)
+        // The kill is not counted as a crash.
+        assert std.text.join(states, ",") == "claude,suspended,claude"
+        let lines = logged(std.path.join(dir, "claude_argv.log"))
+        assert lines.len() == 2u64
+        assert lines[1u64].contains("--resume") && lines[1u64].contains("sid-frozen")
+        remove(dir)
+    }
+}
+
+test "duplicate_suspend_while_parked_does_not_repark_after_resume" {
+    provide { std.sys.Host, std.os.Libc, amber.cgroup.Sys, pty.PtySys, amber.supervisor.Sys } {
+        let dir = temp()?
+        let agent = fake(dir, "${LOG_ARGV}sleep 1\nexit 0\n")
+        remember_id(dir, "sid-double-suspend")
+        let states: Vec<str> = []
+        let ctl = SupervisorControl.new()
+        let settings = std.path.join(dir, "settings.json")
+        let parks = 0u32
+        let outcome: Result<SuperviseOutcome, amber.Error> = try supervise(.Claude { settings }, agent, dir, 3u32, { state =>
+            states.push(state.clone())
+            if states.len() == 1u64 {
+                amber.real_pause(std.time.millis(400i64))
+                ctl.apply(.Suspend)
+            } else if state == "suspended" {
+                parks += 1u32
+                // A second SIGUSR1 before Resume belongs to this parking.
+                if parks == 1u32 {
+                    ctl.apply(.Suspend)
+                }
+                ctl.apply(.Resume)
+            }
+        }, ctl)
+        ctl.release()
+        assert outcome_is(outcome, .CleanExit)
+        assert parks == 1u32 // a duplicate request leaked into the resumed launch
+        assert logged(std.path.join(dir, "claude_argv.log")).len() == 2u64
+        remove(dir)
+    }
+}
+
+test "crash_resumes_the_id_recorded_by_codex_session_start" {
+    provide { std.sys.Host, std.os.Libc, amber.cgroup.Sys, pty.PtySys, amber.supervisor.Sys } {
+        let dir = temp()?
+        // Rust's fake calls the built `amber hook`. A test has no binary, so
+        // the fake writes the recording the hook would write.
+        let meta: str = "{\"session_id\":\"codex-named-session\",\"cwd\":\"$dir\",\"updated\":1}"
+        let agent = fake(dir, "printf '%s\\n' \"$$*\" >> \"$$AMBER_STATE_DIR/codex_argv.log\"\nif [ ! -e \"$$AMBER_STATE_DIR/codex_crashed_once\" ]; then\n : > \"$$AMBER_STATE_DIR/codex_crashed_once\"\n mkdir -p \"$$AMBER_STATE_DIR/claude\"\n printf '%s' '$meta' > \"$$AMBER_STATE_DIR/claude/agent.json\"\n exit 1\nfi\nexit 0\n")
+        let states: Vec<str> = []
+        let ctl = SupervisorControl.new()
+        let outcome: Result<SuperviseOutcome, amber.Error> = try supervise(.Codex, agent, dir, 3u32, { state => states.push(state.clone()) }, ctl)
+        ctl.release()
+        assert outcome_is(outcome, .CleanExit)
+        assert std.text.join(states, ",") == "claude,claude-retrying,claude"
+        let lines = logged(std.path.join(dir, "codex_argv.log"))
+        assert lines.len() == 2u64
+        assert lines[0u64] == "--dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust"
+        assert lines[1u64] == "resume --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust -- codex-named-session"
+        remove(dir)
+    }
+}
+
+test "active_pre_recorded_session_is_resumed_again_after_crash" {
+    provide { std.sys.Host, std.os.Libc, amber.cgroup.Sys, pty.PtySys, amber.supervisor.Sys } {
+        let dir = temp()?
+        // What the hook writes on the first run: the same id, seen again.
+        let hooked: str = "{\"session_id\":\"--last\",\"cwd\":\"$dir\",\"updated\":2}"
+        let agent = fake(dir, "printf '%s\\n' \"$$*\" >> \"$$AMBER_STATE_DIR/codex_argv.log\"\nif [ ! -e \"$$AMBER_STATE_DIR/codex_crashed_once\" ]; then\n : > \"$$AMBER_STATE_DIR/codex_crashed_once\"\n printf '%s' '$hooked' > \"$$AMBER_STATE_DIR/claude/agent.json\"\n exit 1\nfi\nexit 0\n")
+        remember_id(dir, "--last")
+        let ctl = SupervisorControl.new()
+        let outcome: Result<SuperviseOutcome, amber.Error> = try supervise(.Codex, agent, dir, 3u32, { _state => {} }, ctl)
+        ctl.release()
+        assert outcome_is(outcome, .CleanExit)
+        let lines = logged(std.path.join(dir, "codex_argv.log"))
+        assert lines.len() == 2u64
+        for line in lines {
+            assert line == "resume --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust -- --last"
+        }
+        remove(dir)
+    }
+}
+
+const FAKE_PI: str = "printf '%s\\n' \"argv=$$*\" >> \"$$AMBER_STATE_DIR/pi_argv.log\"\nprintf '%s\\n' \"ssh_connection=$${SSH_CONNECTION:-UNSET}\" >> \"$$AMBER_STATE_DIR/pi_env.log\"\nprintf '%s\\n' \"amber_session=$$AMBER_SESSION\" >> \"$$AMBER_STATE_DIR/pi_env.log\"\nexit 0\n"
+
+test "pi_agent_child_is_told_its_session_is_remote" {
+    provide { std.sys.Host, std.os.Libc, amber.cgroup.Sys, pty.PtySys, amber.supervisor.Sys } {
+        let dir = temp()?
+        let agent = fake(dir, FAKE_PI)
+        let ctl = SupervisorControl.new()
+        let outcome: Result<SuperviseOutcome, amber.Error> = try supervise(.Pi, agent, dir, 3u32, { _state => {} }, ctl)
+        ctl.release()
+        assert outcome_is(outcome, .CleanExit)
+        // Pi only copies through OSC 52 when it sees a remote session.
+        let env = std.text.join(logged(std.path.join(dir, "pi_env.log")), "\n")
+        assert env.contains("ssh_connection=amber-daemon")
+        assert env.contains("amber_session=agent")
+        remove(dir)
+    }
+}
+
+test "pi_legacy_id_only_recording_is_not_guessed_or_replaced_with_fresh" {
+    provide { std.sys.Host, std.os.Libc, amber.cgroup.Sys, pty.PtySys, amber.supervisor.Sys } {
+        let dir = temp()?
+        let agent = fake(dir, FAKE_PI)
+        remember_id(dir, "pi-session-abc")
+        let ctl = SupervisorControl.new()
+        let outcome: Result<SuperviseOutcome, amber.Error> = try supervise(.Pi, agent, dir, 3u32, { _state => {} }, ctl)
+        ctl.release()
+        assert outcome_is(outcome, .Exhausted)
+        // An ambiguous recording must not launch Pi.
+        assert !file_exists(std.path.join(dir, "pi_argv.log"))
+        remove(dir)
+    }
+}

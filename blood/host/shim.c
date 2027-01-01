@@ -72,3 +72,7 @@ void amber_die(const uint8_t *reason, size_t len) {
     say("\n", 1);
     _exit(101);
 }
+
+// As Rust's process::exit: nothing is joined or released, and no exit handler
+// runs beside threads that are still working.
+void amber_exit(int32_t code) { _exit(code); }

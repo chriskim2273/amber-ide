@@ -1,0 +1,194 @@
+/// Sustained host resource pressure, read from Linux PSI.
+///
+/// Linux only. Deferred: the `not(linux)` fallbacks (host_pressure.rs:168-175
+/// `memory_full_avg10`, 178-181 `sample_linux`).
+namespace amber.host_pressure
+
+/// The Linux PSI signals Amber evaluates for sustained resource pressure.
+@derive(Copy, std.Eq, std.Show)
+pub enum HostPressureCause {
+    Cpu,
+    Io,
+    Memory,
+}
+
+/// A single, simultaneous PSI observation expressed as percentages.
+@derive(Copy)
+pub struct HostPressureSample {
+    pub cpu_some_percent: f64
+    pub io_full_percent: f64
+    pub memory_full_percent: f64
+}
+
+/// Pure policy outcome for one PSI observation.
+@derive(std.Eq, std.Show)
+pub enum HostPressureDecision {
+    Normal,
+    /// PSI could not be read or parsed. The current sustained episode remains
+    /// intact, but this observation cannot authorize an automatic action.
+    Unavailable,
+    Critical { causes: Vec<HostPressureCause>, can_park: bool }
+}
+
+/// Sustained-host-pressure policy state. It deliberately owns no I/O and does
+/// not select or suspend sessions; the guardian consumes `can_park` later.
+pub struct HostPressureState {
+    priv config: amber.state.PressureConfig
+    priv episode_started_ms: Option<u64>
+    priv cooldown_until_ms: Option<u64>
+}
+
+pub fn HostPressureState.new(config: amber.state.PressureConfig) -> HostPressureState {
+    HostPressureState { config, episode_started_ms: .None, cooldown_until_ms: .None }
+}
+
+pub fn HostPressureState.step(
+    mut s: HostPressureState,
+    now_ms: u64,
+    sample: Option<HostPressureSample>,
+) -> HostPressureDecision {
+    let .Some(observed) = sample else { return HostPressureDecision.Unavailable }
+
+    let causes = s.causes(observed)
+    if causes.is_empty() {
+        s.episode_started_ms = .None
+        return HostPressureDecision.Normal
+    }
+
+    let started_ms = s.episode_started_ms ?? now_ms
+    s.episode_started_ms = .Some(started_ms)
+    let sustained = now_ms.saturating_sub(started_ms) >= s.config.sustain_seconds.saturating_mul(1_000)
+    let cooldown_complete = if s.cooldown_until_ms is .Some(until_ms) { now_ms >= until_ms } else { true }
+    HostPressureDecision.Critical { causes, can_park: sustained && cooldown_complete }
+}
+
+/// Start the cooldown after the guardian has actually parked one session. A
+/// merely eligible but blocked decision must remain eligible so the next safe
+/// candidate can be considered without an arbitrary delay.
+pub fn HostPressureState.record_parked(mut s: HostPressureState, now_ms: u64) {
+    s.cooldown_until_ms = .Some(now_ms.saturating_add(s.config.cooldown_seconds.saturating_mul(1_000)))
+}
+
+fn crossed(value: f64, limit: f64) -> bool {
+    value - value == 0.0 && value >= limit
+}
+
+fn HostPressureState.causes(s: HostPressureState, sample: HostPressureSample) -> Vec<HostPressureCause> {
+    let causes: Vec<HostPressureCause> = []
+    if crossed(sample.cpu_some_percent, s.config.cpu_some_percent) {
+        causes.push(HostPressureCause.Cpu)
+    }
+    if crossed(sample.io_full_percent, s.config.io_full_percent) {
+        causes.push(HostPressureCause.Io)
+    }
+    if crossed(sample.memory_full_percent, s.config.memory_full_percent) {
+        causes.push(HostPressureCause.Memory)
+    }
+    causes
+}
+
+/// A host-pressure victim. It carries only host-policy truth: user activity
+/// deliberately excludes PTY output, while measured memory breaks ties. The
+/// slot, scrollback incarnation and child pid/start identity bind the selection
+/// to one live incarnation so the manager can refuse a replaced session reusing
+/// the same name. `incarnation` is an explicit epoch counter captured from the
+/// session ring, never a raw address: a freed address can be reused by a
+/// recreated session (ABA), while the epoch is unique per session ring for the
+/// life of the process.
+pub struct HostPressureCandidate {
+    pub name: str
+    pub memory_kb: u64
+    pub last_user_ms: u64
+    pub protected: bool
+    pub slot: u32
+    pub incarnation: u64
+    pub pid: Option<u32>
+    pub pid_start_time: Option<u64>
+    pub foreground: bool
+}
+
+/// First candidate in caller-ranked order that the host policy may park.
+/// Protected and foreground panes are excluded here as well as by the manager's
+/// snapshot, so a stale or hand-built list cannot select them.
+pub fn select_candidate(candidates: view [HostPressureCandidate]) -> Option<view HostPressureCandidate> from { candidates } {
+    for i in 0..candidates.len {
+        if !candidates[i].protected && !candidates[i].foreground {
+            return .Some(candidates[i])
+        }
+    }
+    .None
+}
+
+/// Parse `avg10` from one PSI row, rejecting missing, malformed, and non-finite
+/// values. The caller decides which PSI row (`some` or `full`) is appropriate.
+pub fn parse_psi_avg10(row: str) -> Option<f64> {
+    let text: [u8] = row
+    avg10(text)
+}
+
+fn avg10(row: [u8]) -> Option<f64> {
+    let at: u64 = 0
+    loop {
+        let .Some((a, b)) = amber.procinfo.next_word(row, mut at) else { return .None }
+        let word = row[a..b]
+        if !amber.procinfo.has_prefix(word, "avg10=") {
+            continue
+        }
+        let number = std.text.from_utf8_slice(word[6..word.len]) catch { std.Malformed { .. } => return .None }
+        let value = std.num.parse_f64(number) catch { std.Malformed { .. } => return .None }
+        return if value - value == 0.0 { .Some(value) } else { .None }
+    }
+}
+
+/// The `avg10` of the first line whose first word is `kind`.
+pub fn parse_psi_kind(contents: str, kind: str) -> Option<f64> {
+    let text: [u8] = contents
+    psi_kind(text, kind)
+}
+
+fn psi_kind(text: [u8], kind: str) -> Option<f64> {
+    let at: u64 = 0
+    loop {
+        let .Some((start, end)) = amber.procinfo.next_line(text, mut at) else { return .None }
+        let line = text[start..end]
+        let cursor: u64 = 0
+        if amber.procinfo.next_word(line, mut cursor) is .Some((a, b)) {
+            if amber.procinfo.is_text(line[a..b], kind) {
+                return avg10(line)
+            }
+        }
+    }
+}
+
+/// Unsupported platforms disable PSI polling for the whole guardian run. Linux
+/// keeps this enabled after unavailable samples so a transient `/proc` read or
+/// parse error is retried on the next tick.
+pub fn polling_supported() -> bool {
+    true
+}
+
+fn read_psi(path: str, kind: str, mut buf: Vec<u8>) -> Option<f64> needs { std.os.Libc } {
+    let .Some(n) = amber.procinfo.read_into(path, mut buf) else { return .None }
+    let text = buf.view_of()[0..n]
+    if !amber.procinfo.is_utf8(text) {
+        return .None
+    }
+    psi_kind(text, kind)
+}
+
+/// Read the three Linux PSI inputs as one all-or-nothing observation: a missing
+/// or malformed source becomes an unavailable sample rather than a fabricated
+/// normal reading.
+pub fn sample_linux() -> Option<HostPressureSample> needs { std.os.Libc } {
+    let buf = amber.procinfo.scratch()
+    let .Some(cpu) = read_psi("/proc/pressure/cpu", "some", mut buf) else { return .None }
+    let .Some(io) = read_psi("/proc/pressure/io", "full", mut buf) else { return .None }
+    let .Some(memory) = read_psi("/proc/pressure/memory", "full", mut buf) else { return .None }
+    .Some(HostPressureSample { cpu_some_percent: cpu, io_full_percent: io, memory_full_percent: memory })
+}
+
+/// Share of the last 10 s in which nothing could run for lack of memory.
+pub fn memory_full_avg10() -> Option<f64> needs { std.os.Libc } {
+    let buf = amber.procinfo.scratch()
+    read_psi("/proc/pressure/memory", "full", mut buf)
+}

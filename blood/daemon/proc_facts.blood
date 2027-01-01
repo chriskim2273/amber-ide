@@ -1,0 +1,641 @@
+/// What the task manager shows about one process.
+///
+/// Arguments and environments can hold passwords. The only thing ever taken
+/// from a command line is the file name of a script that exists.
+///
+/// Linux only. Deferred: the macOS branches (proc_facts.rs:57-60, 133-188,
+/// 192-195 `ticks_per_second`, 205-209 `age_seconds`) and the empty fallbacks
+/// of `command_line` and `listening_ports` (proc_facts.rs:296-299, 338-341).
+namespace amber.proc_facts
+
+const MAX_SCRIPT_CHARS: u64 = 64
+/// Enough to find the script. A command line can be megabytes long.
+const MAX_ARGV_BYTES: u64 = 16_384
+const MAX_OPEN_FILES: u64 = 4096
+
+@derive(std.Eq, std.Show)
+pub struct ProcSample {
+    pub pid: u32
+    pub ppid: u32
+    /// Together with `pid` this names one process for good: ids are reused.
+    pub start_time: u64
+    pub name: str
+    pub rss_kb: u64
+    /// CPU time used so far, in units of [[ticks_per_second]].
+    pub cpu_ticks: u64
+    /// Stopped by a signal until someone continues it.
+    pub paused: bool
+    /// Processes of one command have the same one.
+    pub group: u32
+    /// Another group has the terminal, so keys don't get here.
+    pub in_background: bool
+}
+
+pub struct Details {
+    pub script: Option<str>
+    pub folder: Option<std.path.OsPath>
+}
+
+/// Without characters that could control a terminal.
+pub fn printable(text: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    let kept: u64 = 0
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        let next = at + decoded.len
+        if amber.is_control(decoded.c) {
+            if kept < at {
+                out.push(text[kept..at])
+            }
+            kept = next
+        }
+        at = next
+    }
+    if kept == 0 {
+        return text.clone()
+    }
+    if kept < text.len() {
+        out.push(text[kept..text.len()])
+    }
+    out
+}
+
+/// Look up processes by id. Ones that ended, or are ending, are left out.
+pub fn sample(pids: [u32]) -> Vec<ProcSample> needs { std.os.Libc } {
+    let out: Vec<ProcSample> = Vec.with_capacity(pids.len)
+    let buf = amber.procinfo.scratch()
+    let page = page_kb()
+    for pid in pids {
+        if sample_one(pid, page, mut buf) is .Some(found) {
+            out.push(move found)
+        }
+    }
+    out
+}
+
+pub struct Stat {
+    pub name: str
+    pub ppid: u32
+    pub cpu_ticks: u64
+    pub start_time: u64
+    pub paused: bool
+    pub group: u32
+    /// The group that has the terminal, if there is a terminal.
+    pub in_front: Option<u32>
+}
+
+/// `/proc/<pid>/stat`. The name is in brackets, may itself contain brackets and
+/// spaces, and can be cut in the middle of a character.
+@overflow(wrap)
+pub fn parse_stat(line: [u8]) -> Option<Stat> {
+    let open = std.bytes.find_byte(line, 0, line.len, '(')
+    let after: u64 = line.len
+    while after > 0 && line[after - 1] != ')' {
+        after -= 1
+    }
+    // `after` is one past the last `)`.
+    if open == line.len || after == 0 || after - 1 < open + 1 {
+        return .None
+    }
+    let close = after - 1
+    let rest = line[after..line.len]
+    let at: u64 = 0
+    let paused = false
+    let ppid: u32 = 0
+    let group: u32 = 0
+    let in_front: Option<u32> = .None
+    let utime: u64 = 0
+    let stime: u64 = 0
+    let start_time: u64 = 0
+    for field in 0..20u64 {
+        let .Some((a, b)) = amber.procinfo.next_word(rest, mut at) else { return .None }
+        let word = rest[a..b]
+        if field == 0 {
+            paused = amber.procinfo.is_text(word, "T")
+        } else if field == 1 || field == 2 {
+            let .Some(n) = amber.procinfo.parse_u32(word) else { return .None }
+            if field == 1 {
+                ppid = n
+            } else {
+                group = n
+            }
+        } else if field == 5 {
+            if amber.procinfo.parse_u32(word) is .Some(front) {
+                if front > 0 {
+                    in_front = .Some(front)
+                }
+            }
+        } else if field == 11 || field == 12 || field == 19 {
+            let .Some(n) = amber.procinfo.parse_u64(word) else { return .None }
+            if field == 11 {
+                utime = n
+            } else if field == 12 {
+                stime = n
+            } else {
+                start_time = n
+            }
+        }
+    }
+    .Some(Stat {
+        name: std.text.from_utf8_lossy(line[open + 1..close]),
+        ppid,
+        cpu_ticks: utime + stime,
+        start_time,
+        paused,
+        group,
+        in_front,
+    })
+}
+
+pub fn read_stat(pid: u32) -> Option<Stat> needs { std.os.Libc } {
+    let buf = amber.procinfo.scratch()
+    stat_in(pid, mut buf)
+}
+
+fn stat_in(pid: u32, mut buf: Vec<u8>) -> Option<Stat> needs { std.os.Libc } {
+    let .Some(n) = amber.procinfo.read_into(amber.procinfo.proc_path(pid, "stat"), mut buf) else { return .None }
+    parse_stat(buf.view_of()[0..n])
+}
+
+/// The resident pages in `statm`.
+pub fn statm_pages(text: [u8]) -> Option<u64> {
+    if !amber.procinfo.is_utf8(text) {
+        return .None
+    }
+    let at: u64 = 0
+    let .Some(_) = amber.procinfo.next_word(text, mut at) else { return .None }
+    let .Some((a, b)) = amber.procinfo.next_word(text, mut at) else { return .None }
+    amber.procinfo.parse_u64(text[a..b])
+}
+
+/// The name of the program an `exe` link points at.
+pub fn exe_name(target: [u8]) -> Option<str> {
+    let end = target.len
+    loop {
+        while end > 0 && target[end - 1] == '/' {
+            end -= 1
+        }
+        // A `.` component at the end is not a name.
+        if end >= 2 && target[end - 1] == '.' && target[end - 2] == '/' {
+            end -= 1
+            continue
+        }
+        break
+    }
+    let from = end
+    while from > 0 && target[from - 1] != '/' {
+        from -= 1
+    }
+    let last = target[from..end]
+    if last.len == 0 || amber.procinfo.is_text(last, "..") || amber.procinfo.is_text(last, ".") {
+        return .None
+    }
+    let name = std.text.from_utf8_lossy(last)
+    let keep = name.len()
+    while name[0..keep].ends_with(" (deleted)") {
+        keep -= 10
+    }
+    .Some(name[0..keep].clone())
+}
+
+@overflow(wrap)
+fn sample_one(pid: u32, page: u64, mut buf: Vec<u8>) -> Option<ProcSample> needs { std.os.Libc } {
+    let .Some(stat) = stat_in(pid, mut buf) else { return .None }
+    // Resident pages. `smaps_rollup` is exact but far too slow every second.
+    let .Some(n) = amber.procinfo.read_into(amber.procinfo.proc_path(pid, "statm"), mut buf) else { return .None }
+    let .Some(pages) = statm_pages(buf.view_of()[0..n]) else { return .None }
+    if pages == 0 {
+        return .None // Already dying, or dead and not collected yet.
+    }
+    let Stat { name, ppid, cpu_ticks, start_time, paused, group, in_front } = move stat
+    // Node names its main thread, so the process looks like "MainThread".
+    if name == "MainThread" {
+        if amber.procinfo.read_link(amber.procinfo.proc_path(pid, "exe")) is .Some(target) {
+            if exe_name(target.view_of()) is .Some(file) {
+                name = move file
+            }
+        }
+    }
+    let in_background = if in_front is .Some(front) { front != group } else { false }
+    .Some(ProcSample {
+        pid,
+        ppid,
+        start_time,
+        name: printable(name),
+        rss_kb: pages * page,
+        cpu_ticks,
+        paused,
+        group,
+        in_background,
+    })
+}
+
+/// Eight bytes at `at`, little endian as on every Linux target.
+fn native_word(bytes: [u8], at: u64) -> u64 {
+    let value: u64 = 0
+    for i in 0..8u64 {
+        value |= bytes[at + i].to_u64() << (i * 8)
+    }
+    value
+}
+
+/// A value the kernel gave this process at start; what `sysconf` reads.
+fn auxv(key: u64) -> Option<u64> needs { std.os.Libc } {
+    let buf = amber.procinfo.scratch()
+    let .Some(n) = amber.procinfo.read_into("/proc/self/auxv", mut buf) else { return .None }
+    let at: u64 = 0
+    while at + 16 <= n {
+        if native_word(buf.view_of(), at) == key {
+            return .Some(native_word(buf.view_of(), at + 8))
+        }
+        at += 16
+    }
+    .None
+}
+
+const AT_PAGESZ: u64 = 6
+const AT_CLKTCK: u64 = 17
+
+fn page_kb() -> u64 needs { std.os.Libc } {
+    let bytes = auxv(AT_PAGESZ) ?? 0
+    if bytes > 0 { bytes / 1024 } else { 4 }
+}
+
+pub fn ticks_per_second() -> u64 needs { std.os.Libc } {
+    let ticks = auxv(AT_CLKTCK) ?? 0
+    if ticks > 0 { ticks } else { 100 }
+}
+
+/// Whole seconds since boot, from `/proc/uptime`.
+pub fn uptime_seconds(text: [u8]) -> Option<u64> {
+    if !amber.procinfo.is_utf8(text) {
+        return .None
+    }
+    let at: u64 = 0
+    let .Some((a, b)) = amber.procinfo.next_word(text, mut at) else { return .None }
+    let word = std.text.from_utf8_slice(text[a..b]) catch { std.Malformed { .. } => return .None }
+    let seconds = std.num.parse_f64(word) catch { std.Malformed { .. } => return .None }
+    // `as u64`: NaN and negatives give 0, too large gives the maximum.
+    if !(seconds > 0.0) {
+        .Some(0u64)
+    } else if seconds >= 18446744073709551615.0 {
+        .Some(std.u64.MAX)
+    } else {
+        .Some(seconds.to_u64())
+    }
+}
+
+/// How long a process has been running, from its `start_time`.
+pub fn age_seconds(start_time: u64) -> Option<u64> needs { std.os.Libc } {
+    let buf = amber.procinfo.scratch()
+    let .Some(n) = amber.procinfo.read_into("/proc/uptime", mut buf) else { return .None }
+    let .Some(seconds) = uptime_seconds(buf.view_of()[0..n]) else { return .None }
+    .Some(seconds.saturating_sub(start_time / ticks_per_second()))
+}
+
+@derive(Copy, std.Eq)
+enum Interpreter {
+    Shell,
+    Php,
+    Other,
+}
+
+fn interpreter(program: str) -> Option<Interpreter> {
+    let python = false
+    if program.starts_with("python") {
+        python = true
+        for i in 6..program.len() {
+            let c = program.byte(i)
+            if !((c >= '0' && c <= '9') || c == '.') {
+                python = false
+            }
+        }
+    }
+    match program {
+        "sh" | "bash" | "zsh" | "dash" | "fish" => .Some(Interpreter.Shell),
+        "php" => .Some(Interpreter.Php),
+        "node" | "bun" | "deno" | "ruby" | "perl" => .Some(Interpreter.Other),
+        _ => if python { .Some(Interpreter.Other) } else { .None },
+    }
+}
+
+/// The value of these options is the next argument, not the script.
+fn takes_a_value(kind: Interpreter, option: str) -> bool {
+    match kind {
+        Interpreter.Shell => match option {
+            "-o" | "+o" | "-O" | "+O" | "-C" | "--rcfile" | "--init-file" | "--init-command" => true,
+            _ => false,
+        },
+        Interpreter.Php => match option {
+            "-c" | "-d" | "-z" => true,
+            _ => false,
+        },
+        Interpreter.Other => match option {
+            "-r" | "--require" | "--import" | "--loader" | "--experimental-loader" | "-W" | "-X" => true,
+            _ => false,
+        },
+    }
+}
+
+fn has_any(text: str, from: u64, wanted: str) -> bool {
+    for i in from..text.len() {
+        let c = text.byte(i)
+        for j in 0..wanted.len() {
+            if wanted.byte(j) == c {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// These run code or a module from the command line, so there is no script.
+fn runs_no_file(kind: Interpreter, option: str) -> bool {
+    if option == "-" {
+        return true
+    }
+    if option.starts_with("--") {
+        let end: u64 = 2
+        while end < option.len() && option.byte(end) != '=' {
+            end += 1
+        }
+        return match option[2..end].clone() {
+            "eval" | "print" | "command" | "run" => true,
+            _ => false,
+        }
+    }
+    if !option.starts_with("-") {
+        return false
+    }
+    match kind {
+        Interpreter.Shell => has_any(option, 1, "cs"),
+        Interpreter.Php => option.len() > 1 && match option.byte(1) {
+            'r' | 'B' | 'R' | 'E' => true,
+            _ => false,
+        },
+        // Python's -W and -X carry their value in the same word.
+        Interpreter.Other => !option.starts_with("-W") && !option.starts_with("-X") && has_any(option, 1, "ceEpm"),
+    }
+}
+
+/// The argument that names the script, if this command runs one.
+pub fn script_argument(argv: [str]) -> Option<u64> {
+    if argv.len == 0 {
+        return .None
+    }
+    let program: [u8] = argv[0]
+    let from = program.len
+    while from > 0 && program[from - 1] != '/' {
+        from -= 1
+    }
+    if from < program.len && program[from] == '-' {
+        from += 1
+    }
+    let name = std.text.from_utf8_slice(program[from..program.len]) catch { std.Malformed { .. } => return .None }
+    let .Some(kind) = interpreter(name) else { return .None }
+    let at: u64 = 1
+    while at < argv.len {
+        let argument = argv[at].clone()
+        at += 1
+        if runs_no_file(kind, argument) {
+            return .None
+        }
+        if takes_a_value(kind, argument) {
+            if at >= argv.len {
+                return .None
+            }
+            at += 1
+        } else if !argument.starts_with("-") && !argument.starts_with("+") {
+            return .Some(at - 1)
+        }
+    }
+    .None
+}
+
+/// Whether `path`, following links, is a file.
+fn is_file(path: [u8]) -> bool needs { std.os.Libc } {
+    // The directory is not used for an absolute path, and not owned.
+    let cwd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    let found: Option<std.sys.CStat> = try cwd.fstatat_bytes(path, 0i32)
+    let _ = cwd.into_raw()
+    let .Some(st) = found else { return false }
+    (std.sys.stat_mode(st) & 0o170000u16) == 0o100000u16
+}
+
+/// The file name of the script an interpreter runs. "node" alone says nothing.
+/// Returned only if the file exists, so no other argument can slip through.
+pub fn script_name(argv: [str], cwd: std.path.OsPath) -> Option<str> needs { std.os.Libc } {
+    let .Some(at) = script_argument(argv) else { return .None }
+    let argument: [u8] = argv[at]
+    // As `Path::join`: an absolute argument replaces the folder.
+    let path: Vec<u8> = []
+    if !(argument.len > 0 && argument[0] == '/') {
+        for c in cwd.view_of() {
+            path.push(c)
+        }
+        if path.len() > 0 && path[path.len() - 1] != '/' {
+            path.push('/')
+        }
+    }
+    for c in argument {
+        path.push(c)
+    }
+    if !is_file(path.view_of()) {
+        return .None
+    }
+    // A file is not reached by a path ending in `/` or `/.`, so the last
+    // component is its name.
+    let from = path.len()
+    while from > 0 && path[from - 1] != '/' {
+        from -= 1
+    }
+    let name = printable(std.text.from_utf8_lossy(path.view_of()[from..path.len()]))
+    let end: u64 = 0
+    let chars: u64 = 0
+    while end < name.len() && chars < MAX_SCRIPT_CHARS {
+        end += std.text.decode_char(name, end).len
+        chars += 1
+    }
+    if end == 0 {
+        return .None
+    }
+    .Some(name[0..end].clone())
+}
+
+/// Slower to find out than [[sample]], so only for panes someone looks at.
+pub fn details(pid: u32) -> Details needs { std.os.Libc } {
+    let folder = amber.procinfo.cwd_of(pid)
+    let script: Option<str> = .None
+    if folder is .Some(cwd) {
+        script = script_name(command_line(pid).view_of(), cwd)
+    }
+    Details { script, folder }
+}
+
+/// The words of a command line, split at NUL, each decoded on its own.
+pub fn split_command_line(bytes: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(bytes, from, bytes.len, 0u8)
+        out.push(std.text.from_utf8_lossy(bytes[from..end]))
+        if end == bytes.len {
+            break
+        }
+        from = end + 1
+    }
+    out
+}
+
+/// At most the first `MAX_ARGV_BYTES`; what could be read before an error.
+fn command_line(pid: u32) -> Vec<str> needs { std.os.Libc } {
+    // Most command lines are short, so the buffer grows up to the limit.
+    let buf: Vec<u8> = Vec.filled(512, 0u8)
+    let total: u64 = 0
+    let path = amber.procinfo.proc_path(pid, "cmdline")
+    let opened: Option<std.os.Fd> = try std.os.open(path, std.os.O_RDONLY, 0u32)
+    if move opened is .Some(fd) {
+        while total < MAX_ARGV_BYTES {
+            if total == buf.len() {
+                std.Vec.resize_u8(mut buf, std.num.min(total * 2, MAX_ARGV_BYTES), 0u8)
+            }
+            let end = buf.len()
+            let n = fd.read(mut buf.items.slice_mut(total, end)) catch { std.os.Errno { .. } => 0 }
+            if n == 0 {
+                break
+            }
+            total += n
+        }
+        std.os.close_quiet(move fd)
+    }
+    split_command_line(buf.view_of()[0..total])
+}
+
+/// The TCP ports each process listens on. Processes without one are left out.
+pub fn listening_ports(pids: [u32]) -> Map<u32, Vec<u16>> needs { std.os.Libc, std.os.FdAtSys } {
+    // Containers have their own network, and their own table.
+    let networks: Map<Vec<u8>, u64> = Map.new()
+    let tables: Vec<Map<u64, u16>> = []
+    let found: Map<u32, Vec<u16>> = Map.new()
+    let buf = amber.procinfo.scratch()
+    for pid in pids {
+        let .Some(network) = amber.procinfo.read_link(amber.procinfo.proc_path(pid, "ns/net")) else { continue }
+        let index: u64 = tables.len()
+        if networks.lookup(network) is .Some(known) {
+            index = known
+        } else {
+            let listeners: Map<u64, u16> = Map.new()
+            for table in ["tcp", "tcp6"] {
+                let path = "/proc/$pid/net/$table"
+                let .Some(n) = amber.procinfo.read_into(path, mut buf) else { continue }
+                let text = buf.view_of()[0..n]
+                if !amber.procinfo.is_utf8(text) {
+                    continue
+                }
+                for listener in parse_listeners(text) {
+                    let (socket, port) = listener
+                    listeners.insert(socket, port)
+                }
+            }
+            tables.push(move listeners)
+            networks.insert(move network, index)
+        }
+        if tables[index].len() == 0 {
+            continue
+        }
+        let ports = open_ports(pid, tables[index])
+        if !ports.is_empty() {
+            found.insert(pid, move ports)
+        }
+    }
+    found
+}
+
+/// The number in a `socket:[N]` link target.
+pub fn socket_number(target: [u8]) -> Option<u64> {
+    if target.len < 9 || !amber.procinfo.has_prefix(target, "socket:[") || target[target.len - 1] != ']' {
+        return .None
+    }
+    amber.procinfo.parse_u64(target[8..target.len - 1])
+}
+
+/// The listening ports among the open files of `pid`, in order, without repeats.
+fn open_ports(pid: u32, listeners: Map<u64, u16>) -> Vec<u16> needs { std.os.Libc, std.os.FdAtSys } {
+    let ports: Vec<u16> = []
+    let path = amber.procinfo.proc_path(pid, "fd")
+    let dir = std.os.DirFd.open_dir(path) catch { std.os.Errno { .. } => return ports }
+    // Longer than any `socket:[N]`: a link that fills it is something else.
+    let target: Vec<u8> = Vec.filled(256, 0u8)
+    let names: Vec<str> = []
+    let records: Vec<u8> = Vec.filled(32_768, 0u8)
+    amber.procinfo.each_name(dir, mut records) { name =>
+        // A descriptor number, so always text.
+        names.push(std.text.from_utf8_lossy(name))
+        names.len() < MAX_OPEN_FILES
+    }
+    for name in names {
+        let n = std.os.readlinkat(dir, name, mut target) catch { std.os.Errno { .. } => continue }
+        if n >= target.len() {
+            continue
+        }
+        if socket_number(target.view_of()[0..n]) is .Some(socket) {
+            if listeners.lookup(socket) is .Some(port) {
+                ports.push(port)
+            }
+        }
+    }
+    dir.close_quiet()
+    ports.sort()
+    let unique: Vec<u16> = []
+    for port in ports {
+        if unique.is_empty() || unique[unique.len() - 1] != port {
+            unique.push(port)
+        }
+    }
+    unique
+}
+
+/// Socket number and port of every listening line in `/proc/<pid>/net/tcp`.
+pub fn parse_listeners(table: [u8]) -> Vec<(u64, u16)> {
+    let out: Vec<(u64, u16)> = []
+    let at: u64 = 0
+    loop {
+        let .Some((start, end)) = amber.procinfo.next_line(table, mut at) else { break }
+        if listener(table[start..end]) is .Some(found) {
+            out.push(found)
+        }
+    }
+    out
+}
+
+fn listener(line: [u8]) -> Option<(u64, u16)> {
+    let cursor: u64 = 0
+    let local_from: u64 = 0
+    let local_to: u64 = 0
+    let port: u64 = 0
+    for field in 0..10u64 {
+        let .Some((a, b)) = amber.procinfo.next_word(line, mut cursor) else { return .None }
+        if field == 1 {
+            local_from = a
+            local_to = b
+        } else if field == 3 {
+            if !amber.procinfo.is_text(line[a..b], "0A") {
+                return .None
+            }
+            let from = local_to
+            while from > local_from && line[from - 1] != ':' {
+                from -= 1
+            }
+            let .Some(n) = amber.procinfo.parse_radix(line[from..local_to], 16) else { return .None }
+            if n > 0xFFFF {
+                return .None
+            }
+            port = n
+        } else if field == 9 {
+            let .Some(socket) = amber.procinfo.parse_u64(line[a..b]) else { return .None }
+            return .Some((socket, port.to_u16()))
+        }
+    }
+    .None
+}

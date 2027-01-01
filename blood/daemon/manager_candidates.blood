@@ -1,0 +1,241 @@
+/// What the memory policies and the guard threads read about the live panes.
+/// Every listing clones the handles first, so that no state, store or cgroup
+/// read happens under the table lock.
+namespace amber.manager
+
+fn SessionManager.candidate_meta(m: SessionManager, what: str, name: str, id: u64) -> Option<amber.state.SessionMeta> needs { std.sys.Fs, std.sys.Stdio } {
+    let read: Result<Option<amber.state.SessionMeta>, amber.Error> = try m.effective_meta_for(name, id)
+    match read {
+        .Ok(found) => match found {
+            .Some(meta) => .Some(meta.clone()),
+            .None => .None,
+        },
+        .Err(error) => {
+            std.sys.Stdio.eprintln("amber daemon: $what candidate $name metadata failed: ${error}")
+            .None
+        }
+    }
+}
+
+fn SessionManager.candidate_recorded(m: SessionManager, what: str, part: str, name: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let read: Result<bool, amber.Error> = try m.has_resume_id(name)
+    match read {
+        .Ok(found) => found,
+        .Err(error) => {
+            std.sys.Stdio.eprintln("amber daemon: $what candidate $name $part failed: ${error}")
+            false
+        }
+    }
+}
+
+/// The facts the aggregate memory policy needs.
+pub fn SessionManager.memory_candidates(m: SessionManager, per_session_kb: Map<str, u64>) -> Vec<amber.memory_guardian.Candidate> needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
+    let foreground: u32 = m.foreground_slot()
+    let live: Vec<Entry> = m.handles()
+    let found: Vec<amber.memory_guardian.Candidate> = []
+    for i in 0..live.len_linear() {
+        let one: Option<amber.memory_guardian.Candidate> = std.sync.Shared.with(live[i].session, { p => m.memory_candidate(live[i].name, p, per_session_kb, foreground) })
+        if one is .Some(candidate) {
+            found.push(candidate.clone())
+        }
+    }
+    release_entries(move live)
+    move found
+}
+
+fn SessionManager.memory_candidate(m: SessionManager, name: str, p: amber.pty.PtySession, per_session_kb: Map<str, u64>, foreground: u32) -> Option<amber.memory_guardian.Candidate> needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } {
+    let .Some(meta) = m.candidate_meta("memory", name, p.id()) else { return .None }
+    let has_resume_id: bool = m.candidate_recorded("memory", "resume id", name)
+    let pid: Option<u32> = p.pid()
+    .Some(amber.memory_guardian.Candidate {
+        name: name.clone(),
+        memory_kb: per_session_kb.lookup(name.clone()) ?? 0,
+        last_used_ms: p.last_used_ms(),
+        is_agent: meta.kind.is_agent(),
+        running: p.is_alive() && state_is(p.run_state(), "claude"),
+        has_resume_id,
+        suspended: p.suspend_origin() != .None,
+        protected: meta.protected,
+        slot: meta.slot,
+        incarnation: p.scrollback_epoch(),
+        pid,
+        pid_start_time: start_time_of(pid),
+        foreground: meta.slot != 0u32 && meta.slot == foreground,
+    })
+}
+
+/// Panes host pressure may park, the one unused longest first. Unlike the
+/// memory policy it ranks focus and input only, and excludes the foreground.
+pub fn SessionManager.host_pressure_candidates(m: SessionManager, now_ms: u64, per_session_kb: Map<str, u64>) -> Vec<amber.host_pressure.HostPressureCandidate> needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } {
+    let foreground: u32 = m.foreground_slot()
+    let live: Vec<Entry> = m.handles()
+    let found: Vec<amber.host_pressure.HostPressureCandidate> = []
+    for i in 0..live.len_linear() {
+        let one: Option<amber.host_pressure.HostPressureCandidate> = std.sync.Shared.with(live[i].session, { p => m.host_candidate(live[i].name, p, now_ms, per_session_kb, foreground) })
+        if one is .Some(candidate) {
+            found.push(candidate.clone())
+        }
+    }
+    release_entries(move live)
+    sort_host_candidates(mut found)
+    move found
+}
+
+fn host_before(a: amber.host_pressure.HostPressureCandidate, b: amber.host_pressure.HostPressureCandidate) -> bool {
+    if a.last_user_ms != b.last_user_ms {
+        return a.last_user_ms < b.last_user_ms
+    }
+    if a.memory_kb != b.memory_kb {
+        return a.memory_kb > b.memory_kb
+    }
+    a.name < b.name
+}
+
+/// Insertion sort: at most one entry per pane.
+fn sort_host_candidates(mut found: Vec<amber.host_pressure.HostPressureCandidate>) {
+    for i in 1..found.len() {
+        let at: u64 = i
+        while at > 0 && host_before(found[at], found[at - 1]) {
+            found.swap(at, at - 1)
+            at = at - 1
+        }
+    }
+}
+
+fn SessionManager.host_candidate(m: SessionManager, name: str, p: amber.pty.PtySession, now_ms: u64, per_session_kb: Map<str, u64>, foreground: u32) -> Option<amber.host_pressure.HostPressureCandidate> needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } {
+    let .Some(meta) = m.candidate_meta("host-pressure", name, p.id()) else { return .None }
+    if meta.slot == foreground
+        || !meta.kind.is_agent()
+        || !p.is_alive()
+        || !state_is(p.run_state(), "claude")
+        || p.suspend_origin() != .None
+        || meta.protected
+        || now_ms.saturating_sub(p.last_user_ms()) < amber.memory_guardian.RECENT_USE_MS {
+        return .None
+    }
+    if !m.candidate_recorded("host-pressure", "resume id", name) {
+        return .None
+    }
+    let pid: Option<u32> = p.pid()
+    .Some(amber.host_pressure.HostPressureCandidate {
+        name: name.clone(),
+        memory_kb: per_session_kb.lookup(name.clone()) ?? 0,
+        last_user_ms: p.last_user_ms(),
+        protected: meta.protected,
+        slot: meta.slot,
+        incarnation: p.scrollback_epoch(),
+        pid,
+        pid_start_time: start_time_of(pid),
+        foreground: false,
+    })
+}
+
+/// Facts for the advisory shadow policy; it never signals. What the daemon
+/// can't prove fails closed: there is no trustworthy agent-idleness signal and
+/// no outstanding-child-work signal, so both stay blocking.
+pub fn SessionManager.shadow_candidates(m: SessionManager, per_session_kb: Map<str, u64>, snapshot_ok: bool) -> Vec<amber.memory_guardian.ShadowCandidate> needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } {
+    let foreground: u32 = m.foreground_slot()
+    let live: Vec<Entry> = m.handles()
+    let found: Vec<amber.memory_guardian.ShadowCandidate> = []
+    for i in 0..live.len_linear() {
+        let one: Option<amber.memory_guardian.ShadowCandidate> = std.sync.Shared.with(live[i].session, { p => m.shadow_candidate(live[i].name, p, per_session_kb, snapshot_ok, foreground) })
+        if one is .Some(candidate) {
+            found.push(candidate.clone())
+        }
+    }
+    release_entries(move live)
+    move found
+}
+
+fn SessionManager.shadow_candidate(m: SessionManager, name: str, p: amber.pty.PtySession, per_session_kb: Map<str, u64>, snapshot_ok: bool, foreground: u32) -> Option<amber.memory_guardian.ShadowCandidate> needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(meta) = m.candidate_meta("shadow", name, p.id()) else { return .None }
+    let recording_valid: bool = m.candidate_recorded("shadow", "recording", name)
+    let origin: amber.pty.SuspendOrigin = p.suspend_origin()
+    .Some(amber.memory_guardian.ShadowCandidate {
+        name: name.clone(),
+        slot: meta.slot,
+        incarnation: p.scrollback_epoch(),
+        memory_kb: per_session_kb.lookup(name.clone()) ?? 0,
+        anon_kb: .None,
+        last_user_ms: p.last_user_ms(),
+        last_used_ms: p.last_used_ms(),
+        foreground: meta.slot != 0u32 && meta.slot == foreground,
+        viewed: p.subscriber_count() > 0,
+        protected: meta.protected,
+        manually_frozen: origin == .Manual,
+        is_agent: meta.kind.is_agent(),
+        shell_fallback: state_is(p.run_state(), "shell-fallback"),
+        pending_transition: origin == .Pressure,
+        reading_complete: per_session_kb.contains(name.clone()),
+        snapshot_ok,
+        recording_valid,
+        agent_idle_verified: false,
+        child_work_outstanding: true,
+    })
+}
+
+/// Every live pane, for the memory guard threads. Each carries a handle the
+/// caller releases.
+pub fn SessionManager.guard_panes(m: SessionManager) -> Vec<amber.memory_guard.PaneRef> needs { std.sys.Fs, std.os.Libc } {
+    let live: Vec<Entry> = m.handles()
+    let panes: Vec<amber.memory_guard.PaneRef> = Vec.new_linear()
+    live.drain_with { move entry =>
+        let Entry { name, session } = move entry
+        let meta: Option<amber.state.SessionMeta> = std.sync.Shared.with(session, { p => m.guard_meta(name, p) })
+        match meta {
+            .Some(found) => {
+                let limit: u64 = m.pane_limit_in_force_kb(found.slot)
+                panes.push_linear(amber.memory_guard.PaneRef {
+                    slot: found.slot,
+                    name: name.clone(),
+                    session: move session,
+                    limit_kb: if limit > 0 { .Some(limit) } else { .None },
+                    can_freeze: m.can_freeze(found),
+                    protected: found.protected,
+                    workload: m.cgroups.workload_path(found.slot),
+                })
+            }
+            .None => release_handle(move session),
+        }
+    }
+    move panes
+}
+
+/// The record of a live pane, or nothing.
+fn SessionManager.guard_meta(m: SessionManager, name: str, p: amber.pty.PtySession) -> Option<amber.state.SessionMeta> needs { std.sys.Fs } {
+    if !p.is_alive() {
+        return .None
+    }
+    let read: Result<Option<amber.state.SessionMeta>, amber.Error> = try m.effective_meta_for(name, p.id())
+    match read {
+        .Ok(found) => match found {
+            .Some(meta) => .Some(meta.clone()),
+            .None => .None,
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// Whether freezing would lose nothing: there is a conversation to resume.
+fn SessionManager.can_freeze(m: SessionManager, meta: amber.state.SessionMeta) -> bool needs { std.sys.Fs } {
+    if !meta.kind.is_agent() {
+        return false
+    }
+    let read: Result<bool, amber.Error> = try m.has_resume_id(meta.name)
+    match read {
+        .Ok(found) => found,
+        .Err(_) => false,
+    }
+}
+
+/// The control group number of a live pane.
+pub fn SessionManager.session_slot(m: SessionManager, name: str, session: amber.pty.PtySession) -> Option<u32> needs { std.sys.Fs } {
+    let read: Result<Option<amber.state.SessionMeta>, amber.Error> = try m.effective_meta_for(name, session.id())
+    match read {
+        .Ok(found) => match found {
+            .Some(meta) => .Some(meta.slot),
+            .None => .None,
+        },
+        .Err(_) => .None,
+    }
+}

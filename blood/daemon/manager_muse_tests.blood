@@ -1,0 +1,126 @@
+namespace amber.manager
+
+/// One Muse store entry bound to `root` and the CLI `pid`, the two facts the
+/// recording scan matches on.
+fn write_muse_store_session(xdg: str, root: str, pid: u32, id: str) needs { std.sys.Fs } {
+    let dir: str = "$xdg/muse/sessions/2026/12/20/$id"
+    make_dir(dir)
+    let first: str = "{\"schema_version\":1,\"stream\":{\"kind\":\"session\",\"id\":\"$id\"},\"sequence\":3,\"recorded_at\":1000,\"payload_type\":\"runtime.session.metadata\",\"payload\":{\"kind\":\"metadata\",\"record\":{\"workspace_root\":\"$root\"}}}"
+    let second: str = "{\"schema_version\":1,\"stream\":{\"kind\":\"session\",\"id\":\"$id\"},\"sequence\":4,\"recorded_at\":1001,\"payload_type\":\"runtime.session.route_facts\",\"payload\":{\"kind\":\"route_facts\",\"record\":{\"pid\":$pid}}}"
+    write_text_file("$dir/session.jsonl", "$first\n$second")
+}
+
+/// A shell that has just `cd`ed to `target`, with the process table of a
+/// hand-started Muse under it. The Muse pid is absurd on purpose.
+fn shell_after_cd_with_fake_muse(m: SessionManager, name: str, target: str) -> Vec<amber.procinfo.ProcEntry> needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Random, amber.host.Native, amber.cgroup.Sys } {
+    assert m.make(name, "/tmp", .Shell)
+    assert m.send(name, "cd '$target'\n")
+    m.await_cwd(name, target)
+    let root: u32 = root_pid(m, name)
+    [entry(root, 1, "bash"), entry(4294967294, root, "muse-bin-1.1.1-R2514.1")]
+}
+
+fn persist(m: SessionManager, name: str, table: [amber.procinfo.ProcEntry]) -> PersistOutcome needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.os.FdAtSys, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    match move m.session(name) {
+        .Some(session) => {
+            let outcome: PersistOutcome = std.sync.Shared.with(session, { p => m.persist_one(name, p, false, table) })
+            amber.pty.PtySession.release(move session)
+            move outcome
+        }
+        .None => { assert false }
+    }
+}
+
+fn point_muse_at(xdg: str) -> std.sys.EnvPatch {
+    let patched: Result<std.sys.EnvPatch, std.Malformed> = try std.sys.EnvPatch.new().set("XDG_DATA_HOME", xdg)
+    match move patched {
+        .Ok(patch) => move patch,
+        .Err(_) => { assert false }
+    }
+}
+
+test "muse_recording_uses_the_cwd_captured_in_the_same_pass" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.attach(open_manager(rig.dir())).with_test_shell("/bin/sh")
+        let name: str = "shell-with-muse-same-pass"
+        let target: str = rig.path("target")
+        make_dir(target)
+        let table: Vec<amber.procinfo.ProcEntry> = shell_after_cd_with_fake_muse(m, name, target)
+        let xdg: str = rig.path("xdg")
+        let id: str = "01a08f86-013a-7a13-9a1f-6298f3efe1d1"
+        write_muse_store_session(xdg, target, 4294967294, id)
+        provide { std.sys.Env.Overlay(point_muse_at(xdg)) } {
+            let outcome: PersistOutcome = persist(m, name, table.view_of())
+            assert outcome.metadata is .Saved
+            assert outcome.recording is .Saved
+        }
+        let .Some(recording) = m.record_of(name) else {
+            assert false
+        }
+        assert recording.session_id == id
+        assert recording.agent_kind == .Some(.Muse)
+        assert recording.cwd == target
+        let meta: amber.state.SessionMeta = m.meta_named(name)
+        assert meta.cwd == target
+        assert meta.resume_as_muse
+        assert removed(m, name)
+        m.close()
+        rig.finish()
+    }
+}
+
+test "muse_recording_survives_a_failed_metadata_write_in_the_same_pass" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.attach(open_manager(rig.dir())).with_test_shell("/bin/sh")
+        let name: str = "shell-with-muse-metadata-fails"
+        let target: str = rig.path("target")
+        make_dir(target)
+        let table: Vec<amber.procinfo.ProcEntry> = shell_after_cd_with_fake_muse(m, name, target)
+        let xdg: str = rig.path("xdg")
+        let id: str = "01a08f86-013a-7a13-9a1f-6298f3efe1d1"
+        write_muse_store_session(xdg, target, 4294967294, id)
+        // Reads still work; the atomic temp file cannot be made.
+        let sessions: str = rig.path("sessions")
+        set_mode("555", sessions)
+        provide { std.sys.Env.Overlay(point_muse_at(xdg)) } {
+            let outcome: PersistOutcome = persist(m, name, table.view_of())
+            set_mode("755", sessions)
+            assert outcome.metadata is .Failed { .. }
+            assert outcome.recording is .Saved
+        }
+        let .Some(recording) = m.record_of(name) else {
+            assert false
+        }
+        assert recording.session_id == id
+        assert recording.agent_kind == .Some(.Muse)
+        assert recording.cwd == target
+        assert removed(m, name)
+        m.close()
+        rig.finish()
+    }
+}
+
+test "restore_does_not_spawn_when_kind_normalization_cannot_be_persisted" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let seed: SessionManager = open_manager(rig.dir())
+        let meta: amber.state.SessionMeta = base_meta("blocked-normalize", rig.dir(), .Shell, 1)
+        meta.resume_as_claude = true
+        seed.put_meta(meta)
+        seed.close()
+        let sessions: str = rig.path("sessions")
+        set_mode("555", sessions)
+        let m: SessionManager = plain(rig)
+        let ok: bool = restored(m)
+        set_mode("755", sessions)
+        assert ok
+        assert m.names().is_empty()
+        let kept: amber.state.SessionMeta = m.meta_named("blocked-normalize")
+        assert kept.kind == .Shell
+        assert kept.resume_as_claude
+        m.close()
+        rig.finish()
+    }
+}

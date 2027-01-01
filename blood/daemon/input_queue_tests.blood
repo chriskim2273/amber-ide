@@ -1,0 +1,253 @@
+//! The tests of input_queue.rs. The writer threads of Rust are played by the
+//! test, which takes chunks and reports what "the kernel" accepted.
+namespace amber.input_queue
+
+
+linear struct Outcomes {
+    channel: std.sync.Channel<Report>
+    /// A channel whose last sink is released stays closed, as the daemon's
+    /// never is.
+    keep: std.sync.Sink<Report>
+    dropped: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+fn Outcomes.new() -> Outcomes {
+    let channel: std.sync.Channel<Report> = std.sync.Channel.new(128)
+    let keep: std.sync.Sink<Report> = channel.sink()
+    Outcomes { channel: channel, keep: keep, dropped: std.sync.Shared.new_atomic<u64>(0) }
+}
+
+fn Outcomes.notify(o: Outcomes) -> Option<Notify> {
+    .Some(Notify.new(o.channel.sink(), std.sync.Shared.share(o.dropped)))
+}
+
+/// Deliver what the queue finished and take the next report.
+fn Outcomes.next(o: Outcomes, mut q: InputQueue) -> Option<Outcome> {
+    deliver(q.take_done())
+    match o.channel.try_recv() {
+        .Ok(report) => .Some(report.outcome),
+        .Err(_) => .None,
+    }
+}
+
+fn Outcomes.release(move o: Outcomes) {
+    let Outcomes { channel, keep, dropped } = move o
+    std.sync.Sink.release(move keep)
+    std.sync.Channel.release(move channel)
+    std.sync.Shared.release_atomic(move dropped)
+}
+
+fn budget_of() -> std.sync.Shared<std.sync.Atomic<u64>> {
+    std.sync.Shared.new_atomic<u64>(0)
+}
+
+fn reserved(b: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    b.with { a => a.load(std.sync.Ordering.SeqCst) }
+}
+
+fn push_all(mut out: Vec<u8>, bytes: [u8]) {
+    for i in 0..bytes.len() {
+        out.push(bytes[i])
+    }
+}
+
+/// A writer that accepts everything, appending to `received`.
+fn write_all(mut q: InputQueue, mut received: Vec<u8>) {
+    loop {
+        let .Some(chunk) = q.next_chunk() else { break }
+        push_all(mut received, chunk)
+        q.wrote(chunk.len())
+    }
+}
+
+fn admit(mut q: InputQueue, o: Outcomes, bytes: [u8]) -> u64 {
+    q.enqueue(bytes, "p", o.notify()) catch { amber.Error { message } => {
+        assert message == ""
+        0
+    } }
+}
+
+fn refusal(mut q: InputQueue, o: Outcomes, bytes: [u8]) -> str {
+    let got: Result<u64, amber.Error> = try q.enqueue(bytes, "p", o.notify())
+    match got {
+        .Ok(_) => "",
+        .Err(e) => e.message,
+    }
+}
+
+fn filled(n: u64, byte: u8) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n {
+        v.push(byte)
+    }
+    v
+}
+
+test "fifo_order_and_completion" {
+    let budget = budget_of()
+    let q = InputQueue.with_limits(std.sync.Shared.share(budget), PER_PANE_MAX_BYTES, PER_PANE_MAX_FRAMES, PROCESS_MAX_BYTES)
+    let o = Outcomes.new()
+    let _ = admit(mut q, o, b"one ")
+    let _ = admit(mut q, o, b"two ")
+    let _ = admit(mut q, o, b"three")
+    let received: Vec<u8> = []
+    write_all(mut q, mut received)
+    for _ in 0..3 {
+        assert o.next(mut q) is .Some(.Written)
+    }
+    assert received.view_of() == b"one two three"
+    assert q.is_drained()
+    assert q.outstanding_bytes() == 0
+    assert reserved(budget) == 0
+    q.release()
+    o.release()
+    std.sync.Shared.release_atomic(move budget)
+}
+
+test "paused_sink_admits_without_blocking_and_overflows_explicitly" {
+    let budget = budget_of()
+    let q = InputQueue.with_limits(std.sync.Shared.share(budget), 262144, PER_PANE_MAX_FRAMES, PROCESS_MAX_BYTES)
+    let o = Outcomes.new()
+    // Nothing reads: the writer takes a chunk and gets no further.
+    let _ = admit(mut q, o, filled(131072, 'a').view_of())
+    assert q.next_chunk() is .Some(_)
+    let _ = admit(mut q, o, filled(131072, 'b').view_of())
+    assert refusal(mut q, o, b"one byte too many").contains("input queue full")
+    assert q.outstanding_bytes() == 262144
+    assert reserved(budget) == 262144
+    let received: Vec<u8> = []
+    write_all(mut q, mut received)
+    assert received.len() == 262144
+    assert o.next(mut q) is .Some(.Written)
+    assert o.next(mut q) is .Some(.Written)
+    assert reserved(budget) == 0
+    q.release()
+    o.release()
+    std.sync.Shared.release_atomic(move budget)
+}
+
+test "frame_limit_is_explicit" {
+    let budget = budget_of()
+    let q = InputQueue.with_limits(std.sync.Shared.share(budget), 1024, 2, PROCESS_MAX_BYTES)
+    let o = Outcomes.new()
+    let _ = admit(mut q, o, b"a")
+    let _ = admit(mut q, o, b"b")
+    assert refusal(mut q, o, b"c") == "input queue full: pane limit is 1024 bytes / 2 frames, 2 bytes / 2 frames already queued"
+    q.release()
+    o.release()
+    std.sync.Shared.release_atomic(move budget)
+}
+
+test "partial_failure_never_resends_and_cancels_pending" {
+    let budget = budget_of()
+    let q = InputQueue.with_limits(std.sync.Shared.share(budget), PER_PANE_MAX_BYTES, PER_PANE_MAX_FRAMES, PROCESS_MAX_BYTES)
+    let o = Outcomes.new()
+    let _ = admit(mut q, o, b"0123456789abcdef")
+    let _ = admit(mut q, o, b"never written")
+    let received: Vec<u8> = []
+    let .Some(chunk) = q.next_chunk() else {
+        assert false
+        return
+    }
+    push_all(mut received, chunk.slice(0, 10))
+    q.wrote(10)
+    q.fail_write("sink broke")
+    assert o.next(mut q) is .Some(.Partial { written: 10, .. })
+    assert o.next(mut q) is .Some(.Cancelled)
+    assert q.next_chunk() is .None
+    assert received.view_of() == b"0123456789"
+    assert q.is_closed()
+    assert refusal(mut q, o, b"late").contains("closed")
+    assert reserved(budget) == 0
+    q.release()
+    o.release()
+    std.sync.Shared.release_atomic(move budget)
+}
+
+test "close_cancels_pending_and_releases_reservations" {
+    let budget = budget_of()
+    let q = InputQueue.with_limits(std.sync.Shared.share(budget), PER_PANE_MAX_BYTES, PER_PANE_MAX_FRAMES, PROCESS_MAX_BYTES)
+    let o = Outcomes.new()
+    let _ = admit(mut q, o, b"in flight")
+    assert q.next_chunk() is .Some(_)
+    let _ = admit(mut q, o, filled(100, 'x').view_of())
+    let (frames, bytes): (u64, u64) = q.close()
+    assert frames == 1 && bytes == 100
+    assert o.next(mut q) is .Some(.Cancelled)
+    // The frame in flight runs to its own outcome.
+    q.wrote(9)
+    assert o.next(mut q) is .Some(.Written)
+    assert q.outstanding_bytes() == 0
+    assert reserved(budget) == 0
+    assert q.close() == (0, 0)
+    q.release()
+    o.release()
+    std.sync.Shared.release_atomic(move budget)
+}
+
+test "global_budget_bounds_total_and_releases_on_completion" {
+    let budget = budget_of()
+    let first = InputQueue.with_limits(std.sync.Shared.share(budget), 1000, 10, 100)
+    let second = InputQueue.with_limits(std.sync.Shared.share(budget), 1000, 10, 100)
+    let o = Outcomes.new()
+    let _ = admit(mut first, o, filled(60, 'a').view_of())
+    assert refusal(mut second, o, filled(60, 'b').view_of()).contains("process-wide")
+    let received: Vec<u8> = []
+    write_all(mut first, mut received)
+    assert o.next(mut first) is .Some(.Written)
+    let _ = admit(mut second, o, filled(60, 'b').view_of())
+    write_all(mut second, mut received)
+    assert o.next(mut second) is .Some(.Written)
+    assert reserved(budget) == 0
+    first.release()
+    second.release()
+    o.release()
+    std.sync.Shared.release_atomic(move budget)
+}
+
+test "watcher_receives_late_outcome_after_ticket_drop" {
+    let budget = budget_of()
+    let q = InputQueue.with_limits(std.sync.Shared.share(budget), PER_PANE_MAX_BYTES, PER_PANE_MAX_FRAMES, PROCESS_MAX_BYTES)
+    let o = Outcomes.new()
+    // The ticket is dropped at once; the outcome still arrives.
+    let _ = admit(mut q, o, b"payload")
+    assert o.next(mut q) is .None
+    assert q.next_chunk() is .Some(_)
+    q.wrote(3)
+    q.fail_write("gone")
+    assert o.next(mut q) is .Some(.Partial { written: 3, .. })
+    // An outcome that is already final is reported at once.
+    let _ = admit(mut q, o, b"")
+    assert o.next(mut q) is .Some(.Written)
+    q.release()
+    o.release()
+    std.sync.Shared.release_atomic(move budget)
+}
+
+test "cancel_pending_keeps_queue_open_and_aborts_inflight_suffix" {
+    let budget = budget_of()
+    let q = InputQueue.with_limits(std.sync.Shared.share(budget), PER_PANE_MAX_BYTES, PER_PANE_MAX_FRAMES, PROCESS_MAX_BYTES)
+    let o = Outcomes.new()
+    let _ = admit(mut q, o, filled(65536, 'x').view_of())
+    let _ = admit(mut q, o, b"queued suffix!!!")
+    let .Some(chunk) = q.next_chunk() else {
+        assert false
+        return
+    }
+    assert chunk.len() == WRITE_CHUNK_BYTES
+    q.wrote(chunk.len())
+    let (frames, bytes): (u64, u64) = q.cancel_pending()
+    assert frames == 1 && bytes == 16
+    assert o.next(mut q) is .Some(.Cancelled)
+    assert o.next(mut q) is .Some(.Partial { written: 16384, .. })
+    assert !q.is_closed()
+    let _ = admit(mut q, o, b"after")
+    let received: Vec<u8> = []
+    write_all(mut q, mut received)
+    assert received.view_of() == b"after"
+    assert o.next(mut q) is .Some(.Written)
+    assert reserved(budget) == 0
+    q.release()
+    o.release()
+    std.sync.Shared.release_atomic(move budget)
+}

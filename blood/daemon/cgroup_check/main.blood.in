@@ -1,0 +1,414 @@
+// The program cgroup_check.sh builds around the containment modules. It is not
+// part of the daemon package (hence the ".in"). The same commands exist in the
+// Rust probe, so that the two builds can be compared.
+namespace amber.cgroup
+
+const HEX_LETTER: u8 = 'a'
+const HEX_DIGIT: u8 = '0'
+
+fn nibble(b: u8) -> u8 {
+    if b >= HEX_LETTER { b - HEX_LETTER + 10 } else { b - HEX_DIGIT }
+}
+
+fn unhex(s: str) -> str fails { std.Malformed } {
+    let out: Vec<u8> = []
+    for i in 0..s.len() / 2 {
+        out.push(nibble(s.byte(2 * i)) * 16 + nibble(s.byte(2 * i + 1)))
+    }
+    std.text.from_utf8_slice(out.view_of())?.clone()
+}
+
+fn num(s: str) -> u64 {
+    parse_u64_text(s) ?? 0
+}
+
+fn some_or(v: Option<u64>) -> str {
+    match v {
+        .Some(n) => "some $n",
+        .None => "none",
+    }
+}
+
+fn path_answer(v: Option<str>) -> str {
+    match v {
+        .Some(p) => "some $p",
+        .None => "none",
+    }
+}
+
+fn fault(e: Error) -> str {
+    let kind: str = match e.kind {
+        .NotFound => "NotFound",
+        .AlreadyExists => "AlreadyExists",
+        .InvalidInput => "InvalidInput",
+        .InvalidData => "InvalidData",
+        .Unsupported => "Unsupported",
+        .TimedOut => "TimedOut",
+        .Other => "Other",
+    }
+    "err $kind ${e}"
+}
+
+fn text_answer(move r: Result<str, Error>) -> str {
+    match move r {
+        .Ok(v) => "ok $v",
+        .Err(e) => fault(e),
+    }
+}
+
+fn unit_answer(move r: Result<(), Error>) -> str {
+    match move r {
+        .Ok(v) => "ok ",
+        .Err(e) => fault(e),
+    }
+}
+
+fn record_of(a: Vec<str>) -> amber.memory_history.HistoryRecord fails { std.Malformed } {
+    let avg: Option<f64> = .None
+    if a[4] != "-" {
+        let parsed: Option<f64> = try std.num.parse_f64(a[4])
+        avg = parsed
+    }
+    let panes: Vec<amber.memory_history.PaneRecord> = []
+    if !a[5].is_empty() {
+        panes.push(amber.memory_history.PaneRecord { slot: num(a[6]).to_u32(), name: a[5].clone(), kb: num(a[7]), swap_kb: num(a[8]) })
+    }
+    let outside: Vec<amber.memory_history.GroupSample> = []
+    if !a[9].is_empty() {
+        outside.push(amber.memory_history.GroupSample { label: a[9].clone(), kb: num(a[10]) })
+    }
+    amber.memory_history.HistoryRecord {
+        at: num(a[0]),
+        total_kb: num(a[1]),
+        available_kb: num(a[2]),
+        swap_free_kb: num(a[3]),
+        memory_full_avg10: avg,
+        panes: move panes,
+        outside: move outside,
+    }
+}
+
+fn role_of(s: str) -> CgroupRole {
+    if s == "0" { .Supervisor } else { .Workload }
+}
+
+fn probe(op: str, a: Vec<str>, tmp: str) -> str needs { std.sys.Fs } fails { Error, std.Malformed, std.sys.IoError } {
+    match op {
+        "stat" => {
+            let found = parse_memory_stat_by_key(a[0])
+            let pairs: Vec<str> = []
+            for (k, v) in found.entries() {
+                pairs.push("$k=$v")
+            }
+            pairs.sort()
+            joined(pairs)
+        }
+        "unified" => text_answer(try parse_unified_path(a[0])),
+        "mount" => {
+            let r: Result<CgroupMount, Error> = try parse_cgroup2_mount(a[0], a[1])
+            match move r {
+                .Ok(m) => "ok ${m.root}|${m.mount_point}",
+                .Err(e) => fault(e),
+            }
+        }
+        "resolve" => text_answer(try resolve_cgroup_path(CgroupMount { root: a[0].clone(), mount_point: a[1].clone() }, a[2])),
+        "relative" => unit_answer(try validate_relative(a[0])),
+        "absolute" => unit_answer(try validate_absolute(a[0])),
+        "placement" => path_answer(placement_target(a[0], num(a[1]).to_u32(), role_of(a[2]))),
+        "workload" => path_answer(workload_from_current(a[0], num(a[1]).to_u32())),
+        "u64" => {
+            let f = std.path.join(tmp, "control")
+            std.sys.write_text(f, a[0])?
+            let r: Result<u64, Error> = try read_u64_control(f)
+            let shown: str = match move r {
+                .Ok(v) => "ok $v",
+                .Err(e) => fault(e),
+            }
+            shown.replace(f, "F")
+        }
+        "finite" => {
+            let f = std.path.join(tmp, "control")
+            std.sys.write_text(f, a[0])?
+            let r: Result<Option<u64>, Error> = try read_finite_control(f)
+            let shown: str = match move r {
+                .Ok(v) => match v {
+                    .Some(n) => "ok $n",
+                    .None => "ok max",
+                },
+                .Err(e) => fault(e),
+            }
+            shown.replace(f, "F")
+        }
+        "starts" => "${path_starts_with(a[0], a[1])}",
+        "filename" => path_answer(path_file_name(a[0])),
+        "parent" => path_answer(path_parent(a[0])),
+        "join" => std.path.join(a[0], a[1]),
+        "decode" => decode_proc_path(a[0]),
+        "readpop" => {
+            let d = std.path.join(tmp, "pop")
+            std.sys.Fs.make_dir_all(d)?
+            std.sys.write_text(std.path.join(d, "cgroup.events"), a[0])?
+            let r: Result<bool, Error> = try read_populated(d)
+            let shown: str = match move r {
+                .Ok(v) => "ok $v",
+                .Err(e) => fault(e),
+            }
+            shown.replace(d, "D")
+        }
+        "sizes" => {
+            let n = num(a[0])
+            "${amber.pane_limit.default_pane_max_kb(n)} ${amber.pane_limit.swap_max_kb(n)} ${amber.pane_limit.slow_down_kb(n)} ${amber.pane_limit.largest_pane_limit_kb(n)} ${amber.pane_limit.format_memory(n)}"
+        }
+        "validate" => {
+            let r: Result<u64, amber.pane_limit.LimitError> = try amber.pane_limit.validate_pane_limit_kb(num(a[0]), num(a[1]), num(a[2]))
+            match r {
+                .Ok(v) => "ok $v",
+                .Err(e) => "err ${e}",
+            }
+        }
+        "configured" => {
+            let c = amber.state.MemoryConfig.default()
+            c.pane_limit = a[0] == "1"
+            c.pane_max_mb = if a[1] != "-" { .Some(num(a[1])) } else { .None }
+            let physical: Option<u64> = if a[2] != "-" { .Some(num(a[2])) } else { .None }
+            some_or(amber.pane_limit.configured_pane_max_kb(c, physical))
+        }
+        "suggested" => some_or(amber.pane_limit.suggested_limit_kb(num(a[0]), num(a[1]))),
+        "adj" => {
+            let agent: i32 = if a[0].starts_with("-") { -(num(a[0][1..a[0].len()].clone()).to_i32()) } else { num(a[0]).to_i32() }
+            "${amber.pane_limit.job_oom_score_adj(agent, num(a[1]), num(a[2]))}"
+        }
+        "label" => amber.memory_history.group_label(a[0]),
+        "day" => amber.memory_history.day_name(num(a[0])),
+        "filename_h" => match amber.memory_history.parse_file_name(a[0]) {
+            .Some(found) => {
+                let (day, part) = found
+                let shown: str = match part {
+                    .Some(p) => "$p",
+                    .None => "-",
+                }
+                "$day $shown"
+            }
+            .None => "none",
+        },
+        "record" => std.json.encode(record_of(a)?),
+        _ => "unknown op $op",
+    }
+}
+
+fn diff(cases: str, tmp: str) needs { std.sys.Fs, std.sys.Stdio } fails { Error, std.Malformed, std.sys.IoError } {
+    for line in text_lines(std.sys.Fs.read_text(cases)?) {
+        let parts = line.split("\t")
+        let op = parts[0].clone()
+        let a: Vec<str> = []
+        for i in 1..parts.len() {
+            a.push(unhex(parts[i])?)
+        }
+        let out = probe(op, a, tmp)?
+        say("$op ${out.replace("\n", "\\n")}")
+    }
+}
+
+/// Write records through the real writer, growing today's file now and then.
+fn write_history(dir: str, n: u64) needs { std.sys.Fs, std.os.Libc, Sys } fails { Error, std.sys.IoError } {
+    let w = amber.memory_history.HistoryWriter.new(dir)
+    defer {
+        w.close()
+    }
+    let first_day: u64 = 1798070400
+    for i in 0..n {
+        let at = first_day + i * 20000
+        let avg: f64 = i.to_f64() / 7.0
+        let record = amber.memory_history.HistoryRecord {
+            at,
+            total_kb: 32000000,
+            available_kb: 9000000,
+            swap_free_kb: 1,
+            memory_full_avg10: .Some(avg),
+            panes: [amber.memory_history.PaneRecord { slot: 3, name: "amber-1-1-0-é\"\\\t$i", kb: i, swap_kb: 0 }],
+            outside: [amber.memory_history.GroupSample { label: "google-chrome", kb: 5 }],
+        }
+        w.append(record, i % 3 == 0)?
+        if i % 11 == 10 {
+            let file = std.sys.Fs.open(std.path.join(dir, "${amber.memory_history.day_name(at / 86400)}.jsonl"), .WriteOnly)?
+            let sized: Result<(), std.sys.IoError> = try std.sys.Fs.truncate(file, 17 * 1048576)
+            std.sys.Fs.close_quiet(move file)
+            if sized is .Err(e) {
+                fail e.clone()
+            }
+        }
+    }
+}
+
+/// Read every history file, as a person looking into a slow afternoon would.
+fn read_history(dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(dir)? {
+        if amber.memory_history.parse_file_name(entry.name).is_some() {
+            names.push(entry.name.clone())
+        }
+    }
+    names.sort()
+    for name in names {
+        let good: u64 = 0
+        let last: str = ""
+        for line in text_lines(std.sys.Fs.read_text(std.path.join(dir, name))?) {
+            // Sparse growth leaves NUL bytes before the next record.
+            let from: u64 = 0
+            while from < line.len() && line.byte(from) == 0u8 {
+                from += 1
+            }
+            let rest = line[from..line.len()].clone()
+            if rest.is_empty() {
+                continue
+            }
+            let r: Result<amber.memory_history.HistoryRecord, std.json.Bad> = try std.json.decode<amber.memory_history.HistoryRecord>(rest)
+            match move r {
+                .Ok(record) => {
+                    good += 1
+                    last = std.json.encode(record)
+                    if last != rest {
+                        say("re-encoded differently")
+                    }
+                }
+                .Err(e) => say("bad line"),
+            }
+        }
+        say("$name records=$good last=$last")
+    }
+}
+
+/// One step after another on the caller's own delegated scope.
+fn life(steps: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Stdio, Sys } fails { Error } {
+    // Never run outside a scope of cgroup_check.sh: activating would move this
+    // process and write controllers wherever it happens to be.
+    let own: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read("/proc/self/cgroup")
+    let inside: bool = match move own {
+        .Ok(bytes) => {
+            let text: Result<str, std.Malformed> = try std.text.from_utf8_slice(bytes.view_of())
+            match move text {
+                .Ok(found) => found.contains("/bloodcheck"),
+                .Err(e) => false,
+            }
+        }
+        .Err(e) => false,
+    }
+    if !inside {
+        say("refused: not in a bloodcheck scope")
+        return
+    }
+    let manager = CgroupManager.activate()
+    say("enabled=${manager.is_enabled()} cpu=${manager.cpu_enabled()}")
+    for i in 1..steps.len() {
+        let step = steps[i].clone()
+        let parts = step.split(":")
+        let name = parts[0].clone()
+        if name == "wait" {
+            // The driver acts meanwhile, then writes to this pipe.
+            say("waiting")
+            let _ = try std.sys.Fs.read(parts[1])
+            continue
+        }
+        let slot = num(parts[1]).to_u32()
+        let kb: u64 = if parts.len() > 2 { num(parts[2]) } else { 512 * 1024 }
+        // A marker that strace shows between the steps.
+        let _ = try std.sys.Fs.stat("/STEP/$step")
+        let out: str = match name.clone() {
+            "create" => unit_answer(try manager.prepare_session(slot)),
+            "limit" => outcome(try manager.set_workload_limit(slot, .Some(kb))),
+            "unlimit" => outcome(try manager.set_workload_limit(slot, .None)),
+            "weights" => {
+                manager.reconcile_cpu_weights(slot)
+                "ok"
+            }
+            "freeze" => flag(try manager.set_workload_frozen(slot, true)),
+            "frozen" => "${manager.workload_frozen(slot)}",
+            "thaw" => count(try manager.thaw_all()),
+            "kill" => flag(try manager.kill_session(slot)),
+            "killw" => flag(try manager.kill_workload(slot)),
+            "pids" => "${manager.workload_pids(slot).len()}",
+            "kills" => maybe(try manager.workload_kills(slot)),
+            "hits" => some_or(manager.workload_limit_hits(slot)),
+            "remove" => unit_answer(try manager.remove_session(slot)),
+            _ => "unknown step",
+        }
+        say("$step $out")
+    }
+}
+
+fn outcome(move r: Result<LimitOutcome, Error>) -> str {
+    match move r {
+        .Ok(v) => match v {
+            .Applied => "ok Applied",
+            .AppliedWithoutSwapCap => "ok AppliedWithoutSwapCap",
+            .Unavailable => "ok Unavailable",
+        },
+        .Err(e) => fault(e),
+    }
+}
+
+fn flag(move r: Result<bool, Error>) -> str {
+    match move r {
+        .Ok(v) => "ok $v",
+        .Err(e) => fault(e),
+    }
+}
+
+fn count(move r: Result<u64, Error>) -> str {
+    match move r {
+        .Ok(v) => "ok $v",
+        .Err(e) => fault(e),
+    }
+}
+
+fn maybe(move r: Result<Option<u64>, Error>) -> str {
+    match move r {
+        .Ok(v) => "ok ${some_or(v)}",
+        .Err(e) => fault(e),
+    }
+}
+
+fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.ProcSys, Sys } fails { Error, std.Malformed, std.sys.IoError } {
+    let command = args[0].clone()
+    match command {
+        "diff" => diff(args[1], args[2])?,
+        "write" => write_history(args[1], num(args[2]))?,
+        "read" => read_history(args[1])?,
+        "life" => life(args)?,
+        "sigs" => exec_current_into(0, .Workload, ["grep", "^Sig[IB]", "/proc/self/status"])?,
+        "place" => {
+            let command: Vec<str> = []
+            for i in 3..args.len() {
+                command.push(args[i].clone())
+            }
+            let role: CgroupRole = if args[2] == "supervisor" { .Supervisor } else { .Workload }
+            let r: Result<(), Error> = try exec_current_into(num(args[1]).to_u32(), role, command)
+            if r is .Err(e) {
+                say("exec failed: ${fault(e)}")
+            }
+        }
+        _ => say("usage"),
+    }
+}
+
+pub fn main() fails { Error, std.Malformed, std.sys.IoError } {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, Sys } {
+        run(std.os.args())?
+    }
+}
+
+fn say(line: str) needs { std.sys.Stdio } {
+    // A closed pipe just ends the output.
+    let _ = try std.sys.Stdio.write_out("$line\n")
+}
+
+fn joined(parts: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0..parts.len() {
+        if i > 0 {
+            out.push(";")
+        }
+        out.push(parts[i])
+    }
+    out
+}

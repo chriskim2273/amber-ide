@@ -1,0 +1,246 @@
+namespace amber.supervisor
+
+// The pure decisions. Times are milliseconds on one clock.
+
+const T0: u64 = 1000000u64
+
+fn exited(code: i32) -> Result<Status, str> { .Ok(Status.Exited { code }) }
+
+fn signaled(signal: i32) -> Result<Status, str> { .Ok(Status.Signaled { signal }) }
+
+fn claude_resumes(start: amber.claude.ClaudeStart) -> str {
+    match start {
+        .Resume { id } => "resume $id",
+        .Continue => "continue",
+        .Fresh => "fresh",
+    }
+}
+
+fn codex_text(start: amber.codex.CodexStart) -> str {
+    match start {
+        .Resume { id } => "resume $id",
+        .Fresh => "fresh",
+    }
+}
+
+fn opencode_text(start: amber.opencode.OpenCodeStart) -> str {
+    match start {
+        .Resume { id } => "resume $id",
+        .Fresh => "fresh",
+    }
+}
+
+fn hermes_text(start: amber.hermes.HermesStart) -> str {
+    match start {
+        .Resume { id } => "resume $id",
+        .Fresh => "fresh",
+    }
+}
+
+fn muse_text(start: amber.muse.MuseStart) -> str {
+    match start {
+        .Resume { id } => "resume $id",
+        .Fresh => "fresh",
+    }
+}
+
+fn pi_text(start: amber.pi.PiStart) -> str {
+    match start {
+        .Resume { id } => "resume $id",
+        .Fresh => "fresh",
+    }
+}
+
+test "select_start_resumes_recorded_id_first" {
+    // A recorded id on the first (un-escalated) attempt -> resume it.
+    assert claude_resumes(select_start(.Some("sid-7"), 0u32)) == "resume sid-7"
+}
+
+test "select_start_falls_back_to_fresh_after_resume_fails" {
+    // Once Resume has been tried, every later attempt starts Fresh: not
+    // Continue and not another Resume.
+    for escalation in 1u32..=3u32 {
+        assert claude_resumes(select_start(.Some("sid-7"), escalation)) == "fresh"
+    }
+}
+
+test "select_start_fresh_when_no_recorded_id" {
+    assert claude_resumes(select_start(.None, 0u32)) == "fresh"
+    assert claude_resumes(select_start(.None, 2u32)) == "fresh"
+}
+
+test "codex_resumes_a_recorded_id_first" {
+    assert codex_text(select_codex_start(.Some("7f9f9a2e-1b3c-4c7a-9b0e-example-id"), 0u32)) == "resume 7f9f9a2e-1b3c-4c7a-9b0e-example-id"
+}
+
+test "codex_fresh_when_no_id_or_after_resume_fails" {
+    assert codex_text(select_codex_start(.None, 0u32)) == "fresh"
+    assert codex_text(select_codex_start(.Some(""), 0u32)) == "fresh"
+    assert codex_text(select_codex_start(.Some("7f9f9a2e-1b3c-4c7a-9b0e-example-id"), 1u32)) == "fresh"
+}
+
+test "opencode_resumes_a_recorded_ses_id_first" {
+    let id = "ses_fd8f8accaffeTWUvgvTimbhECs"
+    assert opencode_text(select_opencode_start(.Some(id.clone()), 0u32)) == "resume $id"
+}
+
+test "opencode_fresh_when_no_id_or_after_resume_fails" {
+    assert opencode_text(select_opencode_start(.None, 0u32)) == "fresh"
+    assert opencode_text(select_opencode_start(.Some(""), 0u32)) == "fresh"
+    assert opencode_text(select_opencode_start(.Some("latest"), 0u32)) == "fresh"
+    assert opencode_text(select_opencode_start(.Some("ses_fd8f8accaffeTWUvgvTimbhECs"), 1u32)) == "fresh"
+}
+
+test "hermes_resumes_an_exact_recorded_id_once" {
+    let id = "20260827_091523_a1b2c3"
+    assert hermes_text(amber.hermes.select_hermes_start(.Some(id.clone()), 0u32)) == "resume $id"
+    assert hermes_text(amber.hermes.select_hermes_start(.Some(id.clone()), 1u32)) == "fresh"
+    assert hermes_text(amber.hermes.select_hermes_start(.Some("latest"), 0u32)) == "fresh"
+}
+
+test "muse_resumes_a_recorded_uuid_once_then_starts_fresh" {
+    // `muse resume <id>` names the exact conversation; anything else starts a
+    // fresh TUI. Never `--last`.
+    let id = "01a08f86-013a-7a13-9a1f-6298f3efe1d1"
+    assert muse_text(select_muse_start(.Some(id.clone()), 0u32)) == "resume $id"
+    assert muse_text(select_muse_start(.Some(id.clone()), 1u32)) == "fresh"
+    assert muse_text(select_muse_start(.None, 0u32)) == "fresh"
+    assert muse_text(select_muse_start(.Some(""), 0u32)) == "fresh"
+    assert muse_text(select_muse_start(.Some("--last"), 0u32)) == "fresh"
+    assert muse_text(select_muse_start(.Some("ses_fd8f8accaffeTWUvgvTimbhECs"), 0u32)) == "fresh"
+}
+
+test "pi_resumes_only_an_exact_file_on_its_first_attempt" {
+    let path = "/home/user/.pi/agent/sessions/--home-user--/2026-08-27_0198f8ea.jsonl"
+    assert pi_text(select_pi_start(.Some(path.clone()), 0u32)) == "resume $path"
+    assert pi_text(select_pi_start(.Some(path.clone()), 1u32)) == "resume $path"
+    assert pi_text(select_pi_start(.Some("--continue"), 0u32)) == "fresh"
+}
+
+test "classify_clean_exit_is_success" {
+    assert classify_run(exited(0i32)) == .Success
+}
+
+test "classify_nonzero_exit_is_nonzero" {
+    assert classify_run(exited(1i32)) == .Nonzero
+}
+
+test "classify_signal_death_is_signaled" {
+    assert classify_run(signaled(9i32)) == .Signaled
+}
+
+test "classify_sigint_death_is_user_interrupt" {
+    // Death by ^C is a deliberate user quit, not a crash.
+    assert classify_run(signaled(2i32)) == .UserInterrupt
+}
+
+test "classify_exit_130_is_user_interrupt" {
+    // The common ^C path: a TUI in raw mode exits normally with code 130.
+    assert classify_run(exited(130i32)) == .UserInterrupt
+}
+
+test "classify_launch_failure_is_launch_failed" {
+    assert classify_run(.Err("No such file or directory (os error 2)")) == .LaunchFailed
+}
+
+test "only_user_quit_short_circuits_the_loop" {
+    assert RunClass.Success.is_user_quit()
+    assert RunClass.UserInterrupt.is_user_quit()
+    assert !RunClass.Nonzero.is_user_quit()
+    assert !RunClass.Signaled.is_user_quit()
+    assert !RunClass.LaunchFailed.is_user_quit()
+}
+
+test "memory_deaths_do_not_use_up_crash_retries" {
+    let deaths = MemoryDeaths.new()
+    for second in 0u64..3u64 {
+        assert deaths.allow_free_retry(T0 + second * 1000u64)
+    }
+    assert !deaths.allow_free_retry(T0 + 3000u64)
+    assert !deaths.allow_free_retry(T0 + 599000u64)
+    // The first one is 10 minutes ago.
+    assert deaths.allow_free_retry(T0 + 600000u64)
+    assert !deaths.allow_free_retry(T0 + 600000u64)
+}
+
+test "an_ordinary_sigkill_still_counts_as_a_crash" {
+    let kills = RecentKills.new()
+    kills.observe(.Some(4u64), T0)
+    kills.observe(.Some(4u64), T0 + 1000u64)
+    assert !kills.take_recent(T0 + 1000u64)
+    // A pane without control groups has no count at all.
+    kills.observe(.None, T0 + 2000u64)
+    assert !kills.take_recent(T0 + 2000u64)
+}
+
+test "an_old_kill_does_not_excuse_a_later_crash" {
+    let kills = RecentKills.new()
+    kills.observe(.Some(4u64), T0)
+    kills.observe(.Some(5u64), T0 + 1000u64)
+    assert !kills.take_recent(T0 + 10000u64)
+    // A big process takes a moment to go away after it was killed.
+    kills.observe(.Some(6u64), T0 + 20000u64)
+    kills.observe(.Some(6u64), T0 + 21000u64)
+    assert kills.take_recent(T0 + 22000u64)
+    // One kill excuses one death.
+    assert !kills.take_recent(T0 + 22000u64)
+}
+
+test "only_a_kill_counts_as_running_out_of_memory" {
+    assert was_killed(signaled(9i32))
+    // How a shell script wrapping the agent passes that on.
+    assert was_killed(exited(137i32))
+    assert !was_killed(signaled(15i32))
+    assert !was_killed(exited(1i32))
+    assert !was_killed(.Err("no such agent"))
+}
+
+test "quitting_long_after_an_end_that_was_ignored_still_leaves_a_shell" {
+    let ending = EndRequest { at: .None }
+    // Nobody asked.
+    assert !ending.explains(.Nonzero, T0)
+    ending.observe(true, T0)
+    ending.observe(false, T0 + END_IS_RECENT_MS)
+    assert ending.explains(.Success, T0 + END_IS_RECENT_MS)
+    assert !ending.explains(.Success, T0 + END_IS_RECENT_MS * 2u64)
+    assert !ending.explains(.UserInterrupt, T0)
+    // A paused agent reacts whenever its pane goes on.
+    assert ending.explains(.Signaled, T0 + END_IS_RECENT_MS * 100u64)
+}
+
+test "retry_decision_caps_at_max_attempts" {
+    assert retry_decision(1u32, 3u32) is .Some(_)
+    assert retry_decision(2u32, 3u32) is .Some(_)
+    // The 3rd failure exhausts the budget.
+    assert retry_decision(3u32, 3u32) is .None
+    assert retry_decision(4u32, 3u32) is .None
+}
+
+test "backoff_doubles_per_attempt" {
+    assert backoff_delay(1u32) == 200u64
+    assert backoff_delay(2u32) == 400u64
+    assert backoff_delay(3u32) == 800u64
+}
+
+test "a_run_state_retry_streak_writes_the_pane_pty_only_once" {
+    // The supervisor shares this pty with a full-screen agent TUI.
+    assert should_log_retry(0u32)
+    for failures in 1u32..500u32 {
+        assert !should_log_retry(failures)
+    }
+}
+
+test "private_supervisor_frame_drives_shared_control_state_machine" {
+    provide { std.sys.Host, amber.supervisor.Sys } {
+        let control = SupervisorControl.new()
+        apply_supervisor_control_frame(control, "agent", .Control(amber.proto.ControlMsg.SupervisorCommand { name: "agent", command: "suspend" }))
+        assert control.take_suspend()
+
+        apply_supervisor_control_frame(control, "agent", .Control(amber.proto.ControlMsg.SupervisorCommand { name: "agent", command: "resume" }))
+        assert control.take_resume()
+
+        apply_supervisor_control_frame(control, "agent", .Control(amber.proto.ControlMsg.SupervisorCommand { name: "another-session", command: "suspend" }))
+        assert !control.take_suspend()
+        control.release()
+    }
+}

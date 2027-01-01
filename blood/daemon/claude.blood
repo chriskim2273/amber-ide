@@ -1,0 +1,657 @@
+//! Claude supervision helpers: build the resume/continue argv, generate the
+//! per-session settings file with the SessionStart hook, record the rotating
+//! session id from hook input, and resolve the claude binary via a login shell
+//! (spec §6.2, §8). The supervisor loop lives in `supervisor`.
+//!
+//! `resolve_bin_windows` (claude.rs:360-394) is deferred.
+namespace amber.claude
+
+/// How to start `claude`: resume a specific recorded conversation, continue the
+/// most recent one in the cwd, or start a brand-new one. A never-run session
+/// must start `Fresh` — `--continue` on it prints "No conversation to continue"
+/// and exits, which would burn the supervisor's retry budget.
+@derive(std.Eq)
+pub enum ClaudeStart {
+    Resume { id: str }
+    Continue
+    Fresh
+}
+
+/// Build claude's argument vector (excluding the program itself) for the given
+/// start mode.
+pub fn claude_argv(start: ClaudeStart, settings_path: str) -> Vec<str> {
+    let argv: Vec<str> = ["--dangerously-skip-permissions"]
+    match start {
+        .Resume { id } => {
+            argv.push("--resume")
+            argv.push(id.clone())
+        }
+        .Continue => argv.push("--continue"),
+        .Fresh => {}
+    }
+    argv.push("--settings")
+    argv.push(settings_path.clone())
+    argv
+}
+
+/// Opt-in tool-selection profile for a Claude launch (M2 experiment).
+/// `Standard` is the production default and keeps `claude_argv` output
+/// byte-identical. `Lean` is experimental and private-fixture only: no
+/// production launch path selects it, and native Claude support for the
+/// emitted strict empty MCP config is NOT established — evidence so far
+/// comes from a fake CLI, which alone is insufficient to claim the
+/// installed client enforces the profile.
+@derive(std.Eq, Copy)
+pub enum ToolProfile {
+    Standard
+    Lean
+}
+
+pub fn ToolProfile.default() -> ToolProfile {
+    .Standard
+}
+
+/// Literal inline MCP config for a lean launch: a config naming no
+/// servers, passed as ONE argv element after `--mcp-config` — never via a
+/// shell, a copied credential file, or the user's own MCP file.
+pub const LEAN_MCP_CONFIG: str = "{\"mcpServers\":{}}"
+
+/// Build claude's argv for `profile`. Lean argv is exactly the standard
+/// argv plus `--strict-mcp-config --mcp-config {"mcpServers":{}}`
+/// appended, so the resume/continue selection, the `--settings` hook
+/// path, and `--dangerously-skip-permissions` are preserved verbatim.
+pub fn claude_argv_for_profile(start: ClaudeStart, settings_path: str, profile: ToolProfile) -> Vec<str> {
+    let argv = claude_argv(start, settings_path)
+    if profile == ToolProfile.Lean {
+        argv.push("--strict-mcp-config")
+        argv.push("--mcp-config")
+        argv.push(LEAN_MCP_CONFIG.clone())
+    }
+    argv
+}
+
+/// Verdict of the user-policy gate for a lean launch. Lean is available
+/// only on `Allowed`; `Unknown` (unverifiable CLI/policy) and
+/// `RequiredControl` (a managed server, MCP-backed permission prompt, or
+/// plugin MCP override that the strict empty config would omit) both
+/// mark lean unavailable. Callers must surface that explicitly — never
+/// silently substitute a different tool set or privilege level.
+@derive(std.Eq)
+pub enum LeanPolicyAssessment {
+    Allowed
+    Unknown
+    RequiredControl { reason: str }
+}
+
+pub fn LeanPolicyAssessment.lean_allowed(a: LeanPolicyAssessment) -> bool {
+    match a {
+        .Allowed => true,
+        _ => false,
+    }
+}
+
+/// Caller-observed inputs to `assess_lean_policy`. The builder itself
+/// reads no configuration and launches nothing; the caller supplies what
+/// it verified (offline) about the effective policy.
+pub struct LeanPolicyInputs {
+    /// `Some(true)` only when the target CLI is verified to support
+    /// `--strict-mcp-config`/`--mcp-config`; `Some(false)` is an
+    /// incompatible CLI, `None` is unverified — both assess `Unknown`.
+    pub cli_supports_strict_mcp_config: Option<bool>
+    /// Managed MCP servers that must stay available on this launch.
+    pub required_managed_servers: Vec<str>
+    pub mcp_backed_permission_prompts: bool
+    pub plugin_mcp_overrides: bool
+}
+
+/// Assess whether a lean launch may proceed without omitting a required
+/// control or relying on unverified CLI support.
+pub fn assess_lean_policy(inputs: LeanPolicyInputs) -> LeanPolicyAssessment {
+    if !inputs.required_managed_servers.is_empty() {
+        let names = std.text.join(inputs.required_managed_servers, ", ")
+        return .RequiredControl { reason: "required managed MCP server(s) would be omitted: $names" }
+    }
+    if inputs.mcp_backed_permission_prompts {
+        return .RequiredControl { reason: "MCP-backed permission prompt(s) would be omitted" }
+    }
+    if inputs.plugin_mcp_overrides {
+        return .RequiredControl { reason: "plugin MCP override(s) would be omitted" }
+    }
+    match inputs.cli_supports_strict_mcp_config {
+        .Some(true) => .Allowed,
+        _ => .Unknown,
+    }
+}
+
+/// `claude_argv_for_profile` gated by `assess_lean_policy`: answers
+/// `None` for a lean launch whose policy is not `Allowed` (no fallback
+/// argv is substituted). Standard launches are unaffected by the gate.
+pub fn claude_argv_for_profile_checked(start: ClaudeStart, settings_path: str, profile: ToolProfile, policy: LeanPolicyAssessment) -> Option<Vec<str>> {
+    if profile == ToolProfile.Lean && !policy.lean_allowed() {
+        return .None
+    }
+    .Some(claude_argv_for_profile(start, settings_path, profile))
+}
+
+/// Path of a session's generated claude settings file.
+pub fn settings_path(root: str, session_name: str) -> str {
+    std.path.join(std.path.join(root, "claude"), "$session_name.settings.json")
+}
+
+priv fn io_error(e: std.sys.IoError) -> amber.Error {
+    amber.Error { message: "${e}" }
+}
+
+/// `{"hooks":[{"type":"command","command":<hook_command>}]}`.
+priv fn hook_group(hook_command: str) -> amber.json.Value {
+    let hook = std.BTreeMap.new<str, amber.json.Value>()
+    hook.insert("type", amber.json.string("command"))
+    hook.insert("command", amber.json.string(hook_command))
+    let hooks: Vec<amber.json.Value> = []
+    hooks.push(.Object { members: hook })
+    let group = std.BTreeMap.new<str, amber.json.Value>()
+    group.insert("hooks", .List { items: hooks })
+    .Object { members: group }
+}
+
+/// Write the per-session settings file whose `SessionStart` hook runs
+/// `hook_command` (which records the rotating session id). Answers its path.
+pub fn write_settings(root: str, session_name: str, hook_command: str) -> str needs { std.sys.Fs } fails { amber.Error } {
+    let path = settings_path(root, session_name)
+    let groups: Vec<amber.json.Value> = []
+    groups.push(hook_group(hook_command))
+    let events = std.BTreeMap.new<str, amber.json.Value>()
+    events.insert("SessionStart", .List { items: groups })
+    let settings = std.BTreeMap.new<str, amber.json.Value>()
+    settings.insert("hooks", .Object { members: events })
+    let document: amber.json.Value = .Object { members: settings }
+    try {
+        if std.path.parent_view(path) is .Some(parent) {
+            std.sys.Fs.make_dir_all(parent.to_owned())?
+        }
+        amber.platform.write_file(path, document.to_pretty())?
+    } catch {
+        std.sys.IoError { kind, path: at } => fail io_error(std.sys.IoError { kind, path: at })
+    }
+    path
+}
+
+/// Unix seconds, 0 before 1970.
+priv fn now() -> u64 needs { std.sys.Clock } {
+    let seconds = std.time.wall_ns() / 1000000000
+    if seconds < 0 { 0 } else { seconds.to_u64() }
+}
+
+priv fn refreshed_updated(previous: Option<u64>, current: u64) -> u64 {
+    match previous {
+        .Some(updated) => {
+            let next = if updated == std.u64.MAX { updated } else { updated + 1 }
+            if current > next { current } else { next }
+        }
+        .None => current,
+    }
+}
+
+priv fn member_str(v: amber.json.Value, key: str) -> Option<str> {
+    let .Some(member) = v.get(key) else { return .None }
+    member.as_str()
+}
+
+/// The current directory, or "" when it cannot be read.
+priv fn current_dir() -> str needs { std.sys.Fs } {
+    let resolved: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(".")
+    match move resolved {
+        .Ok(dir) => dir,
+        .Err(_) => "",
+    }
+}
+
+/// Record the session id from a SessionStart hook's stdin JSON. Fires on every
+/// hook invocation — ids rotate on resume/clear/compaction, last write wins.
+///
+/// `amber run` spawns claude with `AMBER_SESSION` set and an inherited
+/// environment, so every descendant of that claude process inherits it too —
+/// including a nested `claude` invocation (the pane's own Bash tool, or
+/// anything else launched from inside it) in a totally unrelated project. The
+/// GLOBAL SessionStart hook (`ensure_global_claude_hook`) fires for that nested
+/// claude as well, with the SAME `AMBER_SESSION`, so an unguarded "last write
+/// wins" lets an unrelated conversation silently clobber this pane's real
+/// resume id. Once a pane is an established agent session — `kind.is_agent()`
+/// or `resume_as_claude` — a hook report whose cwd doesn't match is refused:
+/// the pane's OWN claude always fires SessionStart from the exact directory
+/// `amber run` launched it in. (One accepted false-positive window: a shell
+/// that goes straight from claude-quit back to a hand-started claude elsewhere
+/// before `resume_as_claude` is downgraded.)
+pub fn record_session(store: amber.state.StateStore, session_name: str, hook_stdin: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { amber.Error } {
+    let v = amber.json.parse_str(hook_stdin)?
+    if member_str(v, "agent_kind") == .Some("pi") {
+        fail amber.Error { message: "Pi hooks must be recorded through the daemon" }
+    }
+    let session_id = match member_str(v, "session_id") {
+        .Some(id) => id,
+        .None => fail amber.Error { message: "hook input missing session_id" },
+    }
+    let cwd = match member_str(v, "cwd") {
+        .Some(dir) => dir,
+        // The current directory, or nothing when it cannot be read.
+        .None => current_dir(),
+    }
+
+    let read: Result<Option<amber.state.SessionMeta>, amber.Error> = try store.read_session(session_name)
+    if move read is .Ok(.Some(meta)) {
+        if (meta.kind.is_agent() || meta.resume_as_claude) && !amber.platform.same_path(cwd, meta.cwd) {
+            let recorded = meta.cwd.clone()
+            fail amber.Error {
+                message: "hook cwd $cwd does not match session $session_name's cwd $recorded — refusing to record (likely a nested/unrelated claude sharing an inherited AMBER_SESSION)"
+            }
+        }
+    }
+
+    let previous: Option<u64> = match store.read_claude(session_name)? {
+        .Some(meta) => .Some(meta.updated),
+        .None => .None,
+    }
+    let updated = refreshed_updated(previous, now())
+    store.write_claude(session_name, amber.state.ClaudeMeta {
+        session_id: session_id,
+        cwd: cwd,
+        updated: updated,
+        session_file: .None,
+        agent_kind: .None,
+    })?
+}
+
+/// Resolve the claude binary through a shell, using an explicit env overlay
+/// (tests inject `PATH`). `login` selects `-lic` (user's real PATH) vs `-c`.
+pub fn resolve_claude_with(shell: str, login: bool, extra_env: [(str, str)]) -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    resolve_bin_with(shell, login, "claude", extra_env)
+}
+
+/// Resolve an agent binary by name through a shell. Every agent must be found
+/// on the USER's PATH, not the daemon's (spec §8).
+pub fn resolve_bin_with(shell: str, login: bool, bin: str, extra_env: [(str, str)]) -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    let flag = if login { "-lic" } else { "-c" }
+    amber.platform.ask_shell(shell, flag, "command -v $bin", extra_env)
+}
+
+/// Resolve `bin` through the user's login shell (the distribution-safe path —
+/// see spec §8; never trusts the daemon's own PATH).
+pub fn resolve_bin(bin: str) -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    let none: Vec<(str, str)> = []
+    resolve_bin_with(amber.platform.default_shell(), true, bin, none.view_of())
+}
+
+pub fn resolve_claude() -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    resolve_bin("claude")
+}
+
+pub const HANDOFF_PROMPT: str = "Create a concise provider-neutral Markdown handoff for another coding agent. Include: goal; latest user request and latest relevant user/assistant messages; decisions and constraints; completed work and changed files; commands/tests and results; blockers; exact next action. Do not expose secrets, credentials, system or developer prompts, or raw tool-output blobs. Output only the handoff Markdown. Do not perform any new work."
+
+pub fn is_claude_session_id(id: str) -> bool {
+    if id.len() != 36 {
+        return false
+    }
+    for index in 0..36 {
+        let byte = id.byte(index)
+        let ok = if index == 8 || index == 13 || index == 18 || index == 23 {
+            byte == '-'
+        } else {
+            (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f') || (byte >= 'A' && byte <= 'F')
+        }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn handoff_argv(id: str) -> Vec<str> fails { amber.Error } {
+    if !is_claude_session_id(id) {
+        fail amber.Error { message: "handoff requires a valid Claude session UUID" }
+    }
+    let argv: Vec<str> = [
+        "--print",
+        "--resume",
+        id.clone(),
+        "--fork-session",
+        "--no-session-persistence",
+        "--safe-mode",
+        "--tools",
+        "",
+        "--output-format",
+        "json",
+        HANDOFF_PROMPT.clone(),
+    ]
+    argv
+}
+
+/// A failed child as Rust's `ExitStatus` prints it (Linux signal names).
+priv fn exit_text(status: std.sys.Exit) -> str {
+    match status {
+        .Code { code } => "exit status: $code",
+        .Signal { number } => {
+            let names: Vec<str> = [
+                "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGBUS", "SIGFPE",
+                "SIGKILL", "SIGUSR1", "SIGSEGV", "SIGUSR2", "SIGPIPE", "SIGALRM", "SIGTERM", "SIGSTKFLT",
+                "SIGCHLD", "SIGCONT", "SIGSTOP", "SIGTSTP", "SIGTTIN", "SIGTTOU", "SIGURG", "SIGXCPU",
+                "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGWINCH", "SIGIO", "SIGPWR", "SIGSYS",
+            ]
+            let n = number.to_u64()
+            if n >= 1 && n <= names.len() {
+                let name = names[n - 1].clone()
+                "signal: $number ($name)"
+            } else {
+                "signal: $number"
+            }
+        }
+        .Unknown => "unknown exit status",
+    }
+}
+
+pub fn create_handoff_with(claude: str, id: str) -> str needs { std.sys.Process } fails { amber.Error } {
+    let command = std.sys.command(claude)
+    command.args = handoff_argv(id)?
+    let output = std.sys.run_bytes(command, 0) catch {
+        std.sys.IoError { kind, path } => fail io_error(std.sys.IoError { kind, path })
+    }
+    let clean = match output.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    if !clean {
+        let status = exit_text(output.status)
+        fail amber.Error { message: "Claude handoff failed with $status" }
+    }
+    let parsed: Result<amber.json.Value, amber.Error> = try amber.json.parse(output.stdout.view_of())
+    let value = match move parsed {
+        .Ok(v) if !output.truncated => v,
+        _ => fail amber.Error { message: "Claude handoff returned invalid JSON" },
+    }
+    match member_str(value, "result") {
+        .Some(result) if !amber.trim_white_space(result).is_empty() => result,
+        _ => fail amber.Error { message: "Claude handoff returned no result" },
+    }
+}
+
+pub fn create_handoff(id: str) -> str needs { std.sys.Process, std.sys.Env } fails { amber.Error } {
+    if !is_claude_session_id(id) {
+        fail amber.Error { message: "handoff requires a valid Claude session UUID" }
+    }
+    let claude = match resolve_claude() {
+        .Some(path) => path,
+        .None => fail amber.Error { message: "Claude executable not found via login shell" },
+    }
+    create_handoff_with(claude, id)?
+}
+
+/// Pre-accept claude's interactive folder-trust dialog for `cwd`. A claude
+/// session runs detached in the daemon's pty with no client necessarily
+/// attached; an untrusted cwd makes claude block forever on the "trust this
+/// folder?" prompt, so the session never starts and its SessionStart hook never
+/// records the resume id. Setting `projects.<cwd>.hasTrustDialogAccepted=true`
+/// in `~/.claude.json` is exactly what accepting the dialog does. Best-effort:
+/// any failure leaves claude to prompt as usual.
+pub fn ensure_cwd_trusted(cwd: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if amber.platform.user_home() is .Some(home) {
+        trust_cwd_in(std.path.join(home, ".claude.json"), cwd)
+    }
+}
+
+/// Ensure a GLOBAL claude `SessionStart` hook running `hook_command` exists in
+/// `~/.claude/settings.json`, so a claude the user starts by hand inside an
+/// amber shell also records its resume id (the per-session `--settings` hook
+/// only covers amber-launched claude). Idempotent and merge-preserving.
+pub fn ensure_global_claude_hook(hook_command: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if amber.platform.user_home() is .Some(home) {
+        add_global_hook_in(std.path.join(std.path.join(home, ".claude"), "settings.json"), hook_command)
+    }
+}
+
+/// True for `"<path> hook"` where `<path>` is an amber binary that is NOT on
+/// disk any more — i.e. a hook left behind by an amber that has been deleted
+/// (typically a dev build in a removed git worktree). Deliberately narrow: the
+/// command must end in exactly ` hook`; its path is either one unquoted word or
+/// one double-quoted path, and its filename must be one amber is built or
+/// installed as (see `is_amber_executable_name`).
+/// Shared with the codex global-hook installer.
+pub fn is_dangling_amber_hook(command: str) -> bool needs { std.sys.Fs } {
+    if !command.ends_with(" hook") {
+        return false
+    }
+    let raw: str = command[0..command.len() - 5].clone()
+    let path = raw.clone()
+    if raw.len() >= 2 && raw.starts_with("\"") && raw.ends_with("\"") {
+        let inner: str = raw[1..raw.len() - 1].clone()
+        if inner.is_empty() || inner.contains("\"") {
+            return false
+        }
+        path = inner
+    } else if has_white_space(raw) {
+        return false
+    }
+    let is_amber = match amber.platform.file_name_of(path) {
+        .Some(name) => is_amber_executable_name(name),
+        .None => false,
+    }
+    is_amber && !(try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok()
+}
+
+priv fn has_white_space(s: str) -> bool {
+    let at: u64 = 0
+    while at < s.len() {
+        let decoded = std.text.decode_char(s, at)
+        if std.text.is_whitespace(decoded.c) {
+            return true
+        }
+        at += decoded.len
+    }
+    false
+}
+
+/// File names the amber CLI is installed under or built as. The longer names
+/// are the artifacts `scripts/dist.sh` writes; a daemon run straight from
+/// `dist/` registers its hook under that name. Exact names only, so
+/// `amber-router` and unrelated `amber-*` programs never match.
+pub fn is_amber_executable_name(name: str) -> bool {
+    let known: Vec<str> = [
+        "amber",
+        "amber.exe",
+        "amber-linux-x86_64",
+        "amber-macos-universal",
+        "amber-x86_64-apple-darwin",
+        "amber-windows-x86_64.exe",
+    ]
+    for candidate in known {
+        if std.text.eq_ignore_ascii_case(name, candidate) {
+            return true
+        }
+    }
+    false
+}
+
+/// The text of `path`, or `None` when it cannot be read as UTF-8.
+priv fn read_if_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let read: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    read
+}
+
+/// Write beside `config` and rename over it; every failure leaves the old file.
+priv fn replace_config(config: str, text: str) needs { std.sys.Fs } {
+    let named: Option<str> = try {
+        .Some(std.path.with_extension(config, "json.amber-tmp")?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    let .Some(tmp) = named else { return }
+    if (try amber.platform.write_file(tmp, text)).is_ok() {
+        let _renamed = (try std.sys.Fs.rename(tmp, config)).is_ok()
+    }
+}
+
+/// The object `key` of `members`, taken out of it; a new one when there is
+/// none, and `None` when it is something else.
+priv fn take_object(mut members: std.BTreeMap<str, amber.json.Value>, key: str) -> Option<std.BTreeMap<str, amber.json.Value>> {
+    match members.remove(key.clone()) {
+        .Some(.Object { members: inner }) => .Some(inner),
+        .Some(_) => .None,
+        .None => .Some(std.BTreeMap.new<str, amber.json.Value>()),
+    }
+}
+
+/// Whether a hook group holds this exact command.
+priv fn group_has_command(group: amber.json.Value, command: str) -> bool {
+    let .Some(.List { items }) = group.get("hooks") else { return false }
+    for hook in items {
+        if member_str(hook, "command") == .Some(command.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+/// `group` without its dangling amber hooks, and whether any was removed.
+/// `None` when the group is left with an empty `hooks` list.
+priv fn prune_group(move group: amber.json.Value, mut pruned: bool) -> Option<amber.json.Value> needs { std.sys.Fs } {
+    match move group {
+        .Object { members } => {
+            match members.remove("hooks") {
+                .Some(.List { items }) => {
+                    let kept: Vec<amber.json.Value> = []
+                    for hook in items {
+                        let dangling = match member_str(hook, "command") {
+                            .Some(command) => is_dangling_amber_hook(command),
+                            .None => false,
+                        }
+                        if dangling {
+                            pruned = true
+                        } else {
+                            kept.push(hook.clone())
+                        }
+                    }
+                    if kept.is_empty() {
+                        return .None
+                    }
+                    members.insert("hooks", .List { items: kept })
+                }
+                .Some(other) => members.insert("hooks", move other),
+                .None => {}
+            }
+            .Some(.Object { members: members })
+        }
+        other => .Some(other),
+    }
+}
+
+priv fn add_global_hook_in(config: str, hook_command: str) needs { std.sys.Fs, std.sys.Stdio } {
+    // Absent or unparseable file -> start fresh (created below). A file that
+    // parses to valid JSON of the WRONG shape must be left untouched: warn and
+    // continue rather than clobbering the user's settings.
+    let parsed: Option<amber.json.Value> = match read_if_text(config) {
+        .Some(text) => {
+            let value: Result<amber.json.Value, amber.Error> = try amber.json.parse_str(text)
+            match move value {
+                .Ok(v) => .Some(v),
+                .Err(_) => .None,
+            }
+        }
+        .None => .None,
+    }
+    let root = match move parsed {
+        .Some(.Object { members }) => members,
+        .Some(_) => {
+            std.sys.Stdio.eprintln("amber: $config has a non-object root; skipping global SessionStart hook install")
+            return
+        }
+        .None => std.BTreeMap.new<str, amber.json.Value>(),
+    }
+
+    let .Some(hooks) = take_object(mut root, "hooks") else {
+        std.sys.Stdio.eprintln("amber: $config key `hooks` is not an object; skipping global SessionStart hook install")
+        return
+    }
+    let groups: Vec<amber.json.Value> = match hooks.remove("SessionStart") {
+        .Some(.List { items }) => items,
+        .Some(_) => {
+            std.sys.Stdio.eprintln("amber: $config key `hooks.SessionStart` is not an array; skipping global SessionStart hook install")
+            return
+        }
+        .None => [],
+    }
+
+    // Garbage-collect DANGLING amber hooks first. Dedup below is by exact
+    // command string, so every distinct binary path installs its own entry —
+    // a dev build run out of a git worktree adds one, and deleting that
+    // worktree leaves a hook claude fails on at EVERY session start until the
+    // user hand-edits this file. Drop `<path> hook` entries whose `<path>` is
+    // an amber binary that no longer exists, and any group that empties.
+    // Anything that isn't ours, and any amber binary still on disk, is left
+    // strictly alone.
+    let pruned = false
+    let kept: Vec<amber.json.Value> = []
+    for group in groups {
+        if prune_group(group.clone(), mut pruned) is .Some(survivor) {
+            kept.push(survivor.clone())
+        }
+    }
+
+    // Already installed? Don't duplicate, but still save what was pruned.
+    let present = false
+    for group in kept {
+        if group_has_command(group, hook_command) {
+            present = true
+        }
+    }
+    if present && !pruned {
+        return
+    }
+    if !present {
+        kept.push(hook_group(hook_command))
+    }
+
+    if std.path.parent_view(config) is .Some(dir) {
+        // A failure shows as the write failing.
+        let _made = (try std.sys.Fs.make_dir_all(dir.to_owned())).is_ok()
+    }
+    hooks.insert("SessionStart", .List { items: kept })
+    root.insert("hooks", .Object { members: hooks })
+    let document: amber.json.Value = .Object { members: root }
+    replace_config(config, document.to_pretty())
+}
+
+priv fn trust_cwd_in(config: str, cwd: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(text) = read_if_text(config) else { return }
+    let value: Result<amber.json.Value, amber.Error> = try amber.json.parse_str(text)
+    let .Ok(parsed) = move value else { return }
+    // Leave any wrong-shaped file untouched: warn and continue.
+    let root = match move parsed {
+        .Object { members } => members,
+        _ => {
+            std.sys.Stdio.eprintln("amber: $config has a non-object root; skipping folder-trust pre-accept")
+            return
+        }
+    }
+    let .Some(projects) = take_object(mut root, "projects") else {
+        std.sys.Stdio.eprintln("amber: $config key `projects` is not an object; skipping folder-trust pre-accept")
+        return
+    }
+    let entry = match projects.remove(cwd.clone()) {
+        .Some(.Object { members }) => members,
+        _ => std.BTreeMap.new<str, amber.json.Value>(),
+    }
+    // Already trusted -> don't rewrite (avoids clobbering claude's own writes).
+    if entry.get_cloned("hasTrustDialogAccepted") is .Some(.Bool { v }) {
+        if v {
+            return
+        }
+    }
+    entry.insert("hasTrustDialogAccepted", .Bool { v: true })
+    projects.insert(cwd.clone(), .Object { members: entry })
+    root.insert("projects", .Object { members: projects })
+    let document: amber.json.Value = .Object { members: root }
+    replace_config(config, document.to_compact())
+}

@@ -1,0 +1,139 @@
+namespace amber.muse
+
+priv fn has(argv: Vec<str>, want: str) -> bool {
+    for a in argv {
+        if a == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn temp_base() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("amber-muse")?
+    std.path.join(std.r#test.TempDir.keep(move dir), "muse/sessions")
+}
+
+priv fn write_log(dir: str, id: str, lines: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let session_dir = std.path.join(dir, id)
+    std.sys.Fs.make_dir_all(session_dir)?
+    std.sys.write_text(std.path.join(session_dir, "session.jsonl"), std.text.join(lines, "\n"))?
+}
+
+priv fn metadata_record(id: str, workspace_root: str, recorded_at: u64) -> str {
+    "{\"schema_version\":1,\"stream\":{\"kind\":\"session\",\"id\":\"$id\"},\"sequence\":3,\"recorded_at\":$recorded_at,\"payload_type\":\"runtime.session.metadata\",\"payload\":{\"kind\":\"metadata\",\"record\":{\"workspace_root\":\"$workspace_root\"}}}"
+}
+
+priv fn route_record(id: str, pid: u32, recorded_at: u64) -> str {
+    "{\"schema_version\":1,\"stream\":{\"kind\":\"session\",\"id\":\"$id\"},\"sequence\":4,\"recorded_at\":$recorded_at,\"payload_type\":\"runtime.session.route_facts\",\"payload\":{\"kind\":\"route_facts\",\"record\":{\"pid\":$pid}}}"
+}
+
+priv fn day_dir(base: str) -> str {
+    std.path.join(base, "2026/09/11")
+}
+
+priv fn by_id(found: Vec<MuseSession>, id: str) -> MuseSession needs { std.test.Asserts } {
+    for session in found {
+        if session.id == id {
+            return session.clone()
+        }
+    }
+    std.test.fail_msg("session not found")
+    MuseSession { id: "", workspace_root: "", created_us: 0, pid: .None }
+}
+
+test "argv_fresh_runs_unattended_without_an_id" {
+    // A fresh pane must NOT pass --session-id: the TUI rejects it.
+    assert muse_argv(.Fresh) == ["--yolo"]
+}
+
+test "argv_resume_names_the_exact_conversation" {
+    let id = "01a08f86-013a-7a13-9a1f-6298f3efe1d1"
+    let argv = muse_argv(.Resume { id: id.clone() })
+    assert argv[0] == "resume"
+    assert argv[1] == id
+    assert has(argv, "--yolo")
+    // Never --last: that would reopen whatever ran last in the cwd.
+    assert !has(argv, "--last")
+}
+
+test "accepts_uuid_session_ids" {
+    assert is_session_id("01a08f86-013a-7a13-9a1f-6298f3efe1d1")
+    assert is_session_id("11111111-2222-4333-8444-555555555555")
+    assert is_session_id("01A08F86-013A-7A13-9A1F-6298F3EFE1D1")
+}
+
+test "rejects_ids_that_would_resume_the_wrong_conversation" {
+    assert !is_session_id("")
+    assert !is_session_id("latest")
+    assert !is_session_id("--last")
+    assert !is_session_id("ses_fd8f8accaffeTWUvgvTimbhECs")
+    assert !is_session_id("9d5ed578-38af-420e-9cb5")
+    assert !is_session_id("not-a-uuid-at-all-0000-000000000000")
+}
+
+test "matches_the_launcher_and_versioned_binaries" {
+    assert is_muse_process("muse")
+    assert is_muse_process("muse-bin-1.1.1-R2514.1")
+    assert is_muse_process("muse-bin-9.9.9-R9999.9")
+    assert !is_muse_process("claude")
+    assert !is_muse_process("amuse")
+    assert !is_muse_process("muse-wrapper")
+    assert !is_muse_process("")
+}
+
+test "scan_finds_a_session_by_pid_and_cwd" {
+    provide { std.sys.Host } {
+        let base = temp_base()?
+        let day = day_dir(base)
+        let id = "01a08f86-013a-7a13-9a1f-6298f3efe1d1"
+        write_log(day, id, [metadata_record(id, "/work/proj", 1000), route_record(id, 4242, 1001)])?
+        // A sibling pane's conversation in the same cwd must not match.
+        let other = "01a08f82-9702-77d3-9f13-681da81210a5"
+        write_log(day, other, [metadata_record(other, "/work/proj", 2000), route_record(other, 9999, 2001)])?
+        // A non-session directory and a corrupt log are skipped, never fatal.
+        std.sys.Fs.make_dir_all(std.path.join(day, "not-a-session"))?
+        write_log(day, "01a08f89-d683-7e71-b77c-fbc0d12f91f0", ["this is not json\n"])?
+
+        let found = scan_sessions_in(base)
+        assert found.len() == 2
+        let session = by_id(found, id)
+        assert session.workspace_root == "/work/proj"
+        assert session.pid == .Some(4242)
+        assert session.created_us == 1000
+    }
+}
+
+test "latest_route_facts_pid_wins_for_resumed_sessions" {
+    // A `muse resume` appends route_facts for the NEW process under the same
+    // session id; binding must use the live pid, not the original.
+    provide { std.sys.Host } {
+        let base = temp_base()?
+        let id = "01a08f86-013a-7a13-9a1f-6298f3efe1d1"
+        write_log(day_dir(base), id, [
+            metadata_record(id, "/work/proj", 1000),
+            route_record(id, 4242, 1001),
+            route_record(id, 5150, 5000),
+        ])?
+        let found = scan_sessions_in(base)
+        assert found.len() == 1
+        assert found[0].pid == .Some(5150)
+        assert found[0].created_us == 1000
+    }
+}
+
+test "parse_reads_through_a_retained_frame_wrapper" {
+    provide { std.sys.Host } {
+        let base = temp_base()?
+        let id = "01a08f86-013a-7a13-9a1f-6298f3efe1d1"
+        let first = std.json.encode(metadata_record(id, "/work/proj", 500))
+        let second = std.json.encode(route_record(id, 777, 501))
+        let frame = "{\"retained_frame\":\"session_permission_transaction\",\"children\":[{\"child_index\":0,\"record_json\":$first},{\"child_index\":1,\"record_json\":$second}]}"
+        write_log(day_dir(base), id, [frame])?
+        let found = scan_sessions_in(base)
+        assert found.len() == 1
+        assert found[0].workspace_root == "/work/proj"
+        assert found[0].pid == .Some(777)
+        assert found[0].created_us == 500
+    }
+}

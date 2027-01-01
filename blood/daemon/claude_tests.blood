@@ -1,0 +1,608 @@
+namespace amber.claude
+
+priv fn temp_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("amber-claude")?
+    std.r#test.TempDir.keep(move dir)
+}
+
+priv fn position(argv: Vec<str>, want: str) -> Option<u64> {
+    for i in 0..argv.len() {
+        if argv[i] == want {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn occurrences(argv: Vec<str>, want: str) -> u64 {
+    let n: u64 = 0
+    for a in argv {
+        if a == want {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn has(argv: Vec<str>, want: str) -> bool {
+    position(argv, want).is_some()
+}
+
+priv fn after(argv: Vec<str>, flag: str) -> Option<str> {
+    let .Some(i) = position(argv, flag) else { return .None }
+    if i + 1 < argv.len() {
+        .Some(argv[i + 1].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn resume(id: str) -> ClaudeStart {
+    .Resume { id: id.clone() }
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, text)?
+}
+
+priv fn text_of(path: str) -> str needs { std.sys.Fs } {
+    read_if_text(path) ?? "<unreadable>"
+}
+
+priv fn json_of(path: str) -> amber.json.Value needs { std.sys.Fs } fails { amber.Error } {
+    amber.json.parse_str(text_of(path))?
+}
+
+/// The compact text of `v[keys...]`, or "<missing>".
+priv fn at_path(v: amber.json.Value, keys: Vec<str>) -> str {
+    let current = v.clone()
+    for key in keys {
+        match current.get(key) {
+            .Some(next) => current = next.clone(),
+            .None => return "<missing>",
+        }
+    }
+    current.to_compact()
+}
+
+/// Every command of every SessionStart group, in order.
+priv fn commands(v: amber.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(hooks) = v.get("hooks") else { return out }
+    let .Some(.List { items }) = hooks.get("SessionStart") else { return out }
+    for group in items {
+        let .Some(.List { items: inner }) = group.get("hooks") else { continue }
+        for hook in inner {
+            out.push(member_str(hook, "command") ?? "<none>")
+        }
+    }
+    out
+}
+
+priv fn meta_for(name: str, cwd: str, kind: amber.state.SessionKind, resume_as_claude: bool) -> amber.state.SessionMeta {
+    amber.state.SessionMeta {
+        name: name.clone(),
+        cwd: cwd.clone(),
+        kind: kind,
+        updated: 0,
+        title: .None,
+        resume_as_claude: resume_as_claude,
+        resume_as_muse: false,
+        resume_as_codex: false,
+        run_state: .None,
+        slot: 1,
+        protected: false,
+        memory_limit_mb: .None,
+    }
+}
+
+priv fn recorded(store: amber.state.StateStore, name: str) -> str needs { std.sys.Fs } fails { amber.Error } {
+    match store.read_claude(name)? {
+        .Some(meta) => meta.session_id.clone(),
+        .None => "<none>",
+    }
+}
+
+priv fn hook(id: str, cwd: str) -> str {
+    "{\"session_id\":\"$id\",\"cwd\":\"$cwd\"}"
+}
+
+priv fn executable(path: str, text: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.write_text(path, text)?
+    let command = std.sys.command("chmod")
+    command.args = ["755", path.clone()]
+    let _ = std.sys.Process.run(command)?
+}
+
+priv fn resolve_from_login_shell(startup: str) -> (Option<str>, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let home = temp_dir()?
+    let fake = std.path.join(home, "claude")
+    executable(fake, "#!/bin/sh\nexit 0\n")?
+    put(std.path.join(home, ".profile"), "PATH=$home:/bin:/usr/bin\n$startup\n")?
+    let env: Vec<(str, str)> = [("HOME", home.clone())]
+    (resolve_claude_with("sh", true, env.view_of()), fake)
+}
+
+priv fn clean_inputs(supports: Option<bool>) -> LeanPolicyInputs {
+    LeanPolicyInputs {
+        cli_supports_strict_mcp_config: supports,
+        required_managed_servers: [],
+        mcp_backed_permission_prompts: false,
+        plugin_mcp_overrides: false,
+    }
+}
+
+priv fn reason_contains(a: LeanPolicyAssessment, part: str) -> bool {
+    match a {
+        .RequiredControl { reason } => reason.contains(part),
+        _ => false,
+    }
+}
+
+test "argv_resumes_a_recorded_id" {
+    let argv = claude_argv(resume("sid-123"), "/s/set.json")
+    assert argv[0] == "--dangerously-skip-permissions"
+    assert has(argv, "--resume")
+    assert has(argv, "sid-123")
+    assert !has(argv, "--continue")
+    assert after(argv, "--settings") == .Some("/s/set.json")
+}
+
+test "argv_continue_mode" {
+    let argv = claude_argv(.Continue, "/s/set.json")
+    assert has(argv, "--continue")
+    assert !has(argv, "--resume")
+}
+
+test "argv_fresh_has_no_resume_or_continue" {
+    // A brand-new session must start clean: no --resume and no --continue.
+    let argv = claude_argv(.Fresh, "/s/set.json")
+    assert !has(argv, "--continue")
+    assert !has(argv, "--resume")
+    assert has(argv, "--settings")
+}
+
+test "standard_argv_is_unchanged" {
+    // The pre-profile production argv, byte for byte, for every start
+    // mode — ToolProfile.Standard must reproduce it exactly.
+    let settings = "/s/set.json"
+    assert claude_argv(.Fresh, settings) == ["--dangerously-skip-permissions", "--settings", "/s/set.json"]
+    assert claude_argv(.Continue, settings) == ["--dangerously-skip-permissions", "--continue", "--settings", "/s/set.json"]
+    assert claude_argv(resume("sid-123"), settings) == ["--dangerously-skip-permissions", "--resume", "sid-123", "--settings", "/s/set.json"]
+    let starts: Vec<ClaudeStart> = [.Fresh, .Continue, resume("sid-123")]
+    for start in starts {
+        // standard profile must not alter argv
+        assert claude_argv_for_profile(start, settings, .Standard) == claude_argv(start, settings)
+        assert ToolProfile.default() == ToolProfile.Standard
+    }
+}
+
+test "lean_argv_preserves_exact_resume_and_hook" {
+    // Same settings path under both profiles: lean is the standard argv with
+    // ONLY the two strict-MCP flags appended. The path carries a space to prove
+    // it stays one argv element, and a rotated recording must resume the NEW id.
+    let settings = "/tmp/my dir/set.json"
+    let starts: Vec<ClaudeStart> = [.Fresh, .Continue, resume("id-before-rotation"), resume("id-after-rotation")]
+    assert LEAN_MCP_CONFIG == "{\"mcpServers\":{}}"
+    for start in starts {
+        let standard = claude_argv(start, settings)
+        let lean = claude_argv_for_profile(start, settings, .Lean)
+        // only the two config flags added
+        assert lean.len() == standard.len() + 3
+        for i in 0..standard.len() {
+            // lean must preserve every standard element verbatim
+            assert lean[i] == standard[i]
+        }
+        assert lean[standard.len()] == "--strict-mcp-config"
+        assert lean[standard.len() + 1] == "--mcp-config"
+        assert lean[standard.len() + 2] == "{\"mcpServers\":{}}"
+        assert lean[0] == "--dangerously-skip-permissions"
+        assert occurrences(lean, "--strict-mcp-config") == 1
+        assert occurrences(lean, "--mcp-config") == 1
+        assert after(lean, "--settings") == .Some("/tmp/my dir/set.json")
+        // Building lean for one profile leaves the standard argv intact.
+        assert claude_argv(start, settings) == standard
+        assert !has(standard, "--strict-mcp-config") && !has(standard, "--mcp-config")
+    }
+    // Exact resume id: its own element, immediately after --resume,
+    // exactly once — for the rotated recording too.
+    let rotated = claude_argv_for_profile(resume("id-after-rotation"), settings, .Lean)
+    assert after(rotated, "--resume") == .Some("id-after-rotation")
+    assert occurrences(rotated, "id-after-rotation") == 1
+    assert !has(rotated, "--continue")
+}
+
+test "lean_unavailable_when_policy_unknown_or_required_without_fallback" {
+    let settings = "/s/set.json"
+    let start = resume("sid-123")
+
+    // Verified support + no required controls -> lean allowed, exact argv.
+    let allowed = assess_lean_policy(clean_inputs(.Some(true)))
+    assert allowed == LeanPolicyAssessment.Allowed
+    assert allowed.lean_allowed()
+    assert claude_argv_for_profile_checked(start, settings, .Lean, allowed) == .Some(claude_argv_for_profile(start, settings, .Lean))
+
+    // Unverified and incompatible CLIs both assess Unknown -> lean
+    // unavailable. None (not a standard argv) proves no silent fallback
+    // to a different tool set.
+    let unverified: Vec<Option<bool>> = [.None, .Some(false)]
+    for supports in unverified {
+        let unknown = assess_lean_policy(clean_inputs(supports))
+        assert unknown == LeanPolicyAssessment.Unknown
+        assert !unknown.lean_allowed()
+        assert claude_argv_for_profile_checked(start, settings, .Lean, unknown) == .None
+        // Standard launches are unaffected by the gate.
+        assert claude_argv_for_profile_checked(start, settings, .Standard, unknown) == .Some(claude_argv(start, settings))
+    }
+
+    // Each required control that the strict empty config would omit
+    // blocks lean by name, even on a verified CLI.
+    let with_server = clean_inputs(.Some(true))
+    with_server.required_managed_servers = ["managed-tools"]
+    let managed = assess_lean_policy(with_server)
+    // required managed server must block lean
+    assert reason_contains(managed, "managed-tools")
+    let with_prompts = clean_inputs(.Some(true))
+    with_prompts.mcp_backed_permission_prompts = true
+    let prompts = assess_lean_policy(with_prompts)
+    // MCP-backed permission prompts must block lean
+    assert reason_contains(prompts, "permission")
+    let with_plugins = clean_inputs(.Some(true))
+    with_plugins.plugin_mcp_overrides = true
+    let plugins = assess_lean_policy(with_plugins)
+    // plugin MCP overrides must block lean
+    assert reason_contains(plugins, "plugin")
+    let blocked_all: Vec<LeanPolicyAssessment> = [managed.clone(), prompts.clone(), plugins.clone()]
+    for blocked in blocked_all {
+        assert !blocked.lean_allowed()
+        // lean must be unavailable (not fall back)
+        assert claude_argv_for_profile_checked(start, settings, .Lean, blocked) == .None
+    }
+}
+
+test "record_session_writes_claude_meta" {
+    provide { std.sys.Host } {
+        let store = amber.state.StateStore.new(temp_dir()?)
+        defer { store.close() }
+        record_session(store, "work", "{\"session_id\":\"sid-1\",\"cwd\":\"/tmp/proj\",\"hook_event_name\":\"SessionStart\"}")?
+        let .Some(meta) = store.read_claude("work")? else {
+            std.test.fail_msg("no recording")
+            return
+        }
+        assert meta.session_id == "sid-1"
+        assert meta.cwd == "/tmp/proj"
+    }
+}
+
+test "record_session_last_write_wins" {
+    provide { std.sys.Host } {
+        let store = amber.state.StateStore.new(temp_dir()?)
+        defer { store.close() }
+        record_session(store, "w", hook("first", "/a"))?
+        record_session(store, "w", hook("second", "/a"))?
+        assert recorded(store, "w")? == "second"
+    }
+}
+
+test "record_session_refreshes_same_id_within_the_same_second" {
+    provide { std.sys.Host } {
+        let store = amber.state.StateStore.new(temp_dir()?)
+        defer { store.close() }
+        let previous_updated = now() + 3600
+        store.write_claude("w", amber.state.ClaudeMeta { session_id: "same-id", cwd: "/a", updated: previous_updated, session_file: .None, agent_kind: .None })?
+        record_session(store, "w", hook("same-id", "/a"))?
+        let .Some(meta) = store.read_claude("w")? else {
+            std.test.fail_msg("no recording")
+            return
+        }
+        assert meta.session_id == "same-id"
+        assert meta.cwd == "/a"
+        assert meta.updated == previous_updated + 1
+        assert meta.session_file == .None
+        assert meta.agent_kind.is_none()
+    }
+}
+
+test "record_session_refuses_a_hook_fired_outside_an_established_sessions_cwd" {
+    provide { std.sys.Host } {
+        // A nested claude in an unrelated project inherits AMBER_SESSION; without
+        // this guard its id silently clobbers the pane's real resume id.
+        let store = amber.state.StateStore.new(temp_dir()?)
+        defer { store.close() }
+        store.write_session(meta_for("work", "/home/u/amber-ide", .Shell, true))?
+        record_session(store, "work", hook("real-id", "/home/u/amber-ide"))?
+        let result = try record_session(store, "work", hook("intruder-id", "/home/u/other-project"))
+        // a hook fired outside the session's cwd must be refused
+        assert result.is_err()
+        // the real resume id must survive
+        assert recorded(store, "work")? == "real-id"
+    }
+}
+
+test "record_session_accepts_a_matching_cwd_on_an_established_session" {
+    provide { std.sys.Host } {
+        // The pane's OWN claude firing SessionStart again (resume/compaction)
+        // must keep working — it always reports the cwd it was launched with.
+        let store = amber.state.StateStore.new(temp_dir()?)
+        defer { store.close() }
+        store.write_session(meta_for("work", "/home/u/amber-ide", .Shell, true))?
+        record_session(store, "work", hook("first", "/home/u/amber-ide"))?
+        record_session(store, "work", hook("rotated", "/home/u/amber-ide"))?
+        assert recorded(store, "work")? == "rotated"
+    }
+}
+
+test "record_session_untracked_session_is_unguarded" {
+    provide { std.sys.Host } {
+        // No SessionMeta on disk — nothing to compare against.
+        let store = amber.state.StateStore.new(temp_dir()?)
+        defer { store.close() }
+        record_session(store, "untracked", hook("x", "/anywhere"))?
+        assert recorded(store, "untracked")? == "x"
+    }
+}
+
+test "record_session_guards_a_kind_claude_pane_even_before_resume_as_claude_flips" {
+    provide { std.sys.Host } {
+        // A pane created directly as an agent kind never has resume_as_claude set.
+        let store = amber.state.StateStore.new(temp_dir()?)
+        defer { store.close() }
+        store.write_session(meta_for("agent", "/home/u/amber-ide", .Grok, false))?
+        record_session(store, "agent", hook("real-id", "/home/u/amber-ide"))?
+        let result = try record_session(store, "agent", hook("intruder", "/elsewhere"))
+        // an agent-kind pane must be guarded from creation, not just detection
+        assert result.is_err()
+        assert recorded(store, "agent")? == "real-id"
+    }
+}
+
+test "record_session_may_reject_a_fast_legitimate_recovery" {
+    provide { std.sys.Host } {
+        // Accepted tradeoff, documented rather than fixed: a claude hand-started in a
+        // new directory before resume_as_claude is downgraded is refused too.
+        let store = amber.state.StateStore.new(temp_dir()?)
+        defer { store.close() }
+        store.write_session(meta_for("work", "/home/u/old-project", .Shell, true))?
+        let result = try record_session(store, "work", hook("new-real-id", "/home/u/new-project"))
+        // documents the accepted false-positive window
+        assert result.is_err()
+    }
+}
+
+test "write_settings_embeds_sessionstart_hook" {
+    provide { std.sys.Host } {
+        let path = write_settings(temp_dir()?, "work", "/usr/bin/amber hook")?
+        assert std.sys.Fs.exists(path)?
+        assert commands(json_of(path)?) == ["/usr/bin/amber hook"]
+    }
+}
+
+test "resolve_finds_claude_on_path" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        // fake executable named `claude`
+        let fake = std.path.join(dir, "claude")
+        executable(fake, "#!/bin/sh\nexit 0\n")?
+        let env: Vec<(str, str)> = [("PATH", "$dir:/bin:/usr/bin")]
+        assert resolve_claude_with("sh", false, env.view_of()) == .Some(fake)
+    }
+}
+
+test "resolve_ignores_what_the_startup_files_print" {
+    provide { std.sys.Host } {
+        for startup in ["echo 'Welcome back!'; echo", "printf 'no line end> '", "trap 'echo goodbye' EXIT"] {
+            let (resolved, fake) = resolve_from_login_shell(startup)?
+            // startup file: $startup
+            assert resolved == .Some(fake)
+        }
+    }
+}
+
+test "resolve_is_none_when_the_startup_files_end_the_shell" {
+    provide { std.sys.Host } {
+        let (resolved, _) = resolve_from_login_shell("echo 'Welcome back!'; exit 0")?
+        assert resolved == .None
+    }
+}
+
+test "trust_cwd_sets_flag_and_preserves_other_config" {
+    provide { std.sys.Host } {
+        let config = std.path.join(temp_dir()?, ".claude.json")
+        put(config, "{\"numStartups\":5,\"projects\":{\"/existing\":{\"hasTrustDialogAccepted\":true}}}")?
+        trust_cwd_in(config, "/home/u/proj")
+        let v = json_of(config)?
+        assert at_path(v, ["projects", "/home/u/proj", "hasTrustDialogAccepted"]) == "true"
+        // Unrelated keys and existing projects survive the rewrite.
+        assert at_path(v, ["numStartups"]) == "5"
+        assert at_path(v, ["projects", "/existing", "hasTrustDialogAccepted"]) == "true"
+    }
+}
+
+test "add_global_hook_prunes_amber_hooks_whose_binary_is_gone" {
+    provide { std.sys.Host } {
+        // A dev build run from a git worktree leaves a dangling hook once the
+        // worktree is deleted; installing must clean those up.
+        let dir = temp_dir()?
+        let config = std.path.join(dir, "settings.json")
+        let gone = std.path.join(dir, "worktree/target/debug/amber")
+        put(config, "{\"hooks\":{\"SessionStart\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"~/.claude/hooks/unrelated\"}]},{\"hooks\":[{\"type\":\"command\",\"command\":\"$gone hook\"}]}]}}")?
+        add_global_hook_in(config, "/usr/local/bin/amber hook")
+        let cmds = commands(json_of(config)?)
+        for c in cmds {
+            // the dangling amber hook must be pruned
+            assert !c.starts_with(gone)
+        }
+        // the new hook is installed
+        assert has(cmds, "/usr/local/bin/amber hook")
+        // a hook that is not ours is never touched
+        assert has(cmds, "~/.claude/hooks/unrelated")
+    }
+}
+
+test "add_global_hook_saves_the_cleanup_when_the_current_hook_is_already_installed" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let config = std.path.join(dir, "settings.json")
+        let gone = std.path.join(dir, "worktree/dist/amber-linux-x86_64")
+        put(config, "{\"hooks\":{\"SessionStart\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"/usr/local/bin/amber-current hook\"}]},{\"hooks\":[{\"type\":\"command\",\"command\":\"$gone hook\"}]}]}}")?
+        add_global_hook_in(config, "/usr/local/bin/amber-current hook")
+        assert at_path(json_of(config)?, ["hooks", "SessionStart"]) == "[{\"hooks\":[{\"command\":\"/usr/local/bin/amber-current hook\",\"type\":\"command\"}]}]"
+    }
+}
+
+test "dangling_hook_recognizes_release_artifact_names_only" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        for name in ["amber", "amber-linux-x86_64", "amber-macos-universal", "amber-x86_64-apple-darwin", "amber-windows-x86_64.exe"] {
+            // $name is an amber build
+            assert is_dangling_amber_hook("$dir/gone/$name hook")
+        }
+        for name in ["amber-router-linux-x86_64", "amber-notes", "ambergris"] {
+            // $name is not ours to remove
+            assert !is_dangling_amber_hook("$dir/gone/$name hook")
+        }
+    }
+}
+
+test "dangling_hook_recognizes_quoted_windows_cli_path" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        assert is_dangling_amber_hook("\"$dir/Ada Lovelace/amber.exe\" hook")
+    }
+}
+
+test "add_global_hook_keeps_amber_hooks_whose_binary_still_exists" {
+    provide { std.sys.Host } {
+        // Only MISSING binaries are pruned — a second, live amber install is the
+        // user's business.
+        let dir = temp_dir()?
+        let config = std.path.join(dir, "settings.json")
+        let live = std.path.join(dir, "amber")
+        put(live, "#!/bin/sh\n")?
+        put(config, "{\"hooks\":{\"SessionStart\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$live hook\"}]}]}}")?
+        add_global_hook_in(config, "/usr/local/bin/amber hook")
+        // the live existing hook and the new one both remain
+        assert commands(json_of(config)?).len() == 2
+    }
+}
+
+test "global_hook_merges_preserves_and_is_idempotent" {
+    provide { std.sys.Host } {
+        let config = std.path.join(temp_dir()?, "settings.json")
+        put(config, "{\"theme\":\"dark\",\"hooks\":{\"SessionStart\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"other\"}]}]}}")?
+        add_global_hook_in(config, "/x/amber hook")
+        add_global_hook_in(config, "/x/amber hook")
+        let v = json_of(config)?
+        // unrelated key preserved
+        assert at_path(v, ["theme"]) == "\"dark\""
+        let cmds = commands(v)
+        // existing hook group preserved, amber added once
+        assert cmds.len() == 2
+        // amber hook present exactly once
+        assert occurrences(cmds, "/x/amber hook") == 1
+    }
+}
+
+test "global_hook_creates_missing_config" {
+    provide { std.sys.Host } {
+        let config = std.path.join(temp_dir()?, "nested/settings.json")
+        add_global_hook_in(config, "/x/amber hook")
+        assert commands(json_of(config)?) == ["/x/amber hook"]
+    }
+}
+
+test "trust_cwd_missing_config_is_a_noop" {
+    provide { std.sys.Host } {
+        let config = std.path.join(temp_dir()?, "absent.json")
+        trust_cwd_in(config, "/x")
+        assert !std.sys.Fs.exists(config)?
+    }
+}
+
+test "global_hook_leaves_array_root_untouched" {
+    provide { std.sys.Host } {
+        let config = std.path.join(temp_dir()?, "settings.json")
+        let original = "[1,2,3]"
+        put(config, original)?
+        add_global_hook_in(config, "/x/amber hook")
+        // array-root settings.json must be untouched
+        assert text_of(config) == original
+    }
+}
+
+test "global_hook_leaves_array_hooks_untouched" {
+    provide { std.sys.Host } {
+        let config = std.path.join(temp_dir()?, "settings.json")
+        let original = "{\"theme\":\"dark\",\"hooks\":[]}"
+        put(config, original)?
+        add_global_hook_in(config, "/x/amber hook")
+        // array `hooks` must be untouched
+        assert text_of(config) == original
+    }
+}
+
+test "global_hook_leaves_object_sessionstart_untouched" {
+    provide { std.sys.Host } {
+        let config = std.path.join(temp_dir()?, "settings.json")
+        let original = "{\"hooks\":{\"SessionStart\":{\"oops\":true}}}"
+        put(config, original)?
+        add_global_hook_in(config, "/x/amber hook")
+        // object `SessionStart` must be untouched
+        assert text_of(config) == original
+    }
+}
+
+test "trust_cwd_leaves_string_projects_untouched" {
+    provide { std.sys.Host } {
+        let config = std.path.join(temp_dir()?, ".claude.json")
+        let original = "{\"numStartups\":5,\"projects\":\"not-an-object\"}"
+        put(config, original)?
+        trust_cwd_in(config, "/home/u/proj")
+        // string `projects` must be untouched
+        assert text_of(config) == original
+    }
+}
+
+test "trust_cwd_leaves_array_root_untouched" {
+    provide { std.sys.Host } {
+        let config = std.path.join(temp_dir()?, ".claude.json")
+        let original = "[1,2,3]"
+        put(config, original)?
+        trust_cwd_in(config, "/home/u/proj")
+        // array-root .claude.json must be untouched
+        assert text_of(config) == original
+    }
+}
+
+test "resolve_returns_none_when_absent" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        let env: Vec<(str, str)> = [("PATH", "$dir:/bin:/usr/bin")]
+        assert resolve_claude_with("sh", false, env.view_of()) == .None
+    }
+}
+
+test "handoff_accepts_only_canonical_claude_uuids" {
+    assert is_claude_session_id("91b9f942-914d-4ea0-8c29-cef2c8b3b984")
+    assert is_claude_session_id("91B9F942-914D-4EA0-8C29-CEF2C8B3B984")
+    for id in [
+        "",
+        "latest",
+        "../91b9f942-914d-4ea0-8c29-cef2c8b3b984",
+        "--continue",
+        "91b9f942914d4ea08c29cef2c8b3b984",
+        "91b9f942-914d-4ea0-8c29-cef2c8b3b98z",
+    ] {
+        // accepted $id
+        assert !is_claude_session_id(id)
+    }
+}
+
+test "handoff_argv_is_read_only_and_non_persistent" {
+    let id = "91b9f942-914d-4ea0-8c29-cef2c8b3b984"
+    assert handoff_argv(id)? == [
+        "--print", "--resume", id, "--fork-session",
+        "--no-session-persistence", "--safe-mode", "--tools", "",
+        "--output-format", "json", HANDOFF_PROMPT.clone(),
+    ]
+}

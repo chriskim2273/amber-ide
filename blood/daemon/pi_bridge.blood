@@ -1,0 +1,173 @@
+//! Bounded command registry for the optional Pi semantic sideband.
+//!
+//! This is transport state, not session truth. The existing Pi process and PTY
+//! remain authoritative; a bridge may disappear or reconnect without changing
+//! the daemon session. Commands are `try_send`-only so a stuck extension can
+//! never block a daemon connection thread. Nothing that can trap runs under the
+//! lock.
+namespace amber.pi_bridge
+
+priv const COMMAND_QUEUE_DEPTH: u64 = 16
+
+priv linear struct Entry {
+    name: str
+    generation: u64
+    tx: std.sync.Sink<amber.proto.PiCommand>
+}
+
+/// The receiving end. `rx.recv()` fails once the registry has dropped the
+/// sender (replaced or removed) and the queue is drained. Release `rx`
+/// (`std.sync.Channel.release`) when the connection ends.
+pub linear struct Registration {
+    pub name: str
+    pub generation: u64
+    pub rx: std.sync.Channel<amber.proto.PiCommand>
+}
+
+// A `Map` cannot hold a linear value, so the few entries are a linear `Vec`.
+pub struct PiBridges {
+    priv entries: std.sync.Mutex<Vec<Entry>>
+    priv next_generation: std.sync.Atomic<u64>
+}
+
+/// A trap under the lock leaves it unusable: main ends the daemon then.
+pub fn PiBridges.poisoned(b: PiBridges) -> bool {
+    b.entries.is_poisoned()
+}
+
+pub fn PiBridges.new() -> PiBridges {
+    PiBridges { entries: std.sync.Mutex.new(Vec.new_linear<Entry>()), next_generation: std.sync.Atomic.new(0) }
+}
+
+priv fn index_of(entries: Vec<Entry>, name: str) -> Option<u64> {
+    let all = entries.view_linear()
+    for i in 0..all.len() {
+        if all[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn take_at(mut entries: Vec<Entry>, i: u64) -> Option<Entry> {
+    let taken: Result<Entry, std.NotFound> = try entries.swap_remove(i)
+    match move taken {
+        .Ok(entry) => .Some(move entry),
+        .Err(_) => .None,
+    }
+}
+
+/// Register or replace the live bridge for `name`. Dropping the replaced
+/// sender closes its channel; that private writer-forwarder exits.
+pub fn PiBridges.register(b: PiBridges, name: str) -> Registration {
+    // Zero is reserved for "no generation" in diagnostics and tests.
+    let generation = b.next_generation.fetch_add(1, .Relaxed) + 1
+    let rx: std.sync.Channel<amber.proto.PiCommand> = std.sync.Channel.new(COMMAND_QUEUE_DEPTH)
+    let tx = rx.sink()
+    let replaced = b.entries.with { mut entries =>
+        let old: Option<Entry> = match index_of(entries, name) {
+            .Some(i) => take_at(mut entries, i),
+            .None => Option.None,
+        }
+        entries.push_linear(Entry { name: name.clone(), generation, tx: move tx })
+        move old
+    }
+    drop_entry(move replaced)
+    Registration { name: name.clone(), generation, rx: move rx }
+}
+
+priv fn drop_entry(move entry: Option<Entry>) {
+    match move entry {
+        .Some(e) => {
+            let Entry { name: _, generation: _, tx } = move e
+            tx.release()
+        }
+        .None => {}
+    }
+}
+
+priv fn release_entry(move entry: Entry) {
+    let Entry { name: _, generation: _, tx } = move entry
+    tx.release()
+}
+
+/// Remove only the registration this connection created. An old bridge tearing
+/// down after replacement must not erase the replacement.
+pub fn PiBridges.unregister(b: PiBridges, name: str, generation: u64) -> bool {
+    let removed = b.entries.with { mut entries =>
+        match index_of(entries, name) {
+            .Some(i) => if entries.view_linear()[i].generation == generation { take_at(mut entries, i) } else { Option.None },
+            .None => Option.None,
+        }
+    }
+    let found = removed.is_some()
+    drop_entry(move removed)
+    found
+}
+
+pub fn PiBridges.remove(b: PiBridges, name: str) -> bool {
+    let removed = b.entries.with { mut entries =>
+        match index_of(entries, name) {
+            .Some(i) => take_at(mut entries, i),
+            .None => Option.None,
+        }
+    }
+    let found = removed.is_some()
+    drop_entry(move removed)
+    found
+}
+
+pub fn PiBridges.contains(b: PiBridges, name: str) -> bool {
+    b.entries.with { mut entries => index_of(entries, name).is_some() }
+}
+
+/// Check that an event came from the currently registered bridge, not a stale
+/// extension connection that was replaced or whose session was killed. A
+/// name-only check would let an old Pi process keep publishing after a
+/// replacement.
+pub fn PiBridges.is_current(b: PiBridges, name: str, generation: u64) -> bool {
+    b.entries.with { mut entries =>
+        match index_of(entries, name) {
+            .Some(i) => entries.view_linear()[i].generation == generation,
+            .None => false,
+        }
+    }
+}
+
+@derive(Copy)
+priv enum Sent {
+    Ok
+    Missing
+    Full
+    Disconnected
+}
+
+pub fn PiBridges.send(b: PiBridges, name: str, move command: amber.proto.PiCommand) fails { amber.Error } {
+    let sent: Sent = b.entries.with { mut entries => send_locked(mut entries, name, move command) }
+    match sent {
+        .Ok => {}
+        .Missing => fail amber.Error { message: "Pi graphical bridge is unavailable for session $name" },
+        .Full => fail amber.Error { message: "Pi graphical bridge command queue is full for session $name" },
+        .Disconnected => fail amber.Error { message: "Pi graphical bridge disconnected for session $name" },
+    }
+}
+
+priv fn send_locked(mut entries: Vec<Entry>, name: str, move command: amber.proto.PiCommand) -> Sent {
+    let .Some(i) = index_of(entries, name) else {
+        return .Missing
+    }
+    let sent: Sent = match entries.view_linear()[i].tx.try_send(move command) {
+        .Ok(_) => .Ok,
+        .Err(e) => if e is .Full(_) { .Full } else { .Disconnected },
+    }
+    if sent is .Disconnected {
+        drop_entry(take_at(mut entries, i))
+    }
+    sent
+}
+
+/// Drops every sender and the lock. For a registry that is going away.
+pub fn PiBridges.close(move b: PiBridges) {
+    let PiBridges { entries, next_generation: _ } = move b
+    entries.into_inner().drain_with { move entry => release_entry(move entry) }
+}

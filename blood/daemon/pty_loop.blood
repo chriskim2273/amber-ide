@@ -1,0 +1,394 @@
+//! The `pty` thread. It owns every `pty.Pty` on one poller: reads and batches
+//! output, fans it out, writes queued input and collects exit statuses.
+//!
+//! It never waits on a lock held across a wait, touches a client socket, reads
+//! cgroups, forks, joins or sleeps. A fault here ends every pane, so nothing
+//! done with pane bytes may trap.
+namespace amber.pty
+
+const WAKE_TOKEN: u64 = 18446744073709551615
+
+/// How long a quiet pane's first bytes wait for more: long enough to keep an
+/// escape sequence whole, short enough that an echo is not held back.
+const QUIET_BATCH_WINDOW: u64 = 2
+/// The window of output that follows other output closely.
+const BATCH_WINDOW: u64 = 16
+const IDLE_FLUSH_THRESHOLD_MS: u64 = 16
+/// A quiet batch growing past this waits for the bulk deadline after all.
+const QUIET_FLUSH_MAX_BYTES: u64 = 8192
+const BATCH_MAX_BYTES: u64 = 262144
+/// One pane's share of a turn, so a flood doesn't starve the others.
+const TURN_BYTES: u64 = 65536
+/// Retry time while a subscriber is full or `transition` is busy.
+const STALL_POLL: u64 = 2
+/// How long a full subscriber may hold up the others before it is dropped.
+const STALL_LIMIT_MS: u64 = 300
+const EXIT_OUTPUT_DRAIN_GRACE: u64 = 100
+const ACTIVITY_MIN_INTERVAL_MS: u64 = 500
+/// Without a pidfd the child is asked this often.
+const EXIT_POLL_MS: u64 = 100
+
+pub linear struct PtyArgs {
+    poller: std.sys.Poller
+    adds: std.sync.Channel<NewPane>
+    commands: std.sync.Channel<Command>
+}
+
+/// A spawned child on its way to the thread. A channel of its own: a session
+/// holds a sender of `Command`, so no command may hold a session.
+linear struct NewPane {
+    session: std.sync.Shared<PtySession>
+    child: pty.Pty
+}
+
+linear enum Command {
+    Input { id: u64 }
+    Drained { id: u64 }
+    Released { id: u64 }
+    Kill { pid: u32, id: u64, reply: std.sync.Sink<i32> }
+    Log { line: str }
+    Stop
+}
+
+fn discard_command(move command: Command) {
+    match move command {
+        .Input { id } => { let _ = id },
+        .Drained { id } => { let _ = id },
+        .Released { id } => { let _ = id },
+        .Kill { pid, id, reply } => {
+            let _ = pid.to_u64() + id
+            std.sync.Sink.release(move reply)
+        },
+        .Log { line } => { let _ = line },
+        .Stop => {},
+    }
+}
+
+fn discard_new(move pane: NewPane) needs { std.os.Libc, pty.PtySys } {
+    let NewPane { session, child } = move pane
+    child.kill_and_close()
+    std.sync.Shared.release_with(move session, { move s => drop_session(move s) })
+}
+
+linear struct Held {
+    id: u64
+    sink: std.sync.Sink<Vec<u8>>
+    chunk: Vec<u8>
+}
+
+linear struct Pane {
+    session: std.sync.Shared<PtySession>
+    child: pty.Pty
+    id: u64
+    pid: u32
+    fd: i32
+    pidfd: i32
+    /// Which events the master is registered for: 0 none, 1 read, 2 write, 3 both.
+    watched: u32
+    batch: Vec<u8>
+    batch_start: u64
+    /// Close of the open batch; 0 when there is none.
+    deadline: u64
+    quiet: bool
+    last_flush: u64
+    held: Vec<Held>
+    /// When the first subscriber took the held chunk; 0 if none has.
+    accepted_at: u64
+    /// No reading before this time (`transition` was busy).
+    retry_at: u64
+    eof: bool
+    /// When the child was reaped; 0 while it runs.
+    exited_at: u64
+    ended: bool
+    /// The last handle was released.
+    released: bool
+    last_hook: u64
+}
+
+linear struct Table {
+    poller: std.sys.Poller
+    panes: Vec<Pane>
+    index: Map<u64, u64>
+    scratch: Vec<u8>
+}
+
+pub fn pty_main(move args: PtyArgs, scope: amber.host.Scope) -> u32 needs { std.sys.Poll, std.sys.Stdio, std.os.Libc, pty.PtySys } {
+    let _ = scope
+    let PtyArgs { poller, adds, commands } = move args
+    let t: Table = Table { poller: poller, panes: Vec.new_linear(), index: Map.new(), scratch: Vec.filled(READ_BYTES, 0u8) }
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let stop: bool = false
+    let pending: Vec<Command> = Vec.new_linear()
+    while !stop {
+        let now: u64 = pty.PtySys.now_ms()
+        let due: u64 = t.next_due(now)
+        let timeout: Option<u64> = if due == 0 {
+            .None
+        } else {
+            .Some(due.saturating_sub(now).saturating_mul(1000000))
+        }
+        let waited: Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut t.poller, mut ready, timeout)
+        if !(waited is .Ok(_)) {
+            ready.clear()
+        }
+        // The commands are collected first and obeyed after the adds: a pane is
+        // sent before anybody can send a command about it, so none finds its
+        // pane missing and takes the child for reaped.
+        loop {
+            let got: Result<Command, std.sync.TryRecvError> = commands.try_recv()
+            match move got {
+                .Ok(command) => pending.push_linear(move command),
+                // Closed can't end the thread while panes are alive.
+                .Err(_) => break,
+            }
+        }
+        loop {
+            let got: Result<NewPane, std.sync.TryRecvError> = adds.try_recv()
+            match move got {
+                .Ok(pane) => {
+                    let NewPane { session, child } = move pane
+                    t.add(move session, move child)
+                },
+                .Err(_) => break,
+            }
+        }
+        loop {
+            let .Some(command) = pending.try_remove(0) else { break }
+            if t.obey(move command) {
+                stop = true
+            }
+        }
+        let turn: u64 = pty.PtySys.now_ms()
+        for i in 0..ready.len() {
+            let event: std.sys.PollEvent = ready[i]
+            if event.token.raw == WAKE_TOKEN {
+                continue
+            }
+            let id: u64 = event.token.raw / 2
+            let .Some(at) = t.index.lookup(id) else { continue }
+            if event.token.raw % 2 == 1 {
+                reap(mut t.panes[at], mut t.poller, turn)
+                continue
+            }
+            if event.writable {
+                write_input(mut t.panes[at])
+            }
+            if event.readable || event.hangup || event.error {
+                read_output(mut t.panes[at], mut t.scratch, turn)
+            }
+        }
+        t.settle(pty.PtySys.now_ms())
+    }
+    pending.drain_with { move command => discard_command(move command) }
+    adds.close_drain { move pane => discard_new(move pane) }
+    commands.close_drain { move command => discard_command(move command) }
+    let Table { poller, panes, index, scratch } = move t
+    let _ = index.len() + scratch.len()
+    panes.drain_with { move pane => drop_pane(move pane, mut poller, true) }
+    let closed: Result<(), std.sys.IoError> = try std.sys.Poll.close(mut poller)
+    let _ = closed.is_ok()
+    0
+}
+
+/// Releases what a job holds when its thread could not be started. Nothing
+/// can be queued yet; the poller's descriptor is all that is left behind.
+pub fn pty_discard(move args: PtyArgs) {
+    let PtyArgs { poller, adds, commands } = move args
+    let _ = poller
+    adds.close_drain { move pane =>
+        let NewPane { session, child } = move pane
+        child.abandon()
+        std.sync.Shared.release_with(move session, { move s => abandon_session(move s) })
+    }
+    commands.close_drain { move command => discard_command(move command) }
+}
+
+/// The earliest time something has to be done without an event; 0 for never.
+fn Table.next_due(t: Table, now: u64) -> u64 {
+    let due: u64 = 0
+    for i in 0..t.panes.len_linear() {
+        let at: u64 = pane_due(t.panes[i], now)
+        if at != 0 && (due == 0 || at < due) {
+            due = at
+        }
+    }
+    due
+}
+
+fn earlier(a: u64, b: u64) -> u64 {
+    if a == 0 || (b != 0 && b < a) { b } else { a }
+}
+
+fn pane_due(p: Pane, now: u64) -> u64 {
+    // A batch behind a held chunk waits for the chunk, not for its window: a
+    // window already past would keep the thread awake.
+    let due: u64 = if p.held.is_empty_linear() { p.deadline } else { 0 }
+    if !p.held.is_empty_linear() {
+        due = earlier(due, now.saturating_add(STALL_POLL))
+    }
+    due = earlier(due, p.retry_at)
+    if p.exited_at != 0 && !p.ended {
+        due = earlier(due, p.exited_at.saturating_add(EXIT_OUTPUT_DRAIN_GRACE))
+    }
+    if p.exited_at == 0 && p.pidfd < 0 {
+        due = earlier(due, now.saturating_add(EXIT_POLL_MS))
+    }
+    due
+}
+
+fn Table.obey(mut t: Table, move command: Command) -> bool needs { std.sys.Stdio, std.os.Libc, pty.PtySys } {
+    match move command {
+        .Input { id } => {
+            if t.index.lookup(id) is .Some(at) {
+                write_input(mut t.panes[at])
+            }
+        },
+        .Drained { id } => {
+            if t.index.lookup(id) is .Some(at) {
+                std.sync.Shared.with(t.panes[at].session, { v => v.drain_sent.store(false, std.sync.Ordering.SeqCst) })
+            }
+        },
+        .Released { id } => {
+            if t.index.lookup(id) is .Some(at) {
+                t.panes[at].released = std.sync.Shared.strong_count(t.panes[at].session) == 1
+            }
+        },
+        .Kill { pid, id, reply } => {
+            let reaped: bool = match t.index.lookup(id) {
+                .Some(at) => t.panes[at].exited_at != 0,
+                .None => true,
+            }
+            let code: i32 = if pid > 1 && pid <= 2147483647 {
+                pty.PtySys.kill_tree(pid.to_i64().to_i32(), if reaped { 1 } else { 0 })
+            } else {
+                0
+            }
+            let _ = std.sync.Sink.try_send(reply, code)
+            std.sync.Sink.release(move reply)
+        },
+        .Log { line } => std.sys.Stdio.eprintln(line),
+        .Stop => return true,
+    }
+    false
+}
+
+fn Table.add(mut t: Table, move session: std.sync.Shared<PtySession>, move child: pty.Pty) needs { std.sys.Poll, std.os.Libc, pty.PtySys } {
+    let id: u64 = std.sync.Shared.with(session, { v => v.id })
+    let fd: i32 = child.fd()
+    let pid: u32 = child.pid()
+    let pidfd: i32 = if pid > 1 && pid <= 2147483647 { pty.PtySys.pidfd(pid.to_i64().to_i32()) } else { -1 }
+    let pane: Pane = Pane {
+        session: session, child: child, id: id, pid: pid, fd: fd, pidfd: pidfd, watched: 0,
+        batch: [], batch_start: 0, deadline: 0, quiet: false, last_flush: pty.PtySys.now_ms(),
+        held: Vec.new_linear(), accepted_at: 0, retry_at: 0, eof: false, exited_at: 0, ended: false,
+        released: false, last_hook: 0,
+    }
+    if pidfd >= 0 {
+        // A pidfd that can't be watched is closed, and the child polled.
+        if !watch(mut t.poller, pidfd, id.saturating_mul(2).saturating_add(1), 1, true) {
+            std.os.close_quiet(std.os.from_raw(pidfd))
+            pane.pidfd = -1
+        }
+    }
+    let _ = t.index.insert(id, t.panes.len_linear())
+    t.panes.push_linear(move pane)
+}
+
+/// Register or change what a descriptor is watched for.
+fn watch(mut poller: std.sys.Poller, raw: i32, token: u64, what: u32, first: bool) -> bool needs { std.sys.Poll, std.os.Libc } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let interest: std.sys.Interest = if what == 1 {
+        std.sys.Interest.of(.Readable)
+    } else if what == 2 {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    }
+    let done: Result<(), std.sys.IoError> = if first {
+        try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: token }, interest)
+    } else {
+        try std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: token }, interest)
+    }
+    let _ = std.os.into_raw(move fd)
+    done is .Ok(_)
+}
+
+fn unwatch(mut poller: std.sys.Poller, raw: i32) needs { std.sys.Poll, std.os.Libc } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let gone: Result<(), std.sys.IoError> = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+    let _ = gone.is_ok()
+    let _ = std.os.into_raw(move fd)
+}
+
+/// Do what is due on every pane, set what each is watched for, and drop the
+/// finished ones.
+fn Table.settle(mut t: Table, now: u64) needs { std.sys.Poll, std.sys.Stdio, std.os.Libc, pty.PtySys } {
+    let i: u64 = 0
+    while i < t.panes.len_linear() {
+        if t.panes[i].exited_at == 0 && t.panes[i].pidfd < 0 {
+            reap(mut t.panes[i], mut t.poller, now)
+        }
+        advance(mut t.panes[i], now)
+        interest(mut t.panes[i], mut t.poller, now)
+        if !finished(t.panes[i]) {
+            i += 1
+            continue
+        }
+        // Swap the last pane into the gap.
+        let last: u64 = t.panes.len_linear() - 1
+        let gone: u64 = t.panes[i].id
+        if i != last {
+            t.panes.swap(i, last)
+            let _ = t.index.insert(t.panes[i].id, i)
+        }
+        let _ = t.index.remove(gone)
+        match t.panes.try_pop() {
+            .Some(pane) => drop_pane(move pane, mut t.poller, false),
+            .None => {},
+        }
+    }
+}
+
+/// Reaped, everything delivered, and nothing left that could write to it. A
+/// grandchild may hold the terminal open: then the pane stays, and its output
+/// goes on into the ring, until the last handle is released.
+fn finished(p: Pane) -> bool {
+    p.exited_at != 0 && p.ended && p.held.is_empty_linear() && p.batch.is_empty() && (p.eof || p.released)
+}
+
+fn drop_pane(move pane: Pane, mut poller: std.sys.Poller, kill: bool) needs { std.sys.Poll, std.os.Libc, pty.PtySys } {
+    let Pane {
+        session, child, id, pid, fd, pidfd, watched, batch, batch_start, deadline, quiet, last_flush, held,
+        accepted_at, retry_at, eof, exited_at, ended, released, last_hook,
+    } = move pane
+    let _ = id + batch_start + deadline + last_flush + accepted_at + retry_at + last_hook + batch.len()
+    let _ = quiet || eof || ended || released
+    if watched != 0 {
+        unwatch(mut poller, fd)
+    }
+    if pidfd >= 0 {
+        if exited_at == 0 {
+            unwatch(mut poller, pidfd)
+        }
+        std.os.close_quiet(std.os.from_raw(pidfd))
+    }
+    if kill && exited_at == 0 && pid > 1 && pid <= 2147483647 {
+        let _: i32 = pty.PtySys.kill_tree(pid.to_i64().to_i32(), 0)
+    }
+    child.close()
+    held.drain_with { move h => release_held(move h) }
+    if kill {
+        end_stream(session)
+        std.sync.Shared.with(session, { s => {
+            s.fail_input("session released")
+            s.torn_down.notify_all()
+        } })
+    }
+    std.sync.Shared.release_with(move session, { move s => drop_session(move s) })
+}
+
+fn release_held(move h: Held) {
+    let Held { id, sink, chunk } = move h
+    let _ = id + chunk.len()
+    std.sync.Sink.release(move sink)
+}

@@ -1,0 +1,148 @@
+namespace amber.codex_skill
+
+priv fn temp() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.test.TempDir.with_prefix("amber-skill")?
+    std.test.TempDir.keep(move dir)
+}
+
+priv fn text_of(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn is_symlink(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lstat(path)?.kind is .Symlink
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.lstat(path)).is_ok()
+}
+
+priv fn link(target: str, at: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("ln")
+    cmd.args = ["-s", target.clone(), at.clone()]
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn parent(path: str) -> str fails { std.NotFound } {
+    std.path.parent(path)?.clone()
+}
+
+test "installs_updates_and_removes_only_the_amber_skill" {
+    provide { std.sys.Host } {
+        let home = temp()?
+        assert install(home)? == InstallOutcome.Installed
+        let file = skill_file(home)
+        assert text_of(file)?.contains(OWNERSHIP_MARKER)
+        assert install(home)? == InstallOutcome.Updated
+        assert remove(home)? == RemoveOutcome.Removed
+        assert !exists(file)
+        assert remove(home)? == RemoveOutcome.Missing
+    }
+}
+
+test "unrelated_skill_is_never_overwritten_or_removed" {
+    provide { std.sys.Host } {
+        let home = temp()?
+        let file = skill_file(home)
+        std.sys.Fs.make_dir_all(parent(file)?)?
+        std.sys.write_text(file, "user-owned\n")?
+        assert install(home)? == InstallOutcome.Conflict
+        assert remove(home)? == RemoveOutcome.Conflict
+        assert text_of(file)? == "user-owned\n"
+    }
+}
+
+test "existing_temporary_file_is_preserved" {
+    provide { std.sys.Host } {
+        let home = temp()?
+        let file = skill_file(home)
+        let temporary = std.path.join(parent(file)?, ".SKILL.md.amber-tmp")
+        std.sys.Fs.make_dir_all(parent(file)?)?
+        std.sys.write_text(temporary, "user-owned temporary\n")?
+        assert install(home)? == InstallOutcome.Conflict
+        assert text_of(temporary)? == "user-owned temporary\n"
+        assert !exists(file)
+    }
+}
+
+test "existing_temporary_symlink_is_preserved" {
+    provide { std.sys.Host } {
+        let home = temp()?
+        let file = skill_file(home)
+        let temporary = std.path.join(parent(file)?, ".SKILL.md.amber-tmp")
+        let outside = std.path.join(home, "user-owned")
+        std.sys.Fs.make_dir_all(parent(file)?)?
+        std.sys.write_text(outside, "user-owned target\n")?
+        link(outside, temporary)?
+        assert install(home)? == InstallOutcome.Conflict
+        assert text_of(outside)? == "user-owned target\n"
+        assert is_symlink(temporary)?
+        assert !exists(file)
+    }
+}
+
+priv fn unchanged_conflict(bytes: [u8]) needs { std.sys.Env, std.sys.Fs } fails { amber.Error, std.sys.IoError, std.NotFound } {
+    let home = temp()?
+    let file = skill_file(home)
+    std.sys.Fs.make_dir_all(parent(file)?)?
+    std.sys.Fs.write(file, bytes.to_vec())?
+    assert install(home)? == InstallOutcome.Conflict
+    assert remove(home)? == RemoveOutcome.Conflict
+    assert std.sys.Fs.read(file)?.view_of() == bytes
+}
+
+test "invalid_utf8_skill_is_an_unchanged_conflict" {
+    provide { std.sys.Host } {
+        let bytes = std.bytes.of_str("user-owned")
+        bytes.push(255)
+        bytes.push('\n')
+        unchanged_conflict(bytes.view_of())?
+    }
+}
+
+test "marker_bearing_invalid_utf8_skill_is_an_unchanged_conflict" {
+    provide { std.sys.Host } {
+        let bytes = std.bytes.of_str("<!-- amber-owned-skill -->\n")
+        bytes.push(255)
+        unchanged_conflict(bytes.view_of())?
+    }
+}
+
+test "ancestor_symlinks_are_unchanged_conflicts" {
+    provide { std.sys.Host } {
+        let relatives: Vec<str> = [".agents", ".agents/skills", ".agents/skills/claude-handoff"]
+        let index: u64 = 0
+        for relative in relatives {
+            let root = temp()?
+            let home = std.path.join(root, "home")
+            let conflict = std.path.join(home, relative)
+            std.sys.Fs.make_dir_all(parent(conflict)?)?
+            let outside = std.path.join(root, "outside-$index")
+            std.sys.Fs.create_dir(outside)?
+            let sentinel = std.path.join(outside, "sentinel")
+            std.sys.write_text(sentinel, "user-owned\n")?
+            link(outside, conflict)?
+            assert install(home)? == InstallOutcome.Conflict
+            assert remove(home)? == RemoveOutcome.Conflict
+            assert text_of(sentinel)? == "user-owned\n"
+            assert is_symlink(conflict)?
+            index += 1
+        }
+    }
+}
+
+test "ancestor_files_are_unchanged_conflicts" {
+    provide { std.sys.Host } {
+        let relatives: Vec<str> = [".agents", ".agents/skills", ".agents/skills/claude-handoff"]
+        for relative in relatives {
+            let root = temp()?
+            let home = std.path.join(root, "home")
+            let conflict = std.path.join(home, relative)
+            std.sys.Fs.make_dir_all(parent(conflict)?)?
+            std.sys.write_text(conflict, "user-owned ancestor\n")?
+            assert install(home)? == InstallOutcome.Conflict
+            assert remove(home)? == RemoveOutcome.Conflict
+            assert text_of(conflict)? == "user-owned ancestor\n"
+        }
+    }
+}

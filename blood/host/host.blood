@@ -25,23 +25,90 @@ pub shareable extern service Native {
     fn join(thread: u64, name: [u8], mut result: u64) -> u32 = "amber_join"
     fn close(fd: i32) = "amber_close"
     fn die(reason: [u8]) = "amber_die"
+    fn exit(code: i32) = "amber_exit"
 }
 
 /// Every kind of thread the program starts.
 pub enum Work {
     Probe { probe: Probe }
+    /// The forwarder of one session watcher.
+    Watcher { args: amber.watchers.ForwardArgs }
+    /// The accept loop.
+    Accept { args: amber.daemon.AcceptArgs }
+    /// One session of the boot restore.
+    Restore { args: amber.manager.RestoreArgs }
+    /// The pause guard.
+    Guard { args: amber.pause_guard.GuardArgs }
+    /// What watches each pane's memory.
+    PaneWatch { args: amber.memory_guard.PaneWatchArgs }
+    /// The writer of the memory history.
+    MemoryHistory { job: amber.memory_history.HistoryJob }
+    /// The memory guardian.
+    Guardian { args: amber.memory_guardian.GuardianArgs }
+    /// The five-minute task history.
+    TaskRecorder { args: amber.pane_tasks.RecorderArgs }
+    /// One slow process lookup.
+    TaskLookup { args: amber.pane_tasks.LookupArgs }
+    /// The thread that owns every pty.
+    Pty { args: amber.pty.PtyArgs }
+    /// The periodic snapshot.
+    SnapshotTimer { args: amber.TimerArgs }
+    /// One of a client connection's threads.
+    Conn { job: amber.daemon.ConnJob }
+    /// The agent quota poller.
+    Usage { args: amber.usage.UsageArgs }
+    /// The run-state reporter of `amber run`.
+    RunState { args: amber.supervisor.ReporterArgs }
 }
 
-fn dispatch(move work: Work, scope: Scope) -> u32 needs { std.sys.Stdio, std.sys.Fs, std.sys.Threads, std.sys.Clock, Native } {
+// Every service a worker may `need`. Nothing further down can provide one.
+fn dispatch(move work: Work, scope: Scope) -> u32 needs {
+    std.sys.Unix, std.sys.Poll,
+    pty.PtySys, std.sys.Fs, std.sys.Threads, std.sys.Clock, std.sys.Net, std.sys.Env, std.sys.Process, std.sys.ProcSys,
+    std.sys.Random, std.sys.Stdio, std.os.Libc, std.os.FdAtSys, amber.cgroup.Sys, amber.host.Native, amber.memory_guard.Guard, amber.supervisor.Sys,
+} {
     match move work {
         Work.Probe { probe } => run_probe(move probe, scope),
+        Work.Watcher { args } => amber.watchers.watcher_main(move args, scope),
+        Work.Accept { args } => {
+            // The listener goes when the thread does.
+            scope.own(args.listener)
+            amber.daemon.accept_main(move args)
+        }
+        Work.Conn { job } => amber.daemon.conn_main(move job, scope),
+        Work.Guard { args } => amber.pause_guard.guard_main(move args, scope),
+        Work.PaneWatch { args } => amber.memory_guard.pane_watch_main(move args, scope),
+        Work.MemoryHistory { job } => amber.memory_guard.history_main(move job, scope),
+        Work.Guardian { args } => amber.memory_guardian.guardian_main(move args, scope),
+        Work.TaskRecorder { args } => amber.pane_tasks.recorder_main(move args, scope),
+        Work.TaskLookup { args } => amber.pane_tasks.lookup_main(move args, scope),
+        Work.Pty { args } => amber.pty.pty_main(move args, scope),
+        Work.SnapshotTimer { args } => amber.timer_main(move args),
+        Work.Restore { args } => amber.manager.restore_main(move args, scope),
+        Work.Usage { args } => amber.usage.usage_main(move args, scope),
+        Work.RunState { args } => amber.supervisor.reporter_main(move args, scope),
     }
 }
 
 /// Releases what a job holds when its thread could not be started.
-fn discard(move work: Work) {
+// What a work item that never ran may have to release.
+fn discard(move work: Work) needs { std.os.Libc, std.sys.Fs, amber.host.Native } {
     match move work {
         Work.Probe { probe } => discard_probe(move probe),
+        Work.Watcher { args } => amber.watchers.watcher_discard(move args),
+        Work.Accept { args } => amber.daemon.accept_discard(move args),
+        Work.Conn { job } => amber.daemon.conn_discard(move job),
+        Work.Guard { args } => amber.pause_guard.guard_discard(move args),
+        Work.PaneWatch { args } => amber.memory_guard.pane_watch_discard(move args),
+        Work.MemoryHistory { job } => amber.memory_guard.history_discard(move job),
+        Work.Guardian { args } => amber.memory_guardian.guardian_discard(move args),
+        Work.TaskRecorder { args } => amber.pane_tasks.recorder_discard(move args),
+        Work.TaskLookup { args } => amber.pane_tasks.lookup_discard(move args),
+        Work.Pty { args } => amber.pty.pty_discard(move args),
+        Work.SnapshotTimer { args } => amber.timer_discard(move args),
+        Work.Restore { args } => amber.manager.restore_discard(move args),
+        Work.Usage { args } => amber.usage.usage_discard(move args),
+        Work.RunState { args } => amber.supervisor.reporter_discard(move args),
     }
 }
 
@@ -89,16 +156,24 @@ pub fn Scope.close(s: Scope, fd: i32) needs { Native } {
     }
 }
 
-// `box_new` traps only when the runtime's table of boxes is full. The program
-// can't go on then.
 fn Scope.open(move fds: Vec<i32>) -> Scope {
+    let opened: Option<Scope> = Scope.try_open(move fds)
+    assert opened is .Some(_)
+    opened ?? Scope { fds: 0u64 }
+}
+
+/// `None` when the runtime's table of boxes is full.
+fn Scope.try_open(move fds: Vec<i32>) -> Option<Scope> {
     let once: Vec<i32> = []
     for fd in fds {
         if !once.contains(fd) {
             once.push(fd)
         }
     }
-    Scope { fds: std.hot.box_new_shared(move once) }
+    match std.hot.try_box_new_shared(move once) {
+        .Ok(id) => .Some(Scope { fds: id }),
+        .Err(_) => .None,
+    }
 }
 
 fn Scope.end(s: Scope) needs { Native } {
@@ -129,6 +204,12 @@ pub struct Ended {
     pub outcome: Outcome
 }
 
+/// What a new thread is handed: the box its `Spawned` is in.
+struct Start {
+    name: str
+    job: u64
+}
+
 struct Spawned {
     name: str
     scope: Scope
@@ -137,57 +218,113 @@ struct Spawned {
 
 /// Starts `work` on its own thread. `fds` become the worker's: they are closed
 /// when it has ended and been joined, or here if it can't be started.
-pub fn spawn(name: str, move work: Work, move fds: Vec<i32>) -> Worker needs { std.sys.Threads, Native } fails { amber.Error } {
-    let scope: Scope = Scope.open(move fds)
-    let options: std.sys.Thread.Options = std.sys.Thread.Options { name: .Some(name.clone()) }
-    let job: Spawned = Spawned { name: name.clone(), scope, work: move work }
-    match std.sys.Thread.spawn(move job, options, { move j => thread_main(move j) }) {
-        .Ok(thread) => Worker { name: name.clone(), thread: keep(move thread), scope },
-        .Err(e) => {
-            let std.sys.Thread.SpawnError { arg, error } = move e
-            let Spawned { name: unused, scope: same, work: unstarted } = move arg
+///
+/// The runtime's table of boxes holds 65,535, and a client decides how many
+/// threads there are (one per `DumpBacklog`). So every box a thread needs is
+/// taken here, before it starts, and a full table refuses this one thread.
+pub fn spawn(name: str, move work: Work, move fds: Vec<i32>) -> Worker needs { std.sys.Threads, std.os.Libc, std.sys.Fs, Native } fails { amber.Error } {
+    let listed: Vec<i32> = fds.clone()
+    let scope: Scope = match Scope.try_open(move fds) {
+        .Some(opened) => opened,
+        .None => {
+            discard(move work)
+            for fd in listed {
+                Native.close(fd)
+            }
+            fail refused(name, "no room for its descriptors")
+        }
+    }
+    // Filled once the thread is there.
+    let handle: u64 = match new_handle() {
+        .Some(id) => id,
+        .None => {
+            discard(move work)
+            scope.end()
+            fail refused(name, "no room for its handle")
+        }
+    }
+    let job: u64 = match std.hot.try_box_new_shared(Spawned { name: name.clone(), scope, work: move work }) {
+        .Ok(id) => id,
+        .Err(back) => {
+            let Spawned { name: unused, scope: same, work: unstarted } = move back
             discard(move unstarted)
             scope.end()
-            fail amber.Error { message: "cannot start worker thread $name: $error" }
+            drop_handle(handle)
+            fail refused(name, "no room for its job")
+        }
+    }
+    let options: std.sys.Thread.Options = std.sys.Thread.Options { name: .Some(name.clone()) }
+    match std.sys.Thread.spawn(Start { name: name.clone(), job }, options, { move s => thread_main(move s) }) {
+        .Ok(thread) => {
+            keep(handle, move thread)
+            Worker { name: name.clone(), thread: handle, scope }
+        }
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            let Start { name: unused, job: unstarted } = move arg
+            if std.hot.try_box_into_inner<Spawned>(unstarted) is .Some(spawned) {
+                let Spawned { name: unread, scope: same, work: left } = move spawned
+                discard(move left)
+            }
+            scope.end()
+            drop_handle(handle)
+            fail refused(name, "$error")
         }
     }
 }
 
-// A linear value can't use `box_new`: these two take back what did not fit into
-// the runtime's table of boxes, and then end the program.
-fn keep(move thread: std.sys.Thread<u64>) -> u64 needs { Native } {
-    match std.hot.try_box_new_shared(move thread) {
-        .Ok(id) => id,
+fn refused(name: str, why: str) -> amber.Error {
+    amber.Error { message: "cannot start worker thread $name: $why" }
+}
+
+/// An empty box for one thread's handle. `None` when the table is full.
+fn new_handle() -> Option<u64> {
+    match std.hot.try_box_new_shared(Vec.new_linear<std.sys.Thread<u64>>()) {
+        .Ok(id) => .Some(id),
         .Err(back) => {
-            die("no room for a worker thread handle")
-            let _: u64 = std.sys.Thread.join(move back)
-            0u64
+            back.drain_with { move thread => let _ = std.sys.Thread.join(move thread) }
+            .None
         }
     }
+}
+
+fn drop_handle(handle: u64) {
+    if std.hot.try_box_into_inner<Vec<std.sys.Thread<u64>>>(handle) is .Some(empty) {
+        empty.drain_with { move thread => let _ = std.sys.Thread.join(move thread) }
+    }
+}
+
+// A closure can't move a value it captured, so the thread goes in by a list.
+fn keep(handle: u64, move thread: std.sys.Thread<u64>) needs { Native } {
+    let carried: Vec<std.sys.Thread<u64>> = Vec.new_linear<std.sys.Thread<u64>>()
+    carried.push_linear(move thread)
+    let found: Option<()> = std.hot.try_with_box_mut<Vec<std.sys.Thread<u64>>, ()>(handle, { mut held =>
+        while !carried.is_empty() {
+            let taken: Result<std.sys.Thread<u64>, std.NotFound> = try carried.pop()
+            match move taken {
+                .Ok(one) => held.push_linear(move one),
+                .Err(_) => break,
+            }
+        }
+    })
+    if found is .None {
+        die("a worker thread handle is missing")
+    }
+    carried.drain_with { move left => let _ = std.sys.Thread.join(move left) }
 }
 
 /// The thread. Its answer is `trap code << 32 | status`.
-fn thread_main(move job: Spawned) -> u64 needs { Native } {
-    let name: Vec<u8> = std.bytes.of_str(job.name)
-    match std.hot.try_box_new(move job) {
-        .Ok(id) => {
-            let status: u32 = 0u32
-            let code: u32 = Native.contain(id, name, mut status)
-            (code.to_u64() << 32u64) | status.to_u64()
-        }
-        .Err(back) => {
-            die("no room for a worker's job")
-            let Spawned { name: unused, scope, work } = move back
-            discard(move work)
-            0u64
-        }
-    }
+fn thread_main(move start: Start) -> u64 needs { Native } {
+    let Start { name, job } = move start
+    let status: u32 = 0u32
+    let code: u32 = Native.contain(job, std.bytes.of_str(name).view_of(), mut status)
+    (code.to_u64() << 32u64) | status.to_u64()
 }
 
 /// The body of a worker thread, called by `amber_contain` on that thread.
 @export("amber_work")
 pub fn amber_work(job: u64) -> i32 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys, amber.memory_guard.Guard, amber.supervisor.Sys } {
         provide { std.sys.Threads.Live, Native } {
             match std.hot.try_box_into_inner<Spawned>(job) {
                 .Some(spawned) => {
@@ -209,8 +346,12 @@ pub fn amber_work(job: u64) -> i32 {
 @export("amber_join_thread")
 pub fn amber_join_thread(thread: u64) -> u64 {
     provide { Native } {
-        match std.hot.try_box_into_inner<std.sys.Thread<u64>>(thread) {
-            .Some(handle) => 1u64 + std.sys.Thread.join(move handle),
+        match std.hot.try_box_into_inner<Vec<std.sys.Thread<u64>>>(thread) {
+            .Some(held) => {
+                let answer: u64 = 0u64
+                held.drain_with { move handle => answer = std.sys.Thread.join(move handle) }
+                1u64 + answer
+            }
             .None => {
                 die("worker thread joined twice")
                 1u64
@@ -222,7 +363,9 @@ pub fn amber_join_thread(thread: u64) -> u64 {
 /// True once the worker has ended, normally or not, so that `join` won't block.
 /// Nothing reports a long-lived worker's end by itself: poll this.
 pub fn finished(w: Worker) -> bool {
-    std.hot.try_with_box<std.sys.Thread<u64>, bool>(w.thread, { t => std.sys.Thread.is_finished(t) }) ?? false
+    std.hot.try_with_box<Vec<std.sys.Thread<u64>>, bool>(w.thread, { held =>
+        !held.is_empty() && std.sys.Thread.is_finished(held.view_linear()[0u64])
+    }) ?? false
 }
 
 /// Waits for the worker, closes what it still had registered and says how it ended.
@@ -302,7 +445,7 @@ pub fn split_args(raw: [u8]) -> Vec<std.bytes.Bytes> {
 /// The program's entry, called by main.c. Answers 1 + the exit status.
 @export("amber_main")
 pub fn amber_main(args: [u8]) -> i32 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.cgroup.Sys, amber.memory_guard.Guard, amber.supervisor.Sys } {
         provide { std.sys.Threads.Live, Native } {
             1i32 + amber.run(split_args(args)).to_i32()
         }

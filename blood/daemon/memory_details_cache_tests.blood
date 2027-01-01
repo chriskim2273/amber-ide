@@ -1,0 +1,139 @@
+namespace amber.memory_details
+
+/// A live pane running `sleep`, and what owns it.
+priv linear struct Sleeper {
+    rig: amber.manager.Rig
+    manager: std.sync.Shared<amber.manager.SessionManager>
+    session: std.sync.Shared<amber.pty.PtySession>
+    pid: u32
+    incarnation: u64
+}
+
+priv fn Sleeper.new() -> Sleeper needs { pty.PtySys, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Threads, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc, amber.host.Native, amber.cgroup.Sys } {
+    let rig = amber.manager.Rig.start()
+    let owned = rig.manager("exec sleep 30")
+    assert owned.make("md-sleep", rig.dir(), amber.state.SessionKind.Shell)
+    let found: Option<std.sync.Shared<amber.pty.PtySession>> = owned.session("md-sleep")
+    let .Some(session) = move found else { assert false }
+    let pid: Option<u32> = std.sync.Shared.with(session, { s => s.pid() })
+    let .Some(child) = pid else { assert false }
+    let incarnation: u64 = std.sync.Shared.with(session, { s => s.scrollback_epoch() })
+    Sleeper { rig: move rig, manager: std.sync.Shared.new(move owned), session: move session, pid: child, incarnation }
+}
+
+priv fn Sleeper.finish(move s: Sleeper) needs { std.sys.Fs, std.os.Libc, amber.host.Native } {
+    let Sleeper { rig, manager, session, pid, incarnation } = move s
+    amber.pty.PtySession.release(move session)
+    amber.manager.SessionManager.release(move manager)
+    rig.finish()
+}
+
+priv fn Sleeper.key(s: Sleeper, name: str) -> ObservationKey needs { std.sys.Fs, std.os.Libc } {
+    ObservationKey {
+        name: name.clone(),
+        slot: 0,
+        incarnation: s.incarnation,
+        pid: .Some(s.pid),
+        pid_start_time: amber.procinfo.process_start_time(s.pid),
+    }
+}
+
+priv fn listed(session: view std.sync.Shared<amber.pty.PtySession>, move key: ObservationKey) -> Vec<LiveSession> {
+    let sessions: Vec<LiveSession> = Vec.new_linear()
+    sessions.push_linear(LiveSession { key: move key, session: session.share() })
+    move sessions
+}
+
+/// `collect_cached` where exactly `current` is still live.
+priv fn collect_with(cache: Cache, owner: str, move sessions: Vec<LiveSession>, current: ObservationKey) -> amber.proto.MemoryDetailsReport needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.os.FdAtSys } {
+    let cgroups = amber.cgroup.CgroupManager.disabled()
+    collect_cached(cache, owner, cgroups, move sessions, { key => same_observation(key, current) })
+}
+
+test "collect_cached_revalidates_identity_within_ttl" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live } {
+        let sleeper = Sleeper.new()
+        let cache = Cache.new()
+        let owner = "amber-memory-details-identity-test"
+        let key1 = sleeper.key("md-identity")
+
+        let first = collect_with(cache, owner, listed(sleeper.session, copy_key(key1)), key1)
+        assert first.sessions.len() == 1
+        assert first.sessions[0].rss_kib.is_some() // fallback RSS of the live sleep
+
+        // Recreation within the TTL: same name/slot/pid, new incarnation. The
+        // hit keeps the sample's age, yet reports unknown.
+        let key2 = copy_key(key1)
+        key2.incarnation += 1
+        let second = collect_with(cache, owner, listed(sleeper.session, copy_key(key2)), key2)
+        assert second.sampled_at_ms == first.sampled_at_ms
+        assert second.sessions.len() == 1
+        assert second.sessions[0].name == "md-identity"
+        let stamped = second.sessions[0].incarnation
+        let .Some(epoch) = stamped else { assert false }
+        assert epoch.value == key2.incarnation
+        assert second.sessions[0].rss_kib.is_none()
+        assert second.sessions[0].source == amber.proto.MEMORY_SOURCE_UNAVAILABLE
+        assert second.charged_kib.is_none()
+        assert second.partial
+
+        // Rename within the TTL: same incarnation, new name.
+        let key3 = copy_key(key1)
+        key3.name = "md-identity-renamed"
+        let third = collect_with(cache, owner, listed(sleeper.session, copy_key(key3)), key3)
+        assert third.sampled_at_ms == first.sampled_at_ms
+        assert third.sessions[0].name == "md-identity-renamed"
+        assert third.sessions[0].rss_kib.is_none()
+        assert third.charged_kib.is_none()
+
+        // Kill within the TTL: no sessions, nothing zero-filled.
+        let nobody: Vec<LiveSession> = Vec.new_linear()
+        let fourth = collect_with(cache, owner, move nobody, key3)
+        assert fourth.sessions.is_empty()
+        assert fourth.sessions_total == 0
+        assert fourth.charged_kib.is_none()
+        assert fourth.source == amber.proto.MEMORY_SOURCE_UNAVAILABLE
+        cache.release()
+        sleeper.finish()
+    }
+}
+
+priv fn slow_request(cache: view std.sync.Shared<Cache>, move sessions: Vec<LiveSession>) -> amber.proto.MemoryDetailsReport needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.os.FdAtSys } {
+    let pending = move sessions
+    let report = std.sync.Shared.with(cache, { c =>
+        let cgroups = amber.cgroup.CgroupManager.disabled()
+        collect_cached(c, "amber-memory-details-concurrent-test", cgroups, std.mem.replace(mut pending, Vec.new_linear()), { _key =>
+            std.time.sleep(std.time.millis(300i64))
+            true
+        })
+    })
+    Vec.drain_with(move pending) { move never => never.release() }
+    move report
+}
+
+test "collect_cached_simultaneous_requests_coalesce_to_one_sample" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let sleeper = Sleeper.new()
+        let cache = std.sync.Shared.new(Cache.new())
+        let key_a = sleeper.key("md-concurrent-a")
+        let key_b = sleeper.key("md-concurrent-b")
+        let session_a = sleeper.session.share()
+        let session_b = sleeper.session.share()
+        scope {
+            let first = fork { slow_request(cache, listed(session_a, copy_key(key_a))) }
+            let b = slow_request(cache, listed(session_b, copy_key(key_b)))
+            let a = std.tasks.Task.join_ok(move first)
+            // Simultaneous requests share the one collected sample.
+            assert a.sampled_at_ms == b.sampled_at_ms
+            // Exactly one caller collected; the other coalesced onto the cache
+            // and revalidated its differing identity to unknown.
+            let measured: u64 = (if a.sessions[0].rss_kib.is_some() { 1u64 } else { 0u64 }) + (if b.sessions[0].rss_kib.is_some() { 1u64 } else { 0u64 })
+            assert measured == 1
+            assert a.partial && b.partial
+        }
+        amber.pty.PtySession.release(move session_a)
+        amber.pty.PtySession.release(move session_b)
+        std.sync.Shared.release_with(move cache, { move c => c.release() })
+        sleeper.finish()
+    }
+}

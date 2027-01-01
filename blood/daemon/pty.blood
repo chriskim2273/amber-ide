@@ -1,0 +1,358 @@
+//! One live session: its pty, scrollback ring, subscribers and input queue.
+//!
+//! One `pty` thread owns every `pty.Pty` (pty_loop.blood). A `PtySession` is the
+//! shared half: what other threads read and change under its locks, and a
+//! channel to that thread. Lock order: ring > modes > subs; paused > run_state;
+//! input.
+namespace amber.pty
+
+/// Reads of one pane, and the largest slice appended to a batch at once.
+const READ_BYTES: u64 = 8192
+/// Queued output chunks per subscriber before the pty is backpressured.
+const SUBSCRIBER_QUEUE_DEPTH: u64 = 8
+
+/// The handle of the `pty` thread. The last one released stops it: children
+/// still alive then are killed (the daemon itself never gets that far).
+pub linear struct PtyHost {
+    priv shared: std.sync.Shared<Host>
+}
+
+struct Host {
+    adds: std.sync.Sink<NewPane>
+    commands: std.sync.Sink<Command>
+    waker: std.sys.Waker
+    next_id: std.sync.Atomic<u64>
+    budget: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+pub fn PtyHost.start(started: view std.sync.Sink<amber.crew.Started>) -> PtyHost needs { std.sys.Threads, std.sys.Poll, std.sys.Fs, std.os.Libc, amber.host.Native } fails { amber.Error } {
+    let poller: std.sys.Poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => {
+        fail amber.Error { message: "cannot create the pty poller" }
+    } }
+    let waker: std.sys.Waker = poller.waker(std.sys.Token { raw: WAKE_TOKEN }) catch { std.sys.IoError { .. } => {
+        let closed: Result<(), std.sys.IoError> = try std.sys.Poll.close(mut poller)
+    let _ = closed.is_ok()
+        fail amber.Error { message: "cannot create the pty waker" }
+    } }
+    let adds: std.sync.Channel<NewPane> = std.sync.Channel.unbounded()
+    let add_sink: std.sync.Sink<NewPane> = adds.sink()
+    let commands: std.sync.Channel<Command> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<Command> = commands.sink()
+    let args: PtyArgs = PtyArgs { poller: poller, adds: adds, commands: commands }
+    let worker: Result<amber.host.Worker, amber.Error> = try amber.host.spawn("pty", amber.host.Work.Pty { args: args }, [])
+    match move worker {
+        .Ok(w) => {
+            // A refused send would mean main is gone: nothing is left to tell.
+            let _ = std.sync.Sink.try_send(started, amber.crew.Started { worker: w, on_trap: .Die })
+        },
+        .Err(e) => {
+            std.sync.Sink.release(move add_sink)
+            std.sync.Sink.release(move sink)
+            waker.release()
+            fail e
+        },
+    }
+    let budget: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0)
+    PtyHost { shared: std.sync.Shared.new(Host { adds: add_sink, commands: sink, waker: waker, next_id: std.sync.Atomic.new(1), budget: budget }) }
+}
+
+pub fn PtyHost.share(h: PtyHost) -> PtyHost {
+    PtyHost { shared: std.sync.Shared.share(h.shared) }
+}
+
+pub fn PtyHost.release(move h: PtyHost) {
+    let PtyHost { shared } = move h
+    std.sync.Shared.release_with(move shared, { move host => release_host(move host) })
+}
+
+/// A paused pane: why, and the job that can be stopped to end it.
+pub struct Pause {
+    pub info: amber.proto.PauseInfo
+    pub job: Option<amber.pane_jobs.JobTree>
+}
+
+linear struct Subscriber {
+    id: u64
+    sink: std.sync.Sink<Vec<u8>>
+}
+
+linear struct Subscribers {
+    list: Vec<Subscriber>
+    /// Set once the stream has ended. Nobody would clear a sender registered
+    /// later, so a late subscriber gets a closed channel.
+    done: bool
+    next_id: u64
+}
+
+linear struct Activity {
+    watchers: std.sync.Shared<amber.watchers.Watchers>
+    name: str
+}
+
+pub struct PtySession {
+    /// Rust's `suspend_transition`: the guardian's last check and the suspend
+    /// claim happen under it, and so does the last-output stamp.
+    pub transition: std.sync.Mutex<u8>
+    /// Set exactly while the pane's processes are paused for lack of memory.
+    pub paused: std.sync.Mutex<Option<Pause>>
+    priv id: u64
+    priv pid: u32
+    /// A second descriptor of the master, for `resize` and `size` on the
+    /// caller's thread.
+    priv master: i32
+    priv ring: std.sync.Mutex<amber.ring.Ring>
+    /// The application's live private modes, fed the same bytes as `ring`. The
+    /// ring is capped; this never evicts, so a cold client can be put back into
+    /// the modes the application is in.
+    priv modes: std.sync.Mutex<amber.modes.TerminalModes>
+    priv subs: std.sync.Mutex<Subscribers>
+    priv input: std.sync.Mutex<amber.input_queue.InputQueue>
+    priv activity: std.sync.Mutex<Vec<Activity>>
+    priv commands: std.sync.Sink<Command>
+    priv waker: std.sys.Waker
+    /// A `Drained` command is on its way.
+    priv drain_sent: std.sync.Atomic<bool>
+    /// 0 while the child runs, else its exit code + 1.
+    priv exit: std.sync.Atomic<u64>
+    /// Set after the output has ended or the bounded grace has closed the
+    /// subscriptions. `wait_for_exit` waits for this.
+    priv torn_down: std.sync.WaitFlag
+    priv run_state: std.sync.Mutex<Option<str>>
+    priv run_state_seq: std.sync.Atomic<u64>
+    priv suspend_origin: std.sync.Atomic<u32>
+    /// The user wants a paused pane to go on; the guard hasn't seen it yet.
+    priv continued: std.sync.Atomic<bool>
+    priv last_user_ms: std.sync.Atomic<u64>
+    /// Exact time of the last output: the memory guardian relies on it for its
+    /// final suspend check, so it is never rate-limited.
+    priv last_output_ms: std.sync.Atomic<u64>
+    priv memory_suspend_started_ms: std.sync.Atomic<u64>
+    /// A renamed, parked supervisor has not yet said its signal handlers are
+    /// installed. Resume requests wait rather than risk SIGUSR2's default.
+    priv initial_suspend_ready: std.sync.Atomic<bool>
+    priv pending_resume: std.sync.Atomic<bool>
+}
+
+fn pack_size(rows: u16, cols: u16) -> u32 {
+    (rows.to_u32() << 16u32) | cols.to_u32()
+}
+
+fn release_sub(move s: Subscriber) {
+    let Subscriber { id, sink } = move s
+    let _ = id
+    std.sync.Sink.release(move sink)
+}
+
+fn release_activity(move a: Activity) {
+    let Activity { watchers, name } = move a
+    let _ = name
+    amber.watchers.Watchers.release(move watchers)
+}
+
+fn failed(what: str, code: i32) -> amber.Error {
+    let text: str = std.os.Errno { code: code }.message()
+    amber.Error { message: "$what: $text (os error $code)" }
+}
+
+/// Spawn `spec` in a fresh pty of `rows`x`cols`, keeping at most `cap` bytes
+/// of scrollback. Forks on the calling thread; the `pty` thread then owns it.
+pub fn PtySession.spawn(host: PtyHost, move spec: SpawnSpec, rows: u16, cols: u16, cap: u64) -> std.sync.Shared<PtySession> needs { pty.PtySys, std.os.Libc, amber.host.Native } fails { amber.Error } {
+    PtySession.spawn_seeded(host, move spec, rows, cols, cap, [])?
+}
+
+/// `spawn` with saved history already in the ring. It goes in before the `pty`
+/// thread can read the child, so new output can only follow it.
+pub fn PtySession.spawn_seeded(host: PtyHost, move spec: SpawnSpec, rows: u16, cols: u16, cap: u64, history: [u8]) -> std.sync.Shared<PtySession> needs { pty.PtySys, std.os.Libc, amber.host.Native } fails { amber.Error } {
+    let SpawnSpec { program, args, env, cwd } = move spec
+    let options: pty.SpawnOptions = pty.SpawnOptions { cwd: cwd ?? "", env: env, size: pty.WinSize { rows: rows, cols: cols } }
+    let child: pty.Pty = pty.Pty.spawn(program, args.view_of(), options) catch { std.os.Errno { code } => {
+        fail failed("cannot start $program", code)
+    } }
+    let fd: i32 = child.fd()
+    let pid: u32 = child.pid()
+    let nonblocking: Result<(), std.os.Errno> = try std.os.fcntl_nonblocking(fd, true)
+    let master: i32 = pty.PtySys.dup(fd)
+    if !(nonblocking is .Ok(_)) || master < 0 {
+        child.kill_and_close()
+        if master >= 0 {
+            std.os.close_quiet(std.os.from_raw(master))
+        }
+        fail amber.Error { message: "cannot set up the pty of $program" }
+    }
+    let now: u64 = std.num.max(pty.PtySys.now_ms(), 1)
+    let shared: std.sync.Shared<Host> = std.sync.Shared.share(host.shared)
+    let parts: (u64, std.sync.Sink<Command>, std.sys.Waker, std.sync.Shared<std.sync.Atomic<u64>>) = std.sync.Shared.with(shared, { h =>
+        (h.next_id.fetch_add(1, std.sync.Ordering.SeqCst), h.commands.share(), h.waker.share(), std.sync.Shared.share(h.budget))
+    })
+    let adds: std.sync.Sink<NewPane> = std.sync.Shared.with(shared, { h => h.adds.share() })
+    std.sync.Shared.release_with(move shared, { move h => release_host(move h) })
+    let (id, commands, waker, budget) = move parts
+    let session: std.sync.Shared<PtySession> = std.sync.Shared.new(PtySession {
+        transition: std.sync.Mutex.new(0u8),
+        paused: std.sync.Mutex.new(Option<Pause>.None),
+        id: id,
+        pid: pid,
+        master: master,
+        ring: std.sync.Mutex.new(amber.ring.Ring.new(cap)),
+        modes: std.sync.Mutex.new(amber.modes.TerminalModes.new()),
+        subs: std.sync.Mutex.new(Subscribers { list: Vec.new_linear(), done: false, next_id: 0 }),
+        input: std.sync.Mutex.new(amber.input_queue.InputQueue.new(budget)),
+        activity: std.sync.Mutex.new(Vec.new_linear<Activity>()),
+        commands: commands,
+        waker: waker,
+        drain_sent: std.sync.Atomic.new(false),
+        exit: std.sync.Atomic.new(0u64),
+        torn_down: std.sync.WaitFlag.new(),
+        run_state: std.sync.Mutex.new(Option<str>.None),
+        run_state_seq: std.sync.Atomic.new(0u64),
+        suspend_origin: std.sync.Atomic.new(0u32),
+        continued: std.sync.Atomic.new(false),
+        last_user_ms: std.sync.Atomic.new(now),
+        last_output_ms: std.sync.Atomic.new(0u64),
+        memory_suspend_started_ms: std.sync.Atomic.new(0u64),
+        initial_suspend_ready: std.sync.Atomic.new(true),
+        pending_resume: std.sync.Atomic.new(false),
+    })
+    std.sync.Shared.with(session, { s => s.preload(history) })
+    let held: std.sync.Shared<PtySession> = std.sync.Shared.share(session)
+    let sent: Result<(), std.sync.SendError<NewPane>> = adds.try_send(NewPane { session: held, child: child })
+    std.sync.Sink.release(move adds)
+    match move sent {
+        .Ok(_) => std.sync.Shared.with(session, { s => s.waker.wake() }),
+        .Err(e) => {
+            match move e {
+                .Closed { item } => discard_new(move item),
+                .Full { item } => discard_new(move item),
+            }
+            PtySession.release(move session)
+            fail amber.Error { message: "the pty thread is gone" }
+        },
+    }
+    session
+}
+
+fn release_host(move h: Host) {
+    let Host { adds, commands, waker, next_id, budget } = move h
+    let _ = next_id
+    std.sync.Sink.release(move adds)
+    discard_sent(commands.try_send(.Stop))
+    waker.wake()
+    std.sync.Sink.release(move commands)
+    waker.release()
+    std.sync.Shared.release_atomic(move budget)
+}
+
+/// Queue a command and wake the thread. Call with no session lock held. Answers
+/// the command if the thread is gone.
+fn PtySession.send(s: PtySession, move command: Command) -> Option<Command> {
+    let sent: Result<(), std.sync.SendError<Command>> = s.commands.try_send(move command)
+    match move sent {
+        .Ok(_) => {
+            s.waker.wake()
+            .None
+        },
+        .Err(e) => match move e {
+            .Closed { item } => .Some(item),
+            .Full { item } => .Some(item),
+        },
+    }
+}
+
+pub fn PtySession.release(move s: std.sync.Shared<PtySession>) needs { std.os.Libc } {
+    // The thread drops a finished pane once it holds the last handle; tell it.
+    let (id, commands, waker) = std.sync.Shared.with(s, { v => (v.id, v.commands.share(), v.waker.share()) })
+    std.sync.Shared.release_with(move s, { move session => drop_session(move session) })
+    discard_sent(commands.try_send(Command.Released { id: id }))
+    waker.wake()
+    std.sync.Sink.release(move commands)
+    waker.release()
+}
+
+fn drop_session(move s: PtySession) needs { std.os.Libc } {
+    let PtySession {
+        transition, paused, id, pid, master, ring, modes, subs, input, activity, commands, waker,
+        drain_sent, exit, torn_down, run_state, run_state_seq, suspend_origin, continued, last_user_ms,
+        last_output_ms, memory_suspend_started_ms, initial_suspend_ready, pending_resume,
+    } = move s
+    let _ = id + pid.to_u64()
+    let _ = drain_sent.load(std.sync.Ordering.SeqCst) || continued.load(std.sync.Ordering.SeqCst) || initial_suspend_ready.load(std.sync.Ordering.SeqCst) || pending_resume.load(std.sync.Ordering.SeqCst)
+    let _ = exit.load(std.sync.Ordering.SeqCst) + run_state_seq.load(std.sync.Ordering.SeqCst) + last_user_ms.load(std.sync.Ordering.SeqCst) + last_output_ms.load(std.sync.Ordering.SeqCst) + memory_suspend_started_ms.load(std.sync.Ordering.SeqCst)
+    let _ = suspend_origin.load(std.sync.Ordering.SeqCst)
+    let _ = std.sync.Mutex.into_inner(move transition)
+    let _ = std.sync.Mutex.into_inner(move paused)
+    let _ = std.sync.Mutex.into_inner(move ring)
+    let _ = std.sync.Mutex.into_inner(move modes)
+    let Subscribers { list, done, next_id } = std.sync.Mutex.into_inner(move subs)
+    let _ = done || next_id > 0
+    list.drain_with { move sub => release_sub(move sub) }
+    std.sync.Mutex.into_inner(move input).release()
+    std.sync.Mutex.into_inner(move activity).drain_with { move a => release_activity(move a) }
+    let _ = std.sync.Mutex.into_inner(move run_state)
+    std.sync.Sink.release(move commands)
+    waker.release()
+    torn_down.close()
+    std.os.close_quiet(std.os.from_raw(master))
+}
+
+fn discard_sent(move sent: Result<(), std.sync.SendError<Command>>) {
+    match move sent {
+        .Ok(_) => {},
+        .Err(e) => match move e {
+            .Closed { item } => discard_command(move item),
+            .Full { item } => discard_command(move item),
+        },
+    }
+}
+
+/// A session that was never added: its descriptors stay behind.
+fn abandon_session(move s: PtySession) {
+    let PtySession {
+        transition, paused, id, pid, master, ring, modes, subs, input, activity, commands, waker,
+        drain_sent, exit, torn_down, run_state, run_state_seq, suspend_origin, continued, last_user_ms,
+        last_output_ms, memory_suspend_started_ms, initial_suspend_ready, pending_resume,
+    } = move s
+    let _ = id + pid.to_u64() + master.to_u64()
+    let _ = std.sync.Mutex.into_inner(move transition)
+    let _ = std.sync.Mutex.into_inner(move paused)
+    let _ = std.sync.Mutex.into_inner(move ring)
+    let _ = std.sync.Mutex.into_inner(move modes)
+    let Subscribers { list, done, next_id } = std.sync.Mutex.into_inner(move subs)
+    let _ = done || next_id > 0
+    list.drain_with { move sub => release_sub(move sub) }
+    std.sync.Mutex.into_inner(move input).release()
+    std.sync.Mutex.into_inner(move activity).drain_with { move a => release_activity(move a) }
+    let _ = std.sync.Mutex.into_inner(move run_state)
+    std.sync.Sink.release(move commands)
+    waker.release()
+    torn_down.close()
+    let _ = (drain_sent, exit, run_state_seq, suspend_origin, continued, last_user_ms)
+    let _ = (last_output_ms, memory_suspend_started_ms, initial_suspend_ready, pending_resume)
+}
+
+pub fn PtySession.id(s: PtySession) -> u64 {
+    s.id
+}
+
+/// The child's process id.
+pub fn PtySession.pid(s: PtySession) -> Option<u32> {
+    if s.pid == 0 { .None } else { .Some(s.pid) }
+}
+
+pub fn PtySession.exit_code(s: PtySession) -> Option<u32> {
+    let value: u64 = s.exit.load(std.sync.Ordering.SeqCst)
+    if value == 0 { .None } else { .Some((value - 1).to_u32()) }
+}
+
+pub fn PtySession.is_alive(s: PtySession) -> bool {
+    s.exit.load(std.sync.Ordering.SeqCst) == 0
+}
+
+/// Wait until the child's status is recorded and its subscriptions are closed.
+pub fn PtySession.wait_for_exit(s: PtySession, timeout_ms: u64) -> bool {
+    s.torn_down.wait_timeout(timeout_ms.saturating_mul(1000000))
+}
+
+/// A trap under one of its locks: the daemon can't go on.
+pub fn PtySession.poisoned(s: PtySession) -> bool {
+    std.sync.Mutex.is_poisoned(s.transition) || std.sync.Mutex.is_poisoned(s.paused) || std.sync.Mutex.is_poisoned(s.ring) || std.sync.Mutex.is_poisoned(s.modes) || std.sync.Mutex.is_poisoned(s.subs) || std.sync.Mutex.is_poisoned(s.input) || std.sync.Mutex.is_poisoned(s.run_state) || std.sync.Mutex.is_poisoned(s.activity)
+}

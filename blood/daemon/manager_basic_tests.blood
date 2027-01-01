@@ -1,0 +1,431 @@
+namespace amber.manager
+
+fn value(vars: [(str, str)], key: str) -> str {
+    for i in 0..vars.len() {
+        if vars[i].0 == key {
+            return vars[i].1.clone()
+        }
+    }
+    "<unset>"
+}
+
+test "terminal_env_advertises_kitty_graphics_without_claiming_to_be_kitty" {
+    let env: Vec<(str, str)> = terminal_env(7u32)
+    assert value(env.view_of(), "TERM") == "xterm-256color"
+    assert value(env.view_of(), "COLORTERM") == "truecolor"
+    assert value(env.view_of(), "TERM_PROGRAM") == "amber"
+    assert value(env.view_of(), "KITTY_WINDOW_ID") == "7"
+}
+
+test "picks_display_env_from_a_manager_block" {
+    let block: str = "LANG=en_US.UTF-8\nDISPLAY=:1\nXAUTHORITY=\"/run/user/1000/.mutter-Xwaylandauth.ABC123\"\nWAYLAND_DISPLAY=\nPATH=/usr/bin\nnot-an-assignment\n"
+    let got: Vec<(str, str)> = pick_env(block, ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"])
+    assert got.len() == 2
+    assert got[0].0 == "DISPLAY" && got[0].1 == ":1"
+    assert got[1].0 == "XAUTHORITY" && got[1].1 == "/run/user/1000/.mutter-Xwaylandauth.ABC123"
+}
+
+test "login_path_ignores_what_the_startup_files_print" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        for startup in ["echo 'Welcome back!'", "trap 'echo goodbye' EXIT"] {
+            write_text_file(rig.path(".profile"), "PATH=/opt/tools:/usr/bin:/bin\n$startup\n")
+            let env: Vec<(str, str)> = [("HOME", rig.dir())]
+            assert login_path_from("sh", env.view_of()) == .Some("/opt/tools:/usr/bin:/bin")
+        }
+        rig.finish()
+    }
+}
+
+test "repair_deleted_exe_strips_suffix_when_path_reappears" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let real: str = rig.path("amber")
+        write_text_file(real, "stand-in binary")
+        assert repair_deleted_exe("$real (deleted)") == .Some(real.clone())
+        rig.finish()
+    }
+}
+
+test "repair_deleted_exe_none_when_path_never_comes_back" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        assert repair_deleted_exe("${rig.dir()}/amber (deleted)") == .None
+        rig.finish()
+    }
+}
+
+test "repair_deleted_exe_none_without_the_suffix" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        // A path that just does not exist must not read as a reinstalled one.
+        assert repair_deleted_exe(rig.path("amber")) == .None
+        rig.finish()
+    }
+}
+
+test "daemon_executable_uses_adjacent_cli_for_commands" {
+    assert command_executable_for("/d/amberd.exe") == "/d/amber.exe"
+    assert command_executable_for("/d/AMBERD.EXE") == "/d/amber.exe"
+    assert command_executable_for("/d/amber.exe") == "/d/amber.exe"
+}
+
+test "decide_resume_upgrades_immediately_on_detection" {
+    assert decide_resume(false, true, 0u32, 2u32) == (true, 0u32)
+    assert decide_resume(true, true, 1u32, 2u32) == (true, 0u32)
+}
+
+test "decide_resume_holds_through_one_transient_miss" {
+    assert decide_resume(true, false, 0u32, 2u32) == (true, 1u32)
+    assert decide_resume(true, false, 1u32, 2u32) == (false, 0u32)
+}
+
+test "decide_resume_stays_false_when_never_claude" {
+    assert decide_resume(false, false, 0u32, 2u32) == (false, 0u32)
+}
+
+fn branch_of(m: SessionManager, name: str) -> Option<str> needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let infos: Result<Vec<amber.proto.SessionInfo>, amber.Error> = try m.session_infos()
+    let list: Vec<amber.proto.SessionInfo> = match infos {
+        .Ok(v) => v.clone(),
+        .Err(_) => [],
+    }
+    for i in 0..list.len() {
+        if list[i].name == name {
+            return list[i].branch.clone()
+        }
+    }
+    .Some("<no such row>")
+}
+
+test "session_infos_reports_the_branch_of_each_session_cwd" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        let repo: str = rig.path("repo")
+        make_dir("$repo/.git")
+        write_text_file("$repo/.git/HEAD", "ref: refs/heads/feat/x\n")
+        let plain: str = rig.path("plain")
+        make_dir(plain)
+        assert m.make("amber-1-1-0-a", repo, .Shell)
+        assert m.make("amber-1-1-1-b", plain, .Shell)
+        assert branch_of(m, "amber-1-1-0-a") == .Some("feat/x")
+        assert branch_of(m, "amber-1-1-1-b") == .None
+        // A checkout rewrites HEAD; another length keeps the check independent
+        // of the file system's time stamps.
+        write_text_file("$repo/.git/HEAD", "ref: refs/heads/other\n")
+        assert branch_of(m, "amber-1-1-0-a") == .Some("other")
+        m.close()
+        rig.finish()
+    }
+}
+
+fn infos_of(m: SessionManager) -> Vec<amber.proto.SessionInfo> needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let infos: Result<Vec<amber.proto.SessionInfo>, amber.Error> = try m.session_infos()
+    match infos {
+        .Ok(v) => v.clone(),
+        .Err(_) => { assert false }
+    }
+}
+
+test "session_infos_projects_metadata_for_live_sessions" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        let shell_cwd: str = rig.path("shell-cwd")
+        make_dir(shell_cwd)
+        assert m.make("amber-1-1-0-a", shell_cwd, .Shell)
+        assert m.make("amber-1-1-1-b", rig.dir(), .Claude)
+        let infos: Vec<amber.proto.SessionInfo> = infos_of(m)
+        assert infos.len() == 2
+        assert infos[0].name == "amber-1-1-0-a" && infos[0].kind == "shell"
+        assert infos[0].cwd == shell_cwd && infos[0].alive
+        assert infos[1].kind == "claude"
+        m.close()
+        rig.finish()
+    }
+}
+
+test "create_rejects_names_that_escape_the_state_dir" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let root: str = rig.path("state")
+        make_dir(root)
+        let m: SessionManager = rig.manager_at(root, rig.script("s.sh", "sleep 60"))
+        for bad in ["../evil", "a/b", "/abs", "", ".", "..", "nul\0byte"] {
+            assert !m.make(bad, "/tmp", .Shell)
+        }
+        assert m.names().is_empty()
+        assert !path_exists(rig.path("evil.json"))
+        m.close()
+        rig.finish()
+    }
+}
+
+test "create_refuses_an_existing_name_and_leaves_the_live_session_alone" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        assert m.make("s1", "/tmp", .Shell)
+        let first: u64 = m.on_pane("s1", { p => p.id() })
+        assert !m.make("s1", "/tmp", .Shell)
+        assert m.on_pane("s1", { p => p.id() }) == first
+        assert m.names().len() == 1
+        m.close()
+        rig.finish()
+    }
+}
+
+fn closed_rows(m: SessionManager) -> Vec<amber.state.ClosedSession> needs { std.sys.Fs } {
+    let rows: Result<Vec<amber.state.ClosedSession>, amber.Error> = try m.store.list_closed()
+    match rows {
+        .Ok(v) => v.clone(),
+        .Err(_) => { assert false }
+    }
+}
+
+fn listed_rows(m: SessionManager) -> Vec<amber.proto.ClosedSessionInfo> needs { std.sys.Fs } {
+    let rows: Result<Vec<amber.proto.ClosedSessionInfo>, amber.Error> = try m.list_closed()
+    match rows {
+        .Ok(v) => v.clone(),
+        .Err(_) => { assert false }
+    }
+}
+
+fn removed(m: SessionManager, name: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, std.sys.Random, amber.cgroup.Sys } {
+    let done: Result<(), amber.Error> = try m.remove(name)
+    done is .Ok(_)
+}
+
+fn record(id: str, cwd: str, file: Option<str>, agent: Option<amber.state.SessionKind>) -> amber.state.ClaudeMeta {
+    amber.state.ClaudeMeta { session_id: id.clone(), cwd: cwd.clone(), updated: 1, session_file: file.clone(), agent_kind: agent }
+}
+
+fn archived(id: str, name: str, cwd: str, kind: amber.state.SessionKind, session_id: Option<str>) -> amber.state.ClosedSession {
+    amber.state.ClosedSession {
+        id: id.clone(),
+        closed_at: 10,
+        name: name.clone(),
+        cwd: cwd.clone(),
+        kind,
+        title: .Some("Kept"),
+        session_id: session_id.clone(),
+        session_file: .Some(std.path.join(cwd.clone(), "session.jsonl")),
+        agent_kind: if kind.is_agent() { .Some(kind) } else { .None },
+    }
+}
+
+fn archive(m: SessionManager, row: amber.state.ClosedSession) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let done: Result<(), amber.Error> = try m.store.archive_closed(row)
+    assert done is .Ok(_)
+}
+
+fn hex(pair: str) -> str {
+    let out: str = ""
+    for i in 0..16 {
+        out.push(pair)
+    }
+    move out
+}
+
+fn history_of(m: SessionManager, name: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let read: Result<Option<Vec<u8>>, amber.Error> = try m.store.read_scrollback(name)
+    match read {
+        .Ok(found) => match found {
+            .Some(b) => .Some(b.clone()),
+            .None => .None,
+        },
+        .Err(_) => { assert false }
+    }
+}
+
+fn put_history(m: SessionManager, name: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Process } {
+    let wrote: Result<(), amber.Error> = try m.store.write_scrollback(name, bytes)
+    assert wrote is .Ok(_)
+}
+
+fn filled(c: u8, n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.filled(n, c)
+    move v
+}
+
+test "remove_archives_the_resume_record_and_does_not_keep_scrollback_bytes" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let folder: str = rig.path("proj")
+        make_dir(folder)
+        let m: SessionManager = rig.quiet()
+        let name: str = "amber-1-1-0-pi"
+        m.put_meta(stored_meta(name, folder, .Pi, .Some("notes")))
+        let session_file: str = "$folder/session.jsonl"
+        write_text_file(session_file, "{}\n")
+        m.put_record(name, record("ses_keep", folder, .Some(session_file.clone()), .Some(.Pi)))
+        let junk: Vec<u8> = filled(90u8, 1000)
+        put_history(m, name, junk.view_of())
+        assert removed(m, name)
+        let read: Result<Option<amber.state.SessionMeta>, amber.Error> = try m.store.read_session(name)
+        assert read is .Ok(.None)
+        assert m.record_of(name).is_none()
+        assert history_of(m, name).is_none()
+        let closed: Vec<amber.state.ClosedSession> = closed_rows(m)
+        assert closed.len() == 1
+        assert closed[0].kind == .Pi && closed[0].cwd == folder
+        assert closed[0].title == .Some("notes")
+        assert closed[0].session_id == .Some("ses_keep")
+        assert closed[0].session_file == .Some(session_file.clone())
+        assert closed[0].agent_kind == .Some(.Pi)
+        let journal: str = file_text(rig.path("closed-sessions.json"))
+        assert !journal.is_empty()
+        assert !holds_bytes(std.bytes.of_str(journal).view_of(), junk.view_of())
+        let listed: Vec<amber.proto.ClosedSessionInfo> = listed_rows(m)
+        assert listed[0].resumable && listed[0].kind == "pi"
+        m.close()
+        rig.finish()
+    }
+}
+
+test "remove_of_a_shell_drops_a_stale_resume_id_and_an_unusable_agent_id" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let folder: str = rig.path("proj")
+        make_dir(folder)
+        let m: SessionManager = rig.quiet()
+        m.put_meta(stored_meta("amber-1-1-0-sh", folder, .Shell, .None))
+        m.put_record("amber-1-1-0-sh", record("stale", folder, .None, .Some(.Claude)))
+        assert removed(m, "amber-1-1-0-sh")
+        let shell: Vec<amber.state.ClosedSession> = closed_rows(m)
+        assert shell[0].kind == .Shell
+        assert shell[0].session_id.is_none() && shell[0].agent_kind.is_none()
+        m.put_meta(stored_meta("amber-1-1-1-pi", folder, .Pi, .None))
+        m.put_record("amber-1-1-1-pi", record("bad/id", folder, .None, .Some(.Pi)))
+        assert removed(m, "amber-1-1-1-pi")
+        let rows: Vec<amber.state.ClosedSession> = closed_rows(m)
+        let seen: u64 = 0
+        for i in 0..rows.len() {
+            if rows[i].name == "amber-1-1-1-pi" {
+                assert rows[i].session_id.is_none() && rows[i].agent_kind == .Some(.Pi)
+                seen = seen + 1
+            }
+        }
+        let listed: Vec<amber.proto.ClosedSessionInfo> = listed_rows(m)
+        for i in 0..listed.len() {
+            if listed[i].name == "amber-1-1-1-pi" {
+                assert !listed[i].resumable
+                seen = seen + 1
+            }
+        }
+        assert seen == 2
+        m.close()
+        rig.finish()
+    }
+}
+
+test "list_closed_hides_a_name_that_is_still_stored" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        m.put_meta(stored_meta("amber-1-1-0-live", "/tmp", .Shell, .None))
+        archive(m, archived(hex("aa"), "amber-1-1-0-live", "/tmp", .Shell, .None))
+        assert listed_rows(m).is_empty()
+        assert closed_rows(m).len() == 1
+        m.close()
+        rig.finish()
+    }
+}
+
+fn reopened(m: SessionManager, id: str, name: str) -> bool needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, amber.host.Native, amber.cgroup.Sys } {
+    let made: Result<std.sync.Shared<amber.pty.PtySession>, amber.Error> = try m.reopen_closed(id, name)
+    match move made {
+        .Ok(s) => {
+            amber.pty.PtySession.release(move s)
+            true
+        }
+        .Err(_) => false,
+    }
+}
+
+test "reopen_of_a_live_name_restores_the_archive_and_writes_no_seed" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let folder: str = rig.path("proj")
+        make_dir(folder)
+        let m: SessionManager = rig.quiet()
+        let id: str = hex("ab")
+        archive(m, archived(id, "amber-1-1-0-gone", folder, .Pi, .Some("ses_seed")))
+        m.put_meta(stored_meta("amber-1-1-1-live", folder, .Shell, .None))
+        assert !reopened(m, id, "amber-1-1-1-live")
+        let closed: Vec<amber.state.ClosedSession> = closed_rows(m)
+        assert closed.len() == 1
+        assert closed[0].id == id && closed[0].session_id == .Some("ses_seed")
+        assert m.record_of("amber-1-1-1-live").is_none()
+        m.close()
+        rig.finish()
+    }
+}
+
+test "reopen_shell_starts_a_new_process_in_the_saved_folder" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let folder: str = rig.path("work")
+        make_dir(folder)
+        let m: SessionManager = rig.manager("printf 'READY\\n'\nsleep 30")
+        let old: str = "amber-1-1-0-old"
+        m.put_meta(stored_meta(old, folder, .Shell, .Some("Kept")))
+        put_history(m, old, filled(90u8, 1000).view_of())
+        assert removed(m, old)
+        let id: str = closed_rows(m)[0].id.clone()
+        assert reopened(m, id, "amber-1-1-1-new")
+        m.await_output("amber-1-1-1-new", "READY")
+        let meta: amber.state.SessionMeta = m.meta_named("amber-1-1-1-new")
+        assert meta.cwd == folder && meta.title == .Some("Kept") && meta.kind == .Shell
+        assert closed_rows(m).is_empty()
+        let bytes: Vec<u8> = history_of(m, "amber-1-1-1-new") ?? []
+        assert !holds_bytes(bytes.view_of(), filled(90u8, 100).view_of())
+        m.close()
+        rig.finish()
+    }
+}
+
+test "reopen_spawn_failure_restores_the_archive_and_deletes_the_seed" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let folder: str = rig.path("work")
+        make_dir(folder)
+        let m: SessionManager = rig.attach(open_manager(rig.dir())).with_reopen_probe(rig.path("missing-probe"))
+        let id: str = hex("cd")
+        archive(m, archived(id, "amber-1-1-0-old", folder, .Pi, .Some("ses_probe")))
+        assert !reopened(m, id, "amber-1-1-2-new")
+        assert closed_rows(m)[0].id == id
+        assert m.record_of("amber-1-1-2-new").is_none()
+        assert !m.contains("amber-1-1-2-new")
+        m.close()
+        rig.finish()
+    }
+}
+
+test "reopen_probe_reads_the_resume_file_before_it_prints_ready" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let folder: str = rig.path("work")
+        make_dir(folder)
+        let shell: str = rig.script("probe.sh", "file=\"$$AMBER_STATE_DIR/claude/$$AMBER_SESSION.json\"\nif grep -q ses_probe \"$$file\"; then printf 'READY\\n'; else printf 'MISSING\\n'; fi\nsleep 30")
+        let m: SessionManager = rig.attach(open_manager(rig.dir())).with_reopen_probe(shell)
+        let id: str = hex("ef")
+        let row: amber.state.ClosedSession = archived(id, "amber-1-1-0-old", folder, .Pi, .Some("ses_probe"))
+        row.session_file = .Some("$folder/exact.jsonl")
+        archive(m, row)
+        assert reopened(m, id, "amber-1-1-3-new")
+        m.await_output("amber-1-1-3-new", "READY")
+        let text: Vec<u8> = m.on_pane("amber-1-1-3-new", { p => p.scrollback() })
+        assert !holds_bytes(text.view_of(), std.bytes.of_str("MISSING").view_of())
+        assert closed_rows(m).is_empty()
+        let .Some(recording) = m.record_of("amber-1-1-3-new") else {
+            assert false
+        }
+        assert recording.session_id == "ses_probe" && recording.agent_kind == .Some(.Pi)
+        assert recording.session_file == .Some("$folder/exact.jsonl")
+        assert recording.cwd == folder
+        m.close()
+        rig.finish()
+    }
+}

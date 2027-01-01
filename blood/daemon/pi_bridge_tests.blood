@@ -1,0 +1,51 @@
+namespace amber.pi_bridge
+
+priv fn closed(move rx: std.sync.Channel<amber.proto.PiCommand>) -> bool {
+    let got = (try rx.recv()).is_err()
+    rx.release()
+    got
+}
+
+test "registration_replacement_and_generation_safe_cleanup" {
+    let bridges = PiBridges.new()
+    let first = bridges.register("pi")
+    let second = bridges.register("pi")
+    assert bridges.contains("pi")
+    assert !bridges.is_current("pi", first.generation)
+    assert bridges.is_current("pi", second.generation)
+    let Registration { name: _, generation: first_generation, rx: first_rx } = move first
+    assert closed(move first_rx) // "replacement must close the old receiver"
+    assert !bridges.unregister("pi", first_generation)
+    assert bridges.contains("pi") // "stale teardown removed replacement"
+    assert bridges.unregister("pi", second.generation)
+    assert !bridges.contains("pi")
+    let Registration { name: _, generation: _, rx: second_rx } = move second
+    second_rx.release()
+    bridges.close()
+}
+
+test "send_is_bounded_and_never_waits_for_the_extension" {
+    let bridges = PiBridges.new()
+    let registration = bridges.register("pi")
+    for _ in 0..COMMAND_QUEUE_DEPTH {
+        assert (try bridges.send("pi", .Snapshot)).is_ok()
+    }
+    match try bridges.send("pi", .Abort) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.message.contains("queue is full"),
+    }
+    let Registration { name: _, generation: _, rx } = move registration
+    rx.release()
+    bridges.close()
+}
+
+test "missing_or_disconnected_bridge_is_an_error_and_is_pruned" {
+    let bridges = PiBridges.new()
+    assert (try bridges.send("missing", .Snapshot)).is_err()
+    let registration = bridges.register("pi")
+    let Registration { name: _, generation: _, rx } = move registration
+    rx.release()
+    assert (try bridges.send("pi", .Snapshot)).is_err()
+    assert !bridges.contains("pi")
+    bridges.close()
+}

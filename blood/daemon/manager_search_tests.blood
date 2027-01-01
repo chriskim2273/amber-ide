@@ -1,0 +1,141 @@
+namespace amber.manager
+
+fn search_pane(m: SessionManager, name: str, preload: str) needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, amber.host.Native, amber.cgroup.Sys } {
+    assert m.make(name, "/tmp", .Shell)
+    m.await_output(name, "READY")
+    // Start on a fresh line: READY's newline may not be in the ring yet.
+    let text: str = "\n"
+    text.push(preload)
+    m.on_pane(name, { p => p.preload(std.bytes.of_str(text).view_of()) })
+}
+
+fn hits_of(found: Option<Vec<amber.proto.SearchResult>>) -> Vec<str> {
+    let rows: Vec<str> = []
+    match found {
+        .Some(list) => {
+            for i in 0..list.len() {
+                rows.push("${list[i].name}:${list[i].preview}")
+            }
+        }
+        .None => rows.push("cancelled"),
+    }
+    move rows
+}
+
+fn run_search(m: SessionManager, query: str, names: [str], limit: u16) -> Vec<str> needs { std.os.Libc } {
+    let found: Result<Option<Vec<amber.proto.SearchResult>>, amber.Error> = try m.search_scrollback_cancellable(query, names, limit, { => false })
+    match found {
+        .Ok(hits) => hits_of(hits.clone()),
+        .Err(_) => ["error"],
+    }
+}
+
+/// Search, writing a late marker into `zzz` from the second cancellation check.
+fn search_while_writing(m: SessionManager, limit: u16) -> Vec<str> needs { std.os.Libc } {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    match move m.session("zzz") {
+        .Some(zzz) => {
+            let found: Result<Option<Vec<amber.proto.SearchResult>>, amber.Error> = std.sync.Shared.with(zzz, { late =>
+                try m.search_scrollback_cancellable("needle", [], limit, { =>
+                    if calls.fetch_add(1u64, .SeqCst) == 1u64 {
+                        late.preload(std.bytes.of_str("needle LATE\n").view_of())
+                    }
+                    false
+                })
+            })
+            let landed: bool = holds_bytes(scrollback_of(zzz).view_of(), std.bytes.of_str("needle LATE").view_of())
+            assert landed
+            amber.pty.PtySession.release(move zzz)
+            match found {
+                .Ok(hits) => hits_of(hits.clone()),
+                .Err(_) => ["error"],
+            }
+        }
+        .None => ["no pane"],
+    }
+}
+
+test "early_limit_copies_one_ring" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        search_pane(m, "aaa", "needle a1\nneedle a2\nneedle a3\n")
+        search_pane(m, "zzz", "needle z1\n")
+        assert search_while_writing(m, 2) == ["aaa:needle a1", "aaa:needle a2"]
+        m.close()
+        rig.finish()
+    }
+}
+
+test "search_captures_each_ring_when_its_turn_comes" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        search_pane(m, "aaa", "needle a1\nneedle a2\n")
+        search_pane(m, "zzz", "needle z1\n")
+        let hits: Vec<str> = search_while_writing(m, 10)
+        assert hits.contains("zzz:needle LATE")
+        assert hits.contains("aaa:needle a1") && hits.contains("aaa:needle a2")
+        m.close()
+        rig.finish()
+    }
+}
+
+test "cancellation_releases_scratch" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        search_pane(m, "aaa", "needle a1\nneedle a2\n")
+        search_pane(m, "zzz", "needle z1\n")
+        let calls: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        let cut: Result<Option<Vec<amber.proto.SearchResult>>, amber.Error> = try m.search_scrollback_cancellable("needle", [], 10, { => calls.fetch_add(1u64, .SeqCst) >= 1u64 })
+        assert hits_of(match cut {
+            .Ok(h) => h.clone(),
+            .Err(_) => .Some([]),
+        }) == ["cancelled"]
+        // Nothing partial or retained leaks into the next search.
+        assert run_search(m, "needle", [], 10) == ["aaa:needle a1", "aaa:needle a2", "zzz:needle z1"]
+        m.close()
+        rig.finish()
+    }
+}
+
+test "search_rejects_bad_query_before_copying_any_ring" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        search_pane(m, "aaa", "needle a1\n")
+        let calls: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        let long: str = ""
+        for i in 0..257 {
+            long.push("x")
+        }
+        for query in ["   ", long.clone()] {
+            let found: Result<Option<Vec<amber.proto.SearchResult>>, amber.Error> = try m.search_scrollback_cancellable(query, [], 10, { => {
+                let _ = calls.fetch_add(1u64, .SeqCst)
+                false
+            } })
+            assert found is .Err(_)
+        }
+        assert calls.load(.SeqCst) == 0u64
+        m.close()
+        rig.finish()
+    }
+}
+
+test "search_equivalence_for_inverted_scope" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        search_pane(m, "aaa", "needle a1\nplain\nNEEDLE a2\n")
+        search_pane(m, "zzz", "other\nneedle z1\n")
+        let all: Vec<str> = run_search(m, "needle", [], 10)
+        assert all == ["aaa:needle a1", "aaa:NEEDLE a2", "zzz:needle z1"]
+        assert run_search(m, "needle", ["zzz"], 10) == ["zzz:needle z1"]
+        assert run_search(m, "needle", ["aaa"], 10) == ["aaa:needle a1", "aaa:NEEDLE a2"]
+        // Unsorted scope order changes nothing.
+        assert run_search(m, "needle", ["zzz", "aaa"], 10) == all
+        m.close()
+        rig.finish()
+    }
+}

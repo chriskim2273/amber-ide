@@ -1,0 +1,270 @@
+namespace amber.proc_facts
+
+fn argv(line: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in line {
+        out.push(word.clone())
+    }
+    out
+}
+
+fn stat_line(name: str, state: str) -> Vec<u8> {
+    // pid (name) state ppid pgrp session tty tpgid flags minflt cminflt
+    // majflt cmajflt utime stime cutime cstime prio nice threads itreal start
+    std.bytes.of_str("42 ($name) $state 7 42 42 0 -1 4194304 1 2 3 4 150 50 6 7 20 0 1 0 98765 1 2")
+}
+
+test "a_name_with_brackets_does_not_shift_the_fields" {
+    let line = stat_line("a) S 1 (b", "R")
+    let .Some(stat) = parse_stat(line.view_of()) else { assert false
+        return }
+    assert stat.name == "a) S 1 (b"
+    assert stat.ppid == 7
+    assert stat.cpu_ticks == 200
+    assert stat.start_time == 98765
+    assert stat.group == 42 // it has no terminal
+    assert stat.in_front == .None
+    let empty: Vec<u8> = []
+    assert parse_stat(empty.view_of()).is_none()
+    assert parse_stat("42 (cut").is_none()
+}
+
+test "only_a_stopped_process_is_paused" {
+    let stopped = stat_line("x", "T")
+    let .Some(stat) = parse_stat(stopped.view_of()) else { assert false
+        return }
+    assert stat.paused
+    for state in ["t", "S", "R", "D", "Z"] {
+        let line = stat_line("x", state)
+        let .Some(other) = parse_stat(line.view_of()) else { assert false
+            return }
+        assert !other.paused
+    }
+}
+
+test "a_name_cut_inside_a_character_is_still_a_process" {
+    let line: Vec<u8> = []
+    for b in std.bytes.of_str("42 (") {
+        line.push(b)
+    }
+    for b in [0x65u8, 0xCC, 0x1B, 0x5B, 0x32, 0x4A] {
+        line.push(b)
+    }
+    for b in std.bytes.of_str(") S 7 42 42 0 -1 4194304 1 2 3 4 150 50 6 7 20 0 1 0 98765 1 2") {
+        line.push(b)
+    }
+    let .Some(stat) = parse_stat(line.view_of()) else { assert false
+        return }
+    assert stat.start_time == 98765
+    assert printable(stat.name) == "e\u{FFFD}[2J"
+}
+
+fn write_empty(dir: str, file: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(dir, file), "")?
+}
+
+test "a_script_is_named_by_its_file" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("amber-facts")?
+        defer dir.close_quiet()
+        for file in ["vite.js", "app.js", "hook.js", "x.sh", "hunter2.py"] {
+            write_empty(dir.path(), file)?
+        }
+        std.sys.Fs.make_dir_all(std.path.join(dir.path(), "folder"))?
+        let folder = std.path.OsPath.from_str(dir.path())
+        let absolute = std.path.join(dir.path(), "vite.js")
+        let cases: Vec<(Vec<str>, str)> = [
+            (argv(["node", "--max-old-space-size=4096", "./vite.js", "--token", "hunter2"]), "vite.js"),
+            (argv(["/usr/bin/node", absolute]), "vite.js"),
+            (argv(["node", "-r", "./hook.js", "app.js"]), "app.js"),
+            (argv(["node", "--import", "./hook.js", "--", "app.js"]), "app.js"),
+            (argv(["python3.12", "-u", "-X", "dev", "-Wignore", "hunter2.py"]), "hunter2.py"),
+            (argv(["bash", "-e", "-o", "pipefail", "x.sh"]), "x.sh"),
+            (argv(["-bash", "x.sh"]), "x.sh"),
+        ]
+        for i in 0..cases.len() {
+            let (line, script) = cases[i]
+            assert script_name(line, folder) == .Some(script.clone())
+        }
+    }
+}
+
+test "nothing_but_an_existing_script_is_ever_named" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("amber-facts")?
+        defer dir.close_quiet()
+        write_empty(dir.path(), "app.js")?
+        std.sys.Fs.make_dir_all(std.path.join(dir.path(), "folder"))?
+        let folder = std.path.OsPath.from_str(dir.path())
+        let cases: Vec<Vec<str>> = [
+            argv(["python3", "-m", "http.server"]),
+            argv(["bash", "-c", "echo hunter2"]),
+            argv(["bash", "-lc", "app.js"]),
+            argv(["node", "-e", "app.js"]),
+            argv(["node", "--eval=1", "app.js"]),
+            argv(["node", "-pe", "app.js"]),
+            argv(["perl", "-ne", "app.js"]),
+            argv(["python3", "missing.py", "hunter2"]),
+            argv(["python3", "folder"]),
+            argv(["python3", "-"]),
+            argv(["python3"]),
+            argv(["node", "-r"]),
+            // Not an interpreter: its arguments are none of our business.
+            argv(["curl", "app.js"]),
+            argv(["npm run hunter2"]),
+            [],
+        ]
+        for i in 0..cases.len() {
+            assert script_name(cases[i], folder) == .None
+        }
+    }
+}
+
+test "a_script_name_is_short_and_printable" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("amber-facts")?
+        defer dir.close_quiet()
+        let long = "a".repeat(80)
+        long.push("\u{1b}[2J.js")
+        write_empty(dir.path(), long)?
+        let folder = std.path.OsPath.from_str(dir.path())
+        assert script_name(argv(["node", long]), folder) == .Some("a".repeat(64))
+    }
+}
+
+test "a_listening_line_gives_its_port_and_socket" {
+    let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n0: 0100007F:1435 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 555 1 0 100 0 0 10 0\n1: 0100007F:1436 0100007F:9999 01 00000000:00000000 00:00000000 00000000  1000        0 556 1 0 100 0 0 10 0\n2: 00000000000000000000000000000000:0050 0:0 0A 0:0 0:0 0 0 0 557 1\ngarbage\n"
+    let found = parse_listeners(table)
+    assert found.len() == 2
+    assert found[0] == (555u64, 5173u16)
+    assert found[1] == (557u64, 80u16)
+}
+
+fn own_pid() -> u32 needs { std.os.Libc } {
+    let buf = amber.procinfo.scratch()
+    let .Some(n) = amber.procinfo.read_into("/proc/self/stat", mut buf) else { return 0 }
+    let cursor: u64 = 0
+    let text = buf.view_of()[0..n]
+    let .Some((a, b)) = amber.procinfo.next_word(text, mut cursor) else { return 0 }
+    amber.procinfo.parse_u32(text[a..b]) ?? 0
+}
+
+fn listens_on(pid: u32, port: u16) -> bool needs { std.os.Libc, std.os.FdAtSys } {
+    let found = listening_ports([pid])
+    match found.lookup(pid) {
+        .Some(ports) => ports.contains(port),
+        .None => false,
+    }
+}
+
+test "a_process_reports_the_port_it_listens_on" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => 0u16 }
+        let me = own_pid()
+        let open = listens_on(me, port)
+        std.sys.Net.close_quiet(move listener)
+        assert port > 0
+        assert open
+        assert !listens_on(me, port)
+    }
+}
+
+/// Waits up to five seconds for `check`.
+fn eventually(check: || -> bool) -> bool needs { std.sys.Clock } {
+    for _ in 0..500u64 {
+        if check() {
+            return true
+        }
+        std.time.sleep(std.time.millis(10i64))
+    }
+    check()
+}
+
+fn first_name(pid: u32) -> str needs { std.os.Libc } {
+    let found = sample([pid])
+    if found.is_empty() { "" } else { found[0].name.clone() }
+}
+
+fn is_paused(pid: u32) -> bool needs { std.os.Libc } {
+    let found = sample([pid])
+    !found.is_empty() && found[0].paused
+}
+
+test "a_stopped_child_is_paused_and_a_finished_one_is_gone" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys } {
+        let cmd = std.sys.command("sleep")
+        cmd.args.push("60")
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        let pid = child.pid()
+        let started = eventually() { first_name(pid) == "sleep" }
+        let found = sample([pid])
+        let paused = false
+        let gone = false
+        let fine = false
+        if started && found.len() == 1 {
+            let age = age_seconds(found[0].start_time) ?? 1000
+            fine = found[0].ppid == own_pid() && !found[0].paused && found[0].rss_kb > 0 && age < 60
+            let _ = std.sys.ProcSys.send_signal(pid.to_i32(), std.os.SIGSTOP) catch { std.os.Errno { .. } => -1i32 }
+            paused = eventually() { is_paused(pid) }
+            let _ = std.sys.ProcSys.send_signal(pid.to_i32(), std.sys.SIGKILL) catch { std.os.Errno { .. } => -1i32 }
+            // It stays a zombie until it's waited for.
+            gone = eventually() { sample([pid]).is_empty() }
+        }
+        child.abort()
+        assert started
+        assert fine
+        assert paused
+        assert gone
+    }
+}
+
+fn has_script(pid: u32) -> bool needs { std.os.Libc } {
+    details(pid).script.is_some()
+}
+
+test "arguments_stay_out_of_the_details" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("amber-facts")?
+        defer dir.close_quiet()
+        std.sys.write_text(std.path.join(dir.path(), "job.sh"), "read line\n")?
+        let cmd = std.sys.command("bash")
+        for arg in ["job.sh", "--password", "hunter2"] {
+            cmd.args.push(arg.clone())
+        }
+        cmd.cwd = dir.path().clone()
+        cmd.env = .Some(["SECRET=hunter2", "PATH=/usr/bin:/bin"])
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        let pid = child.pid()
+        let started = eventually() { has_script(pid) }
+        let found = details(pid)
+        let samples = sample([pid])
+        child.abort()
+        assert started
+        assert found.script == .Some("job.sh")
+        let .Some(folder) = found.folder else { assert false
+            return }
+        assert std.path.resolve(folder.to_str()?)? == std.path.resolve(dir.path())?
+        // Everything `Details` holds, then the samples.
+        let shown = "${found.script ?? ""} ${folder.to_str()?} $samples"
+        assert shown.contains("job.sh")
+        assert !shown.contains("hunter2")
+    }
+}
+
+// Blood only.
+
+test "the program name comes from the exe link" {
+    assert exe_name("/usr/bin/node (deleted)") == .Some("node")
+    assert exe_name("/usr/bin/node") == .Some("node")
+    assert exe_name("/") == .None
+}
+
+test "letters that are not ASCII do not trap" {
+    let line: Vec<str> = ["php", "-é", "x.php"]
+    assert script_argument(line) == .Some(2u64)
+    let short: Vec<str> = ["php", "-rx", "x.php"]
+    assert script_argument(short) == .None
+    assert exe_name("/x/éééééé") == .Some("éééééé")
+    assert exe_name("/x/a€€€€ (deleted)") == .Some("a€€€€")
+}

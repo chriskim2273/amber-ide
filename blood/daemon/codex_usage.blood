@@ -1,0 +1,315 @@
+//! Live, read-only quota via Codex's documented stdio app-server protocol.
+//! Never starts a thread or turn, reads tokens, logs raw RPC errors, or binds
+//! TCP.
+//!
+//! The non-Unix branch (codex_usage.rs:180-183) is deferred.
+namespace amber.codex_usage
+
+pub fn window_label(minutes: Option<u64>, fallback: str) -> (str, str) {
+    if minutes is .Some(n) {
+        if n == 300 {
+            return ("session", "5h window")
+        }
+        if n == 10080 {
+            return ("weekly", "weekly")
+        }
+        if n > 0 && n <= 525600 {
+            return ("${n}m", "${n}m window")
+        }
+    }
+    (fallback.clone(), "$fallback window")
+}
+
+// The readers below answer as serde_json's `Value` does: a member of anything
+// that is not an object is `null`, and a number has a type.
+
+priv fn member(v: amber.json.Value, key: str) -> amber.json.Value {
+    v.get(key) ?? amber.json.Value.Null
+}
+
+priv fn number_text(v: amber.json.Value) -> Option<str> {
+    match v {
+        .Number { text } => .Some(text.clone()),
+        _ => .None,
+    }
+}
+
+priv fn as_f64(v: amber.json.Value) -> Option<f64> {
+    let .Some(text) = number_text(v) else { return .None }
+    let parsed: Option<f64> = try std.num.parse_f64(text)
+    parsed
+}
+
+priv fn as_i64(v: amber.json.Value) -> Option<i64> {
+    let .Some(text) = number_text(v) else { return .None }
+    let parsed: Option<i64> = try std.num.parse_i64(text)
+    parsed
+}
+
+priv fn is_plain_id(id: str) -> bool {
+    if id.len() > 64 {
+        return false
+    }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv struct Bucket {
+    id: str
+    value: amber.json.Value
+}
+
+/// The limit buckets of a reply, at most 32, in the order serde_json keeps an
+/// object's members (by key).
+priv fn buckets_of(result: amber.json.Value) -> Vec<Bucket> {
+    let buckets: Vec<Bucket> = []
+    if member(result, "rateLimitsByLimitId") is .Object { members } {
+        if members.len() > 0 {
+            members.for_each { id, value =>
+                if buckets.len() < 32 {
+                    buckets.push(Bucket { id: id.clone(), value: value.clone() })
+                }
+            }
+            return buckets
+        }
+    }
+    if result.get("rateLimits") is .Some(value) {
+        let id = member(value, "limitId").as_str() ?? "codex"
+        buckets.push(Bucket { id, value: value.clone() })
+    }
+    buckets
+}
+
+pub fn parse_live(result: amber.json.Value, now: i64) -> amber.proto.ProviderUsage fails { amber.Error } {
+    let gauges: Vec<amber.proto.Gauge> = []
+    let plan: Option<str> = .None
+    let buckets = buckets_of(result)
+    let keys: Vec<str> = ["primary", "secondary"]
+    for bucket in buckets {
+        let id = bucket.id.clone()
+        if !is_plain_id(id) {
+            continue
+        }
+        if id == "codex" || plan.is_none() {
+            plan = member(bucket.value, "planType").as_str()
+        }
+        for key in keys {
+            let block = member(bucket.value, key)
+            let .Some(percent) = as_f64(member(block, "usedPercent")) else { continue }
+            if !(percent >= 0.0 && percent <= 100.0) {
+                continue
+            }
+            let (kind, label) = window_label(member(block, "windowDurationMins").as_u64(), key)
+            let reset = as_i64(member(block, "resetsAt"))
+            let stale = match reset {
+                .Some(r) => r <= now,
+                .None => false,
+            }
+            let codex = id == "codex"
+            gauges.push(amber.proto.Gauge {
+                kind: if codex { kind.clone() } else { "$id:$kind" },
+                label: if codex { label.clone() } else { "$id · $label" },
+                percent,
+                resets_at: reset,
+                stale,
+            })
+        }
+    }
+    if gauges.is_empty() {
+        fail amber.Error { message: "Codex returned no readable quota windows" }
+    }
+    amber.proto.ProviderUsage {
+        provider: "codex",
+        plan,
+        gauges,
+        updated: if now < 0 { 0u64 } else { now.to_u64() },
+        state: "ok",
+        detail: .Some("Live quota · Codex login"),
+    }
+}
+
+/// No credentials are passed on argv: Codex handles its own existing login. A
+/// short-lived, owned stdio server avoids a long-lived extra agent process.
+pub fn collect(binary: str, now: i64) -> amber.proto.ProviderUsage needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
+    let began = std.time.Timer.start()
+    let row: Result<amber.proto.ProviderUsage, amber.Error> = try {
+        let result = request(binary, 8000000000)?
+        let elapsed = (began.elapsed_ns() / 1000000000).to_i64()
+        parse_live(result, now.saturating_add(elapsed))?
+    }
+    match move row {
+        .Ok(usage) => usage,
+        .Err(e) => amber.proto.ProviderUsage {
+            provider: "codex",
+            plan: .None,
+            gauges: [],
+            updated: 0,
+            state: "error",
+            detail: .Some(e.message.clone()),
+        },
+    }
+}
+
+priv fn error(message: str) -> amber.Error {
+    amber.Error { message: message.clone() }
+}
+
+/// The app-server runs in its own process group. Terminate it, give it 300 ms,
+/// then kill what is left. `abort` reaps.
+priv fn stop(move child: std.sys.IoChild) needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
+    let pid = child.pid()
+    // 0 and 1 would signal every process this user has.
+    if pid > 1 && pid <= 2147483647 {
+        let _ = std.sys.ProcSys.kill(0 - pid.to_i64().to_i32(), 15)
+        let waited = std.time.Timer.start()
+        while waited.elapsed_ns() < 300000000 {
+            let status: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.try_wait()
+            if status is .Ok(.Some(_)) {
+                break
+            }
+            std.time.sleep(std.time.millis(10))
+        }
+    }
+    child.abort()
+}
+
+priv fn start(binary: str, timeout_ns: u64, began: std.time.Timer) -> std.sys.IoChild needs { std.sys.Process, std.sys.Clock } fails { amber.Error } {
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    options.own_group = true
+    loop {
+        let command = std.sys.command(binary)
+        command.args = ["app-server", "--listen", "stdio://"]
+        let spawned: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(command, options)
+        match move spawned {
+            .Ok(child) => return child,
+            .Err(e) => {
+                // A binary being replaced (or a forked test holding a script's
+                // write descriptor) gives ETXTBSY (26). Retry only that, inside
+                // the same deadline.
+                let busy = match e.kind {
+                    .Other { code } => code == 26,
+                    _ => false,
+                }
+                if !busy || began.elapsed_ns() >= timeout_ns {
+                    fail error("Could not start Codex quota reader; check Codex installation")
+                }
+                std.time.sleep(std.time.millis(10))
+            }
+        }
+    }
+}
+
+/// The only methods used are initialize, initialized, account/read and
+/// account/rateLimits/read. Never thread/start, turn/start, login or reset.
+priv fn request(binary: str, timeout_ns: u64) -> amber.json.Value needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock } fails { amber.Error } {
+    let began = std.time.Timer.start()
+    let child = start(binary, timeout_ns, began)?
+    let answer: Result<amber.json.Value, amber.Error> = try talk(mut child, timeout_ns, began)
+    stop(move child)
+    match move answer {
+        .Ok(value) => value,
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn send(mut child: std.sys.IoChild, line: str) fails { amber.Error } {
+    let bytes = std.bytes.of_str("$line\n")
+    try {
+        child.write_all(bytes.view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail error("Codex quota reader closed its input")
+    }
+}
+
+/// `CARGO_PKG_VERSION` of the Rust build.
+priv const VERSION: str = "0.0.2"
+
+priv const MAX_REPLY: u64 = 1048576
+
+priv fn talk(mut child: std.sys.IoChild, timeout_ns: u64, began: std.time.Timer) -> amber.json.Value needs { std.sys.Clock } fails { amber.Error } {
+    let buffer: Vec<u8> = []
+    let total: u64 = 0
+    // Bytes of `buffer` already known to hold no newline.
+    let scanned: u64 = 0
+    send(mut child, "{\"id\":0,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"amber_quota\",\"version\":\"$VERSION\"}}}")?
+    let expected: u64 = 0
+    loop {
+        let elapsed = began.elapsed_ns()
+        if elapsed >= timeout_ns {
+            fail error("Live Codex quota timed out")
+        }
+        let chunk = std.bytes.Bytes.new()
+        let got: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut chunk, timeout_ns - elapsed)
+        match move got {
+            .Ok(n) => {
+                if n == 0 {
+                    fail error("Codex quota reader exited before replying")
+                }
+                total += n
+                if total > MAX_REPLY {
+                    fail error("Codex quota response exceeded size limit")
+                }
+                for b in chunk.view_of() {
+                    buffer.push(b)
+                }
+            }
+            .Err(e) => {
+                if e.kind is .TimedOut {
+                    fail error("Live Codex quota timed out")
+                }
+                if !(e.kind is .WouldBlock) {
+                    fail error("Could not read live Codex quota")
+                }
+                std.time.sleep(std.time.millis(10))
+                continue
+            }
+        }
+        // Every complete line, then keep the rest.
+        let from: u64 = 0
+        while scanned < buffer.len() {
+            if buffer[scanned] != '\n' {
+                scanned += 1
+                continue
+            }
+            let end = scanned + 1
+            let parsed: Result<amber.json.Value, amber.Error> = try amber.json.parse(buffer.view_of()[from..end])
+            from = end
+            scanned = end
+            let .Ok(reply) = move parsed else { fail error("Invalid Codex quota response") }
+            if member(reply, "id").as_u64() != Option<u64>.Some(expected) {
+                continue
+            }
+            // Raw server errors can contain account details; return only our
+            // own diagnostic, never provider or credential strings.
+            if reply.get("error").is_some() {
+                fail error("Live Codex quota unavailable; check Codex login or connectivity")
+            }
+            let .Some(result) = reply.get("result") else { fail error("Missing Codex quota response") }
+            if expected == 0 {
+                send(mut child, "{\"method\":\"initialized\"}")?
+                send(mut child, "{\"id\":1,\"method\":\"account/read\",\"params\":{\"refreshToken\":false}}")?
+                expected = 1
+            } else if expected == 1 {
+                if member(member(result, "account"), "type").as_str() != Option<str>.Some("chatgpt") {
+                    fail error("Live plan quota requires a ChatGPT login in Codex")
+                }
+                send(mut child, "{\"id\":2,\"method\":\"account/rateLimits/read\"}")?
+                expected = 2
+            } else {
+                return result.clone()
+            }
+        }
+        if from > 0 {
+            let rest = buffer.view_of()[from..buffer.len()].to_vec()
+            scanned -= from
+            buffer = move rest
+        }
+    }
+}

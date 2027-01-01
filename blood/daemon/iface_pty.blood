@@ -1,0 +1,48 @@
+/// Types that cross from amber.pty to the manager, daemon and guard.
+namespace amber.pty
+
+/// Who asked for an agent to be parked.
+@derive(Copy, Eq)
+pub enum SuspendOrigin {
+    None
+    Manual
+    Pressure
+}
+
+/// What to run on a new pty. `env` is added to the daemon's own environment.
+pub struct SpawnSpec {
+    pub program: str
+    pub args: Vec<str>
+    pub env: Vec<(str, str)>
+    pub cwd: Option<str>
+}
+
+/// One attached client. `rx` reads `.Closed` once the pane is gone and the
+/// queue is drained; releasing `rx` makes the pane drop the subscriber.
+/// After each receive call `PtySession.drained`, so a paused pane reads again.
+pub struct Subscription {
+    pub id: u64
+    pub full: bool
+    pub backlog: Vec<u8>
+    pub preamble: Vec<u8>
+    pub end_offset: u64
+    pub rx: std.sync.Channel<Vec<u8>>
+}
+
+namespace amber.pane_jobs
+
+/// One process of a pane. `pid` with `start_time` names it for good: ids are reused.
+pub struct JobProcess {
+    pub pid: u32
+    pub ppid: u32
+    pub start_time: u64
+    pub comm: str
+    pub rss_kb: u64
+}
+
+/// A job and everything it started; `pids` are (pid, start time).
+pub struct JobTree {
+    pub label: str
+    pub rss_kb: u64
+    pub pids: Vec<(u32, u64)>
+}

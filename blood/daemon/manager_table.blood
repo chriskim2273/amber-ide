@@ -1,0 +1,190 @@
+/// Lookups that join the table, the store and the repaired-metadata overrides;
+/// stopping a pane; slots; the foreground pane.
+namespace amber.manager
+
+fn lift<T: ?Discard>(move r: Result<T, amber.cgroup.Error>) -> T fails { amber.Error } {
+    match move r {
+        .Ok(v) => move v,
+        .Err(e) => fail amber.Error { message: e.message.clone() },
+    }
+}
+
+/// Lowest slot not in use. Holes left by removed sessions are reused; live
+/// sessions are never renumbered.
+fn alloc_slot(used: Set<u32>) -> u32 {
+    let n: u32 = 1
+    while n < 0xffff_ffffu32 && used.contains(n) {
+        n += 1
+    }
+    n
+}
+
+/// Slots held by every stored session, one whose child has exited but is not
+/// reaped yet included: it is still listed and addressable by its number.
+fn used_slots(metas: [amber.state.SessionMeta]) -> Set<u32> {
+    let used: Set<u32> = Set.new()
+    for i in 0..metas.len() {
+        if metas[i].slot >= 1u32 {
+            let _ = used.insert(metas[i].slot)
+        }
+    }
+    used
+}
+
+/// Retry rename garbage collection before any metadata mutation. Restore may go
+/// on once recovery picked one authoritative name, but mutation has to wait
+/// until the journal releases both names.
+fn SessionManager.finish_pending_rename(m: SessionManager) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { amber.Error } {
+    if !m.store.recover_pending_rename()? {
+        fail amber.Error { message: "pending session rename cleanup is incomplete" }
+    }
+    let waiting: Vec<(str, u64)> = m.deferred_meta.with { mut deferred =>
+        let v: Vec<(str, u64)> = []
+        deferred.for_each { name, entry => v.push((name.clone(), entry.session_id)) }
+        v
+    }
+    let gone: Set<str> = Set.new()
+    for i in 0..waiting.len() {
+        if !m.holds(waiting[i].0, waiting[i].1) {
+            let _ = gone.insert(waiting[i].0.clone())
+        }
+    }
+    let pending: Vec<amber.state.SessionMeta> = m.deferred_meta.with { mut deferred =>
+        deferred.retain { name, _ => !gone.contains(name.clone()) }
+        let v: Vec<amber.state.SessionMeta> = []
+        deferred.for_each { _, entry => v.push(entry.meta.clone()) }
+        v
+    }
+    for i in 0..pending.len() {
+        m.store.write_session(pending[i])?
+    }
+    m.deferred_meta.with { mut deferred => deferred.clear() }
+}
+
+fn SessionManager.deferred_meta_for(m: SessionManager, name: str, session_id: u64) -> Option<amber.state.SessionMeta> {
+    m.deferred_meta.with { mut deferred =>
+        let found: Option<amber.state.SessionMeta> = .None
+        let stale: bool = false
+        match deferred.get_view(name.clone()) {
+            .Some(entry) => {
+                if entry.session_id == session_id {
+                    found = .Some(entry.meta.clone())
+                } else {
+                    stale = true
+                }
+            }
+            .None => {}
+        }
+        if stale {
+            let _ = deferred.remove(name.clone())
+        }
+        found
+    }
+}
+
+fn SessionManager.effective_meta_for(m: SessionManager, name: str, session_id: u64) -> Option<amber.state.SessionMeta> needs { std.sys.Fs } fails { amber.Error } {
+    if m.deferred_meta_for(name, session_id) is .Some(meta) {
+        return .Some(meta.clone())
+    }
+    m.store.read_session(name)?
+}
+
+/// Stop what runs in a slot and remove its group. The caller holds the pane's
+/// `transition`.
+fn SessionManager.stop_session_locked(m: SessionManager, slot: u32, p: amber.pty.PtySession) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, amber.cgroup.Sys } fails { amber.Error } {
+    let empty: bool = m.kill_cgroup(slot)
+    if p.is_alive() {
+        let killed: Result<(), amber.Error> = try p.kill()
+        if killed is .Err(error) {
+            if !error.message.contains("No such process") {
+                fail amber.Error { message: error.message.clone() }
+            }
+        }
+    }
+    if !p.wait_for_exit(CHILD_EXIT_TIMEOUT_MS) {
+        fail amber.Error { message: "session child $slot did not exit after termination" }
+    }
+    m.finish_stop(slot, empty)?
+}
+
+/// For a slot that has no pane (a failed spawn, a failed restore).
+fn SessionManager.stop_slot(m: SessionManager, slot: u32) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, amber.cgroup.Sys } fails { amber.Error } {
+    let empty: bool = m.kill_cgroup(slot)
+    m.finish_stop(slot, empty)?
+}
+
+fn SessionManager.stop_session(m: SessionManager, slot: u32, p: amber.pty.PtySession) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, amber.cgroup.Sys } fails { amber.Error } {
+    p.transition.with { mut _g => m.stop_session_locked(slot, p)? }
+}
+
+fn SessionManager.kill_cgroup(m: SessionManager, slot: u32) -> bool needs { std.sys.Fs, std.sys.Clock, std.os.Libc, amber.cgroup.Sys } {
+    let killed: Result<bool, amber.cgroup.Error> = try m.cgroups.kill_session(slot)
+    match killed {
+        .Ok(empty) => empty,
+        .Err(_) => false,
+    }
+}
+
+fn SessionManager.finish_stop(m: SessionManager, slot: u32, was_empty: bool) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, amber.cgroup.Sys } fails { amber.Error } {
+    let empty: bool = was_empty || m.kill_cgroup(slot)
+    if m.cgroups.is_enabled() && !empty {
+        fail amber.Error { message: "session cgroup $slot remained populated" }
+    }
+    lift(try m.cgroups.remove_session(slot))?
+}
+
+/// The stable slot protected from host-pressure parking.
+pub fn SessionManager.foreground_slot(m: SessionManager) -> u32 {
+    m.foreground_slot.load(.SeqCst)
+}
+
+/// True when the foreground pane changed.
+fn SessionManager.set_foreground_locked(m: SessionManager, name: str, session_id: u64) -> bool needs { std.sys.Fs } fails { amber.Error } {
+    let .Some(meta) = m.effective_meta_for(name, session_id)? else {
+        fail amber.Error { message: "session $name vanished from the store" }
+    }
+    m.foreground_slot.swap(meta.slot, .SeqCst) != meta.slot
+}
+
+fn SessionManager.clear_foreground_slot(m: SessionManager, slot: u32) {
+    let _ = m.foreground_slot.compare_exchange(slot, 0u32, .SeqCst, .SeqCst)
+}
+
+/// CPU weighting is best effort; it changes neither the foreground slot nor
+/// any lifecycle state.
+fn SessionManager.reconcile_cpu_weights(m: SessionManager) needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } {
+    m.cpu_reconciliation.with { mut _g =>
+        let slot: u32 = m.foreground_slot()
+        m.at_cpu_gate("Start", slot)
+        m.cgroups.reconcile_cpu_weights(slot)
+        m.at_cpu_gate("Finish", slot)
+    }
+}
+
+fn SessionManager.at_cpu_gate(m: SessionManager, point: str, slot: u32) needs { std.sys.Fs } {
+    if m.cpu_gate.len_linear() > 0 {
+        std.sync.Shared.with(m.cpu_gate[0], { gate => gate.at(point, slot) })
+    }
+}
+
+/// Record the call and, while the gate is shut, wait (bounded) at "Start".
+pub fn Gate.at(g: Gate, point: str, slot: u32) needs { std.sys.Fs } {
+    if point == "Start" {
+        for i in 0..g.clear.len() {
+            let _ = try std.sys.write_text(g.clear[i], "")
+        }
+    }
+    g.log.with { mut log => log.push("$point $slot") }
+    if point == "Start" && g.blocked.load(.SeqCst) {
+        let _ = g.open.wait_timeout(5_000_000_000u64)
+    }
+}
+
+fn SessionManager.clear_persist_state(m: SessionManager, name: str) {
+    m.persisted_scrollback.with { mut map => let _ = map.remove(name.clone()) }
+    m.last_snapshot.with { mut map => let _ = map.remove(name.clone()) }
+    m.component_snapshot.with { mut map => let _ = map.remove(name.clone()) }
+    m.claude_absent.with { mut map => let _ = map.remove(name.clone()) }
+    m.muse_absent.with { mut map => let _ = map.remove(name.clone()) }
+    m.codex_absent.with { mut map => let _ = map.remove(name.clone()) }
+}

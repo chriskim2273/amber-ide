@@ -1,0 +1,457 @@
+/// Explicit, on-demand detailed memory collection.
+///
+/// This is the slow, opt-in path behind `amber ctl memory --details`,
+/// capability-gated. It never runs on the periodic sampler, the input path, or
+/// any watcher broadcast: the daemon collects at most one snapshot per 10 s
+/// (single-flight, owner-scoped cache), caps deep inspection at
+/// [[MAX_INSPECTED_PROCS]] processes / [[COLLECT_BUDGET_NS]] per pass, and
+/// re-validates each row's observation identity after reading counters so a
+/// reused slot/pid can never inherit a dead session's numbers. A cache hit is
+/// re-validated the same way against the caller's live sessions: rows for
+/// killed/renamed/recreated incarnations are dropped, totals and `partial` are
+/// recomputed, and the sample age is preserved — all without re-scanning any
+/// counters. Sessions with no surviving cached row are reported as unavailable
+/// (unknown), never with another incarnation's numbers.
+///
+/// Sources, in preference order: `cgroup2`, the parent leaf's `memory.current`
+/// and `memory.stat` (the parent charge already includes supervisor and
+/// workload, so children are never summed separately); `process-tree-rss`
+/// (macOS, or Linux without delegated containment), a subtree RSS estimate
+/// without a breakdown.
+///
+/// Missing or unreadable fields stay absent, never zero-filled, and flag the
+/// row and report `partial`.
+namespace amber.memory_details
+
+/// Hard cap on processes deep-inspected by one fallback pass.
+pub const MAX_INSPECTED_PROCS: u64 = 256
+/// Soft wall-clock budget per collection pass (checked between sessions).
+pub const COLLECT_BUDGET_NS: u64 = 200_000_000
+/// One in-flight collection per daemon; results are cached this long.
+pub const CACHE_TTL_NS: u64 = 10_000_000_000
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns > 0 { std.i64.cast_unsigned(ns / 1_000_000) } else { 0 }
+}
+
+// `ObservationKey` (iface_guard.blood) is the identity of one live session
+// incarnation at snapshot time. A measurement is only accepted while every field
+// still matches the live session: the slot can be reused by a new session and a
+// pid by a new process, so name or slot alone never authorizes attributing
+// counters.
+
+pub fn same_observation(a: ObservationKey, b: ObservationKey) -> bool {
+    a.name == b.name
+        && a.slot == b.slot
+        && a.incarnation == b.incarnation
+        && a.pid == b.pid
+        && a.pid_start_time == b.pid_start_time
+}
+
+pub fn copy_key(key: ObservationKey) -> ObservationKey {
+    ObservationKey {
+        name: key.name.clone(),
+        slot: key.slot,
+        incarnation: key.incarnation,
+        pid: key.pid,
+        pid_start_time: key.pid_start_time,
+    }
+}
+
+/// A live session handed to the collector.
+pub struct LiveSession {
+    pub key: ObservationKey
+    pub session: std.sync.Shared<amber.pty.PtySession>
+}
+
+fn LiveSession.release(move s: LiveSession) needs { std.os.Libc } {
+    let LiveSession { key, session } = move s
+    amber.pty.PtySession.release(move session)
+}
+
+priv fn epoch_of(incarnation: u64) -> Option<amber.proto.Epoch> {
+    if incarnation == 0 { .None } else { .Some(amber.proto.Epoch { value: incarnation }) }
+}
+
+priv fn copy_row(row: amber.proto.MemoryDetail) -> amber.proto.MemoryDetail {
+    amber.proto.MemoryDetail {
+        name: row.name.clone(),
+        slot: row.slot,
+        incarnation: row.incarnation,
+        source: row.source.clone(),
+        partial: row.partial,
+        charged_kib: row.charged_kib,
+        anon_kib: row.anon_kib,
+        file_kib: row.file_kib,
+        kernel_kib: row.kernel_kib,
+        swap_kib: row.swap_kib,
+        rss_kib: row.rss_kib,
+    }
+}
+
+priv fn stat_kib(sample: amber.cgroup.SessionMemorySample, key: str) -> Option<u64> {
+    if sample.stat.lookup(key.clone()) is .Some(bytes) { .Some(bytes / 1024) } else { .None }
+}
+
+/// Build one cgroup2 row. `partial` when any expected counter (current, anon,
+/// file, kernel, swap) is absent — absent fields stay `None`.
+pub fn detail_from_cgroup_sample(key: ObservationKey, sample: amber.cgroup.SessionMemorySample) -> amber.proto.MemoryDetail {
+    let charged_kib = sample.current_kib
+    let anon_kib = stat_kib(sample, "anon")
+    let file_kib = stat_kib(sample, "file")
+    let kernel_kib = stat_kib(sample, "kernel")
+    let swap_kib = stat_kib(sample, "swap")
+    let partial = charged_kib.is_none()
+        || anon_kib.is_none()
+        || file_kib.is_none()
+        || kernel_kib.is_none()
+        || swap_kib.is_none()
+    amber.proto.MemoryDetail {
+        name: key.name.clone(),
+        slot: key.slot,
+        incarnation: epoch_of(key.incarnation),
+        source: amber.proto.MEMORY_SOURCE_CGROUP2.clone(),
+        partial,
+        charged_kib,
+        anon_kib,
+        file_kib,
+        kernel_kib,
+        swap_kib,
+        rss_kib: .None,
+    }
+}
+
+priv fn bare_row(key: ObservationKey, source: str, rss_kib: Option<u64>) -> amber.proto.MemoryDetail {
+    amber.proto.MemoryDetail {
+        name: key.name.clone(),
+        slot: key.slot,
+        incarnation: epoch_of(key.incarnation),
+        source: source.clone(),
+        partial: true,
+        charged_kib: .None,
+        anon_kib: .None,
+        file_kib: .None,
+        kernel_kib: .None,
+        swap_kib: .None,
+        rss_kib,
+    }
+}
+
+/// Build one fallback row from a process-tree RSS estimate (`None` when the tree
+/// was unreadable). Breakdown counters are unsupported here and stay absent; the
+/// row is always `partial` because the breakdown is incomplete.
+pub fn detail_from_rss(key: ObservationKey, rss_kib: Option<u64>) -> amber.proto.MemoryDetail {
+    bare_row(key, amber.proto.MEMORY_SOURCE_PROCESS_TREE_RSS, rss_kib)
+}
+
+/// Build one unavailable row for a live session with no surviving measured row
+/// (created after the cache sample, budget-capped, or its cached row was dropped
+/// as a different incarnation). Every counter stays absent — unknown, never
+/// zero-filled from a dead session's sample.
+pub fn detail_unavailable(key: ObservationKey) -> amber.proto.MemoryDetail {
+    bare_row(key, amber.proto.MEMORY_SOURCE_UNAVAILABLE, .None)
+}
+
+priv fn add(total: Option<u64>, value: Option<u64>) -> Option<u64> {
+    let .Some(n) = value else { return total }
+    .Some((total ?? 0).saturating_add(n))
+}
+
+/// Assemble rows into a report: dedupe rows by (name, slot, incarnation) keeping
+/// the first, then total each counter over the rows that carry it. The charged
+/// total takes each row's cgroup charge, falling back to its RSS estimate —
+/// exactly one charge per session, never both — so parent/child or
+/// supervisor/workload pairs cannot double-count. A total with no contributing
+/// row stays `None`.
+pub fn assemble_report(
+    move rows: Vec<amber.proto.MemoryDetail>,
+    sessions_total: u32,
+    sampled_at_ms: u64,
+    forced_partial: bool,
+) -> amber.proto.MemoryDetailsReport {
+    let deduped: Vec<amber.proto.MemoryDetail> = Vec.with_capacity(rows.len())
+    let seen: Set<str> = Set.new()
+    for i in 0..rows.len() {
+        let epoch: u64 = if rows[i].incarnation is .Some(e) { e.value } else { 0 }
+        // The numbers come first, so a name can't run into them.
+        if seen.insert("${rows[i].slot}:$epoch:${rows[i].name}") {
+            deduped.push(copy_row(rows[i]))
+        }
+    }
+    let charged: Option<u64> = .None
+    let anon: Option<u64> = .None
+    let file: Option<u64> = .None
+    let kernel: Option<u64> = .None
+    let swap: Option<u64> = .None
+    let rss: Option<u64> = .None
+    let has_cgroup = false
+    let has_rss = false
+    let any_partial = false
+    for i in 0..deduped.len() {
+        let own: Option<u64> = if deduped[i].charged_kib.is_some() { deduped[i].charged_kib } else { deduped[i].rss_kib }
+        charged = add(charged, own)
+        anon = add(anon, deduped[i].anon_kib)
+        file = add(file, deduped[i].file_kib)
+        kernel = add(kernel, deduped[i].kernel_kib)
+        swap = add(swap, deduped[i].swap_kib)
+        rss = add(rss, deduped[i].rss_kib)
+        has_cgroup = has_cgroup || deduped[i].source == amber.proto.MEMORY_SOURCE_CGROUP2
+        has_rss = has_rss || deduped[i].source == amber.proto.MEMORY_SOURCE_PROCESS_TREE_RSS
+        any_partial = any_partial || deduped[i].partial
+    }
+    let source: str = if has_cgroup {
+        amber.proto.MEMORY_SOURCE_CGROUP2
+    } else if has_rss {
+        amber.proto.MEMORY_SOURCE_PROCESS_TREE_RSS
+    } else {
+        amber.proto.MEMORY_SOURCE_UNAVAILABLE
+    }
+    amber.proto.MemoryDetailsReport {
+        source: source.clone(),
+        sampled_at_ms,
+        partial: forced_partial || (has_cgroup && has_rss) || any_partial || sessions_total.to_u64() != deduped.len(),
+        sessions_total,
+        charged_kib: charged,
+        anon_kib: anon,
+        file_kib: file,
+        kernel_kib: kernel,
+        swap_kib: swap,
+        rss_kib: rss,
+        sessions: move deduped,
+    }
+}
+
+struct Row {
+    key: ObservationKey
+    row: amber.proto.MemoryDetail
+}
+
+/// One collection: when it was stored, the sample time it carries, and each
+/// accepted row with the full observation key it was measured against (the wire
+/// row alone lacks pid/start identity, so hit re-validation needs the keys).
+pub struct CachedReport {
+    priv owner: str
+    priv at_ns: u64
+    priv sampled_at_ms: u64
+    priv rows: Vec<Row>
+}
+
+/// The manager holds one. The lock is held across a collection and across hit
+/// re-validation, so concurrent requests coalesce into one pass. Lock order is
+/// therefore this, then the session table and the store.
+pub struct Cache {
+    priv entry: std.sync.Mutex<Option<CachedReport>>
+}
+
+pub fn Cache.new() -> Cache {
+    Cache { entry: std.sync.Mutex.new(.None) }
+}
+
+pub fn Cache.release(move c: Cache) {
+    let Cache { entry } = move c
+    let _ = std.sync.Mutex.into_inner(move entry)
+}
+
+/// Single-flight cached collection: at most one pass runs at a time; concurrent
+/// callers block, then reuse the fresh entry. Within the TTL a hit re-validates
+/// every cached key against the caller's live sessions instead of returning the
+/// stored report, so kill/rename/recreation within the TTL can never resurrect a
+/// dead incarnation's numbers. `is_current` re-validates a key against live
+/// state.
+pub fn collect_cached(
+    cache: Cache,
+    owner: str,
+    cgroups: amber.cgroup.CgroupManager,
+    move sessions: Vec<LiveSession>,
+    is_current: (ObservationKey) -> bool from { is_current },
+) -> amber.proto.MemoryDetailsReport needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.os.FdAtSys } {
+    let keys: Vec<ObservationKey> = Vec.with_capacity(sessions.len())
+    for i in 0..sessions.len() {
+        keys.push(copy_key(sessions[i].key))
+    }
+    // Nothing below reads the sessions themselves.
+    Vec.drain_with(move sessions) { move live => live.release() }
+    std.sync.Mutex.with(cache.entry, { mut entry =>
+        if entry is .Some(cached) {
+            if cached.owner == owner && std.sys.Clock.now().saturating_sub(cached.at_ns) < CACHE_TTL_NS {
+                return revalidated_report(cached, keys.view_of(), { k => is_current(k) })
+            }
+        }
+        let collected = collect_rows(cgroups, keys.view_of(), { k => is_current(k) })
+        let rows: Vec<amber.proto.MemoryDetail> = []
+        for i in 0..collected.rows.len() {
+            rows.push(copy_row(collected.rows[i].row))
+        }
+        let Collected { rows: measured, forced_partial } = move collected
+        let report = assemble_report(move rows, std.u64.to_u32(keys.len()), now_ms(), forced_partial)
+        entry = .Some(CachedReport {
+            owner: owner.clone(),
+            at_ns: std.sys.Clock.now(),
+            sampled_at_ms: report.sampled_at_ms,
+            rows: move measured,
+        })
+        move report
+    })
+}
+
+/// Re-validate a fresh cache entry against the caller's live sessions and
+/// rebuild the report without re-scanning any counter: a cached row survives
+/// only when a live session carries the exact same observation key AND
+/// `is_current` still accepts it. Dropped rows and live sessions with no
+/// surviving row are reported honestly — the latter as unavailable rows — with
+/// totals, `partial` and coverage recomputed. The sample time is preserved, so
+/// the report's age is the cached collection's age.
+fn revalidated_report(
+    cached: CachedReport,
+    live_keys: [ObservationKey],
+    is_current: (ObservationKey) -> bool from { is_current },
+) -> amber.proto.MemoryDetailsReport {
+    let rows: Vec<amber.proto.MemoryDetail> = Vec.with_capacity(live_keys.len)
+    let forced_partial = false
+    let surviving: Set<str> = Set.new()
+    for i in 0..cached.rows.len() {
+        let still_live = false
+        for at in 0..live_keys.len {
+            if live_keys[at].name == cached.rows[i].key.name {
+                still_live = same_observation(live_keys[at], cached.rows[i].key)
+            }
+        }
+        if still_live && is_current(cached.rows[i].key) {
+            surviving.insert(cached.rows[i].key.name.clone())
+            rows.push(copy_row(cached.rows[i].row))
+        } else {
+            forced_partial = true
+        }
+    }
+    for at in 0..live_keys.len {
+        if !surviving.contains(live_keys[at].name) {
+            rows.push(detail_unavailable(live_keys[at]))
+            forced_partial = true
+        }
+    }
+    assemble_report(move rows, std.u64.to_u32(live_keys.len), cached.sampled_at_ms, forced_partial)
+}
+
+/// Rows accepted by one fresh collection pass, with their observation keys.
+struct Collected {
+    rows: Vec<Row>
+    forced_partial: bool
+}
+
+fn collect_rows(
+    cgroups: amber.cgroup.CgroupManager,
+    sessions: [ObservationKey],
+    is_current: (ObservationKey) -> bool from { is_current },
+) -> Collected needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.os.FdAtSys } {
+    let deadline = std.sys.Clock.now().saturating_add(COLLECT_BUDGET_NS)
+    let cgroup_enabled = cgroups.is_enabled()
+    let rows: Vec<Row> = Vec.with_capacity(sessions.len)
+    let forced_partial = false
+    // One lite process-table snapshot (no per-process RSS walk) serves every
+    // fallback row; per-pid RSS is read lazily by the bounded walk, only for
+    // pids actually inspected.
+    let fallback_table: Vec<amber.procinfo.ProcEntry> = []
+    let fallback_ready = false
+    let remaining = MAX_INSPECTED_PROCS
+
+    for at in 0..sessions.len {
+        if std.sys.Clock.now() >= deadline {
+            forced_partial = true
+            break
+        }
+        let slot = sessions[at].slot
+        let row: Option<amber.proto.MemoryDetail> = .None
+        if cgroup_enabled && slot > 0 {
+            let read: Result<Option<amber.cgroup.SessionMemorySample>, amber.cgroup.Error> = try cgroups.session_memory_sample(slot)
+            match move read {
+                .Ok(found) => {
+                    if move found is .Some(sample) {
+                        if sample.current_kib.is_some() || !sample.stat.is_empty() {
+                            row = .Some(detail_from_cgroup_sample(sessions[at], sample))
+                        }
+                    }
+                }
+                .Err(error) => {
+                    forced_partial = true
+                }
+            }
+        }
+        if row.is_none() {
+            let rss_kib: Option<u64> = .None
+            if sessions[at].pid is .Some(pid) {
+                if std.sys.Clock.now() < deadline {
+                    if !fallback_ready {
+                        fallback_table = amber.procinfo.process_table_lite()
+                        fallback_ready = true
+                    }
+                    let index = amber.procinfo.ProcessIndex.new(fallback_table.view_of())
+                    let outcome = bounded_subtree_rss(index, pid, mut remaining, deadline) { p =>
+                        amber.procinfo.process_rss_kb(p)
+                    }
+                    if !outcome.complete {
+                        forced_partial = true
+                    }
+                    rss_kib = outcome.rss_kib
+                }
+            }
+            row = .Some(detail_from_rss(sessions[at], rss_kib))
+        }
+        // Identity gate: counters read for a snapshot whose identity has since
+        // changed belong to a dead session — discard.
+        if !is_current(sessions[at]) {
+            forced_partial = true
+            continue
+        }
+        if move row is .Some(found) {
+            rows.push(Row { key: copy_key(sessions[at]), row: move found })
+        }
+    }
+    Collected { rows: move rows, forced_partial }
+}
+
+/// Outcome of a bounded subtree-RSS walk: `rss_kib` is present only for a
+/// complete walk; a truncated or unreadable walk is unknown, never a partial sum
+/// dressed up as a total.
+pub struct SubtreeRss {
+    pub rss_kib: Option<u64>
+    pub complete: bool
+}
+
+/// Sum RSS over `root`'s subtree in `index`, reading each pid's RSS through
+/// `read_rss` only after charging it against `remaining` and the deadline — both
+/// re-checked per pid, so the walk stops BEFORE the expensive read that would
+/// exceed the budget. A missing root, an exhausted budget, or any unreadable pid
+/// yields an incomplete, unknown result.
+pub fn bounded_subtree_rss(
+    index: amber.procinfo.ProcessIndex,
+    root: u32,
+    mut remaining: u64,
+    deadline_ns: u64,
+    read_rss: (u32) -> Option<u64> from { read_rss },
+) -> SubtreeRss needs { std.sys.Clock } {
+    if !index.contains(root) {
+        return SubtreeRss { rss_kib: .None, complete: false }
+    }
+    let total: u64 = 0
+    let seen: Set<u32> = Set.new()
+    seen.insert(root)
+    let queue: Vec<u32> = [root]
+    let head: u64 = 0
+    while head < queue.len() {
+        let pid = queue[head]
+        head += 1
+        if remaining == 0 || std.sys.Clock.now() >= deadline_ns {
+            return SubtreeRss { rss_kib: .None, complete: false }
+        }
+        remaining -= 1
+        let .Some(kib) = read_rss(pid) else { return SubtreeRss { rss_kib: .None, complete: false } }
+        total = total.saturating_add(kib)
+        for child in index.children_of(pid) {
+            if seen.insert(child) {
+                queue.push(child)
+            }
+        }
+    }
+    SubtreeRss { rss_kib: .Some(total), complete: true }
+}

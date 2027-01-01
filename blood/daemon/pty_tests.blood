@@ -1,0 +1,595 @@
+//! The tests of pty.rs, against real ptys and the real thread.
+namespace amber.pty
+
+/// The thread, and main's half of the channel that hands it over.
+linear struct Harness {
+    host: PtyHost
+    worker: amber.host.Worker
+}
+
+fn Harness.start() -> Harness needs { std.sys.Threads, std.sys.Poll, std.sys.Fs, std.os.Libc, amber.host.Native } fails { amber.Error } {
+    let started: std.sync.Channel<amber.crew.Started> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<amber.crew.Started> = started.sink()
+    let begun: Result<PtyHost, amber.Error> = try PtyHost.start(sink)
+    let got: Result<amber.crew.Started, std.sync.TryRecvError> = started.try_recv()
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move started)
+    let host: PtyHost = match move begun {
+        .Ok(h) => h,
+        .Err(e) => fail e,
+    }
+    match move got {
+        .Ok(s) => {
+            let amber.crew.Started { worker, on_trap } = move s
+            let _ = on_trap
+            Harness { host: host, worker: worker }
+        },
+        .Err(_) => {
+            host.release()
+            fail amber.Error { message: "the pty thread was not announced" }
+        },
+    }
+}
+
+/// Stop the thread, which kills what is left, and see that it did not trap.
+fn Harness.stop(move h: Harness) needs { amber.host.Native } {
+    let Harness { host, worker } = move h
+    host.release()
+    let outcome: amber.host.Outcome = amber.host.join(move worker)
+    assert outcome is .Done { status: 0 }
+}
+
+
+fn shell(script: str) -> SpawnSpec {
+    let args: Vec<str> = ["-c", script.clone()]
+    SpawnSpec { program: "sh", args: args, env: [], cwd: .None }
+}
+
+fn program(name: str) -> SpawnSpec {
+    SpawnSpec { program: name.clone(), args: [], env: [], cwd: .None }
+}
+
+fn Harness.spawn(h: Harness, move spec: SpawnSpec, cap: u64) -> std.sync.Shared<PtySession> needs { pty.PtySys, std.os.Libc, amber.host.Native } fails { amber.Error } {
+    PtySession.spawn(h.host, move spec, 24, 80, cap)?
+}
+
+fn pause_ms(ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(std.num.min(ms, 60000).to_i64()))
+}
+
+fn find(haystack: [u8], needle: [u8]) -> Option<u64> {
+    if needle.len() > haystack.len() {
+        return .None
+    }
+    let last: u64 = haystack.len() - needle.len()
+    for i in 0..last + 1 {
+        if haystack[i] == needle[0] && haystack[i..i + needle.len()] == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn has(haystack: [u8], needle: [u8]) -> bool {
+    find(haystack, needle) is .Some(_)
+}
+
+fn ends_with(full: [u8], tail: [u8]) -> bool {
+    tail.len() <= full.len() && full[full.len() - tail.len()..full.len()] == tail
+}
+
+fn history(s: std.sync.Shared<PtySession>) -> Vec<u8> {
+    std.sync.Shared.with(s, { v => v.scrollback() })
+}
+
+/// Wait at most 5 s for `needle` in the scrollback.
+fn wait_for(s: std.sync.Shared<PtySession>, needle: [u8]) -> bool needs { std.sys.Clock } {
+    let waited = std.time.Timer.start()
+    loop {
+        if has(history(s).view_of(), needle) {
+            return true
+        }
+        if waited.elapsed_ns() > 5000000000 {
+            return false
+        }
+        pause_ms(20)
+    }
+}
+
+fn PtySession.try_write(s: PtySession, bytes: [u8]) -> bool {
+    s.write(bytes) catch { amber.Error { message } => {
+        assert message == ""
+    } }
+    true
+}
+
+fn type_in(s: std.sync.Shared<PtySession>, bytes: [u8]) -> bool {
+    std.sync.Shared.with(s, { v => v.try_write(bytes) })
+}
+
+fn PtySession.try_kill(s: PtySession) -> bool needs { std.os.Libc } {
+    s.kill() catch { amber.Error { message } => {
+        assert message == ""
+    } }
+    true
+}
+
+fn exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+fn release(move s: std.sync.Shared<PtySession>) needs { std.os.Libc } {
+    PtySession.release(move s)
+}
+
+/// A subscriber and what it has received so far, backlog included.
+linear struct Reader {
+    id: u64
+    rx: std.sync.Channel<Vec<u8>>
+    data: Vec<u8>
+    frames: u64
+    largest: u64
+    closed: bool
+    full: bool
+    backlog_len: u64
+}
+
+fn reader_of(move sub: Subscription) -> Reader {
+    let Subscription { id, full, backlog, preamble, end_offset, rx } = move sub
+    let _ = preamble.len() + end_offset
+    let backlog_len: u64 = backlog.len()
+    Reader { id: id, rx: rx, data: backlog, frames: 0, largest: 0, closed: false, full: full, backlog_len: backlog_len }
+}
+
+fn attach(s: std.sync.Shared<PtySession>) -> Reader {
+    reader_of(std.sync.Shared.with(s, { v => v.subscribe_from(0, 0) }))
+}
+
+fn Reader.keep(mut r: Reader, s: std.sync.Shared<PtySession>, move chunk: Vec<u8>) {
+    r.frames += 1
+    r.largest = std.num.max(r.largest, chunk.len())
+    r.data.append_copy(chunk)
+    std.sync.Shared.with(s, { v => v.drained() })
+}
+
+/// One chunk, waiting at most `ms`. False once the channel is closed or quiet.
+fn Reader.next(mut r: Reader, s: std.sync.Shared<PtySession>, ms: u64) -> bool {
+    let got: Result<Vec<u8>, std.sync.RecvTimeoutError> = r.rx.recv_timeout(ms.saturating_mul(1000000))
+    match move got {
+        .Ok(chunk) => {
+            r.keep(s, move chunk)
+            true
+        },
+        .Err(e) => {
+            if e is .Closed {
+                r.closed = true
+            }
+            false
+        },
+    }
+}
+
+/// Everything already queued.
+fn Reader.poll(mut r: Reader, s: std.sync.Shared<PtySession>) {
+    while !r.closed {
+        let got: Result<Vec<u8>, std.sync.TryRecvError> = r.rx.try_recv()
+        match move got {
+            .Ok(chunk) => r.keep(s, move chunk),
+            .Err(e) => {
+                if e is .Closed {
+                    r.closed = true
+                }
+                break
+            },
+        }
+    }
+}
+
+/// Read until the channel closes; a chunk more than `ms` late ends it.
+fn Reader.drain(mut r: Reader, s: std.sync.Shared<PtySession>, ms: u64) {
+    while r.next(s, ms) {}
+}
+
+fn Reader.release(move r: Reader) {
+    let Reader { id, rx, data, frames, largest, closed, full, backlog_len } = move r
+    let _ = id + data.len() + frames + largest + backlog_len
+    let _ = closed || full
+    std.sync.Channel.release(move rx)
+}
+
+fn alive(s: std.sync.Shared<PtySession>) -> bool {
+    std.sync.Shared.with(s, { v => v.is_alive() })
+}
+
+/// Wait at most `ms` until the child's status is in.
+fn wait_exited(s: std.sync.Shared<PtySession>, ms: u64) -> bool needs { std.sys.Clock } {
+    let waited = std.time.Timer.start()
+    while alive(s) {
+        if waited.elapsed_ns() > ms.saturating_mul(1000000) {
+            return false
+        }
+        pause_ms(10)
+    }
+    true
+}
+
+fn written(s: std.sync.Shared<PtySession>) -> u64 {
+    std.sync.Shared.with(s, { v => v.scrollback_written() })
+}
+
+fn epoch_of(s: std.sync.Shared<PtySession>) -> u64 {
+    std.sync.Shared.with(s, { v => v.scrollback_epoch() })
+}
+
+fn attach_from(s: std.sync.Shared<PtySession>, epoch: u64, offset: u64) -> Subscription {
+    std.sync.Shared.with(s, { v => v.subscribe_from(epoch, offset) })
+}
+
+fn users(s: std.sync.Shared<PtySession>) -> u64 {
+    std.sync.Shared.with(s, { v => v.subscriber_count() })
+}
+
+fn used(s: std.sync.Shared<PtySession>) -> u64 {
+    std.sync.Shared.with(s, { v => v.last_used_ms() })
+}
+
+fn user_stamp(s: std.sync.Shared<PtySession>) -> u64 {
+    std.sync.Shared.with(s, { v => v.last_user_ms() })
+}
+
+test "captures_child_output_into_ring" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            let s = h.spawn(shell("printf amber-hello"), 4096)?
+            let seen = wait_for(s, b"amber-hello")
+            release(move s)
+            h.stop()
+            assert seen
+        }
+    }
+}
+
+test "write_reaches_child_and_echoes_back" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            let s = h.spawn(program("cat"), 4096)?
+            let wrote = type_in(s, b"ping-pong\n")
+            let seen = wait_for(s, b"ping-pong")
+            release(move s)
+            h.stop()
+            assert wrote
+            assert seen
+        }
+    }
+}
+
+test "manual_origin_overrides_memory_but_memory_never_overrides_manual" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            let s = h.spawn(program("cat"), 4096)?
+            let first = std.sync.Shared.with(s, { v => v.claim_suspend(.Pressure) })
+            let second = std.sync.Shared.with(s, { v => v.claim_suspend(.Manual) })
+            let third = std.sync.Shared.with(s, { v => v.claim_suspend(.Pressure) })
+            let origin = std.sync.Shared.with(s, { v => v.suspend_origin() })
+            release(move s)
+            h.stop()
+            assert (first ?? .Manual) == .None
+            assert (second ?? .Manual) == .Pressure
+            assert third is .None
+            assert origin == .Manual
+        }
+    }
+}
+
+test "new_session_starts_recently_used" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            let s = h.spawn(program("/bin/sh"), 4096)?
+            let stamp = used(s)
+            let clock = monotonic_ms()
+            release(move s)
+            h.stop()
+            assert stamp != 0
+            // The stamps and `monotonic_ms` read one clock.
+            assert clock >= stamp && clock - stamp < 1000
+        }
+    }
+}
+
+test "output_activity_updates_last_output_clock" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            let s = h.spawn(program("/bin/cat"), 4096)?
+            let before = used(s)
+            pause_ms(2)
+            let wrote = type_in(s, b"activity\n")
+            let seen = wait_for(s, b"activity")
+            let after = used(s)
+            release(move s)
+            h.stop()
+            assert wrote && seen
+            assert after > before
+        }
+    }
+}
+
+// Host-pressure parking ranks only actual focus and input. A noisy hidden agent
+// must not gain protection by continuing to print.
+test "output_does_not_refresh_user_activity" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            let s = h.spawn(program("/bin/cat"), 4096)?
+            let before = user_stamp(s)
+            pause_ms(2)
+            let wrote = type_in(s, b"background-output\n")
+            let seen = wait_for(s, b"background-output")
+            let after = user_stamp(s)
+            release(move s)
+            h.stop()
+            assert wrote && seen
+            assert after == before
+        }
+    }
+}
+
+test "subscriber_receives_live_output_with_backlog" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            let s = h.spawn(shell("printf first-; sleep 0.2; printf second-live"), 4096)?
+            let first = wait_for(s, b"first-")
+            let r = attach(s)
+            let in_backlog = has(r.data.view_of(), b"first-")
+            let waited = std.time.Timer.start()
+            let live = false
+            while !live && waited.elapsed_ns() < 5000000000 {
+                let _ = r.next(s, 200)
+                live = has(r.data.view_of(), b"second-live")
+            }
+            r.release()
+            release(move s)
+            h.stop()
+            assert first
+            assert in_backlog
+            assert live
+        }
+    }
+}
+
+// A restored session shows its persisted scrollback immediately.
+test "preload_seeds_ring_for_restore" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            let s = h.spawn(program("cat"), 4096)?
+            std.sync.Shared.with(s, { v => v.preload(b"RESTORED-HISTORY\n") })
+            let seen = has(history(s).view_of(), b"RESTORED-HISTORY")
+            release(move s)
+            h.stop()
+            assert seen
+        }
+    }
+}
+
+/// A shell that asserts a full-screen TUI's modes ONCE and then floods the ring
+/// far past `cap`, so the enables are evicted while the application is still in
+/// them.
+fn alt_screen_flood() -> SpawnSpec {
+    shell("printf '\u{1b}[?1049h\u{1b}[?1000h\u{1b}[?1002h\u{1b}[?1003h\u{1b}[?1004h\u{1b}[?1006h\u{1b}[?25l'; i=0; while [ $$i -lt 300 ]; do printf 'frame-%s\n' $$i; i=$$((i+1)); done; sleep 30")
+}
+
+test "a_cold_replay_is_led_by_the_modes_the_ring_can_no_longer_show" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            let s = h.spawn(alt_screen_flood(), 64)?
+            let seen = wait_for(s, b"frame-299")
+            // Epoch 0 is a cold terminal.
+            let Subscription { id, full, backlog, preamble, end_offset, rx } = attach_from(s, 0, 0)
+            let _ = id + end_offset
+            std.sync.Channel.release(move rx)
+            release(move s)
+            h.stop()
+            assert seen
+            assert full
+            // Precondition: the capped ring has evicted the alt-screen enable.
+            assert !has(backlog.view_of(), b"\x1b[?1049")
+            assert preamble.view_of() == b"\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1004h\x1b[?1006h\x1b[?25l"
+        }
+    }
+}
+
+// A surviving terminal already holds the state, and asserting `?1049h` again
+// would clear the alternate buffer the user is reading.
+test "a_delta_subscription_never_repeats_the_mode_preamble" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            let s = h.spawn(alt_screen_flood(), 4096)?
+            let seen = wait_for(s, b"frame-299")
+            let Subscription { id, full, backlog, preamble, end_offset, rx } = attach_from(s, epoch_of(s), written(s))
+            let _ = id + end_offset + backlog.len()
+            std.sync.Channel.release(move rx)
+            release(move s)
+            h.stop()
+            assert seen
+            assert !full
+            assert preamble.is_empty()
+        }
+    }
+}
+
+// A shell, or a TUI that exited, must never have the modes asserted again:
+// "every click spams encoded mouse reports".
+test "a_session_with_no_full_screen_application_has_no_preamble" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            let s = h.spawn(shell("printf '\u{1b}[?1000h\u{1b}[?1002h\u{1b}[?1006hplain text'; sleep 30"), 4096)?
+            let seen = wait_for(s, b"plain text")
+            let Subscription { id, full, backlog, preamble, end_offset, rx } = attach_from(s, 0, 0)
+            let _ = id + end_offset
+            std.sync.Channel.release(move rx)
+            release(move s)
+            h.stop()
+            assert seen
+            assert full
+            assert has(backlog.view_of(), b"\x1b[?1000h")
+            assert preamble.is_empty()
+        }
+    }
+}
+
+test "subscribe_from_a_current_watermark_serves_only_the_missing_tail" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            let s = h.spawn(program("cat"), 4096)?
+            let a = type_in(s, b"AAA") && wait_for(s, b"AAA")
+            let epoch = epoch_of(s)
+            let offset = written(s)
+            let b = type_in(s, b"BBB") && wait_for(s, b"BBB")
+            let Subscription { id, full, backlog, preamble, end_offset, rx } = attach_from(s, epoch, offset)
+            let _ = id + preamble.len()
+            std.sync.Channel.release(move rx)
+            let total = written(s)
+            release(move s)
+            h.stop()
+            assert a && b
+            assert !full
+            assert backlog.view_of() == b"BBB"
+            assert end_offset == total
+        }
+    }
+}
+
+test "subscribe_from_a_caught_up_watermark_yields_an_empty_delta" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            let s = h.spawn(program("cat"), 4096)?
+            let a = type_in(s, b"AAA") && wait_for(s, b"AAA")
+            let Subscription { id, full, backlog, preamble, end_offset, rx } = attach_from(s, epoch_of(s), written(s))
+            let _ = id + preamble.len() + end_offset
+            std.sync.Channel.release(move rx)
+            release(move s)
+            h.stop()
+            assert a
+            assert !full
+            assert backlog.is_empty()
+        }
+    }
+}
+
+// The watermark of a previous stream (previous spawn or previous daemon) must
+// never address this one.
+test "subscribe_from_a_stale_epoch_falls_back_to_a_full_replay" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            let s = h.spawn(program("cat"), 4096)?
+            let a = type_in(s, b"AAA") && wait_for(s, b"AAA")
+            let Subscription { id, full, backlog, preamble, end_offset, rx } = attach_from(s, epoch_of(s).wrapping_add(999), written(s))
+            let _ = id + preamble.len() + end_offset
+            std.sync.Channel.release(move rx)
+            let all = history(s)
+            release(move s)
+            h.stop()
+            assert a
+            assert full
+            assert backlog.view_of() == all.view_of()
+        }
+    }
+}
+
+test "subscribe_from_zero_epoch_is_always_full" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            let s = h.spawn(shell("printf hi"), 4096)?
+            let seen = wait_for(s, b"hi")
+            let r = attach(s)
+            let full = r.full
+            let in_backlog = has(r.data.view_of(), b"hi")
+            r.release()
+            release(move s)
+            h.stop()
+            assert seen
+            assert full
+            assert in_backlog
+        }
+    }
+}
+
+// Backlog plus live bytes across a DELTA handoff must be an exact suffix of the
+// final stream.
+test "delta_subscription_never_duplicates_or_loses_live_bytes" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            let s = h.spawn(shell("printf FIRSTHALF; sleep 0.15; seq 1 5000"), 8388608)?
+            let seen = wait_for(s, b"FIRSTHALF")
+            // From inside the first burst, so the delta straddles bytes
+            // produced before and after.
+            let r = reader_of(attach_from(s, epoch_of(s), written(s).saturating_sub(3)))
+            let full = r.full
+            r.drain(s, 10000)
+            let closed = r.closed
+            let done = wait_exited(s, 10000)
+            let all = history(s)
+            let suffix = ends_with(all.view_of(), r.data.view_of())
+            let received = r.data.len()
+            r.release()
+            release(move s)
+            h.stop()
+            assert seen
+            assert !full
+            assert closed && done
+            assert received > 3
+            assert suffix
+        }
+    }
+}
+
+fn size_of(s: std.sync.Shared<PtySession>) -> (u16, u16) needs { pty.PtySys } {
+    std.sync.Shared.with(s, { v => v.size() })
+}
+
+// What the program sets on its own terminal, as `stty cols` does, is the size.
+test "size_is_the_terminals_not_the_last_one_asked_for" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            let s = h.spawn(shell("stty cols 101 rows 33; printf resized; sleep 5"), 4096)?
+            let seen = wait_for(s, b"resized")
+            let size = size_of(s)
+            release(move s)
+            h.stop()
+            assert seen
+            assert size.0 == 33 && size.1 == 101
+        }
+    }
+}

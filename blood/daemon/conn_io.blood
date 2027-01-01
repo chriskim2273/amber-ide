@@ -1,0 +1,127 @@
+/// Client sockets: non-blocking, read and written against poll with a wall-clock
+/// bound. Every daemon to client write goes through here, which is where "a
+/// client that stops reading must never wedge the daemon" is enforced.
+namespace amber.daemon
+
+/// Upper bound on a single daemon to client write.
+///
+/// Why 8 s and not the watcher path's 1 s: this socket also carries a
+/// multi-MiB backlog replay to a renderer that only drains as fast as it
+/// paints, so a 1 s bound would sever healthy-but-busy clients. Nothing
+/// legitimate takes 8 s, though: the client only has to accept bytes into its
+/// socket buffer. A wedged client is dropped within 8 s; a slow one is not.
+pub const CLIENT_WRITE_TIMEOUT_MS: u64 = 8000
+
+/// One attempt of `write_loop`.
+pub enum WriteStep {
+    Sent { n: u64 }
+    Blocked
+    Interrupted
+    Failed { message: str }
+}
+
+/// Writes `len` bytes, giving up after `timeout_ms` in total. The bound is one
+/// timeout, however often the peer takes a few bytes. A partial frame is fine:
+/// the caller severs the connection, so nothing reads the broken stream.
+pub fn write_loop(
+    len: u64,
+    timeout_ms: u64,
+    step: |u64| -> WriteStep from { step },
+    wait: |u64| -> () from { wait },
+) needs { std.sys.Clock } fails { amber.Error } {
+    let timer: std.time.Timer = std.time.Timer.start()
+    let limit: u64 = timeout_ms.saturating_mul(1_000_000u64)
+    let from: u64 = 0
+    while from < len {
+        match step(from) {
+            .Sent { n } => {
+                if n == 0 {
+                    fail amber.Error { message: "failed to write whole buffer" }
+                }
+                from = from.saturating_add(n)
+            }
+            .Interrupted => {}
+            .Blocked => {
+                let elapsed: u64 = timer.elapsed_ns()
+                if elapsed >= limit {
+                    fail amber.Error { message: "timed out" }
+                }
+                // Whole milliseconds, rounded up: poll takes no less.
+                wait((limit - elapsed).saturating_add(999_999u64) / 1_000_000u64)
+            }
+            .Failed { message } => fail amber.Error { message },
+        }
+        if from < len && timer.elapsed_ns() >= limit {
+            fail amber.Error { message: "timed out" }
+        }
+    }
+}
+
+fn step_of(err: std.sys.IoError) -> WriteStep {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Interrupted } else { .Failed { message: "${err}" } },
+        _ => .Failed { message: "${err}" },
+    }
+}
+
+/// One send to the descriptor `raw`, without SIGPIPE.
+fn send_some(raw: i32, bytes: std.bytes.Bytes, from: u64) -> WriteStep needs { std.sys.Net, std.os.Libc } {
+    // Lent for the one call: the number stays the caller's.
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let step: WriteStep = match try std.sys.Net.send_from(fd, bytes, from) {
+        .Ok(n) => .Sent { n },
+        .Err(e) => step_of(e),
+    }
+    let _ = std.os.into_raw(move fd)
+    step
+}
+
+/// Waits until `raw` is ready for `events` or `timeout_ms` is over (-1: no end).
+pub fn wait_fd(raw: i32, events: i16, timeout_ms: u64) needs { std.os.Libc } {
+    let bound: i32 = if timeout_ms > 2_000_000_000u64 { -1i32 } else { timeout_ms.to_i32() }
+    // A signal ends the wait early; every caller looks again anyway.
+    let _ = std.os.term_poll(raw, events, bound)
+}
+
+pub fn write_bounded(raw: i32, bytes: std.bytes.Bytes, timeout_ms: u64) needs { std.sys.Net, std.os.Libc, std.sys.Clock } fails { amber.Error } {
+    write_loop(
+        bytes.len(),
+        timeout_ms,
+        { from => send_some(raw, bytes, from) },
+        { ms => wait_fd(raw, std.os.POLLOUT, ms) },
+    )?
+}
+
+pub enum ReadStep {
+    Got { n: u64 }
+    Ended
+    Failed { message: str }
+}
+
+/// Reads once from `raw` onto the end of `into`, waiting for input as long as it
+/// takes. A shutdown of the socket ends the wait.
+pub fn read_wait(raw: i32, mut into: std.bytes.Bytes, max: u64) -> ReadStep needs { std.sys.Net, std.os.Libc } {
+    loop {
+        let fd: std.os.Fd = std.os.from_raw(raw)
+        let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut into, max)
+        let _ = std.os.into_raw(move fd)
+        match got {
+            .Ok(n) => return if n == 0 { .Ended } else { .Got { n } },
+            .Err(e) => {
+                match step_of(e) {
+                    .Blocked => {
+                        let _ = std.os.term_poll(raw, std.os.POLLIN, -1i32)
+                    }
+                    .Interrupted => {}
+                    _ => return .Failed { message: "${e}" },
+                }
+            }
+        }
+    }
+}
+
+/// Closes both directions, so that a peer blocked in a read wakes at once.
+pub fn shut_socket(raw: i32) needs { std.os.Libc } {
+    let _gone = try std.os.Libc.shutdown(raw, 2i32)
+}

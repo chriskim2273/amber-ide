@@ -1,0 +1,38 @@
+/// Frames to a client.
+namespace amber.daemon
+
+priv fn who(frame: amber.proto.Frame) -> str {
+    match frame {
+        .Data { session, bytes: _ } => " (session $session)",
+        .Backlog { session, bytes: _ } => " (session $session)",
+        .Control(_) => "",
+    }
+}
+
+/// Writes one frame within `CLIENT_WRITE_TIMEOUT_MS`. A connection that fails is
+/// shut down.
+pub fn write_frame(conn: amber.watchers.Conn, move frame: amber.proto.Frame) -> amber.watchers.Written needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    let name: str = who(frame)
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(amber.proto.encode(frame))
+    conn.write(bytes, CLIENT_WRITE_TIMEOUT_MS, name)
+}
+
+/// As `write_frame`, but writes nothing once the subscription is cancelled.
+pub fn write_frame_if_current(
+    conn: amber.watchers.Conn,
+    move frame: amber.proto.Frame,
+    token: std.sync.Atomic<bool>,
+) -> amber.watchers.Written needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    let name: str = who(frame)
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(amber.proto.encode(frame))
+    conn.write_unless(bytes, CLIENT_WRITE_TIMEOUT_MS, token, name)
+}
+
+/// A control message to a client. A client that is gone is no error here.
+pub fn reply(conn: view std.sync.Shared<amber.watchers.Conn>, move msg: amber.proto.ControlMsg) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    let _ = conn.with { c => write_frame(c, amber.proto.Frame.Control(msg.clone())) }
+}
+
+pub fn reply_error(conn: view std.sync.Shared<amber.watchers.Conn>, move msg: str) needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    reply(conn, amber.proto.ControlMsg.Error { msg })
+}

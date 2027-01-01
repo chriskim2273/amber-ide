@@ -1,0 +1,159 @@
+//! Codex quota read from its rollout logs (diagnostic; production asks codex).
+namespace amber.usage
+
+/// Bounds on the rollout walk: a large `~/.codex` must never turn a poll into a
+/// disk storm.
+priv const MAX_ROLLOUT_FILES: u64 = 200
+priv const MAX_ROLLOUT_BYTES: u64 = 2097152
+
+/// Every `rollout-*.jsonl` under `dir`, newest mtime first, capped. Links are
+/// not followed.
+priv fn rollout_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<(i64, str)> = []
+    let stack: Vec<str> = [dir.clone()]
+    while !stack.is_empty() {
+        let d: str = stack.pop() ?? ""
+        let listed: Result<std.Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(d)
+        let entries = match move listed {
+            .Ok(v) => move v,
+            .Err(_) => continue,
+        }
+        for entry in entries {
+            let path: str = std.path.join(d, entry.name)
+            let looked: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+            let meta = match move looked {
+                .Ok(st) => st,
+                .Err(_) => continue,
+            }
+            if meta.kind is .Dir {
+                stack.push(path)
+            } else if entry.name.starts_with("rollout-") && entry.name.ends_with(".jsonl") {
+                found.push((meta.modified.ns, path))
+            }
+        }
+    }
+    found.sort_by({ a, b => b.0.cmp(a.0) })
+    let out: Vec<str> = []
+    for entry in found {
+        if out.len() >= MAX_ROLLOUT_FILES {
+            break
+        }
+        out.push(entry.1.clone())
+    }
+    out
+}
+
+/// The tail of a file, capped: a rollout's newest records are at the end.
+priv fn tail_of(path: str) -> Option<str> needs { std.sys.Fs } {
+    // The length is the target's, as `File::open` follows a link. Only a
+    // regular file is opened, so nothing can block the read.
+    let looked: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    let meta = match move looked {
+        .Ok(st) => st,
+        .Err(_) => return .None,
+    }
+    if !(meta.kind is .File) {
+        return .None
+    }
+    let take: u64 = std.num.min(meta.len, MAX_ROLLOUT_BYTES)
+    let read: Result<Vec<u8>, std.sys.IoError> = try {
+        let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(path), .Read)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        std.sys.Fs.read_exact_at(fd, meta.len - take, take)?
+    }
+    match move read {
+        .Ok(bytes) => .Some(std.text.from_utf8_lossy(bytes.view_of())),
+        .Err(_) => .None,
+    }
+}
+
+priv fn at_path(v: amber.json.Value, first: str, second: str) -> Option<amber.json.Value> {
+    match v.get(first) {
+        .Some(inner) => inner.get(second),
+        .None => .None,
+    }
+}
+
+/// Where a `token_count` record can carry its `rate_limits`, most specific
+/// first. Codex has emitted both nestings. The first path that exists decides,
+/// even when it holds null.
+priv fn rate_limits_of(v: amber.json.Value) -> Option<amber.json.Value> {
+    if at_path(v, "payload", "rate_limits") is .Some(found) {
+        return .Some(found.clone())
+    }
+    if v.get("payload") is .Some(payload) {
+        if at_path(payload, "info", "rate_limits") is .Some(found) {
+            return .Some(found.clone())
+        }
+    }
+    if v.get("rate_limits") is .Some(found) {
+        return .Some(found.clone())
+    }
+    at_path(v, "info", "rate_limits")
+}
+
+/// The newest non-null `rate_limits` object across codex's rollout logs.
+///
+/// "Newest non-null record", not "newest file": the most recent rollout very
+/// often carries `"rate_limits":null` on every line.
+priv fn newest_rate_limits(sessions_dir: str) -> Option<amber.json.Value> needs { std.sys.Fs } {
+    for path in rollout_files(sessions_dir) {
+        let text: str = match tail_of(path) {
+            .Some(t) => t,
+            .None => continue,
+        }
+        let lines: Vec<str> = std.text.lines(text)
+        let i: u64 = lines.len()
+        while i > 0 {
+            i -= 1
+            // Nearly every line of a rollout is something else.
+            if !lines[i].contains("rate_limits") && !lines[i].contains("\\u") {
+                continue
+            }
+            let parsed: Result<amber.json.Value, str> = json_of(lines[i])
+            let v: amber.json.Value = match move parsed {
+                .Ok(v) => move v,
+                .Err(_) => continue,
+            }
+            match rate_limits_of(v) {
+                .Some(.Null) => {}
+                .Some(found) => return .Some(found),
+                .None => {}
+            }
+        }
+    }
+    .None
+}
+
+/// Codex quota from a specific `sessions/` directory.
+pub fn codex_usage_in(sessions_dir: str, now: i64) -> amber.proto.ProviderUsage needs { std.sys.Fs } {
+    let limits: amber.json.Value = match newest_rate_limits(sessions_dir) {
+        .Some(v) => v,
+        .None => return unavailable("codex", "no codex usage recorded yet", now),
+    }
+    let gauges: Vec<amber.proto.Gauge> = []
+    let windows: [(str, str, str); 2] = [("primary", "session", "5h window"), ("secondary", "weekly", "weekly")]
+    for i in 0..2 {
+        let block: amber.json.Value = match present(limits, windows[i].0) {
+            .Some(b) => b,
+            .None => continue,
+        }
+        let percent: f64 = match float_of(block, "used_percent") {
+            .Some(p) => p,
+            .None => continue,
+        }
+        gauges.push(gauge(windows[i].1, windows[i].2, percent, int_of(block, "resets_at"), now))
+    }
+    if gauges.is_empty() {
+        return unavailable("codex", "no codex usage recorded yet", now)
+    }
+    live("codex", text_of(limits, "plan_type"), gauges, now)
+}
+
+/// Codex quota from `$CODEX_HOME/sessions` (default `~/.codex/sessions`).
+pub fn codex_usage(now: i64) -> amber.proto.ProviderUsage needs { std.sys.Env, std.sys.Fs } {
+    match amber.codex.codex_home() {
+        .Some(home) => codex_usage_in(std.path.join(home, "sessions"), now),
+        .None => unavailable("codex", "no codex home directory", now),
+    }
+}

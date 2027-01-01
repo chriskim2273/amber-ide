@@ -1,0 +1,627 @@
+/// Restore at boot: serial prepare, parallel spawns, serial commit. Also the
+/// single-pane restore that a rename uses, and the shutdown pair.
+namespace amber.manager
+
+const MAX_RESTORE_WORKERS: u64 = 8
+
+/// A suspension carried into a restored pane.
+@derive(Copy, Eq)
+pub struct Suspension {
+    pub origin: amber.pty.SuspendOrigin
+    pub started_ms: u64
+}
+
+/// A user freeze is the only persisted suspend. Pressure parks stay live-only,
+/// so a reboot does not come back "Frozen by you".
+fn restore_suspension(meta: amber.state.SessionMeta) -> Option<Suspension> {
+    if manual_restore_suspension(meta) {
+        .Some(Suspension { origin: .Manual, started_ms: 0 })
+    } else {
+        .None
+    }
+}
+
+// ---- One pane ----
+
+/// Everything a restore does before the spawn. The scrollback is read first so
+/// that a read failure can't leak a fresh process.
+struct Prepared {
+    spec: amber.pty.SpawnSpec
+    scrollback: Option<Vec<u8>>
+}
+
+/// Test seams: `.fail-restore` fails one restore, `.panic-restore` traps.
+fn SessionManager.restore_hooks(m: SessionManager) needs { std.sys.Fs } fails { amber.Error } {
+    let fail_marker: str = "${m.root}/.fail-restore"
+    if path_exists(fail_marker) {
+        match try std.sys.Fs.remove(fail_marker) {
+            .Ok(_) => {}
+            .Err(error) => fail amber.Error { message: "${error}" },
+        }
+        fail amber.Error { message: "injected restore failure" }
+    }
+}
+
+fn take_panic_hook(root: str) -> bool needs { std.sys.Fs } {
+    let marker: str = "$root/.panic-restore"
+    if !path_exists(marker) {
+        return false
+    }
+    match try std.sys.Fs.remove(marker) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// The spawn settings of one restored pane, the same as an ordinary spawn's.
+fn SessionManager.prepare_spawn(m: SessionManager, meta: amber.state.SessionMeta, suspended: bool, display: [(str, str)]) -> amber.pty.SpawnSpec needs { std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Process } fails { amber.Error } {
+    let dir: str = resolve_cwd(meta.cwd)
+    let spec: amber.pty.SpawnSpec = m.command_for(meta.kind, meta.name, dir, meta.slot, suspended)?
+    let vars: Vec<(str, str)> = terminal_env(meta.slot)
+    for i in 0..vars.len() {
+        spec.env.push((vars[i].0.clone(), vars[i].1.clone()))
+    }
+    if m.login_path() is .Some(path) {
+        spec.env.push(("PATH", path.clone()))
+    }
+    for i in 0..display.len() {
+        spec.env.push((display[i].0.clone(), display[i].1.clone()))
+    }
+    move spec
+}
+
+fn SessionManager.prepare_one(m: SessionManager, meta: amber.state.SessionMeta, suspended: bool, display: [(str, str)]) -> Prepared needs { std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Process } fails { amber.Error } {
+    m.restore_hooks()?
+    let scrollback: Option<Vec<u8>> = m.store.read_scrollback(meta.name)?
+    let spec: amber.pty.SpawnSpec = m.prepare_spawn(meta, suspended, display)?
+    Prepared { spec, scrollback }
+}
+
+/// What a restore does to the freshly spawned pane. `saved_len` is the size of
+/// the history it was spawned with, if any was on disk.
+fn SessionManager.finish_restore(m: SessionManager, name: str, p: amber.pty.PtySession, saved_len: Option<u64>, suspension: Option<Suspension>) {
+    if m.watchers.len_linear() > 0 {
+        p.set_activity(m.watchers[0].share(), name.clone())
+    }
+    if saved_len is .Some(len) {
+        // Seed the saved stamp from the exact durable bytes, so a quiet pane
+        // skips its first rewrite. Not when the file exceeds the ring cap (the
+        // ring holds its tail only), and not when live output is in the ring too.
+        if len <= m.cfg.scrollback_bytes {
+            let stamp: amber.ring.HistoryStamp = p.history_stamp()
+            if stamp.written == len {
+                m.persisted_scrollback.with { mut map => let _ = map.replace(name.clone(), stamp) }
+            }
+        }
+    }
+    if suspension is .Some(parked) {
+        // A fresh session cannot already be suspended.
+        let _ = p.claim_suspend(parked.origin)
+        p.set_memory_suspend_started_ms(parked.started_ms)
+        p.set_run_state(.Some("suspended"))
+        p.await_initial_suspend_ready()
+    }
+    // Otherwise the supervisor reports the running phase once its agent starts.
+}
+
+/// Restore one persisted session on this thread.
+fn SessionManager.restore_one(m: SessionManager, meta: amber.state.SessionMeta, suspension: Option<Suspension>) -> std.sync.Shared<amber.pty.PtySession> needs { pty.PtySys, std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Process, amber.host.Native } fails { amber.Error } {
+    let display: Vec<(str, str)> = fresh_display_env()
+    let prepared: Prepared = m.prepare_one(meta, suspension.is_some(), display.view_of())?
+    let Prepared { spec, scrollback } = move prepared
+    let saved_len: Option<u64> = history_len(scrollback)
+    let history: Vec<u8> = scrollback ?? []
+    let session: std.sync.Shared<amber.pty.PtySession> = m.spawn_on_host(move spec, history.view_of())?
+    std.sync.Shared.with(session, { p => m.finish_restore(meta.name, p, saved_len, suspension) })
+    move session
+}
+
+fn history_len(scrollback: Option<Vec<u8>>) -> Option<u64> {
+    match scrollback {
+        .Some(bytes) => .Some(bytes.len()),
+        .None => .None,
+    }
+}
+
+// ---- Parallel spawns ----
+
+linear struct SpawnJob {
+    at: u64
+    spec: amber.pty.SpawnSpec
+    history: Vec<u8>
+    trap: bool
+}
+
+linear struct Spawned {
+    at: u64
+    outcome: Result<std.sync.Shared<amber.pty.PtySession>, str>
+}
+
+/// One restore worker's arguments. It spawns its jobs in order and sends each
+/// result back as it has it.
+pub linear struct RestoreArgs {
+    pty_host: amber.pty.PtyHost
+    jobs: Vec<SpawnJob>
+    cap: u64
+    results: std.sync.Sink<Spawned>
+}
+
+pub fn restore_main(move args: RestoreArgs, scope: amber.host.Scope) -> u32 needs { pty.PtySys, std.os.Libc, amber.host.Native } {
+    let RestoreArgs { pty_host, jobs, cap, results } = move args
+    let _ = scope
+    jobs.drain_with { move job =>
+        let SpawnJob { at, spec, history, trap } = move job
+        // The injected restore worker panic.
+        assert !trap
+        let spawned: Result<std.sync.Shared<amber.pty.PtySession>, amber.Error> = try amber.pty.PtySession.spawn_seeded(pty_host, move spec, DEFAULT_ROWS, DEFAULT_COLS, cap, history.view_of())
+        let outcome: Result<std.sync.Shared<amber.pty.PtySession>, str> = match move spawned {
+            .Ok(session) => .Ok(move session),
+            .Err(error) => .Err(error.message.clone()),
+        }
+        send_spawned(results, Spawned { at, outcome: move outcome })
+    }
+    pty_host.release()
+    std.sync.Sink.release(move results)
+    0u32
+}
+
+/// The receiver outlives every worker, so a refusal can't happen; a handle
+/// must still be released if it does.
+fn send_spawned(results: std.sync.Sink<Spawned>, move item: Spawned) needs { std.os.Libc } {
+    match results.try_send(move item) {
+        .Ok(_) => {}
+        .Err(error) => release_send_error(move error),
+    }
+}
+
+fn release_spawned(move item: Spawned) needs { std.os.Libc } {
+    let Spawned { at, outcome } = move item
+    let _ = at
+    if move outcome is .Ok(session) {
+        release_handle(move session)
+    }
+}
+
+fn release_send_error(move error: std.sync.SendError<Spawned>) needs { std.os.Libc } {
+    match move error {
+        .Full { item } => release_spawned(move item),
+        .Closed { item } => release_spawned(move item),
+    }
+}
+
+pub fn restore_discard(move args: RestoreArgs) {
+    let RestoreArgs { pty_host, jobs, cap, results } = move args
+    let _ = cap
+    jobs.drain_with { move job =>
+        let SpawnJob { at, spec, history, trap } = move job
+        let _ = (at, spec, history, trap)
+    }
+    pty_host.release()
+    std.sync.Sink.release(move results)
+}
+
+fn number(text: str) -> Option<u64> {
+    let parsed: Option<u64> = try std.text.parse_u64(text)
+    parsed
+}
+
+/// The number of processors, from `/sys`; 1 when it can't be read.
+fn cpu_count() -> u64 needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text("/sys/devices/system/cpu/online")
+    let .Some(text) = read else { return 1 }
+    let total: u64 = 0
+    let parts: Vec<str> = text.trim().split(",")
+    for i in 0..parts.len() {
+        let ends: Vec<str> = parts[i].split("-")
+        if ends.len() == 1 && number(ends[0]).is_some() {
+            total = total.saturating_add(1)
+        } else if ends.len() == 2 {
+            if number(ends[0]) is .Some(first) {
+                if number(ends[1]) is .Some(last) {
+                    total = total.saturating_add(last.saturating_sub(first).saturating_add(1))
+                }
+            }
+        }
+    }
+    std.num.max(total, 1u64)
+}
+
+// ---- The wave ----
+
+pub fn SessionManager.restore(m: SessionManager) needs { pty.PtySys, std.sys.Fs, std.sys.Threads, std.sys.Clock, std.os.Libc, std.os.FdAtSys, std.sys.Env, std.sys.Process, std.sys.Stdio, amber.host.Native, amber.cgroup.Sys } fails { amber.Error } {
+    // One display lookup for the whole wave, not one fork per pane.
+    let display: Vec<(str, str)> = fresh_display_env()
+    m.maintenance.with { mut _g => m.restore_wave(display.view_of())? }
+}
+
+/// Take the previous boot's clean-shutdown marker. It is written only after a
+/// successful final snapshot and is single-use.
+fn SessionManager.consume_clean_marker(m: SessionManager) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let marker: str = "${m.root}/clean-shutdown"
+    let clean: bool = path_exists(marker)
+    if clean {
+        match try std.sys.Fs.remove(marker) {
+            .Ok(_) => {}
+            .Err(error) => {
+                std.sys.Stdio.eprintln("amber daemon: could not consume clean-shutdown marker: ${error}")
+                m.record_recovery_event("warning", "daemon.clean_marker_not_consumed", .None, "could not remove clean-shutdown marker: ${error}", .None)
+            }
+        }
+    }
+    clean
+}
+
+fn SessionManager.skip_restore(m: SessionManager, name: str, why: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("amber daemon: restore skipped session $name: $why")
+    m.record_recovery_event("error", "session.restore_failed", .Some(name.clone()), why.clone(), .None)
+}
+
+/// Phase A, serial and in name order: names, slots, kinds, cgroup groups.
+/// The store is user-visible JSON: a missing or duplicate slot is repaired.
+fn SessionManager.prepare_wave(m: SessionManager, stored: [amber.state.SessionMeta], recovery_complete: bool, mut lost: Vec<str>) -> Vec<amber.state.SessionMeta> needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } {
+    let used: Set<u32> = Set.new()
+    let ready: Vec<amber.state.SessionMeta> = []
+    for i in 0..stored.len() {
+        let meta: amber.state.SessionMeta = stored[i].clone()
+        let checked: Result<(), amber.Error> = try validate_name(meta.name)
+        if checked is .Err(error) {
+            std.sys.Stdio.eprintln("amber daemon: restore skipped session ${meta.name}: ${error}")
+            lost.push(meta.name.clone())
+            continue
+        }
+        if meta.slot < 1u32 || !used.insert(meta.slot) {
+            meta.slot = alloc_slot(used)
+            let _ = used.insert(meta.slot)
+            if recovery_complete {
+                let written: Result<(), amber.Error> = try m.store.write_session(meta)
+                if written is .Err(error) {
+                    std.sys.Stdio.eprintln("amber daemon: could not persist repaired slot for ${meta.name}: ${error}")
+                }
+            } else {
+                std.sys.Stdio.eprintln("amber daemon: deferred repaired slot for ${meta.name} until rename cleanup completes")
+            }
+        }
+        let name: str = meta.name.clone()
+        let normalized: Result<amber.state.SessionMeta, amber.Error> = try m.normalize_restored_meta(meta, recovery_complete)
+        match normalized {
+            .Ok(fixed) => {
+                let leaf: Result<(), amber.cgroup.Error> = try m.cgroups.prepare_session(fixed.slot)
+                if leaf is .Err(error) {
+                    m.skip_restore(name, error.message)
+                    lost.push(name)
+                    continue
+                }
+                m.apply_pane_limit(fixed.slot, fixed.memory_limit_mb)
+                ready.push(fixed.clone())
+            }
+            .Err(error) => {
+                m.skip_restore(name, error.message)
+                lost.push(name)
+            }
+        }
+    }
+    move ready
+}
+
+fn sort_by_name(mut metas: Vec<amber.state.SessionMeta>) -> Vec<amber.state.SessionMeta> {
+    let names: Vec<str> = []
+    for i in 0..metas.len() {
+        names.push(metas[i].name.clone())
+    }
+    names.sort()
+    let sorted: Vec<amber.state.SessionMeta> = []
+    for n in 0..names.len() {
+        for i in 0..metas.len() {
+            if metas[i].name == names[n] {
+                sorted.push(metas[i].clone())
+                break
+            }
+        }
+    }
+    move sorted
+}
+
+/// Per ready pane: its saved history, or why it can't be restored.
+struct Planned {
+    saved_len: Option<u64>
+    failed: Option<str>
+}
+
+fn SessionManager.restore_wave(m: SessionManager, display: [(str, str)]) needs { pty.PtySys, std.sys.Fs, std.sys.Threads, std.sys.Clock, std.os.Libc, std.os.FdAtSys, std.sys.Env, std.sys.Process, std.sys.Stdio, amber.host.Native, amber.cgroup.Sys } fails { amber.Error } {
+    let recovery_complete: bool = m.store.recover_pending_rename()?
+    if !recovery_complete {
+        std.sys.Stdio.eprintln("amber daemon: restored authoritative rename while orphan cleanup remains pending")
+    }
+    let clean_shutdown: bool = m.consume_clean_marker()
+    let listed: Vec<amber.state.SessionMeta> = m.store.list_sessions()?
+    let stored: Vec<amber.state.SessionMeta> = sort_by_name(mut listed)
+    let total: u64 = stored.len()
+    let lost: Vec<str> = []
+    let ready: Vec<amber.state.SessionMeta> = m.prepare_wave(stored.view_of(), recovery_complete, mut lost)
+
+    // Read histories and build the spawn settings here; only the spawns, whose
+    // fork and login probe are the slow part, run in parallel.
+    let plans: Vec<Planned> = []
+    let jobs: Vec<SpawnJob> = Vec.new_linear()
+    for at in 0..ready.len() {
+        let prepared: Result<Prepared, amber.Error> = try m.prepare_one(ready[at], restore_suspension(ready[at]).is_some(), display)
+        match move prepared {
+            .Ok(done) => {
+                let Prepared { spec, scrollback } = move done
+                let saved_len: Option<u64> = history_len(scrollback)
+                jobs.push_linear(SpawnJob { at, spec: move spec, history: scrollback ?? [], trap: take_panic_hook(m.root) })
+                plans.push(Planned { saved_len, failed: .None })
+            }
+            .Err(error) => plans.push(Planned { saved_len: .None, failed: .Some(error.message.clone()) }),
+        }
+    }
+    let outcomes: Vec<Spawned> = m.spawn_wave(move jobs)
+
+    // Phase C, serial, in name order.
+    let restored: u64 = 0
+    let parked: u64 = 0
+    let pending_outcomes: Vec<Spawned> = move outcomes
+    for at in 0..ready.len() {
+        let meta: amber.state.SessionMeta = ready[at].clone()
+        let found: Vec<Spawned> = take_outcome(mut pending_outcomes, at)
+        let why: Option<str> = plans[at].failed.clone()
+        if why.is_none() && found.len_linear() == 0 {
+            why = .Some("restore worker panicked before completing ${meta.name}: trapped")
+        }
+        found.drain_with { move item =>
+            let Spawned { at: unused, outcome } = move item
+            let _ = unused
+            match move outcome {
+                .Ok(session) => {
+                    let suspension: Option<Suspension> = restore_suspension(meta)
+                    let id: u64 = std.sync.Shared.with(session, { p =>
+                        m.finish_restore(meta.name, p, plans[at].saved_len, suspension)
+                        p.id()
+                    })
+                    if suspension.is_some() {
+                        parked = parked + 1
+                    }
+                    if !recovery_complete {
+                        m.deferred_meta.with { mut deferred =>
+                            let _ = deferred.replace(meta.name.clone(), LiveMetaOverride { session_id: id, meta: meta.clone() })
+                        }
+                    }
+                    m.insert(meta.name, move session)
+                    restored = restored + 1
+                }
+                .Err(error) => why = .Some(error.clone()),
+            }
+        }
+        if why is .Some(reason) {
+            m.skip_restore(meta.name, reason)
+            let cleaned: Result<(), amber.Error> = try m.stop_slot(meta.slot)
+            if cleaned is .Err(error) {
+                std.sys.Stdio.eprintln("amber daemon: restore cleanup failed for ${meta.name}: ${error}")
+            }
+            lost.push(meta.name.clone())
+        }
+    }
+    pending_outcomes.drain_with { move item => release_spawned(move item) }
+
+    if !clean_shutdown && !lost.is_empty() {
+        m.write_crash_report(lost.view_of())
+    }
+    // Every stored session is restored (parked is the frozen subset), failed or
+    // pending.
+    let pending: u64 = total.saturating_sub(restored).saturating_sub(lost.len())
+    let level: str = if lost.is_empty() && pending == 0 { "info" } else { "warning" }
+    m.record_recovery_event(level, "daemon.restore", .None, "restored $restored of $total sessions; parked $parked; failed ${lost.len()}; pending $pending", .None)
+    m.reconcile_cpu_weights()
+}
+
+fn take_outcome(mut all: Vec<Spawned>, at: u64) -> Vec<Spawned> needs { std.os.Libc } {
+    let found: Vec<Spawned> = Vec.new_linear()
+    let kept: Vec<Spawned> = Vec.new_linear()
+    let current: Vec<Spawned> = std.mem.replace(mut all, Vec.new_linear())
+    current.drain_with { move item =>
+        if item.at == at {
+            found.push_linear(move item)
+        } else {
+            kept.push_linear(move item)
+        }
+    }
+    let empty: Vec<Spawned> = std.mem.replace(mut all, move kept)
+    empty.drain_with { move item => release_spawned(move item) }
+    move found
+}
+
+/// Spawn every job on at most min(jobs, 8, processors) workers. A job whose
+/// worker trapped or could not start has no answer or an error; the caller
+/// accounts it, and cleans its slot up.
+fn SessionManager.spawn_wave(m: SessionManager, move jobs: Vec<SpawnJob>) -> Vec<Spawned> needs { pty.PtySys, std.sys.Fs, std.sys.Threads, std.os.Libc, std.sys.Stdio, amber.host.Native } {
+    let answers: Vec<Spawned> = Vec.new_linear()
+    let count: u64 = jobs.len_linear()
+    let hosts: Vec<amber.pty.PtyHost> = m.host_handle()
+    if count == 0 || hosts.len_linear() == 0 {
+        hosts.drain_with { move h => h.release() }
+        jobs.drain_with { move job =>
+            let SpawnJob { at, spec, history, trap } = move job
+            let _ = (spec, history, trap)
+            answers.push_linear(Spawned { at, outcome: .Err("no pty host") })
+        }
+        return move answers
+    }
+    let workers: u64 = std.num.max(std.num.min(std.num.min(count, MAX_RESTORE_WORKERS), cpu_count()), 1u64)
+    let chunk: u64 = std.num.max((count + workers - 1) / workers, 1u64)
+    let chunks: Vec<Vec<SpawnJob>> = Vec.new_linear()
+    let current: Vec<SpawnJob> = Vec.new_linear()
+    jobs.drain_with { move job =>
+        current.push_linear(move job)
+        if current.len_linear() >= chunk {
+            chunks.push_linear(std.mem.replace(mut current, Vec.new_linear()))
+        }
+    }
+    if current.len_linear() > 0 {
+        chunks.push_linear(move current)
+    } else {
+        current.drain_with { move job =>
+            let SpawnJob { at, spec, history, trap } = move job
+            let _ = (at, spec, history, trap)
+        }
+    }
+    let results: std.sync.Channel<Spawned> = std.sync.Channel.unbounded()
+    let started: Vec<amber.host.Worker> = Vec.new_linear()
+    let cap: u64 = m.cfg.scrollback_bytes
+    chunks.drain_with { move chunk_jobs =>
+        let args = RestoreArgs { pty_host: hosts[0].share(), jobs: move chunk_jobs, cap, results: results.sink() }
+        let spawned: Result<amber.host.Worker, amber.Error> = try amber.host.spawn("amber-restore", amber.host.Work.Restore { args: move args }, [])
+        match move spawned {
+            .Ok(worker) => started.push_linear(move worker),
+            .Err(error) => std.sys.Stdio.eprintln("amber daemon: ${error}"),
+        }
+    }
+    hosts.drain_with { move h => h.release() }
+    started.drain_with { move worker =>
+        match amber.host.join(move worker) {
+            .Trapped { .. } => std.sys.Stdio.eprintln("amber daemon: restore worker panicked; accounting its assigned session(s) as failed"),
+            _ => {}
+        }
+    }
+    loop {
+        match results.try_recv() {
+            .Ok(item) => answers.push_linear(move item),
+            .Err(_) => break,
+        }
+    }
+    results.close_drain { move item => release_spawned(move item) }
+    move answers
+}
+
+/// Laid out as `serde_json::to_string_pretty` writes this object.
+fn crash_report(lost: [str], timestamp: u64) -> str {
+    let body: str = "{\n  \"lost_sessions\": [\n"
+    for i in 0..lost.len() {
+        if i > 0 {
+            body.push(",\n")
+        }
+        body.push("    ")
+        body.push(std.json.encode(lost[i].clone()))
+    }
+    body.push("\n  ],\n  \"timestamp\": $timestamp\n}")
+    move body
+}
+
+fn SessionManager.write_crash_report(m: SessionManager, lost: [str]) needs { std.sys.Fs, std.sys.Clock } {
+    let _ = try amber.platform.write_file("${m.root}/last-crash-report.json", std.bytes.of_str(crash_report(lost, now())))
+}
+
+// ---- Stored records from before ----
+
+/// Promote what a snapshot saw running by hand, and repair the title. A kind
+/// change that can't be stored fails the restore of that pane.
+fn SessionManager.normalize_restored_meta(m: SessionManager, meta: amber.state.SessionMeta, persist: bool) -> amber.state.SessionMeta needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { amber.Error } {
+    let fixed: amber.state.SessionMeta = meta.clone()
+    let changed: bool = false
+    let kind_changed: bool = false
+    // Pi's source-tagged exact file is stronger than the id-only claude marker.
+    // An incomplete one stays a shell: never guess a conversation.
+    if fixed.kind == .Shell {
+        let read: Result<Option<amber.state.ClaudeMeta>, amber.Error> = try m.store.read_claude(fixed.name)
+        match read {
+            .Ok(found) => {
+                if found is .Some(recording) {
+                    if recording.agent_kind == .Some(.Pi) {
+                        // Never interpreted as claude, even if the file is gone.
+                        fixed.resume_as_claude = false
+                        changed = true
+                        match amber.pi.recording_defect(recording) {
+                            .None => {
+                                fixed.kind = .Pi
+                                fixed.cwd = recording.cwd.clone()
+                                kind_changed = true
+                            }
+                            .Some(defect) => {
+                                std.sys.Stdio.eprintln("amber: invalid Pi recovery file for ${fixed.name} ($defect); leaving shell")
+                                m.record_recovery_event("warning", "session.pi_recording_invalid", .Some(fixed.name.clone()), "left a shell instead of promoting to Pi: $defect", .None)
+                            }
+                        }
+                    }
+                }
+            }
+            .Err(error) => {
+                std.sys.Stdio.eprintln("amber daemon: ignoring unreadable Pi recording for ${fixed.name}: ${error}")
+                fixed.resume_as_claude = false
+                changed = true
+            }
+        }
+    }
+    // The agent last seen running by hand wins over the stored kind. Priority:
+    // codex, claude, muse.
+    let codex: bool = fixed.resume_as_codex
+    let claude: bool = fixed.resume_as_claude
+    let muse: bool = fixed.resume_as_muse
+    if codex {
+        if fixed.kind != .Codex {
+            // `codex -C <dir>` can differ from the parent shell's cwd.
+            if m.store.read_claude(fixed.name)? is .Some(recording) {
+                fixed.cwd = recording.cwd.clone()
+            }
+            fixed.kind = .Codex
+            kind_changed = true
+        }
+        fixed.resume_as_codex = false
+        changed = true
+    }
+    if claude {
+        kind_changed = true
+        if fixed.kind != .Claude && !codex {
+            fixed.kind = .Claude
+        }
+        fixed.resume_as_claude = false
+        changed = true
+    }
+    if muse {
+        kind_changed = true
+        if fixed.kind != .Muse && !codex && !claude {
+            fixed.kind = .Muse
+        }
+        fixed.resume_as_muse = false
+        changed = true
+    }
+    if fixed.title is .Some(title) {
+        let old: str = title.clone()
+        let checked: Result<Option<str>, amber.Error> = try SessionManager.validate_title(.Some(old.clone()))
+        match checked {
+            .Ok(normalized) => {
+                if normalized != .Some(old.clone()) {
+                    fixed.title = normalized.clone()
+                    changed = true
+                }
+            }
+            .Err(error) => {
+                std.sys.Stdio.eprintln("amber daemon: clearing invalid friendly title for ${fixed.name}: ${error}")
+                fixed.title = .None
+                changed = true
+            }
+        }
+    }
+    if changed && persist {
+        let written: Result<(), amber.Error> = try m.store.write_session(fixed)
+        if written is .Err(error) {
+            if kind_changed {
+                fail amber.Error { message: error.message.clone() }
+            }
+            std.sys.Stdio.eprintln("amber daemon: could not persist repaired friendly title for ${fixed.name}: ${error}")
+        }
+    }
+    fixed
+}
+
+// ---- Shutdown ----
+
+/// Arm the next boot's clean/unclean detection. Atomic, so a crash can't leave
+/// a torn marker that reads as clean. Only after a successful final snapshot.
+pub fn SessionManager.mark_clean_shutdown(m: SessionManager) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { amber.Error } {
+    amber.state.StateStore.atomic_write("${m.root}/clean-shutdown", std.bytes.of_str("${now()}"))?
+}
+
+/// The SIGTERM sequence: a failed final snapshot leaves no marker.
+pub fn SessionManager.shutdown_after_final_snapshot(m: SessionManager) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.os.FdAtSys, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { amber.Error } {
+    m.snapshot_final()?
+    m.mark_clean_shutdown()?
+}

@@ -1,0 +1,433 @@
+namespace amber.manager
+
+fn rename(m: SessionManager, from: str, to: str) -> Option<amber.proto.SessionInfo> needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, amber.host.Native, amber.cgroup.Sys } {
+    let done: Result<amber.proto.SessionInfo, amber.Error> = try m.rename(from, to)
+    match move done {
+        .Ok(info) => .Some(move info),
+        .Err(_) => .None,
+    }
+}
+
+fn recording(id: str, cwd: str) -> amber.state.ClaudeMeta {
+    amber.state.ClaudeMeta { session_id: id.clone(), cwd: cwd.clone(), updated: 1, session_file: .None, agent_kind: .None }
+}
+
+fn recorded_id(m: SessionManager, name: str) -> str needs { std.sys.Fs } {
+    match m.record_of(name) {
+        .Some(record) => record.session_id.clone(),
+        .None => "<none>",
+    }
+}
+
+fn pid_of(m: SessionManager, name: str) -> Option<u32> needs { std.os.Libc } {
+    m.on_pane(name, { p => p.pid() })
+}
+
+fn pane_id(m: SessionManager, name: str) -> u64 needs { std.os.Libc } {
+    m.on_pane(name, { p => p.id() })
+}
+
+fn pending_resume(m: SessionManager, name: str) -> bool needs { std.os.Libc } {
+    m.on_pane(name, { p =>
+        let queued: bool = p.take_pending_resume()
+        if queued {
+            p.restore_pending_resume()
+        }
+        queued
+    })
+}
+
+fn memory_started(m: SessionManager, name: str) -> u64 needs { std.os.Libc } {
+    m.on_pane(name, { p => p.memory_suspend_started_ms() })
+}
+
+fn report_seq(m: SessionManager, name: str, state: str, seq: u64) -> Option<bool> needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } {
+    let done: Result<bool, amber.Error> = try m.set_run_state_report(name, state, seq)
+    match done {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+test "shell_rename_keeps_pid_and_cgroup_slot" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = grouped(rig)
+        assert m.make("amber-1-1-0-a", "/tmp", .Shell)
+        let id: u64 = pane_id(m, "amber-1-1-0-a")
+        let pid: Option<u32> = pid_of(m, "amber-1-1-0-a")
+        let slot: u32 = stored_slot(m, "amber-1-1-0-a")
+        let .Some(info) = rename(m, "amber-1-1-0-a", "amber-1-2-0-a") else {
+            assert false
+        }
+        assert info.name == "amber-1-2-0-a"
+        assert m.names() == ["amber-1-2-0-a"]
+        assert pane_id(m, "amber-1-2-0-a") == id
+        assert pid_of(m, "amber-1-2-0-a") == pid
+        assert info.slot == slot
+        assert path_exists(rig.path("cg/session-$slot"))
+        assert m.on_pane("amber-1-2-0-a", { p => p.is_alive() })
+        assert path_exists(rig.path("sessions/amber-1-2-0-a.json"))
+        assert !path_exists(rig.path("sessions/amber-1-1-0-a.json"))
+        m.close()
+        rig.finish()
+    }
+}
+
+test "agent_rename_respawns_but_keeps_cgroup_slot" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = grouped(rig)
+        let from: str = "amber-1-1-0-c"
+        let to: str = "amber-1-2-0-c"
+        assert m.make(from, rig.dir(), .Claude)
+        let slot: u32 = stored_slot(m, from)
+        m.put_record(from, recording("conv-42", rig.dir()))
+        let meta: amber.state.SessionMeta = m.meta_named(from)
+        meta.title = .Some("Agent build")
+        m.put_meta(meta)
+        let id: u64 = pane_id(m, from)
+        let pid: Option<u32> = pid_of(m, from)
+        let .Some(info) = rename(m, from, to) else {
+            assert false
+        }
+        assert info.name == to && info.kind == "claude"
+        assert info.title == .Some("Agent build")
+        assert m.names() == [to.clone()]
+        assert pane_id(m, to) != id
+        assert pid_of(m, to) != pid
+        assert info.slot == slot
+        assert m.meta_named(to).title == .Some("Agent build")
+        assert path_exists(rig.path("cg/session-$slot"))
+        assert recorded_id(m, to) == "conv-42"
+        assert m.meta_named(to).cwd == rig.dir()
+        assert removed(m, to)
+        m.close()
+        rig.finish()
+    }
+}
+
+test "agent_rename_keeps_manual_suspension_parked" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        let from: str = "amber-1-1-0-manual"
+        let to: str = "amber-1-2-0-manual"
+        rig.fake_agent(m, from)
+        park(m, from, .Manual)
+        assert rename(m, from, to).is_some()
+        assert origin_of(m, to) == .Manual
+        assert memory_started(m, to) == 0
+        assert focus(m, to) == .Some(false)
+        m.close()
+        rig.finish()
+    }
+}
+
+test "agent_rename_keeps_memory_suspension_resumable_on_focus" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        let from: str = "amber-1-1-0-memory"
+        let to: str = "amber-1-2-0-memory"
+        rig.fake_agent(m, from)
+        park(m, from, .Pressure)
+        m.on_pane(from, { p => p.set_memory_suspend_started_ms(77) })
+        assert rename(m, from, to).is_some()
+        assert origin_of(m, to) == .Pressure
+        assert memory_started(m, to) == 77
+        assert focus(m, to) == .Some(true)
+        assert origin_of(m, to) == .Pressure
+        assert pending_resume(m, to)
+        m.close()
+        rig.finish()
+    }
+}
+
+test "initial_parked_resume_waits_for_the_supervisor_ready_report" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        rig.fake_agent(m, "agent")
+        park(m, "agent", .Pressure)
+        m.on_pane("agent", { p => p.await_initial_suspend_ready() })
+        assert focus(m, "agent") == .Some(true)
+        assert origin_of(m, "agent") == .Pressure
+        assert pending_resume(m, "agent")
+        assert report(m, "agent", "suspended")
+        m.await_output("agent", "RESUME_SIGNAL")
+        assert origin_of(m, "agent") == .None
+        assert !pending_resume(m, "agent")
+        m.close()
+        rig.finish()
+    }
+}
+
+test "focus_waits_for_the_supervisor_to_confirm_suspension" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        rig.fake_agent(m, "agent")
+        claim(m, "agent", .Pressure)
+        assert focus(m, "agent") == .Some(true)
+        assert origin_of(m, "agent") == .Pressure
+        assert pending_resume(m, "agent")
+        amber.real_pause(std.time.millis(100))
+        assert !screen_has(m, "agent", "RESUME_SIGNAL")
+        assert report_seq(m, "agent", "suspended", 1) == .Some(true)
+        m.await_output("agent", "RESUME_SIGNAL")
+        assert origin_of(m, "agent") == .None
+        assert !pending_resume(m, "agent")
+        m.close()
+        rig.finish()
+    }
+}
+
+test "terminal_reports_release_an_inherited_initial_suspension" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let cases: Vec<(amber.pty.SuspendOrigin, bool)> = [(amber.pty.SuspendOrigin.Manual, false), (amber.pty.SuspendOrigin.Manual, true), (amber.pty.SuspendOrigin.Pressure, false), (amber.pty.SuspendOrigin.Pressure, true)]
+        let at: u64 = 0
+        for pair in [("shell-fallback", "shell-fallback"), ("suspend-failed", "claude")] {
+            for i in 0..cases.len() {
+                at = at + 1
+                let root: str = rig.path("case$at")
+                make_dir(root)
+                let m: SessionManager = rig.manager_at(root, rig.script("shell.sh", "sleep 60"))
+                let name: str = "agent-$at"
+                rig.fake_agent(m, name)
+                park(m, name, cases[i].0)
+                m.on_pane(name, { p =>
+                    p.set_memory_suspend_started_ms(77)
+                    p.await_initial_suspend_ready()
+                })
+                if cases[i].1 {
+                    assert resume(m, name, .Manual) == .Some(true)
+                    assert pending_resume(m, name)
+                }
+                assert report_seq(m, name, pair.0, 1) == .Some(true)
+                assert m.on_pane(name, { p => p.initial_suspend_ready() })
+                assert !pending_resume(m, name)
+                assert origin_of(m, name) == .None
+                assert memory_started(m, name) == 0
+                assert m.on_pane(name, { p => p.run_state() }) == .Some(pair.1.clone())
+                assert resume(m, name, .Manual) == .Some(false)
+                assert m.send(name, "after-terminal-report\n")
+                m.await_output(name, "INPUT:after-terminal-report")
+                m.close()
+            }
+        }
+        rig.finish()
+    }
+}
+
+test "ordinary_or_stale_reports_do_not_release_manual_suspension" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        rig.fake_agent(m, "agent")
+        assert report_seq(m, "agent", "claude", 7) == .Some(true)
+        park(m, "agent", .Manual)
+        assert report_seq(m, "agent", "claude", 8) == .Some(true)
+        assert origin_of(m, "agent") == .Manual
+        assert memory_started(m, "agent") == 0
+        assert refusal(m, "agent", "still-parked\n").contains("manually suspended")
+        for state in ["shell-fallback", "suspend-failed"] {
+            assert report_seq(m, "agent", state, 8) == .Some(false)
+            assert origin_of(m, "agent") == .Manual
+            assert m.on_pane("agent", { p => p.run_state() }) == .Some("claude")
+        }
+        m.close()
+        rig.finish()
+    }
+}
+
+test "suspended_after_failed_reclaim_recovers_as_manual" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        rig.fake_agent(m, "agent")
+        assert report_seq(m, "agent", "suspend-failed", 1) == .Some(true)
+        assert origin_of(m, "agent") == .None
+        assert report_seq(m, "agent", "suspended", 2) == .Some(true)
+        assert origin_of(m, "agent") == .Manual
+        assert m.on_pane("agent", { p => p.run_state() }) == .Some("suspended")
+        assert focus(m, "agent") == .Some(false)
+        assert resume(m, "agent", .Manual) == .Some(true)
+        m.close()
+        rig.finish()
+    }
+}
+
+/// A claude pane with a recorded conversation, ready to have its rename fail.
+fn rename_victim(m: SessionManager, rig: Rig, from: str, id: str) -> u32 needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, amber.host.Native, amber.cgroup.Sys } {
+    assert m.make(from, rig.dir(), .Claude)
+    m.put_record(from, recording(id, rig.dir()))
+    stored_slot(m, from)
+}
+
+fn assert_rolled_back(m: SessionManager, rig: Rig, from: str, to: str, slot: u32, id: str) needs { std.sys.Fs, std.os.Libc } {
+    assert m.contains(from)
+    assert !m.contains(to)
+    assert stored_slot(m, from) == slot
+    assert recorded_id(m, from) == id
+    assert !m.record_exists(to)
+    assert path_exists(rig.path("cg/session-$slot"))
+}
+
+test "agent_rename_rolls_back_a_partial_store_move" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = grouped(rig)
+        let from: str = "amber-1-1-0-partial"
+        let to: str = "amber-1-2-0-partial"
+        let slot: u32 = rename_victim(m, rig, from, "conv-partial")
+        let old_settings: str = rig.path("claude/$from.settings.json")
+        write_text_file(old_settings, "{}")
+        // A conflicting target must abort before any source file moves.
+        make_dir(rig.path("claude/$to.settings.json"))
+        assert rename(m, from, to).is_none()
+        assert_rolled_back(m, rig, from, to, slot, "conv-partial")
+        assert file_text(old_settings) == "{}"
+        assert removed(m, from)
+        m.close()
+        rig.finish()
+    }
+}
+
+test "agent_rename_rolls_back_after_prepare_failure" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = grouped(rig)
+        let from: str = "amber-1-1-0-prepare"
+        let to: str = "amber-1-2-0-prepare"
+        let slot: u32 = rename_victim(m, rig, from, "conv-prepare")
+        write_text_file(rig.path("cg/.fail-prepare-$slot"), "")
+        assert rename(m, from, to).is_none()
+        assert_rolled_back(m, rig, from, to, slot, "conv-prepare")
+        assert removed(m, from)
+        m.close()
+        rig.finish()
+    }
+}
+
+test "agent_rename_rolls_back_after_restore_failure" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = grouped(rig)
+        let from: str = "amber-1-1-0-restore"
+        let to: str = "amber-1-2-0-restore"
+        let slot: u32 = rename_victim(m, rig, from, "conv-restore")
+        write_text_file(rig.path(".fail-restore"), "")
+        assert rename(m, from, to).is_none()
+        assert_rolled_back(m, rig, from, to, slot, "conv-restore")
+        assert removed(m, from)
+        m.close()
+        rig.finish()
+    }
+}
+
+test "agent_rename_rollback_restores_the_original_suspension" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let at: u64 = 0
+        for row in [(amber.pty.SuspendOrigin.Manual, 0u64), (amber.pty.SuspendOrigin.Pressure, 91u64)] {
+            at = at + 1
+            let root: str = rig.path("case$at")
+            make_dir(root)
+            let m: SessionManager = rig.manager_at(root, rig.script("shell.sh", "sleep 60"))
+            let from: str = "amber-1-1-0-rollback"
+            let to: str = "amber-1-2-0-rollback"
+            rig.fake_agent(m, from)
+            park(m, from, row.0)
+            m.on_pane(from, { p => p.set_memory_suspend_started_ms(row.1) })
+            write_text_file("$root/.fail-restore", "")
+            assert rename(m, from, to).is_none()
+            assert origin_of(m, from) == row.0
+            assert memory_started(m, from) == row.1
+            assert !m.contains(to)
+            m.close()
+        }
+        rig.finish()
+    }
+}
+
+test "agent_rollback_recovers_committed_journal_before_reverse_rename" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        let from: str = "amber-1-1-0-stale"
+        let to: str = "amber-1-2-0-stale"
+        rig.fake_agent(m, from)
+        m.put_record(from, recording("conv-stale", rig.dir()))
+        let old: amber.state.SessionMeta = m.meta_named(from)
+        let size: (u16, u16) = m.on_pane(from, { p => p.size() })
+        match move m.session(from) {
+            .Some(session) => {
+                std.sync.Shared.with(session, { p =>
+                    p.transition.with { mut _g =>
+                        let stopped: Result<(), amber.Error> = try m.stop_session_locked(old.slot, p)
+                        assert stopped is .Ok(_)
+                    }
+                })
+                amber.pty.PtySession.release(move session)
+            }
+            .None => assert false
+        }
+        let moved: Result<(), amber.Error> = try m.store.rename_session(from, to)
+        assert moved is .Ok(_)
+        // The durable state left when a committed rename could not unlink its
+        // journal before the replacement supervisor failed.
+        write_rename_journal(rig.dir(), from, to, old)
+        let plan: RenamePlan = RenamePlan { from: from.clone(), to: to.clone(), old: old.clone(), size, suspension: .None }
+        let rolled: Result<(), amber.Error> = try m.rollback_agent_rename(plan, true)
+        assert rolled is .Ok(_)
+        assert m.contains(from)
+        assert !m.contains(to)
+        assert recorded_id(m, from) == "conv-stale"
+        m.close()
+        rig.finish()
+    }
+}
+
+test "create_waits_for_pending_rename_cleanup_before_reusing_losing_name" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        let from: str = "amber-1-1-0-orphan"
+        let to: str = "amber-1-2-0-orphan"
+        assert m.make(to, "/tmp", .Shell)
+        write_rename_journal(rig.dir(), from, to, m.meta_named(to))
+        let orphan: str = rig.path("claude/$from.json")
+        make_dir(orphan)
+        let first: bool = m.make(from, "/tmp", .Shell)
+        let gone = try std.sys.Fs.remove(orphan)
+        assert gone is .Ok(_)
+        assert !first
+        assert path_exists(rig.path("rename.json"))
+        assert m.make(from, "/tmp", .Shell)
+        assert m.record_of(from).is_none()
+        assert !path_exists(rig.path("rename.json"))
+        assert removed(m, from)
+        assert removed(m, to)
+        m.close()
+        rig.finish()
+    }
+}
+
+test "rename_refuses_bad_target_missing_source_and_existing_target" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        assert m.make("amber-1-1-0-a", "/tmp", .Shell)
+        assert m.make("amber-1-1-1-b", "/tmp", .Shell)
+        assert rename(m, "ghost", "amber-1-2-0-z").is_none()
+        assert rename(m, "amber-1-1-0-a", "amber-1-1-1-b").is_none()
+        assert rename(m, "amber-1-1-0-a", "../evil").is_none()
+        assert rename(m, "amber-1-1-0-a", "").is_none()
+        assert m.names() == ["amber-1-1-0-a", "amber-1-1-1-b"]
+        assert m.on_pane("amber-1-1-1-b", { p => p.is_alive() })
+        m.close()
+        rig.finish()
+    }
+}

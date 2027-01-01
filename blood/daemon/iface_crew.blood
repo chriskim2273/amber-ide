@@ -1,0 +1,31 @@
+/// Every long-lived or per-client thread is reaped by the main thread. Its
+/// starter sends this; a trapped thread runs no cleanup of its own, so `on_trap`
+/// says what main has to do for it.
+namespace amber.crew
+
+@derive(Copy, Eq)
+pub enum Periodic {
+    Snapshot
+    Guardian
+    PaneWatch
+    Guard
+    TaskRecorder
+    Usage
+}
+
+@derive(Copy)
+pub enum OnTrap {
+    Nothing
+    /// The daemon can't go on without this thread.
+    Die
+    /// Start it again, at most three times.
+    Restart { which: Periodic }
+    /// A client's reader, forwarder or helper: shut the socket, drop its
+    /// subscriptions and permits.
+    Connection { id: u64 }
+}
+
+pub struct Started {
+    pub worker: amber.host.Worker
+    pub on_trap: OnTrap
+}

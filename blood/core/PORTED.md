@@ -51,7 +51,6 @@ so a file name that is not UTF-8 cannot be passed or listed.
 
 ## Open for the daemon
 
-- `Decoder` has no deadline for a frame that never finishes.
 - An unknown message nested about 120 levels deep costs 1.6 s per 32 MiB frame (Rust 0.06 s). Only a local client can
   send one, and it holds only its own connection.
 - Traps are only contained on threads started through `amber.host`, and tested only by `host/check.sh`.

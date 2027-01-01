@@ -1,0 +1,8 @@
+namespace amber
+
+/// A real wait, for tests that watch real threads and processes: a fake clock
+/// would not move them. Call it in a loop with a deadline, or where the passing
+/// of real time is what is tested.
+pub fn real_pause(wait: std.time.Duration) needs { std.sys.Clock } {
+    std.time.sleep(wait)
+}

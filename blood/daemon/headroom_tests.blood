@@ -1,0 +1,374 @@
+namespace amber.headroom
+
+const MIB: u64 = 1024
+const TOTAL: u64 = 33_554_432
+
+@derive(Copy)
+struct Sim {
+    slot: u32
+    kb: u64
+    mib_per_s: u64
+    paused: bool
+    protected: bool
+}
+
+@derive(Copy)
+struct Acted {
+    at: u64
+    action: GuardAction
+}
+
+/// A 32 GiB machine: the pause line is at 2.56 GiB, the clear line at 8.
+struct Machine {
+    guard: HeadroomGuard
+    now: u64
+    available_kb: u64
+    /// Growth of everything that isn't a pane. Negative frees memory.
+    outside_mib_per_s: i64
+    panes: Vec<Sim>
+    actions: Vec<Acted>
+}
+
+/// Each pane is (slot, MiB, MiB per second).
+fn machine(available_mib: u64, panes: [(u32, u64, u64)]) -> Machine {
+    let sims: Vec<Sim> = []
+    for i in 0..panes.len {
+        let (slot, mib, mib_per_s) = panes[i]
+        sims.push(Sim { slot, kb: mib * MIB, mib_per_s, paused: false, protected: false })
+    }
+    Machine {
+        guard: HeadroomGuard.new(8u8, 25u8),
+        now: 1_000_000,
+        available_kb: available_mib * MIB,
+        outside_mib_per_s: 0,
+        panes: sims,
+        actions: [],
+    }
+}
+
+/// Let time pass, doing what the guard says.
+fn Machine.run(mut m: Machine, ms: u64) {
+    let end = m.now + ms
+    while m.now < end {
+        m.now += 250
+        let used = m.outside_mib_per_s * 1024 / 4
+        for i in 0..m.panes.len() {
+            if !m.panes[i].paused {
+                m.panes[i].kb += m.panes[i].mib_per_s * MIB / 4
+                used += std.u64.cast_signed(m.panes[i].mib_per_s * MIB / 4)
+            }
+        }
+        let left = std.u64.cast_signed(m.available_kb) - used
+        m.available_kb = if left < 0 { 0 } else { std.num.min(std.i64.cast_unsigned(left), TOTAL) }
+        let host = HostMemory { total_kb: TOTAL, available_kb: m.available_kb }
+        let samples: Vec<PaneSample> = []
+        for p in m.panes {
+            samples.push(PaneSample { slot: p.slot, private_kb: p.kb, paused: p.paused, protected: p.protected })
+        }
+        let action = m.guard.tick(m.now, host, samples)
+        match action {
+            GuardAction.Pause { slot, .. } => { m.panes[m.at(slot)].paused = true },
+            GuardAction.Resume { slot } => { m.panes[m.at(slot)].paused = false },
+            GuardAction.None => continue,
+            GuardAction.Outside => {},
+        }
+        m.actions.push(Acted { at: m.now, action })
+    }
+}
+
+fn Machine.at(m: Machine, slot: u32) -> u64 {
+    for i in 0..m.panes.len() {
+        if m.panes[i].slot == slot {
+            return i
+        }
+    }
+    assert false
+    0
+}
+
+fn Machine.paused_slots(m: Machine) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for a in m.actions {
+        if a.action is GuardAction.Pause { slot, .. } {
+            out.push(slot)
+        }
+    }
+    out
+}
+
+fn Machine.resumes(m: Machine) -> Vec<(u64, u32)> {
+    let out: Vec<(u64, u32)> = []
+    for a in m.actions {
+        if a.action is GuardAction.Resume { slot } {
+            out.push((a.at, slot))
+        }
+    }
+    out
+}
+
+test "nothing_happens_above_the_line_however_fast_a_pane_grows" {
+    let m = machine(20_000, [(1u32, 100u64, 2_000u64)])
+    m.run(8_000)
+    assert m.available_kb > TOTAL * 8 / 100
+    assert m.actions.is_empty()
+}
+
+test "the_growing_pane_is_paused_not_the_biggest_one" {
+    let m = machine(4_500, [(1u32, 7_168u64, 0u64), (2u32, 1_024u64, 700u64)])
+    m.run(10_000)
+    assert m.actions.len() == 1
+    let GuardAction.Pause { slot, grew_kb, over_ms } = m.actions[0].action else { assert false
+        return }
+    assert slot == 2
+    // What the user is told matches how fast it really grew.
+    let mib_per_s = grew_kb / MIB * 1_000 / over_ms
+    assert mib_per_s >= 690 && mib_per_s <= 710
+    // It stopped right at the line, not after eating what was left.
+    assert m.available_kb > 2_200 * MIB
+}
+
+test "slow_growth_is_caught_by_the_longer_window" {
+    let m = machine(3_600, [(1u32, 5_000u64, 0u64), (2u32, 1_024u64, 40u64)])
+    while m.available_kb >= TOTAL * 8 / 100 {
+        assert m.actions.is_empty()
+        m.run(250)
+    }
+    m.run(10_000)
+    assert m.paused_slots() == [2u32]
+}
+
+test "a_pane_that_stopped_growing_is_left_alone" {
+    let m = machine(5_000, [(1u32, 1_024u64, 150u64)])
+    m.run(14_000)
+    m.panes[m.at(1)].mib_per_s = 0
+    // It did take 2 GiB in the last half minute, but no longer does.
+    m.outside_mib_per_s = 5
+    m.run(60_000)
+    assert m.available_kb < TOTAL * 8 / 100
+    assert m.paused_slots().is_empty()
+}
+
+test "cached_files_do_not_count_as_growth" {
+    // Free memory falls while no pane's own memory changes.
+    let m = machine(4_000, [(1u32, 7_168u64, 0u64), (2u32, 1_024u64, 0u64)])
+    m.outside_mib_per_s = 300
+    m.run(12_000)
+    assert m.paused_slots().is_empty()
+}
+
+test "an_outside_app_is_blamed_when_no_pane_explains_the_drop" {
+    let m = machine(3_200, [(1u32, 1_024u64, 2u64)])
+    m.outside_mib_per_s = 18
+    m.run(40_000)
+    assert m.actions.len() == 1
+    let first = m.actions[0].at
+    assert m.actions[0].action == GuardAction.Outside
+    m.run(first + 59_000 - m.now)
+    assert m.actions.len() == 1
+    // Still going a minute later: say so again.
+    m.run(2_000)
+    assert m.actions.len() == 2
+}
+
+test "a_steady_low_level_pauses_nobody" {
+    let m = machine(1_500, [(1u32, 9_000u64, 0u64), (2u32, 4_000u64, 0u64)])
+    m.run(120_000)
+    assert m.actions.is_empty()
+}
+
+/// Three test runs at once: none of them alone is half of the drop.
+test "panes_that_grow_together_are_paused_one_after_another" {
+    let m = machine(9_000, [(1u32, 100u64, 400u64), (2u32, 100u64, 420u64), (3u32, 100u64, 410u64), (4u32, 8_000u64, 0u64)])
+    m.run(20_000)
+    assert m.paused_slots() == [2u32, 3u32, 1u32]
+    assert m.available_kb > 0
+}
+
+/// Each of them is slower than anything that would be noticed alone.
+test "many_slowly_growing_panes_do_not_use_up_the_memory" {
+    for count in [3u32, 10u32] {
+        let panes: Vec<(u32, u64, u64)> = []
+        for slot in 1..=count {
+            panes.push((slot, 1_000u64, 7u64))
+        }
+        let m = machine(2_700, panes)
+        m.run(300_000)
+        assert m.available_kb > 128 * MIB
+        for a in m.actions {
+            assert !(a.at == m.now && a.action == GuardAction.Outside)
+        }
+        assert m.paused_slots().len() == count.to_u64()
+    }
+}
+
+/// The less is left, the less growth it takes.
+test "even_a_slow_leak_is_paused_before_everything_is_gone" {
+    for mib_per_s in [8u64, 2u64] {
+        let m = machine(2_700, [(1u32, 1_000u64, mib_per_s), (2u32, 9_000u64, 0u64)])
+        m.run(2_700 / mib_per_s * 1_000)
+        assert m.paused_slots() == [1u32]
+        assert m.available_kb > 256 * MIB
+    }
+}
+
+test "a_slow_leak_outside_is_blamed_before_everything_is_gone" {
+    let m = machine(1_500, [(1u32, 1_024u64, 0u64)])
+    m.outside_mib_per_s = 7
+    m.run(60_000)
+    assert !m.actions.is_empty()
+    assert m.actions[0].action == GuardAction.Outside
+}
+
+test "a_small_pane_is_not_paused_for_one_the_user_continued" {
+    let m = machine(3_000, [(1u32, 100u64, 200u64), (2u32, 100u64, 20u64)])
+    m.run(8_000)
+    assert m.paused_slots() == [1u32]
+    m.guard.user_continued(1, m.now)
+    m.panes[m.at(1)].paused = false
+    m.run(9_000)
+    assert m.available_kb < 512 * MIB
+    assert m.actions.len() == 1
+}
+
+test "a_protected_pane_is_never_paused_nor_a_bystander_in_its_place" {
+    let m = machine(3_000, [(1u32, 100u64, 200u64), (2u32, 100u64, 20u64)])
+    m.panes[m.at(1)].protected = true
+    m.run(12_000)
+    assert m.available_kb < 512 * MIB
+    assert m.actions.is_empty()
+}
+
+test "a_protected_pane_does_not_shield_another_one_that_grows" {
+    let m = machine(5_000, [(1u32, 100u64, 300u64), (2u32, 100u64, 400u64)])
+    m.panes[m.at(1)].protected = true
+    m.run(12_000)
+    assert m.paused_slots() == [2u32]
+}
+
+test "protecting_a_paused_pane_lets_it_go_on_at_once" {
+    let m = paused_machine()
+    m.panes[m.at(1)].protected = true
+    m.run(250)
+    assert m.available_kb < TOTAL * 8 / 100 // still low
+    assert m.resumes() == [(m.now, 1u32)]
+    m.panes[m.at(1)].mib_per_s = 200
+    m.run(5_000)
+    assert m.actions.len() == 1
+}
+
+test "one_pause_every_two_seconds_while_memory_keeps_falling" {
+    let m = machine(7_000, [(1u32, 100u64, 700u64), (2u32, 100u64, 300u64)])
+    m.run(20_000)
+    assert m.paused_slots() == [1u32, 2u32]
+    let gap = m.actions[1].at - m.actions[0].at
+    assert gap >= 2_000 && gap <= 3_000
+
+    // With the first one paused the drop stops, so nobody else is touched.
+    let other = machine(7_000, [(1u32, 100u64, 700u64), (2u32, 100u64, 4u64)])
+    other.run(20_000)
+    assert other.paused_slots() == [1u32]
+}
+
+test "continue_protects_a_pane_for_sixty_seconds" {
+    let m = machine(2_600, [(1u32, 100u64, 0u64)])
+    m.run(1_000)
+    m.guard.user_continued(1, m.now)
+    let continued_at = m.now
+    m.panes[m.at(1)].mib_per_s = 200
+    while m.now < continued_at + 59_000 {
+        m.available_kb = std.num.max(m.available_kb, 2_000 * MIB)
+        m.run(250)
+    }
+    assert m.actions.is_empty() // its growth isn't blamed on anyone else either
+    m.available_kb = 2_000 * MIB
+    m.run(2_000)
+    assert m.paused_slots() == [1u32]
+    assert m.actions[0].at >= continued_at + 60_000
+}
+
+/// One pane paused by the guard, with memory still short.
+fn paused_machine() -> Machine {
+    let m = machine(3_000, [(1u32, 100u64, 700u64), (2u32, 50u64, 0u64)])
+    m.run(3_000)
+    assert m.paused_slots() == [1u32]
+    m.panes[m.at(1)].mib_per_s = 0
+    m.actions.clear()
+    m
+}
+
+test "paused_panes_resume_after_ten_seconds_above_the_clear_line" {
+    let m = paused_machine()
+    m.panes[m.at(2)].paused = true
+    m.run(60_000)
+    assert m.actions.is_empty() // still low
+    m.available_kb = 9_000 * MIB
+    m.run(9_000)
+    m.available_kb = 8_000 * MIB
+    m.run(250)
+    m.available_kb = 9_000 * MIB
+    let clear_from = m.now + 250
+    m.run(9_750)
+    assert m.actions.is_empty() // a dip starts the wait over
+    m.run(5_000)
+    // The smallest first: it is the least likely to use it all up again.
+    assert m.resumes() == [(clear_from + 10_000, 2u32), (clear_from + 12_000, 1u32)]
+}
+
+test "the_fourth_automatic_resume_waits_for_the_user" {
+    let m = paused_machine()
+    for round in 1..=3u64 {
+        assert m.guard.will_auto_resume(1)
+        m.available_kb = 9_000 * MIB
+        m.run(11_000)
+        assert m.resumes().len() == round
+        // Low again, for a while before the pane starts to grow.
+        m.available_kb = 2_600 * MIB
+        m.run(4_000)
+        m.panes[m.at(1)].mib_per_s = 700
+        m.run(3_000)
+        assert m.paused_slots().len() == round
+        m.panes[m.at(1)].mib_per_s = 0
+    }
+    assert !m.guard.will_auto_resume(1)
+    m.available_kb = 9_000 * MIB
+    // The user was told it waits, so it does, however long that takes.
+    m.run(900_000)
+    assert m.resumes().len() == 3
+
+    m.guard.user_continued(1, m.now)
+    assert m.guard.will_auto_resume(1)
+}
+
+test "a_reused_slot_starts_clean" {
+    let m = machine(2_400, [(1u32, 100u64, 0u64)])
+    m.guard.user_continued(1, m.now)
+    m.run(5_000)
+    // A new pane in the same slot, already large when first seen.
+    m.guard.forget(1)
+    m.panes[m.at(1)].kb = 4_000 * MIB
+    m.run(5_000)
+    assert m.actions.is_empty() // being large isn't growing
+    m.panes[m.at(1)].mib_per_s = 400
+    m.run(2_000)
+    assert m.paused_slots() == [1u32] // the old pane's protection is gone
+}
+
+test "it_looks_more_often_when_memory_is_short" {
+    let guard = HeadroomGuard.new(8u8, 25u8)
+    assert guard.poll_interval(HostMemory { total_kb: TOTAL, available_kb: TOTAL * 30 / 100 }) == std.time.seconds(1i64)
+    assert guard.poll_interval(HostMemory { total_kb: TOTAL, available_kb: TOTAL * 24 / 100 }) == std.time.millis(250i64)
+}
+
+test "meminfo_without_both_figures_is_no_reading" {
+    let body = "MemTotal:  1000 kB\nMemFree: 1 kB\nMemAvailable:  400 kB\n"
+    assert parse_meminfo(body) == .Some(HostMemory { total_kb: 1000, available_kb: 400 })
+    for broken in [
+        "MemTotal: 1000 kB\n",
+        "MemAvailable: 400 kB\n",
+        "MemTotal: 0 kB\nMemAvailable: 0 kB\n",
+        "MemTotal: many kB\nMemAvailable: 400 kB\n",
+        "",
+    ] {
+        assert parse_meminfo(broken) == .None
+    }
+}

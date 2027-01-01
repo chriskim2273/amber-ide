@@ -1,0 +1,12 @@
+namespace amber.json
+
+// Blood only: what differential runs against serde_json found or pinned.
+test "a_negative_number_too_small_for_a_float_keeps_its_sign" {
+    assert parse_str("-93e-358")?.to_compact() == "-0.0"
+    assert parse_str("[-0,-1e-400,1e-400]")?.to_compact() == "[-0.0,-0.0,0.0]"
+}
+
+test "objects_are_sorted_and_the_last_duplicate_wins" {
+    assert parse_str("{\"b\":1,\"a\":2,\"b\":3}")?.to_compact() == "{\"a\":2,\"b\":3}"
+    assert parse_str("{\"a\":[],\"b\":{}}")?.to_pretty() == "{\n  \"a\": [],\n  \"b\": {}\n}"
+}

@@ -1,0 +1,155 @@
+/// The daemon: it owns the session table and serves the socket. Each accepted
+/// connection is handled on its own thread; one connection failing never stops
+/// the accept loop.
+///
+/// The connection loop is in daemon_conn.blood, the message handlers in
+/// daemon_control.blood, daemon_attach.blood, daemon_jobs.blood and
+/// daemon_pi.blood, the start and the shutdown in daemon_start.blood.
+namespace amber.daemon
+
+pub struct Daemon {
+    pub manager: std.sync.Shared<amber.manager.SessionManager>
+    pub watchers: std.sync.Shared<amber.watchers.Watchers>
+    pub pi_bridges: amber.pi_bridge.PiBridges
+    /// Agent plan-quota snapshot, filled by the usage thread.
+    pub usage: std.sync.Shared<amber.usage.UsageCache>
+    /// Bounded admission for scrollback-search workers, shared by every
+    /// connection this daemon serves.
+    pub search_gate: SearchGate
+    /// Absent only in tests.
+    pub tasks: Option<std.sync.Shared<amber.pane_tasks.Tasks>>
+    /// The live connections, so that main can clean up after a reader.
+    pub connections: std.sync.Mutex<Vec<std.sync.Shared<ConnState>>>
+    pub next_connection: std.sync.Atomic<u64>
+}
+
+pub fn Daemon.new(
+    move manager: std.sync.Shared<amber.manager.SessionManager>,
+    move watchers: std.sync.Shared<amber.watchers.Watchers>,
+    move usage: std.sync.Shared<amber.usage.UsageCache>,
+    move tasks: Option<std.sync.Shared<amber.pane_tasks.Tasks>>,
+) -> std.sync.Shared<Daemon> {
+    std.sync.Shared.new(Daemon {
+        manager,
+        watchers,
+        pi_bridges: amber.pi_bridge.PiBridges.new(),
+        usage,
+        search_gate: SearchGate.new(),
+        tasks,
+        connections: std.sync.Mutex.new(Vec.new_linear<std.sync.Shared<ConnState>>()),
+        next_connection: std.sync.Atomic.new(0u64),
+    })
+}
+
+priv fn drop_daemon(move d: Daemon) needs {
+    amber.host.Native, std.os.Libc } {
+    let Daemon { manager, watchers, pi_bridges, usage, search_gate, tasks, connections, next_connection: _ } = move d
+    amber.manager.SessionManager.release(move manager)
+    amber.watchers.Watchers.release(move watchers)
+    pi_bridges.close()
+    amber.usage.UsageCache.release(move usage)
+    search_gate.close()
+    match move tasks {
+        .Some(t) => amber.pane_tasks.Tasks.release(move t),
+        .None => {}
+    }
+    connections.into_inner().drain_with { move state => ConnState.release(move state) }
+}
+
+pub fn Daemon.release(move d: std.sync.Shared<Daemon>) needs {
+    amber.host.Native, std.os.Libc } {
+    d.release_with { move v => drop_daemon(move v) }
+}
+
+pub fn parse_kind(kind: str) -> amber.state.SessionKind fails { amber.Error } {
+    match kind {
+        "shell" => .Shell,
+        "claude" => .Claude,
+        "grok" => .Grok,
+        "codex" => .Codex,
+        "opencode" => .OpenCode,
+        "hermes" => .Hermes,
+        "pi" => .Pi,
+        "muse" => .Muse,
+        _ => fail amber.Error { message: "unknown session kind: $kind" },
+    }
+}
+
+/// A raw client (a plain terminal) attaching to a full-screen agent gets no
+/// backlog: replaying alt-screen and cursor sequences into a cold terminal
+/// corrupts it.
+pub fn suppress_backlog(raw_client: bool, kind: Option<amber.state.SessionKind>) -> bool {
+    match kind {
+        .Some(k) => raw_client && k.is_agent(),
+        .None => false,
+    }
+}
+
+const PI_EVENT_MAX_BYTES: u64 = 4194304
+
+/// `event` is the canonical JSON text the decoder kept.
+pub fn validate_pi_event(event: str) fails { amber.Error } {
+    let parsed: Result<amber.json.Value, amber.Error> = try amber.json.parse_str(event)
+    let kind: Option<str> = match parsed {
+        .Ok(value) => match value.get("kind") {
+            .Some(found) => found.as_str(),
+            .None => .None,
+        },
+        .Err(_) => .None,
+    }
+    let .Some(text) = kind else {
+        fail amber.Error { message: "Pi event is missing a string kind" }
+    }
+    if text.is_empty() {
+        fail amber.Error { message: "Pi event kind must not be empty" }
+    }
+    if event.len() > PI_EVENT_MAX_BYTES {
+        fail amber.Error { message: "Pi event exceeds the 4 MiB limit" }
+    }
+}
+
+/// Rust's Path::exists: follows symlinks.
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok()
+}
+
+priv fn probe(path: str) -> bool needs { std.sys.Unix, std.sys.Net } {
+    let connected: Result<std.os.Fd, std.sys.IoError> = try amber.transport.connect(path)
+    match move connected {
+        .Ok(fd) => {
+            let _closed = try std.sys.Net.close(move fd)
+            true
+        }
+        .Err(_) => false,
+    }
+}
+
+/// Binds the daemon's socket at `path`, handling leftovers safely:
+/// - nothing there: bind;
+/// - a live socket (another daemon answers a connect): an error. NEVER unlink a
+///   running daemon's socket out from under it;
+/// - a stale socket file (the previous daemon crashed or was SIGKILLed):
+///   remove it and bind.
+pub fn prepare_socket(path: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { amber.Error } {
+    if path_exists(path) {
+        if probe(path) {
+            fail amber.Error { message: "another daemon is already listening on $path" }
+        }
+        // `remove` would take an empty folder too.
+        let found = try std.sys.Fs.stat(path)
+        if found is .Ok(at) {
+            if at.kind is .Dir {
+                fail amber.Error { message: "Is a directory (os error 21)" }
+            }
+        }
+        let removed: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path)
+        if removed is .Err(e) {
+            fail amber.Error { message: "${e}" }
+        }
+    }
+    let bound: Result<std.os.Fd, std.sys.IoError> = try amber.transport.bind(path)
+    match move bound {
+        .Ok(fd) => move fd,
+        .Err(e) => fail amber.Error { message: "${e}" },
+    }
+}

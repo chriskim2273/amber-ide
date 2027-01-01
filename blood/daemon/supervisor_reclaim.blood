@@ -1,0 +1,72 @@
+//! Ending an agent together with everything it started.
+namespace amber.supervisor
+
+const WORKLOAD_KILL_LOG_INTERVAL: u32 = 20u32
+const RECLAIM_POLL_MS: i64 = 250i64
+
+pub fn reclaim_workload(mut child: Child, slot: Option<u32>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, amber.cgroup.Sys, pty.PtySys, Sys } fails { amber.Error } {
+    reclaim_workload_with(
+        mut child,
+        slot,
+        { s => try amber.cgroup.kill_workload_from_current(s) },
+        { pid => amber.pty.kill_process_tree(pid) },
+    )?
+}
+
+/// `kill_workload` answers whether the pane's workload group is empty now, or
+/// `None` without one. An agent may only be called suspended once it is.
+pub fn reclaim_workload_with(mut child: Child, slot: Option<u32>, kill_workload: u32 -> Result<Option<bool>, amber.cgroup.Error>, kill_process_tree: u32 -> ()) needs { std.sys.Clock, std.sys.Stdio, Sys } fails { amber.Error } {
+    if slot is .Some(slot) {
+        let attempts = 0u32
+        while true {
+            match move kill_workload(slot) {
+                .Ok(.Some(empty)) => {
+                    if empty {
+                        break
+                    }
+                    attempts = attempts.saturating_add(1u32)
+                    if attempts == 1u32 || attempts % WORKLOAD_KILL_LOG_INTERVAL == 0u32 {
+                        std.sys.Stdio.eprintln("amber: session slot $slot workload still populated; retrying cleanup")
+                    }
+                }
+                .Ok(.None) => break,
+                .Err(error) => {
+                    let passing = match error.code {
+                        // EINTR, EAGAIN, ETIMEDOUT
+                        4i32 | 11i32 | 110i32 => true,
+                        _ => error.kind is .TimedOut,
+                    }
+                    if !passing {
+                        fail amber.Error { message: "cannot prove workload cleanup for session slot $slot: $error" }
+                    }
+                    attempts = attempts.saturating_add(1u32)
+                    if attempts == 1u32 || attempts % WORKLOAD_KILL_LOG_INTERVAL == 0u32 {
+                        std.sys.Stdio.eprintln("amber: session slot $slot workload cleanup failed; retrying: $error")
+                    }
+                }
+            }
+            std.time.sleep(std.time.millis(RECLAIM_POLL_MS))
+        }
+    }
+    match move child.try_wait() {
+        .Ok(.Some(_)) => return,
+        .Ok(.None) => {}
+        .Err(error) => {
+            std.sys.Stdio.eprintln("amber: workload cleanup status check failed; child is already unowned: $error")
+            return
+        }
+    }
+    finish_reclaim_with(mut child, kill_process_tree, { mut c => c.wait() })
+}
+
+/// `wait` lets a test replace what waiting for the child answered.
+pub fn finish_reclaim_with(mut child: Child, kill_process_tree: u32 -> (), wait: (mut Child) -> Result<Status, str>) needs { std.sys.Stdio, Sys } {
+    if child.pid > 1i32 {
+        kill_process_tree(child.pid.to_u32())
+    }
+    child.kill()
+    let waited = wait(mut child)
+    if move waited is .Err(error) {
+        std.sys.Stdio.eprintln("amber: workload cleanup wait failed; keeping the supervisor parked: $error")
+    }
+}

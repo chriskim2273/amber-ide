@@ -1,0 +1,363 @@
+//! Bounded per-session FIFO for input headed to one pty incarnation.
+//!
+//! Rust ran one writer thread per busy pane. Here the queue is a state machine
+//! under the session's `input` lock: admission only reserves and enqueues, and
+//! the pty thread takes chunks, writes them without blocking and reports what
+//! the kernel accepted. A child that stops reading stalls only its own queue.
+//!
+//! Safety invariants:
+//! - A queue belongs to one pty (one incarnation). Queued bytes can never reach
+//!   a replacement child or another pane.
+//! - Reservations (per-pane bytes and frames, and the process-wide byte budget)
+//!   are taken before the bytes are copied, include the frame being written,
+//!   and are released exactly once.
+//! - A frame is rejected whole or written in order exactly once. A failed write
+//!   is reported as `Failed` or `Partial` and never retried; everything behind
+//!   it is `Cancelled`.
+//! - The outcome goes to the `Notify` given at admission, with the session
+//!   name. Finished frames collect in the queue: call `take_done` and `deliver`
+//!   AFTER releasing the lock.
+namespace amber.input_queue
+
+
+/// Maximum queued and in-flight input bytes held for one pane.
+pub const PER_PANE_MAX_BYTES: u64 = 524288
+/// Maximum queued and in-flight input frames held for one pane.
+pub const PER_PANE_MAX_FRAMES: u64 = 128
+/// Maximum queued and in-flight input bytes across the whole process.
+pub const PROCESS_MAX_BYTES: u64 = 8388608
+/// Largest slice handed to one `write` call.
+pub const WRITE_CHUNK_BYTES: u64 = 16384
+
+const CANCELLED_WRITE_ERROR: str = "input cancelled at incarnation transition"
+
+/// Terminal state of one admitted input frame.
+pub enum Outcome {
+    /// Every byte of the frame was written to the pty.
+    Written
+    /// No byte of the frame could be written.
+    Failed { error: str }
+    /// A prefix was written before an error. It is never resent.
+    Partial { written: u64, error: str }
+    /// Cancelled before delivery: the incarnation ended or an earlier frame
+    /// failed.
+    Cancelled
+}
+
+pub struct Report {
+    pub session: str
+    pub outcome: Outcome
+}
+
+/// Where the outcome of one frame goes. The channel is bounded; a full one adds
+/// to `dropped` instead of blocking.
+pub linear struct Notify {
+    pub sink: std.sync.Sink<Report>
+    pub dropped: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+pub fn Notify.new(move sink: std.sync.Sink<Report>, move dropped: std.sync.Shared<std.sync.Atomic<u64>>) -> Notify {
+    Notify { sink: sink, dropped: dropped }
+}
+
+pub fn Notify.release(move n: Notify) {
+    let Notify { sink, dropped } = move n
+    std.sync.Sink.release(move sink)
+    std.sync.Shared.release(move dropped)
+}
+
+pub fn Notify.send(move n: Notify, session: str, move outcome: Outcome) {
+    let sent: Result<(), std.sync.SendError<Report>> = n.sink.try_send(Report { session: session.clone(), outcome: outcome })
+    if sent is .Err(.Full { .. }) {
+        n.dropped.with { d => { let _ = d.fetch_add(1, std.sync.Ordering.SeqCst) } }
+    }
+    n.release()
+}
+
+/// Release what an unused slot holds.
+pub fn release_notify(move notify: Option<Notify>) {
+    match move notify {
+        .Some(n) => n.release(),
+        .None => {},
+    }
+}
+
+linear struct Frame {
+    ticket: u64
+    session: str
+    bytes: Vec<u8>
+    written: u64
+    notify: Option<Notify>
+}
+
+/// A finished frame, waiting to be reported.
+pub linear struct Done {
+    pub ticket: u64
+    pub session: str
+    pub outcome: Outcome
+    pub notify: Option<Notify>
+}
+
+/// Report finished frames. Call with no session lock held.
+pub fn deliver(move done: Vec<Done>) {
+    done.drain_with { move d =>
+        let Done { ticket, session, outcome, notify } = move d
+        let _ = ticket
+        match move notify {
+            .Some(n) => n.send(session, move outcome),
+            .None => {},
+        }
+    }
+}
+
+pub linear struct InputQueue {
+    max_bytes: u64
+    max_frames: u64
+    budget: std.sync.Shared<std.sync.Atomic<u64>>
+    budget_max: u64
+    /// Oldest first. The first is being written while `in_flight`.
+    frames: Vec<Frame>
+    done: Vec<Done>
+    next_ticket: u64
+    /// Reserved bytes: pending frames plus the one being written.
+    pane_bytes: u64
+    in_flight: bool
+    closed: bool
+}
+
+/// A queue with the production limits on the process-wide `budget`.
+pub fn InputQueue.new(move budget: std.sync.Shared<std.sync.Atomic<u64>>) -> InputQueue {
+    InputQueue.with_limits(move budget, PER_PANE_MAX_BYTES, PER_PANE_MAX_FRAMES, PROCESS_MAX_BYTES)
+}
+
+pub fn InputQueue.with_limits(move budget: std.sync.Shared<std.sync.Atomic<u64>>, max_bytes: u64, max_frames: u64, budget_max: u64) -> InputQueue {
+    InputQueue {
+        max_bytes: max_bytes,
+        max_frames: max_frames,
+        budget: budget,
+        budget_max: budget_max,
+        frames: Vec.new_linear(),
+        done: Vec.new_linear(),
+        next_ticket: 1,
+        pane_bytes: 0,
+        in_flight: false,
+        closed: false,
+    }
+}
+
+/// Cancel what is left and drop the queue. Outcomes still unreported are sent.
+pub fn InputQueue.release(move q: InputQueue) {
+    let _ = q.abort("session released")
+    let InputQueue { max_bytes, max_frames, budget, budget_max, frames, done, next_ticket, pane_bytes, in_flight, closed } = move q
+    let _ = max_bytes + max_frames + budget_max + next_ticket + pane_bytes
+    let _ = in_flight || closed
+    frames.drain_with { move f =>
+        let Frame { ticket, session, bytes, written, notify } = move f
+        let _ = ticket + written + bytes.len() + session.len()
+        release_notify(move notify)
+    }
+    deliver(move done)
+    std.sync.Shared.release(move budget)
+}
+
+fn InputQueue.reserve(q: InputQueue, n: u64) -> bool {
+    q.budget.with { reserved =>
+        let cur: u64 = reserved.load(std.sync.Ordering.SeqCst)
+        loop {
+            if cur.saturating_add(n) > q.budget_max {
+                return false
+            }
+            let (seen, swapped): (u64, bool) = reserved.compare_exchange(cur, cur + n, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+            if swapped {
+                return true
+            }
+            cur = seen
+        }
+    }
+}
+
+fn InputQueue.unreserve(q: InputQueue, n: u64) {
+    q.budget.with { reserved =>
+        let cur: u64 = reserved.load(std.sync.Ordering.SeqCst)
+        loop {
+            let (seen, swapped): (u64, bool) = reserved.compare_exchange(cur, cur.saturating_sub(n), std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+            if swapped {
+                return
+            }
+            cur = seen
+        }
+    }
+}
+
+/// Admit one frame and answer its ticket. Never blocks. On error no byte of it
+/// is queued, and `notify` is dropped without a report.
+pub fn InputQueue.enqueue(mut q: InputQueue, bytes: [u8], session: str, move notify: Option<Notify>) -> u64 fails { amber.Error } {
+    let ticket: u64 = q.next_ticket
+    if bytes.is_empty() {
+        q.next_ticket = ticket.saturating_add(1)
+        q.done.push_linear(Done { ticket: ticket, session: session.clone(), outcome: .Written, notify: notify })
+        return ticket
+    }
+    if q.closed {
+        release_notify(move notify)
+        fail amber.Error { message: "input queue closed" }
+    }
+    let frames: u64 = q.frames.len_linear()
+    let n: u64 = bytes.len()
+    if n > q.max_bytes || q.pane_bytes.saturating_add(n) > q.max_bytes || frames.saturating_add(1) > q.max_frames {
+        release_notify(move notify)
+        fail amber.Error { message: "input queue full: pane limit is ${q.max_bytes} bytes / ${q.max_frames} frames, ${q.pane_bytes} bytes / $frames frames already queued" }
+    }
+    if !q.reserve(n) {
+        release_notify(move notify)
+        fail amber.Error { message: "input queue full: process-wide queued input limit is ${q.budget_max} bytes" }
+    }
+    q.next_ticket = ticket.saturating_add(1)
+    q.frames.push_linear(Frame { ticket: ticket, session: session.clone(), bytes: bytes.to_vec(), written: 0, notify: notify })
+    q.pane_bytes += n
+    ticket
+}
+
+/// The next bytes to write, at most `WRITE_CHUNK_BYTES` of the oldest frame.
+/// The frame is in flight from here on.
+pub fn InputQueue.next_chunk(mut q: InputQueue) -> Option<Vec<u8>> {
+    if q.frames.len_linear() == 0 {
+        return .None
+    }
+    q.in_flight = true
+    let start: u64 = q.frames[0].written
+    let end: u64 = std.num.min(start.saturating_add(WRITE_CHUNK_BYTES), q.frames[0].bytes.len())
+    .Some(q.frames[0].bytes.slice(start, end))
+}
+
+/// The kernel accepted `n` bytes of the last chunk. A write that accepts
+/// nothing (would block) is not reported here at all.
+pub fn InputQueue.wrote(mut q: InputQueue, n: u64) {
+    if !q.in_flight || q.frames.len_linear() == 0 {
+        return
+    }
+    if n == 0 {
+        q.fail_write("write returned 0 bytes")
+        return
+    }
+    q.frames[0].written = q.frames[0].written.saturating_add(n)
+    if q.frames[0].written >= q.frames[0].bytes.len() {
+        q.finish_head(.Written)
+    }
+}
+
+/// A write failed: the queue closes and everything behind the frame is
+/// cancelled.
+pub fn InputQueue.fail_write(mut q: InputQueue, error: str) {
+    if !q.in_flight || q.frames.len_linear() == 0 {
+        return
+    }
+    q.closed = true
+    q.finish_head_error(error)
+    let _ = q.drain_pending()
+}
+
+fn InputQueue.finish_head_error(mut q: InputQueue, error: str) {
+    if q.frames.len_linear() == 0 {
+        return
+    }
+    let written: u64 = q.frames[0].written
+    let outcome: Outcome = if written == 0 {
+        .Failed { error: error.clone() }
+    } else {
+        .Partial { written: written, error: error.clone() }
+    }
+    q.finish_head(move outcome)
+}
+
+fn InputQueue.finish_head(mut q: InputQueue, move outcome: Outcome) {
+    q.in_flight = false
+    match q.frames.try_remove(0) {
+        .Some(f) => q.finish(move f, move outcome),
+        .None => {},
+    }
+}
+
+fn InputQueue.finish(mut q: InputQueue, move f: Frame, move outcome: Outcome) {
+    let Frame { ticket, session, bytes, written, notify } = move f
+    let _ = written
+    q.pane_bytes = q.pane_bytes.saturating_sub(bytes.len())
+    q.unreserve(bytes.len())
+    q.done.push_linear(Done { ticket: ticket, session: session, outcome: outcome, notify: notify })
+}
+
+/// Cancel every frame behind the one in flight. Answers (frames, bytes).
+fn InputQueue.drain_pending(mut q: InputQueue) -> (u64, u64) {
+    let keep: u64 = if q.in_flight { 1 } else { 0 }
+    let frames: u64 = 0
+    let bytes: u64 = 0
+    while q.frames.len_linear() > keep {
+        match q.frames.try_remove(keep) {
+            .Some(f) => {
+                frames += 1
+                bytes += f.bytes.len()
+                q.finish(move f, .Cancelled)
+            },
+            .None => break,
+        }
+    }
+    (frames, bytes)
+}
+
+/// Reject further input and cancel what is pending; a frame in flight runs to
+/// its own outcome. Answers the cancelled (frames, bytes). Idempotent.
+pub fn InputQueue.close(mut q: InputQueue) -> (u64, u64) {
+    if q.closed {
+        return (0, 0)
+    }
+    q.closed = true
+    q.drain_pending()
+}
+
+/// Cancel what is queued WITHOUT closing: a frame in flight stops where it is
+/// (`Partial`, or `Failed` if nothing landed) and later input is admitted as
+/// before. Used at phase transitions, where the old suffix must not reach a
+/// replacement child. Answers the cancelled (frames, bytes) still pending.
+pub fn InputQueue.cancel_pending(mut q: InputQueue) -> (u64, u64) {
+    if q.closed {
+        return (0, 0)
+    }
+    let cancelled: (u64, u64) = q.drain_pending()
+    if q.in_flight {
+        q.finish_head_error(CANCELLED_WRITE_ERROR)
+    }
+    cancelled
+}
+
+/// Close and end the frame in flight too: nobody will write it.
+pub fn InputQueue.abort(mut q: InputQueue, error: str) -> (u64, u64) {
+    let cancelled: (u64, u64) = q.close()
+    if q.in_flight {
+        q.finish_head_error(error)
+    }
+    cancelled
+}
+
+/// The frames finished since the last call.
+pub fn InputQueue.take_done(mut q: InputQueue) -> Vec<Done> {
+    std.mem.replace(mut q.done, Vec.new_linear())
+}
+
+pub fn InputQueue.is_closed(q: InputQueue) -> bool {
+    q.closed
+}
+
+/// Bytes reserved by this queue.
+pub fn InputQueue.outstanding_bytes(q: InputQueue) -> u64 {
+    q.pane_bytes
+}
+
+/// Whether a chunk is waiting to be written.
+pub fn InputQueue.wants_write(q: InputQueue) -> bool {
+    q.frames.len_linear() > 0
+}
+
+/// Nothing is pending or in flight (or the queue closed).
+pub fn InputQueue.is_drained(q: InputQueue) -> bool {
+    q.frames.len_linear() == 0 || (q.closed && !q.in_flight)
+}

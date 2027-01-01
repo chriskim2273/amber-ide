@@ -1,0 +1,215 @@
+namespace amber.manager
+
+fn suspend(m: SessionManager, name: str, origin: amber.pty.SuspendOrigin) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } {
+    let done: Result<(), amber.Error> = try m.suspend(name, origin)
+    match done {
+        .Ok(_) => .None,
+        .Err(e) => .Some("$e"),
+    }
+}
+
+fn resume(m: SessionManager, name: str, cause: ResumeCause) -> Option<bool> needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } {
+    let done: Result<bool, amber.Error> = try m.resume(name, cause)
+    match done {
+        .Ok(value) => .Some(value),
+        .Err(_) => .None,
+    }
+}
+
+fn report(m: SessionManager, name: str, state: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } {
+    let done: Result<(), amber.Error> = try m.set_run_state(name, state)
+    done is .Ok(_)
+}
+
+fn origin_of(m: SessionManager, name: str) -> amber.pty.SuspendOrigin needs { std.os.Libc } {
+    m.on_pane(name, { p => p.suspend_origin() })
+}
+
+fn pane_text(m: SessionManager, name: str, needle: str) needs { std.sys.Clock, std.os.Libc } {
+    m.await_output(name, needle)
+}
+
+fn charge(name: str, kb: u64) -> Map<str, u64> {
+    let map: Map<str, u64> = Map.new()
+    map.insert(name.clone(), kb)
+    move map
+}
+
+test "live_resume_flag_does_not_change_a_shells_runtime_kind" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        let from: str = "live-shell"
+        let to: str = "renamed-shell"
+        assert m.make(from, rig.dir(), .Shell)
+        let meta: amber.state.SessionMeta = m.meta_named(from)
+        meta.resume_as_claude = true
+        m.put_meta(meta)
+        let id: u64 = m.on_pane(from, { p => p.id() })
+        let pid: Option<u32> = m.on_pane(from, { p => p.pid() })
+        assert infos_of(m)[0].kind == "shell"
+        assert !report(m, from, "claude")
+        assert !report(m, from, "suspend-failed")
+        assert suspend(m, from, .Manual).is_some()
+        let renamed: Result<amber.proto.SessionInfo, amber.Error> = try m.rename(from, to)
+        match renamed {
+            .Ok(info) => assert info.kind == "shell",
+            .Err(_) => assert false
+        }
+        assert m.on_pane(to, { p => p.pid() }) == pid
+        assert m.on_pane(to, { p => p.id() }) == id
+        m.close()
+        rig.finish()
+    }
+}
+
+test "shell_fallback_and_retrying_sessions_refuse_suspend" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        rig.fake_agent(m, "agent")
+        for state in ["claude-retrying", "shell-fallback"] {
+            m.on_pane("agent", { p => p.set_run_state(.Some(state.clone())) })
+            assert (suspend(m, "agent", .Manual) ?? "").contains(state)
+            assert origin_of(m, "agent") == .None
+        }
+        m.close()
+        rig.finish()
+    }
+}
+
+test "memory_suspend_tracks_pending_until_manual_override_and_resume" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        rig.fake_agent(m, "agent")
+        assert suspend(m, "agent", .Pressure) == .None
+        pane_text(m, "agent", "SUSPEND_SIGNAL")
+        assert origin_of(m, "agent") == .Pressure
+        assert m.on_pane("agent", { p => p.memory_suspend_started_ms() }) != 0
+        assert m.meta_named("agent").run_state.is_none()
+        m.on_pane("agent", { p => p.set_run_state(.Some("suspended")) })
+        assert suspend(m, "agent", .Manual) == .None
+        assert origin_of(m, "agent") == .Manual
+        assert m.on_pane("agent", { p => p.memory_suspend_started_ms() }) == 0
+        assert m.meta_named("agent").run_state == .Some("suspended")
+        assert snap(m) == .None
+        assert m.meta_named("agent").run_state == .Some("suspended")
+        assert resume(m, "agent", .Manual) == .Some(true)
+        pane_text(m, "agent", "RESUME_SIGNAL")
+        assert origin_of(m, "agent") == .None
+        assert m.meta_named("agent").run_state.is_none()
+        m.close()
+        rig.finish()
+    }
+}
+
+test "memory_candidates_join_live_state_persisted_identity_and_charge" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        rig.fake_agent(m, "agent")
+        m.put_record("agent", amber.state.ClaudeMeta { session_id: "resume-id", cwd: rig.dir(), updated: 1, session_file: .None, agent_kind: .None })
+        let found: Vec<amber.memory_guardian.Candidate> = m.memory_candidates(charge("agent", 321))
+        assert found.len() == 1
+        assert found[0].name == "agent" && found[0].memory_kb == 321
+        assert found[0].is_agent && found[0].running && found[0].has_resume_id
+        assert !found[0].suspended
+        assert found[0].last_used_ms == m.on_pane("agent", { p => p.last_used_ms() })
+        assert m.on_pane("agent", { p => p.claim_suspend(.Manual) }).is_some()
+        let empty: Map<str, u64> = Map.new()
+        assert m.memory_candidates(empty)[0].suspended
+        m.close()
+        rig.finish()
+    }
+}
+
+fn pressure_names(m: SessionManager, now_ms: u64) -> Vec<str> needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } {
+    let found: Vec<amber.host_pressure.HostPressureCandidate> = m.host_pressure_candidates(now_ms, charge("background", 321))
+    let names: Vec<str> = []
+    for i in 0..found.len() {
+        names.push(found[i].name.clone())
+    }
+    move names
+}
+
+test "host_pressure_candidates_ignore_output_but_protect_recent_user_input" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        rig.fake_supervisor(m, "background", 1, "")
+        m.record_resume_id("background", rig.dir())
+        let eligible: u64 = m.on_pane("background", { p => p.last_user_ms() }) + amber.memory_guardian.RECENT_USE_MS
+        m.on_pane("background", { p =>
+            let wrote: Result<(), amber.Error> = try p.write(std.bytes.of_str("noisy-background-output\n").view_of())
+            assert wrote is .Ok(_)
+        })
+        pane_text(m, "background", "INPUT:noisy-background-output")
+        assert pressure_names(m, eligible) == ["background"]
+        assert m.send("background", "actual-user-input\n")
+        pane_text(m, "background", "INPUT:actual-user-input")
+        assert m.make("foreground-shell", rig.dir(), .Shell)
+        assert focus(m, "foreground-shell").is_some()
+        let recent: u64 = m.on_pane("background", { p => p.last_user_ms() }) + amber.memory_guardian.RECENT_USE_MS - 1
+        assert pressure_names(m, recent).is_empty()
+        m.close()
+        rig.finish()
+    }
+}
+
+/// Rust's `session.write`: to the pane, not through the manager, which would
+/// make it the foreground one.
+fn pane_write(pane: std.sync.Shared<amber.pty.PtySession>, text: str) -> bool {
+    std.sync.Shared.with(pane, { p => {
+        let done: Result<(), amber.Error> = try p.write(std.bytes.of_str(text).view_of())
+        done is .Ok(_)
+    } })
+}
+
+test "output_waiting_on_a_saturated_subscriber_blocks_memory_suspend" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        rig.fake_agent(m, "agent")
+        m.record_resume_id("agent", rig.dir())
+        // Never drain this receiver: eight frames fill it, the ninth stays with
+        // the pty thread, and what comes after it must still count as output.
+        let found: Option<std.sync.Shared<amber.pty.PtySession>> = m.session("agent")
+        match move found {
+            .None => assert false,
+            .Some(pane) => {
+            let saturated: amber.pty.Subscription = std.sync.Shared.with(pane, { p => p.subscribe_from(0, 0) })
+            for i in 0..8u64 {
+                let before: u64 = m.on_pane("agent", { p => p.scrollback_written() })
+                assert pane_write(pane, "fill-$i\n")
+                let waited = std.time.Timer.start()
+                while m.on_pane("agent", { p => p.scrollback_written() }) == before {
+                    assert waited.elapsed_ns() < 5_000_000_000u64
+                    amber.real_pause(std.time.millis(5))
+                }
+            }
+            assert pane_write(pane, "blocked-fanout\n")
+            m.await_output("agent", "INPUT:blocked-fanout")
+            amber.real_pause(std.time.millis(2))
+            let before_queued: u64 = m.on_pane("agent", { p => p.last_used_ms() })
+            assert pane_write(pane, "queued-behind-fanout\n")
+            let waited = std.time.Timer.start()
+            while m.on_pane("agent", { p => p.last_used_ms() }) <= before_queued {
+                assert waited.elapsed_ns() < 5_000_000_000u64
+                amber.real_pause(std.time.millis(5))
+            }
+            let refused: Result<(), amber.Error> = try m.suspend_for_memory("agent", before_queued + amber.memory_guardian.RECENT_USE_MS)
+            match refused {
+                .Ok(_) => assert false,
+                .Err(e) => assert "$e".contains("recent activity"),
+            }
+            assert origin_of(m, "agent") == .None
+            let amber.pty.Subscription { id: _id, full: _full, backlog: _backlog, preamble: _preamble, end_offset: _end, rx } = move saturated
+            std.sync.Channel.release(move rx)
+            amber.pty.PtySession.release(move pane)
+            }
+        }
+        m.close()
+        rig.finish()
+    }
+}

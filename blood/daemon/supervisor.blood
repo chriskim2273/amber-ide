@@ -1,0 +1,491 @@
+//! `amber run`: the process around every agent pane. It resumes the recorded
+//! conversation, starts a fresh one, or leaves a shell, so a pane never dies.
+//! Ported from supervisor.rs; the Windows supervisor-control link is deferred.
+namespace amber.supervisor
+
+/// Bounded re-reads of a Pi recording that looks unusable, and the pause
+/// between them.
+pub const PI_RECORDING_RETRIES: u32 = 5u32
+pub const PI_RECORDING_RETRY_DELAY_MS: u64 = 200u64
+/// How often the run-wait looks for the agent's exit or a suspend request.
+const WAIT_POLL_MS: u64 = 150u64
+/// How often a parked supervisor looks for the resume request.
+const IDLE_POLL_MS: u64 = 250u64
+/// How often to look whether Linux killed something in this pane.
+const KILL_COUNT_POLL_MS: u64 = 1000u64
+/// Lets the machine settle before an agent that ran out of memory returns.
+const MEMORY_RETRY_DELAY_MS: u64 = 1000u64
+
+@derive(Eq, Copy)
+pub enum SupervisorCommand {
+    Suspend
+    Resume
+}
+
+pub struct Flags {
+    pub suspend: std.sync.Atomic<bool>
+    pub resume: std.sync.Atomic<bool>
+    /// The user is ending the agent from the task manager. It isn't a crash.
+    pub ending: std.sync.Atomic<bool>
+}
+
+/// A command from the Windows supervisor-control link. The link itself is not
+/// ported; this is the same command-to-state boundary it uses.
+pub fn apply_supervisor_control_frame(control: SupervisorControl, expected_name: str, frame: amber.proto.Frame) {
+    let .Control(message) = frame else { return }
+    let .SupervisorCommand { name, command } = message else { return }
+    if name != expected_name {
+        return
+    }
+    match command {
+        "suspend" => control.apply(.Suspend),
+        "resume" => control.apply(.Resume),
+        _ => {}
+    }
+}
+
+/// One-shot requests to the supervisor: SIGUSR1, SIGUSR2 and SIGURG. With
+/// `signals` set, each `take_*` first collects what has arrived.
+pub struct SupervisorControl {
+    pub flags: std.sync.Shared<Flags>
+    pub signals: bool
+}
+
+pub fn SupervisorControl.new() -> SupervisorControl {
+    let flags = std.sync.Shared.new(Flags {
+        suspend: std.sync.Atomic.new(false),
+        resume: std.sync.Atomic.new(false),
+        ending: std.sync.Atomic.new(false),
+    })
+    SupervisorControl { flags, signals: false }
+}
+
+pub fn SupervisorControl.share(c: SupervisorControl) -> SupervisorControl {
+    SupervisorControl { flags: c.flags.share(), signals: c.signals }
+}
+
+pub fn SupervisorControl.release(move c: SupervisorControl) {
+    let SupervisorControl { flags, signals: _signals } = move c
+    std.sync.Shared.release(move flags)
+}
+
+pub fn SupervisorControl.apply(c: SupervisorControl, command: SupervisorCommand) {
+    match command {
+        .Suspend => c.flags.with({ f => f.suspend.store(true, .SeqCst) }),
+        .Resume => c.flags.with({ f => f.resume.store(true, .SeqCst) }),
+    }
+}
+
+pub fn SupervisorControl.request_ending(c: SupervisorControl) {
+    c.flags.with({ f => f.ending.store(true, .SeqCst) })
+}
+
+pub fn SupervisorControl.collect(c: SupervisorControl) needs { Sys } {
+    if !c.signals {
+        return
+    }
+    let taken = Sys.take_signals()
+    if (taken & 1u32) != 0u32 {
+        c.apply(.Suspend)
+    }
+    if (taken & 2u32) != 0u32 {
+        c.apply(.Resume)
+    }
+    if (taken & 4u32) != 0u32 {
+        c.request_ending()
+    }
+}
+
+pub fn SupervisorControl.take_suspend(c: SupervisorControl) -> bool needs { Sys } {
+    c.collect()
+    c.flags.with({ f => f.suspend.swap(false, .SeqCst) })
+}
+
+pub fn SupervisorControl.take_resume(c: SupervisorControl) -> bool needs { Sys } {
+    c.collect()
+    c.flags.with({ f => f.resume.swap(false, .SeqCst) })
+}
+
+pub fn SupervisorControl.take_ending(c: SupervisorControl) -> bool needs { Sys } {
+    c.collect()
+    c.flags.with({ f => f.ending.swap(false, .SeqCst) })
+}
+
+/// A request that arrived after the one just acted on belongs to it too.
+pub fn SupervisorControl.clear_suspend(c: SupervisorControl) needs { Sys } {
+    let _again = c.take_suspend()
+}
+
+@derive(Eq, Copy)
+pub enum SuperviseOutcome {
+    /// The user quit the agent, so the pane becomes a shell.
+    CleanExit
+    /// It crashed `max_attempts` times in a row.
+    Exhausted
+}
+
+/// Which coding agent a pane runs. Only the argv differs.
+pub enum Agent {
+    /// The generated per-session settings file with the `SessionStart` hook.
+    Claude { settings: str }
+    Grok
+    Codex
+    OpenCode
+    Hermes
+    Pi
+    Muse
+}
+
+pub fn Agent.label(a: Agent) -> str {
+    match a {
+        .Claude { settings: _ } => "claude",
+        .Grok => "grok",
+        .Codex => "codex",
+        .OpenCode => "opencode",
+        .Hermes => "hermes",
+        .Pi => "pi",
+        .Muse => "muse",
+    }
+}
+
+/// What of a recording decides whether the resume ladder starts over: Codex and
+/// Pi refresh the same id, the others keep their id-only ladder.
+fn recording_key(agent: Agent, recording: Option<amber.state.ClaudeMeta>) -> Option<str> {
+    let .Some(meta) = recording else { return .None }
+    match agent {
+        .Codex | .Pi => {
+            let file = match meta.session_file {
+                .Some(f) => "+$f",
+                .None => "-",
+            }
+            let updated = meta.updated
+            // NUL cannot be part of any of them.
+            .Some("${meta.session_id}\0$updated\0$file\0${meta.cwd}")
+        }
+        _ => .Some(meta.session_id.clone()),
+    }
+}
+
+fn argv_of(agent: Agent, store: amber.state.StateStore, name: str, cwd: str, recording: Option<amber.state.ClaudeMeta>, escalation: u32) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { amber.Error } {
+    let session_id: Option<str> = match recording {
+        .Some(meta) => .Some(meta.session_id.clone()),
+        .None => .None,
+    }
+    match agent {
+        .Claude { settings } => amber.claude.claude_argv(select_start(session_id, escalation), settings.clone()),
+        .Grok => amber.grok.grok_argv(select_grok_start(store, name, cwd, session_id, escalation)?),
+        .Codex => amber.codex.codex_argv(select_codex_start(session_id, escalation)),
+        .OpenCode => amber.opencode.opencode_argv(select_opencode_start(session_id, escalation)),
+        .Hermes => amber.hermes.hermes_argv(amber.hermes.select_hermes_start(session_id, escalation)),
+        .Muse => amber.muse.muse_argv(select_muse_start(session_id, escalation)),
+        .Pi => {
+            let file: Option<str> = match recording {
+                .Some(meta) => meta.session_file.clone(),
+                .None => .None,
+            }
+            amber.pi.pi_argv(select_pi_start(file, escalation))
+        }
+    }
+}
+
+fn workload_kills(slot: Option<u32>) -> Option<u64> needs { std.sys.Fs, amber.cgroup.Sys } {
+    let .Some(slot) = slot else { return .None }
+    let read: Result<Option<u64>, amber.cgroup.Error> = try amber.cgroup.workload_kills_from_current(slot)
+    match move read {
+        .Ok(count) => count,
+        .Err(_) => .None,
+    }
+}
+
+/// The pane's workload `cgroup.procs`, which the child writes itself into.
+pub fn workload_placement(slot: Option<u32>) -> Option<std.os.Fd> needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } {
+    let .Some(slot) = slot else { return .None }
+    if !(std.os.target() is .Linux) {
+        return .None
+    }
+    let opened: Result<Option<std.os.Fd>, amber.cgroup.Error> = try amber.cgroup.open_workload_procs_from_current(slot)
+    match move opened {
+        .Ok(file) => file,
+        .Err(error) => {
+            std.sys.Stdio.eprintln("amber: cgroup placement unavailable; continuing uncontained: $error")
+            .None
+        }
+    }
+}
+
+pub fn spawn_agent(program: str, args: [str], vars: [str], cwd: str, slot: Option<u32>) -> Result<Child, str> needs { std.sys.Fs, std.os.Libc, std.sys.Stdio, Sys } {
+    let fd: i32 = match move workload_placement(slot) {
+        .Some(file) => std.os.into_raw(move file),
+        .None => -1i32,
+    }
+    let started = Child.spawn(program, args, vars, cwd, fd)
+    if fd >= 0i32 {
+        std.os.close_quiet(std.os.from_raw(fd))
+    }
+    started
+}
+
+/// Keeps the pane parked until it is resumed.
+fn park(ctl: SupervisorControl, report: str -> ()) needs { Sys, std.sys.Clock } {
+    report("suspended")
+    while !ctl.take_resume() {
+        ctl.clear_suspend()
+        std.time.sleep(std.time.millis(IDLE_POLL_MS.to_i64()))
+    }
+    ctl.clear_suspend()
+}
+
+fn pause(ms: u64) needs { std.sys.Clock } {
+    std.time.sleep(std.time.millis(ms.to_i64()))
+}
+
+/// What the passes of one supervision carry over.
+struct Ladder {
+    clock: std.time.Timer
+    attempts: u32
+    /// Resume (escalation 0), then fresh for every later attempt.
+    escalation: u32
+    prev_recording: Option<str>
+    memory_deaths: MemoryDeaths
+    kills: RecentKills
+}
+
+/// Goes back to the recorded conversation: nothing was wrong with it.
+fn Ladder.start_over(mut l: Ladder) {
+    l.escalation = 0u32
+    l.prev_recording = .None
+}
+
+/// How watching a running agent ended.
+enum Waited {
+    /// It was parked and then resumed.
+    Parked
+    Ended(Result<Status, str>)
+}
+
+fn watch_agent(mut child: Child, name: str, report: str -> (), ctl: SupervisorControl, slot: Option<u32>, clock: std.time.Timer, mut ending: EndRequest, mut kills: RecentKills) -> Waited needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, amber.cgroup.Sys, pty.PtySys, Sys } {
+    let next_kill_count = clock.elapsed_ms() + KILL_COUNT_POLL_MS
+    while true {
+        // A real exit wins over a suspend that arrives with it.
+        let exited = child.try_wait()
+        ending.observe(ctl.take_ending(), clock.elapsed_ms())
+        match move exited {
+            .Ok(.Some(status)) => return .Ended(.Ok(status)),
+            .Ok(.None) => {}
+            .Err(e) => return .Ended(.Err(e.clone())),
+        }
+        if ctl.take_suspend() {
+            // Park: end the agent, which frees its memory, and hold the pty.
+            // Not a crash.
+            let reclaimed: Result<(), amber.Error> = try reclaim_workload(mut child, slot)
+            if move reclaimed is .Err(error) {
+                // Saying "suspended" would make the daemon believe a process
+                // that may live on is contained.
+                std.sys.Stdio.eprintln("amber: unable to safely suspend session $name; keeping agent running: $error")
+                report("suspend-failed")
+                continue
+            }
+            // A duplicate request that came during the cleanup belongs to this
+            // park, not to the next child.
+            ctl.clear_suspend()
+            park(ctl, report)
+            return .Parked
+        }
+        if clock.elapsed_ms() >= next_kill_count {
+            next_kill_count = clock.elapsed_ms() + KILL_COUNT_POLL_MS
+            kills.observe(workload_kills(slot), clock.elapsed_ms())
+        }
+        pause(WAIT_POLL_MS)
+    }
+    .Parked
+}
+
+/// One launch and what follows from how it ended. `None`: go on.
+fn pass(mut ladder: Ladder, store: amber.state.StateStore, agent: Agent, agent_path: str, root: str, name: str, cwd: str, max_attempts: u32, report: str -> (), ctl: SupervisorControl, slot: Option<u32>) -> Option<SuperviseOutcome> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, amber.cgroup.Sys, pty.PtySys, Sys } fails { amber.Error } {
+    if ctl.take_suspend() {
+        park(ctl, report)
+        ladder.start_over()
+        return .None
+    }
+    let recording = store.read_claude(name)?
+    if agent is .Pi {
+        if pi_recording_defect(store, name, recording) is .Some(defect) {
+            std.sys.Stdio.eprintln("amber: Pi recording for $name is unusable ($defect); leaving a shell (no fresh fallback)")
+            // The pane becomes a shell with no trace of why, so the failed
+            // predicate has to outlive it.
+            journal_pi_defect(store, name, defect)
+            return .Some(.Exhausted)
+        }
+    }
+    let key = recording_key(agent, recording)
+    if key != ladder.prev_recording {
+        ladder.escalation = 0u32
+        ladder.prev_recording = move key
+    }
+    let argv = argv_of(agent, store, name, cwd, recording, ladder.escalation)?
+    let dir: str = cwd.clone()
+    if agent is .Pi {
+        if recording is .Some(meta) {
+            dir = meta.cwd.clone()
+        }
+    }
+    let vars: Vec<str> = ["AMBER_SESSION=$name", "AMBER_STATE_DIR=$root"]
+    let exe: Result<str, amber.Error> = try amber.manager.resolve_command_exe()
+    if move exe is .Ok(exe) {
+        vars.push("AMBER_BIN=$exe")
+    }
+    // Pi only sends OSC 52 when it thinks the session is remote, and a viewer
+    // of this pty may well be. Set on the agent alone.
+    if agent is .Pi {
+        vars.push("SSH_CONNECTION=amber-daemon")
+    }
+    let out_of_memory = false
+    let ending = EndRequest { at: .None }
+    // One that came too late for the agent before this one.
+    let _stale = ctl.take_ending()
+    ladder.kills.observe(workload_kills(slot), ladder.clock.elapsed_ms())
+    // A launch failure counts against the retry budget like a crash.
+    let outcome: Result<Status, str> = match move spawn_agent(agent_path, argv.view_of(), vars.view_of(), dir, slot) {
+        .Err(e) => .Err(move e),
+        .Ok(started) => {
+            let child = move started
+            report("claude")
+            match move watch_agent(mut child, name, report, ctl, slot, ladder.clock, mut ending, mut ladder.kills) {
+                .Parked => {
+                    ladder.start_over()
+                    return .None
+                }
+                .Ended(ended) => {
+                    if !ending.explains(classify_run(ended), ladder.clock.elapsed_ms()) && was_killed(ended) {
+                        let now = ladder.clock.elapsed_ms()
+                        ladder.kills.observe(workload_kills(slot), now)
+                        out_of_memory = ladder.kills.take_recent(now) && ladder.memory_deaths.allow_free_retry(now)
+                    }
+                    if out_of_memory {
+                        report("claude-retrying")
+                        // Whatever the agent had started still holds its memory.
+                        let reclaimed: Result<(), amber.Error> = try reclaim_workload(mut child, slot)
+                        if move reclaimed is .Err(error) {
+                            std.sys.Stdio.eprintln("amber: jobs of session $name may still be running: $error")
+                        }
+                    }
+                    move ended
+                }
+            }
+        }
+    }
+    let label = agent.label()
+    if out_of_memory {
+        // Nothing is wrong with the conversation, so go back to it.
+        std.sys.Stdio.eprintln("amber: $label ran out of memory; resuming its conversation")
+        ladder.start_over()
+        pause(MEMORY_RETRY_DELAY_MS)
+        return .None
+    }
+
+    let class = classify_run(outcome)
+    if ending.explains(class, ladder.clock.elapsed_ms()) {
+        std.sys.Stdio.eprintln("amber: $label was ended; resuming its conversation")
+        report("claude-retrying")
+        ladder.start_over()
+        pause(backoff_delay(1u32))
+        return .None
+    }
+    if class.is_user_quit() {
+        // A resume splash still has ISIG on, so Ctrl-C is a real SIGINT. Say
+        // which conversation survived.
+        if class is .UserInterrupt {
+            let saved: Result<Option<amber.state.ClaudeMeta>, amber.Error> = try store.read_claude(name)
+            let id: str = match move saved {
+                .Ok(.Some(meta)) => meta.session_id.clone(),
+                _ => "",
+            }
+            if id.is_empty() {
+                std.sys.Stdio.eprintln("amber: interrupted $label; left a shell in this pane.")
+            } else {
+                std.sys.Stdio.eprintln("amber: interrupted $label; left a shell in this pane. Saved conversation $id is still attached here.")
+            }
+        }
+        return .Some(.CleanExit)
+    }
+    if outcome is .Err(e) {
+        std.sys.Stdio.eprintln("amber: failed to launch $label for session $name: $e")
+    }
+
+    ladder.attempts = ladder.attempts.saturating_add(1u32)
+    ladder.escalation = ladder.escalation.saturating_add(1u32)
+    match retry_decision(ladder.attempts, max_attempts) {
+        .None => .Some(.Exhausted),
+        .Some(delay) => {
+            report("claude-retrying")
+            pause(delay)
+            .None
+        }
+    }
+}
+
+pub fn supervise_agent(agent: Agent, agent_path: str, root: str, name: str, cwd: str, max_attempts: u32, report: str -> (), ctl: SupervisorControl, slot: Option<u32>) -> SuperviseOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, amber.cgroup.Sys, pty.PtySys, Sys } fails { amber.Error } {
+    let store = amber.state.StateStore.new(root)
+    let ladder = Ladder {
+        clock: std.time.Timer.start(),
+        attempts: 0u32,
+        escalation: 0u32,
+        prev_recording: .None,
+        memory_deaths: MemoryDeaths.new(),
+        kills: RecentKills.new(),
+    }
+    let done: Option<SuperviseOutcome> = .None
+    let failed: Option<amber.Error> = .None
+    while done is .None && failed is .None {
+        let passed: Result<Option<SuperviseOutcome>, amber.Error> = try pass(mut ladder, store, agent, agent_path, root, name, cwd, max_attempts, report, ctl, slot)
+        match move passed {
+            .Ok(outcome) => done = move outcome,
+            .Err(e) => failed = .Some(move e),
+        }
+    }
+    store.close()
+    if move failed is .Some(e) {
+        fail e
+    }
+    done ?? .Exhausted
+}
+
+/// Re-read a Pi recording that looks unusable before giving up on it: Pi's hook
+/// rewrites it and its session file is appended to live. It only ever re-reads
+/// the same recording, never guesses another conversation.
+pub fn pi_recording_defect(store: amber.state.StateStore, name: str, first: Option<amber.state.ClaudeMeta>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    // No recording at all is a fresh Pi launch, not a defect.
+    let .Some(recording) = first else { return .None }
+    let .Some(found) = amber.pi.recording_defect(recording.clone()) else { return .None }
+    let defect: str = found.clone()
+    for _ in 0u32..PI_RECORDING_RETRIES {
+        pause(PI_RECORDING_RETRY_DELAY_MS)
+        let next: Result<Option<amber.state.ClaudeMeta>, amber.Error> = try store.read_claude(name)
+        match move next {
+            .Ok(.Some(meta)) => {
+                let .Some(still) = amber.pi.recording_defect(meta.clone()) else { return .None }
+                defect = still.clone()
+            }
+            // It vanished: a fresh launch, not a reason to strand the pane.
+            .Ok(.None) => return .None,
+            .Err(_) => {}
+        }
+    }
+    .Some(defect)
+}
+
+fn journal_pi_defect(store: amber.state.StateStore, name: str, defect: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let event = amber.proto.RecoveryEvent {
+        at: unix_seconds(),
+        sequence: 0u32,
+        level: "warning",
+        event: "session.pi_recording_invalid",
+        session: .Some(name.clone()),
+        detail: "left a shell instead of resuming Pi: $defect",
+        code: .None,
+    }
+    let appended: Result<amber.proto.RecoveryEvent, amber.Error> = try store.append_recovery_event(event)
+    if move appended is .Err(error) {
+        std.sys.Stdio.eprintln("amber: could not journal Pi recording defect for $name: $error")
+    }
+}

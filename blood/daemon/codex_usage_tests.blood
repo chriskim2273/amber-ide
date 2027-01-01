@@ -1,0 +1,128 @@
+namespace amber.codex_usage
+
+priv fn temp() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.test.TempDir.with_prefix("amber-quota")?
+    std.test.TempDir.keep(move dir)
+}
+
+priv fn fake_server(dir: str, body: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let path = std.path.join(dir, "codex")
+    std.sys.write_text(path, "#!/usr/bin/env python3\n$body\n")?
+    let chmod = std.sys.command("chmod")
+    chmod.args = ["755", path.clone()]
+    let _ = std.sys.Process.run(chmod)?
+    path
+}
+
+priv fn json(text: str) -> amber.json.Value fails { amber.Error } {
+    amber.json.parse_str(text)?
+}
+
+priv fn rounded(percent: f64, want: f64) -> bool {
+    percent == want
+}
+
+@skip("read-only live Codex account request; requires explicit AMBER_CODEX_QUOTA_SMOKE_BIN")
+test "live_quota_smoke" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let .Some(path) = std.sys.Env.var("AMBER_CODEX_QUOTA_SMOKE_BIN") else {
+            assert false // "explicit Codex binary required"
+            return
+        }
+        let row = collect(path, std.time.wall_ns() / 1000000000)
+        assert row.state == "ok"
+    }
+}
+
+test "rpc_uses_only_read_methods_and_existing_chatgpt_login" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = temp()?
+        let path = fake_server(dir, r#"
+import json,sys
+assert sys.argv[1:] == ['app-server','--listen','stdio://']
+def read(): return json.loads(sys.stdin.readline())
+def reply(id, result): print(json.dumps({'id':id,'result':result}),flush=True)
+a=read(); assert a['method']=='initialize'; reply(0,{})
+assert read()['method']=='initialized'
+a=read(); assert a['method']=='account/read' and a['params']=={'refreshToken':False}
+reply(1,{'account':{'type':'chatgpt','email':'PRIVATE@example.invalid'}})
+a=read(); assert a['method']=='account/rateLimits/read'
+reply(2,{'rateLimits':{'primary':{'usedPercent':81,'windowDurationMins':10080}}})
+sys.stdin.read()
+"#)?
+        let row = collect(path, 1000)
+        assert row.state == "ok"
+        assert rounded(row.gauges[0].percent, 81.0)
+        assert !std.json.encode(row).contains("PRIVATE")
+    }
+}
+
+test "rpc_errors_are_sanitized_and_hung_reader_is_bounded" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = temp()?
+        let path = fake_server(dir, "import time\ntime.sleep(60)")?
+        let start = std.time.Timer.start()
+        match try request(path, 100000000) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.message == "Live Codex quota timed out",
+        }
+        assert start.elapsed_ns() < 2000000000
+        let path = fake_server(dir, "import sys\nsys.stdin.readline()\nprint('{\"id\":0,\"error\":{\"message\":\"SECRET token\"}}',flush=True)\nsys.stdin.read()")?
+        match try request(path, 2000000000) {
+            .Ok(_) => assert false,
+            .Err(e) => assert !e.message.contains("SECRET"),
+        }
+    }
+}
+
+test "rpc_caps_output_even_without_newlines" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let dir = temp()?
+        let path = fake_server(dir, "import sys\nsys.stdout.write('x' * (2*1024*1024))\nsys.stdout.flush()\nsys.stdin.read()")?
+        match try request(path, 2000000000) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.message == "Codex quota response exceeded size limit",
+        }
+    }
+}
+
+test "primary_weekly_is_not_a_five_hour_window" {
+    let row = parse_live(json("{\"rateLimits\": {\"limitId\":\"codex\", \"planType\":\"pro\",\"primary\":{\"usedPercent\":81,\"windowDurationMins\":10080,\"resetsAt\":2000}}}")?, 1000)?
+    assert row.gauges[0].kind == "weekly"
+    assert row.gauges[0].label == "weekly"
+    assert rounded(row.gauges[0].percent, 81.0)
+    assert row.updated == 1000
+    assert row.plan == Option<str>.Some("pro")
+}
+
+test "buckets_remain_distinct_and_do_not_duplicate_legacy_snapshot" {
+    let row = parse_live(json("""
+        {"rateLimits": {"primary":{"usedPercent":99,"windowDurationMins":300}},
+          "rateLimitsByLimitId": {
+            "codex":{"primary":{"usedPercent":81,"windowDurationMins":10080}},
+            "codex_bengalfox":{"primary":{"usedPercent":0,"windowDurationMins":300},
+                               "secondary":{"usedPercent":9,"windowDurationMins":10080}}
+          }}
+        """)?, 1000)?
+    assert row.gauges.len() == 3
+    assert row.gauges[0].label == "weekly"
+    assert row.gauges[1].label.contains("codex_bengalfox")
+    assert row.gauges[1].label.contains("5h")
+    for gauge in row.gauges {
+        assert gauge.percent != 99.0
+    }
+}
+
+test "unknown_duration_is_not_guessed_and_invalid_percent_is_rejected" {
+    let row = parse_live(json("{\"rateLimits\":{\"primary\":{\"usedPercent\":7,\"windowDurationMins\":15}}}")?, 0)?
+    assert row.gauges[0].label == "15m window"
+    assert (try parse_live(json("{\"rateLimits\":{\"primary\":{\"usedPercent\":-1}}}")?, 0)).is_err()
+    let row = parse_live(json("{\"rateLimits\":{\"primary\":{\"usedPercent\":7}}}")?, 0)?
+    assert row.gauges[0].label == "primary window"
+}
+
+test "expired_window_is_stale_and_empty_response_is_not_zero_usage" {
+    let row = parse_live(json("{\"rateLimits\":{\"primary\":{\"usedPercent\":7,\"resetsAt\":999}}}")?, 1000)?
+    assert row.gauges[0].stale
+    assert (try parse_live(json("{}")?, 1000)).is_err()
+}

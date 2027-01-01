@@ -1,0 +1,358 @@
+namespace amber.manager
+
+fn error_of(done: Result<(), amber.Error>) -> Option<str> {
+    match done {
+        .Ok(_) => .None,
+        .Err(e) => .Some("$e"),
+    }
+}
+
+fn for_memory(m: SessionManager, name: str, at: u64) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } {
+    let done: Result<(), amber.Error> = try m.suspend_for_memory(name, at)
+    error_of(done)
+}
+
+fn for_memory_bound(m: SessionManager, bound: amber.memory_guardian.BoundCandidate, at: u64) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } {
+    let done: Result<(), amber.Error> = try m.suspend_for_memory_bound(bound.clone(), at)
+    error_of(done)
+}
+
+fn for_pressure(m: SessionManager, name: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } {
+    let done: Result<u64, amber.Error> = try m.suspend_for_pressure(name)
+    match done {
+        .Ok(_) => .None,
+        .Err(e) => .Some("$e"),
+    }
+}
+
+fn protect(m: SessionManager, name: str, on: bool) -> bool needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio } {
+    let done: Result<amber.proto.SessionInfo, amber.Error> = try m.set_protected(name, on)
+    done is .Ok(_)
+}
+
+fn last_user(m: SessionManager, name: str) -> u64 needs { std.os.Libc } {
+    m.on_pane(name, { p => p.last_user_ms() })
+}
+
+fn last_used(m: SessionManager, name: str) -> u64 needs { std.os.Libc } {
+    m.on_pane(name, { p => p.last_used_ms() })
+}
+
+fn max_of(values: [u64]) -> u64 {
+    let most: u64 = 0
+    for i in 0..values.len() {
+        most = std.num.max(most, values[i])
+    }
+    most
+}
+
+fn candidate_names(m: SessionManager, now_ms: u64, sizes: Map<str, u64>) -> Vec<str> needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } {
+    let found: Vec<amber.host_pressure.HostPressureCandidate> = m.host_pressure_candidates(now_ms, sizes)
+    let names: Vec<str> = []
+    for i in 0..found.len() {
+        names.push(found[i].name.clone())
+    }
+    names.sort()
+    move names
+}
+
+fn sizes(rows: [(str, u64)]) -> Map<str, u64> {
+    let map: Map<str, u64> = Map.new()
+    for i in 0..rows.len() {
+        map.insert(rows[i].0.clone(), rows[i].1)
+    }
+    move map
+}
+
+fn shadow(m: SessionManager, per_session_kb: Map<str, u64>) -> Vec<amber.memory_guardian.ShadowCandidate> needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } {
+    m.shadow_candidates(per_session_kb, true)
+}
+
+fn bound_agent(m: SessionManager) -> amber.memory_guardian.BoundCandidate needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
+    let selected: Vec<amber.memory_guardian.Candidate> = m.memory_candidates(charge("agent", 10))
+    amber.memory_guardian.BoundCandidate {
+        name: selected[0].name.clone(),
+        slot: selected[0].slot,
+        incarnation: selected[0].incarnation,
+        pid: selected[0].pid,
+        pid_start_time: selected[0].pid_start_time,
+    }
+}
+
+test "foreground_slot_remains_excluded_after_rename" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        let from: str = "foreground-before-rename"
+        let to: str = "foreground-after-rename"
+        assert m.make(from, rig.dir(), .Shell)
+        assert focus(m, from) == .Some(false)
+        let slot: u32 = stored_slot(m, from)
+        assert rename(m, from, to).is_some()
+        m.on_pane(to, { p => p.set_run_state(.Some("claude")) })
+        let meta: amber.state.SessionMeta = m.meta_named(to)
+        meta.kind = .Claude
+        m.put_meta(meta)
+        m.record_resume_id(to, rig.dir())
+        assert stored_slot(m, to) == slot
+        assert candidate_names(m, last_user(m, to) + amber.memory_guardian.RECENT_USE_MS, charge(to, 321)).is_empty()
+        assert removed(m, to)
+        m.close()
+        rig.finish()
+    }
+}
+
+test "host_pressure_candidates_keep_existing_automatic_safety_exclusions" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        rig.fake_supervisor(m, "eligible", 1, "")
+        rig.fake_supervisor(m, "manual", 2, "")
+        rig.fake_supervisor(m, "retrying", 3, "")
+        rig.fake_supervisor(m, "missing-id", 4, "")
+        assert m.make("shell", rig.dir(), .Shell)
+        m.record_resume_id("eligible", rig.dir())
+        m.record_resume_id("manual", rig.dir())
+        m.record_resume_id("retrying", rig.dir())
+        claim(m, "manual", .Manual)
+        m.on_pane("retrying", { p => p.set_run_state(.Some("claude-retrying")) })
+        let now_ms: u64 = max_of([last_user(m, "eligible"), last_user(m, "manual"), last_user(m, "retrying"), last_user(m, "missing-id")]) + amber.memory_guardian.RECENT_USE_MS
+        assert candidate_names(m, now_ms, sizes([("eligible", 1), ("manual", 2), ("retrying", 3), ("missing-id", 4), ("shell", 5)])) == ["eligible"]
+        m.close()
+        rig.finish()
+    }
+}
+
+test "protected_sessions_are_never_automatic_suspend_candidates" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        rig.fake_supervisor(m, "guarded", 1, "")
+        rig.fake_supervisor(m, "open", 2, "")
+        rig.fake_supervisor(m, "manual-check", 3, "")
+        m.record_resume_id("guarded", rig.dir())
+        m.record_resume_id("open", rig.dir())
+        m.record_resume_id("manual-check", rig.dir())
+        assert !protect(m, "missing", true)
+        assert protect(m, "guarded", true)
+        assert protect(m, "manual-check", true)
+        // By name: guarded, manual-check, open.
+        assert infos_of(m)[0].protected
+        assert m.meta_named("guarded").protected
+        let now_ms: u64 = max_of([last_user(m, "guarded"), last_user(m, "open"), last_user(m, "manual-check")]) + amber.memory_guardian.RECENT_USE_MS
+        let mem: Map<str, u64> = sizes([("guarded", 999), ("open", 1), ("manual-check", 1)])
+        let all: Vec<amber.memory_guardian.Candidate> = m.memory_candidates(mem.clone())
+        let flagged: bool = false
+        for i in 0..all.len() {
+            if all[i].name == "guarded" && all[i].protected {
+                flagged = true
+            }
+        }
+        assert flagged
+        assert candidate_names(m, now_ms, mem.clone()) == ["open"]
+        assert (for_memory(m, "guarded", now_ms) ?? "").contains("protected")
+        assert (pressure_at(m, "guarded", now_ms) ?? "").contains("protected")
+        assert origin_of(m, "guarded") == .None
+        // Protection only blocks the automatic path.
+        assert suspend(m, "manual-check", .Manual) == .None
+        assert origin_of(m, "manual-check") == .Manual
+        assert protect(m, "guarded", false)
+        assert !infos_of(m)[0].protected
+        assert candidate_names(m, now_ms, mem.clone()) == ["guarded", "open"]
+        m.close()
+        rig.finish()
+    }
+}
+
+test "automatic_pressure_suspend_rechecks_liveness_under_the_transition_lock" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        rig.fake_agent(m, "agent")
+        m.record_resume_id("agent", rig.dir())
+        m.on_pane("agent", { p =>
+            let killed: Result<(), amber.Error> = try p.kill()
+            assert killed is .Ok(_)
+        })
+        m.await_dead("agent", 5_000)
+        assert (for_pressure(m, "agent") ?? "").contains("no such session")
+        assert origin_of(m, "agent") == .None
+        assert m.on_pane("agent", { p => p.memory_suspend_started_ms() }) == 0
+        m.close()
+        rig.finish()
+    }
+}
+
+test "memory_policy_preserves_the_foreground_at_selection_and_recheck" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        rig.fake_agent(m, "agent")
+        m.record_resume_id("agent", rig.dir())
+        assert focus(m, "agent").is_some()
+        let eligible_at: u64 = last_used(m, "agent") + amber.memory_guardian.RECENT_USE_MS
+        let candidates: Vec<amber.memory_guardian.Candidate> = m.memory_candidates(charge("agent", 10))
+        assert candidates[0].foreground
+        assert amber.memory_guardian.select_candidate(eligible_at, candidates.view_of()) == .None
+        assert (for_memory(m, "agent", eligible_at) ?? "").contains("foreground")
+        assert origin_of(m, "agent") == .None
+        assert suspend(m, "agent", .Manual) == .None
+        assert origin_of(m, "agent") == .Manual
+        m.close()
+        rig.finish()
+    }
+}
+
+test "bound_suspend_rejects_a_replaced_incarnation" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        rig.fake_agent(m, "agent")
+        m.record_resume_id("agent", rig.dir())
+        let eligible_at: u64 = last_used(m, "agent") + amber.memory_guardian.RECENT_USE_MS
+        let bound: amber.memory_guardian.BoundCandidate = bound_agent(m)
+        // Kept so the replaced pane can still be asked what happened to it.
+        let .Some(old) = m.session("agent") else {
+            assert false
+        }
+        // Same name and slot, a different incarnation.
+        rig.fake_supervisor(m, "agent", 1, "")
+        assert (for_memory_bound(m, bound, eligible_at) ?? "").contains("incarnation")
+        assert origin_of(m, "agent") == .None
+        assert std.sync.Shared.with(old, { p => p.suspend_origin() }) == .None
+        let forged: amber.memory_guardian.BoundCandidate = bound.clone()
+        forged.pid = m.on_pane("agent", { p => p.pid() })
+        assert (for_memory_bound(m, forged, eligible_at) ?? "").contains("incarnation")
+        assert origin_of(m, "agent") == .None
+        amber.pty.PtySession.release(move old)
+        m.close()
+        rig.finish()
+    }
+}
+
+test "bound_suspend_parks_the_unchanged_incarnation" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        rig.fake_agent(m, "agent")
+        m.record_resume_id("agent", rig.dir())
+        let eligible_at: u64 = last_used(m, "agent") + amber.memory_guardian.RECENT_USE_MS
+        assert for_memory_bound(m, bound_agent(m), eligible_at) == .None
+        assert origin_of(m, "agent") == .Pressure
+        m.close()
+        rig.finish()
+    }
+}
+
+test "bound_suspend_refuses_unbound_and_stale_pid_start_identity" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        rig.fake_agent(m, "agent")
+        m.record_resume_id("agent", rig.dir())
+        let eligible_at: u64 = last_used(m, "agent") + amber.memory_guardian.RECENT_USE_MS
+        let bound: amber.memory_guardian.BoundCandidate = bound_agent(m)
+        let unbound: amber.memory_guardian.BoundCandidate = bound.clone()
+        unbound.incarnation = 0
+        assert (for_memory_bound(m, unbound, eligible_at) ?? "").contains("incarnation")
+        assert origin_of(m, "agent") == .None
+        let stale: amber.memory_guardian.BoundCandidate = bound.clone()
+        stale.pid_start_time = .Some(0xffff_ffff_ffff_ffffu64)
+        assert (for_memory_bound(m, stale, eligible_at) ?? "").contains("incarnation")
+        assert origin_of(m, "agent") == .None
+        assert for_memory_bound(m, bound, eligible_at) == .None
+        assert origin_of(m, "agent") == .Pressure
+        m.close()
+        rig.finish()
+    }
+}
+
+test "shadow_candidates_fail_closed_without_an_idleness_signal" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        rig.fake_agent(m, "agent")
+        m.record_resume_id("agent", rig.dir())
+        let candidates: Vec<amber.memory_guardian.ShadowCandidate> = shadow(m, charge("agent", 10))
+        assert candidates.len() == 1
+        assert !candidates[0].agent_idle_verified
+        assert candidates[0].child_work_outstanding
+        assert candidates[0].reading_complete
+        assert candidates[0].recording_valid
+        let history = amber.memory_guardian.ShadowHistory { measured_reduction_kb: Map.new() }
+        let recommendations: Vec<amber.memory_guardian.Recommendation> = amber.memory_guardian.recommend(last_used(m, "agent") + 2 * 60 * 60 * 1000, 9_000, 1_000, candidates.view_of(), history)
+        assert recommendations.is_empty()
+        assert origin_of(m, "agent") == .None
+        m.close()
+        rig.finish()
+    }
+}
+
+fn pending_since(m: SessionManager) -> Option<u64> needs { std.os.Libc } {
+    m.memory_suspend_pending_since()
+}
+
+test "memory_pending_reports_the_earliest_unconfirmed_memory_suspend" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        rig.fake_agent(m, "first")
+        rig.fake_agent(m, "second")
+        claim(m, "first", .Pressure)
+        m.on_pane("first", { p => p.set_memory_suspend_started_ms(20) })
+        claim(m, "second", .Pressure)
+        m.on_pane("second", { p => p.set_memory_suspend_started_ms(10) })
+        assert pending_since(m) == .Some(10)
+        m.on_pane("second", { p => p.set_run_state(.Some("suspended")) })
+        assert pending_since(m) == .Some(20)
+        claim(m, "first", .Manual)
+        assert pending_since(m) == .None
+        m.close()
+        rig.finish()
+    }
+}
+
+test "cgroup_memory_sample_is_absent_when_containment_is_disabled" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        let sample: Result<Option<(u64, Map<str, u64>)>, amber.Error> = try m.cgroup_memory_sample()
+        match sample {
+            .Ok(value) => assert value is .None,
+            .Err(_) => assert false,
+        }
+        m.close()
+        rig.finish()
+    }
+}
+
+test "memory_details_on_empty_manager_is_unavailable_not_zeroed" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        let found: Result<amber.proto.MemoryDetailsReport, amber.Error> = try m.memory_details()
+        match found {
+            .Ok(report) => {
+                assert report.source == amber.proto.MEMORY_SOURCE_UNAVAILABLE
+                assert report.sessions_total == 0
+                assert report.sessions.is_empty()
+                assert report.charged_kib == .None
+                assert report.anon_kib == .None
+                assert report.sampled_at_ms > 0
+            }
+            .Err(_) => assert false
+        }
+        m.close()
+        rig.finish()
+    }
+}
+
+test "enabled_cgroup_requires_an_aggregate_memory_sample" {
+    let missing: Result<u64, amber.Error> = try require_cgroup_aggregate(.None)
+    match missing {
+        .Ok(_) => assert false
+        .Err(e) => assert "$e".contains("aggregate memory.current")
+    }
+    let present: Result<u64, amber.Error> = try require_cgroup_aggregate(.Some(321))
+    assert present is .Ok(321)
+}

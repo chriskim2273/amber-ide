@@ -1,0 +1,234 @@
+/// Decisions of the task manager that need nothing but a list of processes.
+namespace amber.task_model
+
+/// Five minutes at one point every five seconds.
+const HISTORY_POINTS: u64 = 60
+
+fn is_agent(comm: str) -> bool {
+    for i in 0..amber.manager.AGENT_PROCESS_NAMES.len {
+        if comm == amber.manager.AGENT_PROCESS_NAMES[i] {
+            return true
+        }
+    }
+    amber.muse.is_muse_process(comm)
+}
+
+/// The agent `amber run` started (`pane_jobs::supervised_agent`), by position.
+/// `amber run` itself lives outside the workload. A process whose parent is
+/// elsewhere for any other reason lost its parent: it's a job, not the agent.
+/// TODO(port): call `amber.pane_jobs` once it has this function.
+fn supervised_agent(session_pid: u32, members: [amber.proc_facts.ProcSample]) -> Option<u64> {
+    let child: Option<u64> = .None
+    for i in 0..members.len {
+        if members[i].pid == session_pid {
+            return .None
+        }
+        if child.is_none() && members[i].ppid == session_pid {
+            child = .Some(i)
+        }
+    }
+    let .Some(at) = child else { return .None }
+    if is_agent(members[at].name) {
+        return .Some(at)
+    }
+    // Some agents are installed as a small script that starts the real one.
+    let table: Vec<amber.procinfo.ProcEntry> = Vec.with_capacity(members.len)
+    for i in 0..members.len {
+        table.push(amber.procinfo.ProcEntry {
+            pid: members[i].pid,
+            ppid: members[i].ppid,
+            comm: members[i].name.clone(),
+            rss_kb: members[i].rss_kb,
+        })
+    }
+    let index = amber.procinfo.ProcessIndex.new(table.view_of())
+    let nearest = index.nearest_matching_descendant(members[at].pid) { comm => is_agent(comm) }
+    if nearest is .Some((agent, _)) {
+        for i in 0..members.len {
+            if members[i].pid == agent {
+                return .Some(i)
+            }
+        }
+    }
+    .Some(at)
+}
+
+/// The shell or the agent a pane exists for. `amber run` isn't one of the
+/// `members`, so an agent it started is recognised by its parent.
+pub fn main_process(session_pid: u32, members: [amber.proc_facts.ProcSample]) -> Option<amber.tasks.MainProcess> {
+    for i in 0..members.len {
+        if members[i].pid == session_pid {
+            return .Some(amber.tasks.MainProcess { pid: session_pid, is_agent: false })
+        }
+    }
+    let .Some(agent) = supervised_agent(session_pid, members) else { return .None }
+    .Some(amber.tasks.MainProcess { pid: members[agent].pid, is_agent: true })
+}
+
+/// Processes that lost the shell or agent above them. Only the top of each tree:
+/// what it started is shown below it.
+pub fn left_behind(session_pid: u32, members: [amber.proc_facts.ProcSample]) -> Set<u32> {
+    let pids: Set<u32> = Set.new()
+    for i in 0..members.len {
+        pids.insert(members[i].pid)
+    }
+    let out: Set<u32> = Set.new()
+    for i in 0..members.len {
+        let pid = members[i].pid
+        let ppid = members[i].ppid
+        if pid != session_pid && ppid != session_pid && !pids.contains(ppid) {
+            out.insert(pid)
+        }
+    }
+    out
+}
+
+/// Thousandths of one core. `None` when the counter started over.
+pub fn cpu_share(before: u64, now: u64, units_per_second: u64, elapsed_ns: u64) -> Option<u32> {
+    if now < before {
+        return .None
+    }
+    // used * 1e9 / (units_per_second * microseconds), in 128 bits.
+    let used = std.u64.mul_wide(now - before, 1_000_000_000)
+    let available = std.u64.mul_wide(units_per_second, elapsed_ns / 1_000)
+    if available.hi == 0 {
+        if available.lo == 0 {
+            return .None
+        }
+        if used.hi >= available.lo {
+            return .Some(0xFFFF_FFFFu32)
+        }
+        let (share, _) = std.u64.div_rem_wide(used, available.lo) catch {
+            std.DivByZero { .. } => return .None
+            std.Overflow { .. } => return .Some(0xFFFF_FFFFu32)
+        }
+        return .Some(std.num.min(share, 0xFFFF_FFFFu64).to_u32())
+    }
+    // The divisor is above 2^64 and the dividend below 2^94: under 2^30.
+    let low: u64 = 0
+    let high: u64 = 1 << 30
+    while low + 1 < high {
+        let middle = (low + high) / 2
+        if fits(available, middle, used) {
+            low = middle
+        } else {
+            high = middle
+        }
+    }
+    .Some(low.to_u32())
+}
+
+/// Whether `divisor * factor <= dividend`, with `factor` below 2^30 and
+/// `divisor` below 2^118.
+fn fits(divisor: std.u64.Wide, factor: u64, dividend: std.u64.Wide) -> bool {
+    let low = std.u64.mul_wide(divisor.lo, factor)
+    let high = std.u64.mul_wide(divisor.hi, factor)
+    if high.hi != 0 || high.lo > std.u64.MAX - low.hi {
+        return false
+    }
+    let top = high.lo + low.hi
+    top < dividend.hi || (top == dividend.hi && low.lo <= dividend.lo)
+}
+
+/// A process with everything it started, itself first and parents before their
+/// children, as `(pid, start_time)`.
+pub fn tree(root: (u32, u64), members: [amber.proc_facts.ProcSample]) -> Vec<(u32, u64)> {
+    let first: Map<u32, u64> = Map.with_capacity(members.len)
+    let next: Vec<u64> = Vec.filled(members.len, std.u64.MAX)
+    loop (i: u64 = members.len) {
+        if i == 0 {
+            break
+        }
+        next[i - 1] = first.lookup(members[i - 1].ppid) ?? std.u64.MAX
+        first.insert(members[i - 1].ppid, i - 1)
+        continue(i - 1)
+    }
+    let seen: Set<u32> = Set.new()
+    let (root_pid, _) = root
+    seen.insert(root_pid)
+    let found: Vec<(u32, u64)> = []
+    found.push(root)
+    let head: u64 = 0
+    while head < found.len() {
+        let (parent, _) = found[head]
+        head += 1
+        let i = first.lookup(parent) ?? std.u64.MAX
+        while i != std.u64.MAX {
+            if seen.insert(members[i].pid) {
+                found.push((members[i].pid, members[i].start_time))
+            }
+            i = next[i]
+        }
+    }
+    found
+}
+
+fn is_main(main: Option<u32>, pid: u32) -> bool {
+    if main is .Some(found) { found == pid } else { false }
+}
+
+/// At most `limit` processes, largest first, and how many are missing. The main
+/// process is always among them.
+@overflow(wrap)
+pub fn largest(
+    move processes: Vec<amber.tasks.TaskProcess>,
+    main: Option<u32>,
+    limit: u64,
+) -> (Vec<amber.tasks.TaskProcess>, u32) {
+    processes.sort_by { a, b =>
+        let a_other = !is_main(main, a.pid)
+        let b_other = !is_main(main, b.pid)
+        if a_other != b_other {
+            if a_other { std.Ordering.Greater } else { std.Ordering.Less }
+        } else if a.memory_kb != b.memory_kb {
+            if a.memory_kb < b.memory_kb { std.Ordering.Greater } else { std.Ordering.Less }
+        } else if a.pid != b.pid {
+            if a.pid < b.pid { std.Ordering.Less } else { std.Ordering.Greater }
+        } else {
+            std.Ordering.Equal
+        }
+    }
+    let missing = processes.len().saturating_sub(limit)
+    processes.truncate(std.num.min(limit, processes.len()))
+    // `as u32` keeps the low half.
+    (processes, std.u64.to_u32(missing & 0xFFFF_FFFF))
+}
+
+/// The last five minutes of one pane.
+pub struct History {
+    priv pane_epoch: u64
+    priv cpu: Vec<u32>
+    priv memory_mb: Vec<u32>
+}
+
+pub fn History.default() -> History {
+    History { pane_epoch: 0, cpu: [], memory_mb: [] }
+}
+
+/// `epoch` tells apart two panes that had the same slot one after another.
+pub fn History.push(mut h: History, epoch: u64, cpu: u32, memory_mb: u32) {
+    if h.pane_epoch != epoch {
+        h.pane_epoch = epoch
+        h.cpu.clear()
+        h.memory_mb.clear()
+    }
+    if h.cpu.len() == HISTORY_POINTS {
+        for i in 1..HISTORY_POINTS {
+            h.cpu[i - 1] = h.cpu[i]
+            h.memory_mb[i - 1] = h.memory_mb[i]
+        }
+        h.cpu[HISTORY_POINTS - 1] = cpu
+        h.memory_mb[HISTORY_POINTS - 1] = memory_mb
+    } else {
+        h.cpu.push(cpu)
+        h.memory_mb.push(memory_mb)
+    }
+}
+
+pub fn History.epoch(h: History) -> u64 {
+    h.pane_epoch
+}
+
+pub fn History.points(h: History) -> amber.tasks.PaneHistory {
+    amber.tasks.PaneHistory { cpu: h.cpu.clone(), memory_mb: h.memory_mb.clone() }
+}

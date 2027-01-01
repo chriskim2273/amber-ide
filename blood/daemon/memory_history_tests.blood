@@ -1,0 +1,305 @@
+namespace amber.memory_history
+
+/// 2026-12-24 00:00:00 UTC.
+const DAY: u64 = 1798070400
+
+priv fn temp() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.test.TempDir.with_prefix("amber-history")?
+    std.test.TempDir.keep(move dir)
+}
+
+priv fn record(at: u64) -> HistoryRecord {
+    HistoryRecord {
+        at,
+        total_kb: 32000000,
+        available_kb: 9000000,
+        swap_free_kb: 1,
+        memory_full_avg10: .Some(1.5),
+        panes: [PaneRecord { slot: 3, name: "amber-1-1-0-a", kb: 7, swap_kb: 0 }],
+        outside: [GroupSample { label: "google-chrome", kb: 5 }],
+    }
+}
+
+priv fn files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(dir)? {
+        names.push(entry.name.clone())
+    }
+    names.sort()
+    names
+}
+
+priv fn file_lines(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    amber.cgroup.text_lines(std.sys.Fs.read_text(path)?)
+}
+
+priv fn decoded(line: str) -> HistoryRecord fails { std.json.Bad } {
+    std.json.decode<HistoryRecord>(line)?
+}
+
+priv fn grow(path: str, mib: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .WriteOnly)?
+    let sized: Result<(), std.sys.IoError> = try std.sys.Fs.truncate(file, mib * 1048576)
+    std.sys.Fs.close_quiet(move file)
+    if sized is .Err(e) {
+        fail e.clone()
+    }
+}
+
+
+/// A pipe nobody reads from takes a few records and then blocks forever.
+test "a_disk_that_hangs_does_not_hold_up_the_caller" {
+    provide { std.sys.Host, std.os.Libc, amber.cgroup.Sys, std.sys.Threads.Live } {
+        let dir = temp()?
+        let path = std.path.join(dir, "${day_name(DAY / 86400)}.jsonl")
+        let command = std.sys.command("mkfifo")
+        command.args = [path.clone()]
+        let _ = std.sys.Process.run(command)?
+        let (history, job) = HistoryThread.new(dir)
+        let writer = match std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, { move j => j.run() }) {
+            .Ok(thread) => move thread,
+            .Err(e) => {
+                assert false
+                return
+            }
+        }
+        let done: std.sync.Channel<bool> = std.sync.Channel.new(1)
+        let finished = done.sink()
+        let appender = match std.sys.Thread.spawn((move history, move finished), std.sys.Thread.Options {}, { move a => append_many(move a) }) {
+            .Ok(thread) => move thread,
+            .Err(e) => {
+                assert false
+                return
+            }
+        }
+        let waited = done.recv_timeout(20000000000)
+        // Let a stuck write go, so that both threads can be joined.
+        if !std.sys.Thread.is_finished(writer) {
+            drain(path)
+        }
+        std.sys.Thread.join(move writer)
+        std.sys.Thread.join(move appender)
+        done.release()
+        assert waited.is_ok()
+    }
+}
+
+/// Read the pipe until its writer closes it.
+priv fn drain(path: str) needs { std.sys.Process } {
+    let command = std.sys.command("timeout")
+    command.args = ["20", "cat", path.clone()]
+    let _: Option<std.sys.Output> = try std.sys.Process.run(command)
+}
+
+priv fn append_many(move both: (HistoryThread, std.sync.Sink<bool>)) {
+    let (history, finished) = move both
+    for i in 0..5000 {
+        history.append(record(DAY), false)
+    }
+    let _ = finished.try_send(true)
+    finished.release()
+    history.close()
+}
+
+test "group_labels_are_program_names" {
+    let id = "18cd5e5b6eed7b309f80ecfe38e381c3cbe06a4ab61228ccc28b81fda886fdb9"
+    let cases: Vec<(str, str)> = [
+        ("app-gnome-google\\x2dchrome-1234.scope", "google-chrome"),
+        ("org.gnome.Shell@wayland.service", "org.gnome.Shell"),
+        ("docker-$id.scope", "docker 18cd5e5b6eed"),
+        ("run-rf77.scope", "run-rf77"),
+        ("app-org.gnome.Nautilus-77.scope", "org.gnome.Nautilus"),
+        ("snap.firefox.firefox-9f3c.scope", "snap.firefox.firefox-9f3c"),
+        ("gdm.service", "gdm"),
+        // Broken escapes stay as they are.
+        ("a\\x2.service", "a\\x2"),
+        ("a\\xff\\x0ab.service", "a\\xff\\x0ab"),
+    ]
+    for case in cases {
+        let (dir, label) = case
+        assert group_label(dir) == label
+    }
+}
+
+priv fn add_group(path: str, kb: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(path)?
+    std.sys.write_text(std.path.join(path, "memory.current"), "${kb * 1024}\n")?
+}
+
+test "outside_groups_are_the_largest_ones_without_amber" {
+    provide { std.sys.Host } {
+        let mount = temp()?
+        let user = std.path.join(mount, "user.slice/user-1000.slice")
+        let apps = std.path.join(user, "user@1000.service/app.slice")
+        let own = std.path.join(apps, "amber.service")
+        add_group(own, 9000)?
+        add_group(std.path.join(apps, "app-gnome-google\\x2dchrome-1.scope"), 500)?
+        add_group(std.path.join(apps, "app-gnome-code-2.scope"), 400)?
+        add_group(std.path.join(user, "user@1000.service/session.slice/org.gnome.Shell@wayland.service"), 300)?
+        add_group(std.path.join(user, "session-4.scope"), 200)?
+        add_group(std.path.join(mount, "system.slice/docker.service"), 600)?
+        add_group(std.path.join(mount, "system.slice/cron.service"), 1)?
+        // Large only because of files the kernel can drop.
+        let reader = std.path.join(mount, "system.slice/backup.service")
+        add_group(reader, 7000)?
+        let stat = "anon 0\ninactive_file 5120000\nactive_file 2048000\n"
+        std.sys.write_text(std.path.join(reader, "memory.stat"), stat)?
+        // Someone else's, and one without a readable figure.
+        add_group(std.path.join(mount, "user.slice/user-1001.slice/session-9.scope"), 8000)?
+        std.sys.Fs.make_dir_all(std.path.join(mount, "system.slice/odd.service"))?
+
+        let seen: Vec<(str, u64)> = []
+        for group in outside_groups(mount, own, 1000, 5) {
+            seen.push((group.label.clone(), group.kb))
+        }
+        let want: Vec<(str, u64)> = [
+            ("docker", 600),
+            ("google-chrome", 500),
+            ("code", 400),
+            ("org.gnome.Shell", 300),
+            ("session-4", 200),
+        ]
+        assert seen == want
+    }
+}
+
+priv fn by_label(a: OutsideUsage, b: OutsideUsage) -> std.Ordering {
+    a.label.cmp(b.label)
+}
+
+test "outside_usage_adds_cpu_time_where_it_is_known" {
+    provide { std.sys.Host } {
+        let mount = temp()?
+        let a = std.path.join(mount, "system.slice/a.service")
+        let b = std.path.join(mount, "system.slice/b.service")
+        for group in [a.clone(), b.clone()] {
+            std.sys.Fs.make_dir_all(group)?
+            std.sys.write_text(std.path.join(group, "memory.current"), "1048576\n")?
+        }
+        std.sys.write_text(std.path.join(a, "cpu.stat"), "usage_usec 5000\n")?
+        let usage = outside_usage(mount, std.path.join(mount, "x"), 1000)
+        usage.sort_by(by_label)
+        let seen: Vec<(str, u64, Option<u64>)> = []
+        for u in usage {
+            seen.push((u.label.clone(), u.kb, u.cpu_usec))
+        }
+        let want: Vec<(str, u64, Option<u64>)> = [("a", 1024, .Some(5000)), ("b", 1024, .None)]
+        assert seen == want
+        assert usage[0].path == a
+    }
+}
+
+test "records_go_to_one_file_a_day_and_can_be_read_back" {
+    provide { std.sys.Host, std.os.Libc, amber.cgroup.Sys } {
+        let root = temp()?
+        let writer = HistoryWriter.new(std.path.join(root, "memory-history"))
+        defer {
+            writer.close()
+        }
+        writer.append(record(DAY - 1), false)?
+        writer.append(record(DAY), false)?
+        writer.append(record(DAY + 86399), true)?
+        let dir = std.path.join(root, "memory-history")
+        assert files(dir)? == ["2026-12-23.jsonl", "2026-12-24.jsonl"]
+        let read: Vec<HistoryRecord> = []
+        for line in file_lines(std.path.join(dir, "2026-12-24.jsonl"))? {
+            read.push(decoded(line)?)
+        }
+        assert read == [record(DAY), record(DAY + 86399)]
+    }
+}
+
+test "a_line_cut_off_by_a_crash_does_not_swallow_the_next_one" {
+    provide { std.sys.Host, std.os.Libc, amber.cgroup.Sys } {
+        let dir = temp()?
+        let path = std.path.join(dir, "2026-12-24.jsonl")
+        std.sys.write_text(path, "{\"at\":17")?
+        let writer = HistoryWriter.new(dir)
+        defer {
+            writer.close()
+        }
+        writer.append(record(DAY), false)?
+        let lines = file_lines(path)?
+        assert decoded(lines[lines.len() - 1])? == record(DAY)
+    }
+}
+
+test "history_keeps_two_weeks_and_64_mib" {
+    provide { std.sys.Host, std.os.Libc, amber.cgroup.Sys } {
+        let dir = temp()?
+        let writer = HistoryWriter.new(dir)
+        defer {
+            writer.close()
+        }
+        for day in 0..20u64 {
+            writer.append(record(DAY + day * 86400), false)?
+        }
+        let kept = files(dir)?
+        assert kept.len() == 14
+        assert kept[kept.len() - 1] == "2027-01-12.jsonl"
+
+        // Sparse files: the size counts, not what is on disk.
+        grow(std.path.join(dir, kept[0]), 30)?
+        grow(std.path.join(dir, kept[1]), 30)?
+        grow(std.path.join(dir, kept[2]), 30)?
+        // Not ours, so not ours to delete.
+        std.sys.write_text(std.path.join(dir, "notes.txt"), "keep")?
+        writer.append(record(DAY + 20 * 86400), false)?
+        let left = files(dir)?
+        assert !left.contains(kept[1]) && left.contains(kept[2])
+        assert left.contains("2027-01-13.jsonl")
+        assert left.contains("notes.txt")
+    }
+}
+
+/// Below 20% free there is a record a second. A whole day of that is over
+/// 64 MiB, and the newest records matter most.
+test "one_very_long_day_stays_bounded_and_keeps_its_newest_records" {
+    provide { std.sys.Host, std.os.Libc, amber.cgroup.Sys } {
+        let dir = temp()?
+        let today = std.path.join(dir, "2026-12-24.jsonl")
+        let last: Vec<str> = []
+        for part in 0..4u64 {
+            let writer = HistoryWriter.new(dir)
+            defer {
+                writer.close()
+            }
+            writer.append(record(DAY + part * 10), true)?
+            grow(today, 33)?
+            writer.append(record(DAY + part * 10 + 1), true)?
+            last = files(dir)?
+        }
+        assert last[last.len() - 1] == "2026-12-24.jsonl"
+        let total: u64 = 0
+        for name in last {
+            total += std.sys.Fs.stat(std.path.join(dir, name))?.len
+        }
+        assert total <= 67108864
+        let lines = file_lines(today)?
+        assert decoded(lines[lines.len() - 1])? == record(DAY + 31)
+    }
+}
+
+priv fn permissions(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } {
+    // 511 = 0o777
+    std.sys.Fs.stat(path)?.mode & 511
+}
+
+test "history_is_private" {
+    provide { std.sys.Host, std.os.Libc, amber.cgroup.Sys } {
+        let root = temp()?
+        let history = std.path.join(root, "memory-history")
+        // Even when the folder was there before, with wider access.
+        std.sys.Fs.create_dir(history)?
+        let history_c = amber.cgroup.c_path(history)?
+        // 493 = 0o755
+        let _ = amber.cgroup.Sys.chmod(history_c.view_of(), 493)?
+        let writer = HistoryWriter.new(history)
+        defer {
+            writer.close()
+        }
+        writer.append(record(DAY), false)?
+        assert permissions(history)? == 448
+        assert permissions(std.path.join(history, "2026-12-24.jsonl"))? == 384
+    }
+}

@@ -1,0 +1,647 @@
+//! Stress on the one thread that serves every pane.
+namespace amber.pty
+
+const PERIOD: u64 = 65521
+
+fn next_random(from: u64) -> u64 {
+    let state: u64 = from ^ (from << 13u32)
+    state = state ^ (state >> 7u32)
+    state = state ^ (state << 17u32)
+    state
+}
+
+/// A stream with escape sequences in it; byte `p` is `table[p % PERIOD]`.
+fn byte_table() -> Vec<u8> {
+    let pieces: [str; 12] = ["\x1b[?1049h", "\x1b[?1049l", "\x1b[?1000h", "\x1b[?25l", "\x1b[?25h", "\x1b[", "\x1b", "\x1b[?2004h", "\x1b[<u", "\x1b[>1u", "é€", "\r\n"]
+    let table: Vec<u8> = []
+    let state: u64 = 88172645463325252
+    while table.len() < PERIOD {
+        state = next_random(state)
+        if state % 16 == 0 {
+            for b in std.bytes.of_str(pieces[(state >> 8u32) % 12]) {
+                table.push(b)
+            }
+        } else {
+            table.push(((state >> 16u32) % 256).to_u8())
+        }
+    }
+    table.truncate(PERIOD)
+    table
+}
+
+/// `len` bytes of the stream from `at`.
+fn stream_at(table: view Vec<u8>, at: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let from: u64 = at % PERIOD
+    while out.len() < len {
+        let take_now: u64 = std.num.min(len - out.len(), PERIOD - from)
+        out.append_copy(table.slice(from, from + take_now))
+        from = (from + take_now) % PERIOD
+    }
+    out
+}
+
+fn matches_stream(table: view Vec<u8>, at: u64, got: [u8]) -> bool {
+    stream_at(table, at, got.len()).view_of() == got
+}
+
+/// A fuzzed client: where it is in the stream, and how eagerly it reads.
+linear struct Fuzzed {
+    id: u64
+    rx: std.sync.Channel<Vec<u8>>
+    pos: u64
+    /// Reads on one turn in this many.
+    every: u64
+}
+
+fn Fuzzed.close(move f: Fuzzed) {
+    let Fuzzed { id, rx, pos, every } = move f
+    let _ = id + pos + every
+    std.sync.Channel.release(move rx)
+}
+
+@derive(Copy)
+struct Tally {
+    bad: u64
+    closed: u64
+}
+
+fn join_in(s: std.sync.Shared<PtySession>, table: view Vec<u8>, every: u64, mut tally: Tally) -> Fuzzed {
+    let sub: Subscription = std.sync.Shared.with(s, { v => v.subscribe_from(0, 0) })
+    let Subscription { id, full, backlog, preamble, end_offset, rx } = move sub
+    let _ = full
+    let _ = preamble.len()
+    if end_offset < backlog.len() || !matches_stream(table, end_offset - backlog.len(), backlog.view_of()) {
+        tally.bad += 1
+    }
+    Fuzzed { id: id, rx: rx, pos: end_offset, every: every }
+}
+
+/// Everything queued for `f`. True once its channel is closed.
+fn Fuzzed.read(mut f: Fuzzed, table: view Vec<u8>, mut tally: Tally) -> bool {
+    loop {
+        let got: Result<Vec<u8>, std.sync.TryRecvError> = f.rx.try_recv()
+        match move got {
+            .Ok(chunk) => {
+                if !matches_stream(table, f.pos, chunk.view_of()) {
+                    tally.bad += 1
+                }
+                f.pos += chunk.len()
+            },
+            .Err(e) => return e is .Closed,
+        }
+    }
+    false
+}
+
+// The batch, ring, mode and fan-out code under a million random chunks, driven
+// with a clock of its own: no subscriber sees a byte twice or misses one.
+@tag("stress")
+@timeout(ms: 900000)
+test "fuzz_batch_ring_modes_and_fan_out" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc, pty.PtySys, amber.host.Native } {
+            let table = byte_table()
+            // A host whose two channels the test holds itself.
+            let poller: std.sys.Poller = std.sys.Poll.open()?
+            let waker: std.sys.Waker = poller.waker(std.sys.Token { raw: WAKE_TOKEN })?
+            let adds: std.sync.Channel<NewPane> = std.sync.Channel.unbounded()
+            errdefer adds.close_drain { move pane => discard_new(move pane) }
+            let add_sink = adds.sink()
+            let commands: std.sync.Channel<Command> = std.sync.Channel.unbounded()
+            errdefer commands.close_drain { move command => discard_command(move command) }
+            let sink = commands.sink()
+            let budget: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0)
+            let host = PtyHost { shared: std.sync.Shared.new(Host { adds: add_sink, commands: sink, waker: waker, next_id: std.sync.Atomic.new(1), budget: budget }) }
+            errdefer host.release()
+            let s = PtySession.spawn(host, shell("exec sleep 300"), 24, 80, 65536)?
+            let tally = Tally { bad: 0, closed: 0 }
+            let t: Table = Table { poller: poller, panes: Vec.new_linear(), index: Map.new(), scratch: [] }
+            let added: Result<NewPane, std.sync.TryRecvError> = adds.try_recv()
+            match move added {
+                .Ok(pane) => {
+                    let NewPane { session, child } = move pane
+                    t.add(move session, move child)
+                },
+                .Err(_) => tally.bad += 1,
+            }
+            let reference = amber.modes.TerminalModes.new()
+            let readers: Vec<Fuzzed> = Vec.new_linear()
+            // One that always keeps up, and three that don't.
+            readers.push_linear(join_in(s, table, 1, mut tally))
+            readers.push_linear(join_in(s, table, 3, mut tally))
+            readers.push_linear(join_in(s, table, 40, mut tally))
+            readers.push_linear(join_in(s, table, 5000, mut tally))
+            let state: u64 = 2463534242
+            let now: u64 = 1000
+            let fed: u64 = 0
+            let chunks: u64 = 0
+            let stalls: u64 = 0
+            let turns: u64 = 0
+            while chunks < 1000000 && turns < 20000000 {
+                turns += 1
+                state = next_random(state)
+                now += state % 4
+                if (state >> 8u32) % 5000 == 0 {
+                    now += STALL_LIMIT_MS + 1
+                }
+                if t.panes[0].held.is_empty_linear() {
+                    let len: u64 = if (state >> 16u32) % 1000 == 0 { 1 + (state >> 32u32) % READ_BYTES } else { 1 + (state >> 32u32) % 40 }
+                    let chunk = stream_at(table, fed, len)
+                    reference.feed(chunk.view_of())
+                    take(mut t.panes[0], move chunk, now)
+                    fed += len
+                    chunks += 1
+                } else {
+                    stalls += 1
+                }
+                if (state >> 24u32) % 3 == 0 {
+                    advance(mut t.panes[0], now)
+                }
+                let i: u64 = 0
+                while i < readers.len_linear() {
+                    state = next_random(state)
+                    // The eager one reads every turn, so it is never dropped.
+                    if i == 0 || state % readers[i].every == 0 {
+                        if readers[i].read(table, mut tally) {
+                            tally.closed += 1
+                            let every = readers[i].every
+                            if readers.try_remove(i) is .Some(gone) {
+                                gone.close()
+                            }
+                            readers.push_linear(join_in(s, table, every, mut tally))
+                            continue
+                        }
+                    }
+                    i += 1
+                }
+            }
+            // Let the last batch and held chunk out, everybody reading.
+            for _ in 0..2000 {
+                now += BATCH_WINDOW + 1
+                advance(mut t.panes[0], now)
+                for i in 0..readers.len_linear() {
+                    let _ = readers[i].read(table, mut tally)
+                }
+            }
+            // A reader still attached has everything; a dropped one was checked
+            // as it read. The eager one was never dropped.
+            let behind: u64 = 0
+            for i in 0..readers.len_linear() {
+                if !readers[i].read(table, mut tally) && readers[i].pos != fed {
+                    behind += 1
+                }
+            }
+            let eager_open: bool = !readers[0].read(table, mut tally)
+            let eager_at: u64 = readers[0].pos
+            let ring = history(s)
+            let ring_ok = ring.len() == std.num.min(fed, 65536) && matches_stream(table, fed - ring.len(), ring.view_of())
+            let total = written(s)
+            let late: Subscription = std.sync.Shared.with(s, { v => v.subscribe_from(0, 0) })
+            let Subscription { id, full, backlog, preamble, end_offset, rx } = move late
+            let _ = id + end_offset + backlog.len()
+            let _ = full
+            std.sync.Channel.release(move rx)
+            let modes_ok = preamble == reference.replay_preamble()
+            let closed = tally.closed
+            readers.drain_with { move f => f.close() }
+            let Table { poller, panes, index, scratch } = move t
+            let _ = index.len() + scratch.len()
+            panes.drain_with { move pane => drop_pane(move pane, mut poller, true) }
+            std.sys.Poll.close(mut poller) catch { std.sys.IoError { .. } => tally.bad += 1 }
+            release(move s)
+            host.release()
+            adds.close_drain { move pane => discard_new(move pane) }
+            commands.close_drain { move command => discard_command(move command) }
+            std.sys.Stdio.eprintln("FUZZ chunks=$chunks bytes=$fed stalls=$stalls dropped=$closed behind=$behind")
+            assert chunks == 1000000
+            assert closed > 0
+            assert tally.bad == 0
+            assert behind == 0
+            assert eager_open && eager_at == fed
+            assert total == fed
+            assert ring_ok
+            assert modes_ok
+        }
+    }
+}
+
+fn status_kb(field: str) -> u64 needs { std.sys.Fs } {
+    let text: str = proc_text("/proc/self/status")
+    for line in text.split("\n") {
+        if line.starts_with(field) {
+            let digits: u64 = 0
+            for b in std.bytes.of_str(line) {
+                if b >= 48 && b <= 57 {
+                    digits = digits.saturating_mul(10).saturating_add((b - 48).to_u64())
+                }
+            }
+            return digits
+        }
+    }
+    0
+}
+
+fn proc_text(path: str) -> str needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    read ?? ""
+}
+
+fn names_in(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(path)
+    match move listed {
+        .Ok(entries) => {
+            for i in 0..entries.len() {
+                names.push(entries[i].name.clone())
+            }
+        },
+        .Err(_) => {},
+    }
+    names
+}
+
+/// Children of any of this process's threads, zombies included.
+fn children() -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0
+    let tasks = names_in("/proc/self/task")
+    for i in 0..tasks.len() {
+        let text: str = proc_text("/proc/self/task/${tasks[i]}/children")
+        for word in text.split(" ") {
+            if word.len() > 0 && word != "\n" {
+                n += 1
+            }
+        }
+    }
+    n
+}
+
+linear struct Flooded {
+    s: std.sync.Shared<PtySession>
+    healthy: std.sync.Channel<Vec<u8>>
+    /// Never read.
+    stalled: std.sync.Channel<Vec<u8>>
+    pos: u64
+    closed: bool
+}
+
+// 200 panes flood at once and each has a subscriber that never reads: the
+// others get every byte once, and memory does not grow with the output.
+@tag("stress")
+@timeout(ms: 900000)
+test "two_hundred_flooding_panes_with_stalled_subscribers" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            // Twice over, so that the second half shows whether memory grows.
+            let once: str = ""
+            for i in 1..400001 {
+                once.push("$i\n")
+            }
+            let expected: str = "$once$once"
+            let want: [u8] = std.bytes.of_str(expected)
+            let h = Harness.start()?
+            errdefer h.stop()
+            let panes: Vec<Flooded> = Vec.new_linear()
+            let bad: u64 = 0
+            let failed: u64 = 0
+            for _ in 0..200 {
+                let spawned: Result<std.sync.Shared<PtySession>, amber.Error> = try PtySession.spawn(h.host, shell("stty -onlcr; sleep 1; seq 1 400000; seq 1 400000; sleep 60"), 24, 80, 4096)
+                match move spawned {
+                    .Ok(s) => {
+                        let a: Subscription = std.sync.Shared.with(s, { v => v.subscribe_from(0, 0) })
+                        let b: Subscription = std.sync.Shared.with(s, { v => v.subscribe_from(0, 0) })
+                        let Subscription { id, full, backlog, preamble, end_offset, rx } = move a
+                        let _ = id + preamble.len()
+                        let _ = full
+                        if backlog.len() != end_offset || end_offset > want.len() || backlog.view_of() != want[0..end_offset] {
+                            bad += 1
+                        }
+                        let Subscription { id: b_id, full: b_full, backlog: b_backlog, preamble: b_preamble, end_offset: b_end, rx: b_rx } = move b
+                        let _ = b_id + b_backlog.len() + b_preamble.len() + b_end
+                        let _ = b_full
+                        panes.push_linear(Flooded { s: s, healthy: rx, stalled: b_rx, pos: end_offset, closed: false })
+                    },
+                    .Err(_) => failed += 1,
+                }
+            }
+            let started = std.time.Timer.start()
+            let done: u64 = 0
+            let received: u64 = 0
+            let total: u64 = want.len() * 200
+            let rss_early: u64 = 0
+            let rss_late: u64 = 0
+            while done < panes.len_linear() && started.elapsed_ns() < 600000000000 {
+                let moved: bool = false
+                for i in 0..panes.len_linear() {
+                    let got: Result<Vec<u8>, std.sync.TryRecvError> = panes[i].healthy.try_recv()
+                    if got is .Ok(chunk) {
+                        moved = true
+                        let end: u64 = panes[i].pos + chunk.len()
+                        if end > want.len() || chunk.view_of() != want[panes[i].pos..end] {
+                            bad += 1
+                        } else if end == want.len() {
+                            done += 1
+                        }
+                        panes[i].pos = end
+                        received += chunk.len()
+                        std.sync.Shared.with(panes[i].s, { v => v.drained() })
+                    }
+                }
+                if rss_early == 0 && received >= total / 2 {
+                    rss_early = status_kb("VmRSS:")
+                }
+                if rss_late == 0 && received >= total / 10 * 9 {
+                    rss_late = status_kb("VmRSS:")
+                }
+                if !moved {
+                    pause_ms(1)
+                }
+            }
+            let elapsed = started.elapsed_ns() / 1000000
+            // A stalled one goes 300 ms after the others took what it could not.
+            let settling = std.time.Timer.start()
+            while settling.elapsed_ns() < 5000000000 {
+                let left: u64 = 0
+                for i in 0..panes.len_linear() {
+                    left += users(panes[i].s)
+                }
+                if left <= 200 {
+                    break
+                }
+                pause_ms(20)
+            }
+            let subscribers: u64 = 0
+            let short: u64 = 0
+            for i in 0..panes.len_linear() {
+                subscribers += users(panes[i].s)
+                if panes[i].pos != want.len() {
+                    short += 1
+                }
+            }
+            let count = panes.len_linear()
+            panes.drain_with { move p =>
+                let Flooded { s, healthy, stalled, pos, closed } = move p
+                let _ = pos
+                let _ = closed
+                std.sync.Channel.release(move healthy)
+                std.sync.Channel.release(move stalled)
+                release(move s)
+            }
+            h.stop()
+            std.sys.Stdio.eprintln("FLOOD panes=$count bytes=$received ms=$elapsed rss_kb_half=$rss_early rss_kb_ninety=$rss_late short=$short subscribers_left=$subscribers")
+            assert failed == 0
+            assert count == 200
+            assert bad == 0
+            assert short == 0
+            assert subscribers == 200
+            assert rss_early > 0 && rss_late > 0
+            assert rss_late < rss_early + 65536
+        }
+    }
+}
+
+// 20,000 quick create and exit cycles leave no descriptor, child or thread.
+@tag("stress")
+@timeout(ms: 900000)
+test "twenty_thousand_create_and_exit_cycles_leak_nothing" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            // One cycle first, so what is opened once is already open.
+            let first = h.spawn(program("true"), 4096)?
+            let _ = wait_exited(first, 5000)
+            release(move first)
+            pause_ms(200)
+            let fds = names_in("/proc/self/fd").len()
+            let threads = names_in("/proc/self/task").len()
+            let cycles: u64 = 0
+            let failed: u64 = 0
+            let stuck: u64 = 0
+            while cycles < 20000 {
+                let batch: Vec<std.sync.Shared<PtySession>> = Vec.new_linear()
+                for _ in 0..32 {
+                    let spawned: Result<std.sync.Shared<PtySession>, amber.Error> = try PtySession.spawn(h.host, program("true"), 24, 80, 4096)
+                    match move spawned {
+                        .Ok(s) => batch.push_linear(move s),
+                        .Err(_) => failed += 1,
+                    }
+                    cycles += 1
+                }
+                for i in 0..batch.len_linear() {
+                    let torn = std.sync.Shared.with(batch[i], { v => v.wait_for_exit(10000) })
+                    if !torn {
+                        stuck += 1
+                    }
+                }
+                batch.drain_with { move s => release(move s) }
+            }
+            pause_ms(1000)
+            let fds_after = names_in("/proc/self/fd").len()
+            let threads_after = names_in("/proc/self/task").len()
+            let left = children()
+            let rss = status_kb("VmRSS:")
+            h.stop()
+            std.sys.Stdio.eprintln("CYCLES n=$cycles failed=$failed stuck=$stuck fds=$fds->$fds_after threads=$threads->$threads_after children=$left rss_kb=$rss")
+            assert failed == 0
+            assert stuck == 0
+            assert fds_after == fds
+            assert threads_after == threads
+            assert left == 0
+        }
+    }
+}
+
+/// CPU time of every thread of this process, in clock ticks, and how often they
+/// gave up the CPU to wait.
+fn thread_switches(name: str) -> u64 needs { std.sys.Fs } {
+    let tasks = names_in("/proc/self/task")
+    let total: u64 = 0
+    for i in 0..tasks.len() {
+        let text: str = proc_text("/proc/self/task/${tasks[i]}/status")
+        let named: bool = false
+        for line in text.split("\n") {
+            if line.starts_with("Name:") && line.ends_with(name) {
+                named = true
+            }
+            if named && line.starts_with("voluntary_ctxt_switches:") {
+                let digits: u64 = 0
+                for b in std.bytes.of_str(line) {
+                    if b >= 48 && b <= 57 {
+                        digits = digits.saturating_mul(10).saturating_add((b - 48).to_u64())
+                    }
+                }
+                total += digits
+            }
+        }
+    }
+    total
+}
+
+// A thread that polls would wake for nothing.
+@tag("stress")
+@timeout(ms: 120000)
+test "fifty_quiet_panes_do_not_wake_the_thread" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            let panes: Vec<std.sync.Shared<PtySession>> = Vec.new_linear()
+            let failed: u64 = 0
+            for _ in 0..50 {
+                let spawned: Result<std.sync.Shared<PtySession>, amber.Error> = try PtySession.spawn(h.host, shell("sleep 60"), 24, 80, 4096)
+                match move spawned {
+                    .Ok(s) => panes.push_linear(move s),
+                    .Err(_) => failed += 1,
+                }
+            }
+            pause_ms(1000)
+            let before = thread_switches("pty")
+            pause_ms(5000)
+            let woke = thread_switches("pty") - before
+            panes.drain_with { move s => release(move s) }
+            h.stop()
+            std.sys.Stdio.eprintln("IDLE panes=50 seconds=5 pty_thread_switches_before=$before woke=$woke")
+            assert failed == 0
+            assert before > 0
+            assert woke == 0
+        }
+    }
+}
+
+fn user_ticks() -> u64 needs { std.sys.Fs } {
+    let text: str = proc_text("/proc/self/stat")
+    // Fields 14 and 15, counted after the name in parentheses.
+    let after: u64 = 0
+    let field: u64 = 2
+    let value: u64 = 0
+    let total: u64 = 0
+    for b in std.bytes.of_str(text) {
+        if b == 41 {
+            after = 1
+        } else if after == 1 && b == 32 {
+            if field == 14 || field == 15 {
+                total += value
+            }
+            field += 1
+            value = 0
+        } else if after == 1 && b >= 48 && b <= 57 {
+            value = value.saturating_mul(10).saturating_add((b - 48).to_u64())
+        }
+    }
+    total
+}
+
+test "a_child_that_closes_its_terminal_stays_alive_without_spinning" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            let s = h.spawn(shell("printf closing; exec </dev/null >/dev/null 2>&1; sleep 30"), 4096)?
+            let seen = wait_for(s, b"closing")
+            pause_ms(200)
+            let ticks = user_ticks()
+            pause_ms(1000)
+            let spent = user_ticks() - ticks
+            let running = alive(s)
+            let killed = std.sync.Shared.with(s, { v => v.try_kill() })
+            let reaped = wait_exited(s, 5000)
+            release(move s)
+            h.stop()
+            assert seen
+            assert running
+            // A spinning thread would spend about 100 ticks in that second.
+            assert spent < 20
+            assert killed
+            assert reaped
+        }
+    }
+}
+
+fn pid_of(s: std.sync.Shared<PtySession>) -> u32 {
+    std.sync.Shared.with(s, { v => v.pid() ?? 0 })
+}
+
+test "releasing_a_child_that_ignores_hangup_and_term_ends_it" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            let s = h.spawn(shell("trap '' HUP TERM; printf armed; while :; do sleep 1; done"), 4096)?
+            let seen = wait_for(s, b"armed")
+            let pid = pid_of(s)
+            let before = pid > 1 && pid_exists(pid)
+            let killed = std.sync.Shared.with(s, { v => v.try_kill() })
+            let gone = gone_within(pid, 5000)
+            release(move s)
+            h.stop()
+            assert seen && before
+            assert killed
+            assert gone
+        }
+    }
+}
+
+test "kill_reaches_a_grandchild_that_made_its_own_session" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            let s = h.spawn(shell("setsid sleep 300 </dev/null >/dev/null 2>&1 & echo GC:$$!; wait"), 4096)?
+            let gc = read_marker(s)
+            let before = gc != 0 && pid_exists(gc)
+            pause_ms(100)
+            let killed = std.sync.Shared.with(s, { v => v.try_kill() })
+            let gone = gone_within(gc, 5000)
+            release(move s)
+            h.stop()
+            assert before
+            assert killed
+            assert gone
+        }
+    }
+}
+
+fn queued(s: std.sync.Shared<PtySession>) -> u64 {
+    std.sync.Shared.with(s, { v => v.input_outstanding_bytes() })
+}
+
+fn PtySession.try_enqueue(s: PtySession, bytes: [u8]) -> bool {
+    let queued_it: Result<u64, amber.Error> = try s.enqueue_input(bytes, "", .None)
+    queued_it is .Ok(_)
+}
+
+// A large paste into a pane that reads nothing holds up nobody else.
+test "a_large_paste_into_a_pane_that_never_reads_blocks_no_other_pane" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            let deaf = h.spawn(shell("stty raw -echo; printf ready; sleep 30"), 4096)?
+            errdefer release(move deaf)
+            let other = h.spawn(program("cat"), 4096)?
+            let ready = wait_for(deaf, b"ready")
+            let paste: Vec<u8> = Vec.filled(524288, 120u8)
+            let admitted = std.sync.Shared.with(deaf, { v => v.try_enqueue(paste.view_of()) })
+            let r = attach(other)
+            pause_ms(50)
+            let samples = quiet_echoes(other, r, 20)
+            let waiting = queued(deaf)
+            let killed = std.sync.Shared.with(deaf, { v => v.try_kill() })
+            let reaped = wait_exited(deaf, 5000)
+            pause_ms(100)
+            let after = queued(deaf)
+            r.release()
+            release(move deaf)
+            release(move other)
+            h.stop()
+            assert ready && admitted
+            assert samples.len() == 20
+            std.sys.Stdio.eprintln("PASTE queued_while_deaf=$waiting echo_median_ns=${samples[10]} echo_max_ns=${samples[19]}")
+            assert waiting > 0
+            assert samples[10] < 20000000
+            assert killed && reaped
+            assert after == 0
+        }
+    }
+}

@@ -1,0 +1,547 @@
+namespace amber.cgroup
+
+priv fn temp() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.test.TempDir.with_prefix("amber-cgroup")?
+    std.test.TempDir.keep(move dir)
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, text)?
+}
+
+priv fn raw(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn body(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    amber.trim_white_space(std.sys.Fs.read_text(path)?)
+}
+
+priv fn at(root: str, rest: str) -> str {
+    std.path.join(root, rest)
+}
+
+priv fn fake_delegated_root(root: str, controllers: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(at(root, "_daemon"))?
+    put(at(root, "cgroup.controllers"), controllers)?
+    put(at(root, "cgroup.subtree_control"), "")?
+    put(at(root, "cgroup.procs"), "")?
+    put(at(root, "_daemon/cgroup.procs"), "")?
+    put(at(root, "_daemon/cpu.weight"), "")?
+}
+
+priv fn xattr(path: str, name: str) -> Option<str> needs { Sys } fails { std.Malformed } {
+    let .Some(value) = read_user_xattr(path, name) else {
+        return .None
+    }
+    .Some(std.text.from_utf8_slice(value.view_of())?.clone())
+}
+
+priv fn fake(slot: u32) -> (str, CgroupManager) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Stdio, Sys } fails { std.sys.IoError, Error } {
+    let root = temp()?
+    let manager = CgroupManager.test_root(root)?
+    manager.prepare_session(slot)?
+    (root, move manager)
+}
+
+test "daemon_cgroup_is_omitted_from_oomd" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let root = temp()?
+        fake_delegated_root(root, "memory")?
+        let _manager = CgroupManager.activate_at(root, root)?
+        assert xattr(at(root, "_daemon"), "user.oomd_omit")? == .Some("1")
+    }
+}
+
+test "new_sessions_have_no_soft_limit" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let (root, _m) = fake(3)?
+        for group in ["session-3", "session-3/supervisor", "session-3/workload"] {
+            assert body(at(at(root, group), "memory.high"))? == "max"
+        }
+    }
+}
+
+test "a_limit_sets_memory_and_swap_together_and_can_be_removed" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let (root, m) = fake(3)?
+        let w = at(root, "session-3/workload")
+        assert m.set_workload_limit(3, .Some(8 * 1024 * 1024))? == .Applied
+        assert body(at(w, "memory.max"))? == "8589934592"
+        assert body(at(w, "memory.swap.max"))? == "1073741824"
+        let high: u64 = 8192 * 1048576 - 32 * 1048576
+        assert body(at(w, "memory.high"))? == "$high"
+        assert m.set_workload_limit(3, .None)? == .Applied
+        assert body(at(w, "memory.high"))? == "max"
+        assert body(at(w, "memory.max"))? == "max"
+        assert body(at(w, "memory.swap.max"))? == "max"
+    }
+}
+
+test "a_kernel_without_swap_accounting_still_gets_the_memory_limit" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let (root, m) = fake(3)?
+        let w = at(root, "session-3/workload")
+        std.sys.Fs.remove(at(w, "memory.swap.max"))?
+        assert m.set_workload_limit(3, .Some(2 * 1024 * 1024))? == .AppliedWithoutSwapCap
+        assert body(at(w, "memory.max"))? == "2147483648"
+    }
+}
+
+test "a_workloads_cpu_time_is_read_and_a_missing_one_is_not_zero" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let (root, m) = fake(3)?
+        let stat = at(root, "session-3/workload/cpu.stat")
+        assert m.workload_cpu_usec(3) == .None
+        put(stat, "usage_usec 1234567\nuser_usec 1000000\nsystem_usec 234567\n")?
+        assert m.workload_cpu_usec(3) == .Some(1234567)
+        assert CgroupManager.disabled().workload_cpu_usec(3) == .None
+    }
+}
+
+test "cached_files_do_not_count_as_held_memory" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let (root, m) = fake(3)?
+        let w = at(root, "session-3/workload")
+        assert m.workload_held_kb(3)? == .None
+        put(at(w, "memory.current"), "5368709120\n")?
+        assert m.workload_held_kb(3)? == .Some(5 * 1024 * 1024)
+        // `file` also counts tmpfs, which can't be dropped, so it isn't used.
+        put(at(w, "memory.stat"), "anon 1073741824\nfile 4294967296\nshmem 1073741824\ninactive_file 2147483648\nactive_file 1073741824\nslab_reclaimable 1073741824\nslab_unreclaimable 7\n")?
+        // Names of files the kernel remembers after a large clone can go too.
+        assert m.workload_held_kb(3)? == .Some(1024 * 1024)
+    }
+}
+
+test "a_group_without_a_memory_limit_file_reports_unavailable" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let (root, m) = fake(3)?
+        std.sys.Fs.remove(at(root, "session-3/workload/memory.max"))?
+        assert m.set_workload_limit(3, .Some(1024))? == .Unavailable
+        assert m.set_workload_limit(9, .Some(1024))? == .Unavailable
+    }
+}
+
+test "disabled_containment_reports_unavailable_not_an_error" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let m = CgroupManager.disabled()
+        assert m.set_workload_limit(3, .Some(1))? == .Unavailable
+        assert !m.set_workload_frozen(3, true)?
+        assert m.thaw_all()? == 0
+        assert m.workload_kills(3)? == .None
+        assert m.workload_pids(3).is_empty()
+        assert m.workload_path(3) == .None
+    }
+}
+
+test "thaw_all_clears_every_frozen_workload" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let (root, m) = fake(3)?
+        m.prepare_session(4)?
+        m.prepare_session(5)?
+        assert m.set_workload_frozen(3, true)?
+        assert m.set_workload_frozen(5, true)?
+        assert body(at(root, "session-3/workload/cgroup.freeze"))? == "1"
+        assert m.thaw_all()? == 2
+        for slot in [3u32, 4, 5] {
+            assert body(at(root, "session-$slot/workload/cgroup.freeze"))? == "0"
+        }
+        assert m.thaw_all()? == 0
+    }
+}
+
+test "thawing_a_service_needs_only_its_control_group" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let (root, m) = fake(3)?
+        let mount = std.path.parent(root)?
+        let name = std.path.file_name(root)?
+        let group = "/$name"
+        let _ = m.set_workload_frozen(3, true)?
+        assert thaw_service(mount, "$group\n")? == 1
+        assert body(at(root, "session-3/workload/cgroup.freeze"))? == "0"
+        assert thaw_service(mount, group)? == 0
+        // systemd prints nothing for a unit that isn't running.
+        assert thaw_service(mount, "\n")? == 0
+        assert (try thaw_service(mount, "/../../etc")).is_err()
+    }
+}
+
+test "killing_a_tree_always_leaves_it_thawed" {
+    // A process placed in a group that stayed frozen would start paused.
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let (root, _m) = fake(3)?
+        let w = at(root, "session-3/workload")
+        put(at(w, "cgroup.kill"), "")?
+        put(at(w, "cgroup.freeze"), "1")?
+        assert kill_tree(w)?
+        assert body(at(w, "cgroup.freeze"))? == "0"
+    }
+}
+
+test "kills_are_counted_from_the_local_events_only" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let (root, m) = fake(3)?
+        let events = at(root, "session-3/workload/memory.events.local")
+        assert m.workload_kills(3)? == .Some(0)
+        put(events, "low 0\nhigh 9\nmax 70\noom 4\noom_kill 3\noom_group_kill 0\n")?
+        assert m.workload_kills(3)? == .Some(3)
+        std.sys.Fs.remove(events)?
+        assert m.workload_kills(3)? == .None
+    }
+}
+
+test "kills_by_systemd_oomd_are_counted_too" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let (root, m) = fake(3)?
+        set_user_xattr(at(root, "session-3/workload"), "user.oomd_kill", "4")?
+        assert m.workload_kills(3)? == .Some(4)
+    }
+}
+
+test "workload_pids_include_nested_groups" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let (root, m) = fake(3)?
+        let w = at(root, "session-3/workload")
+        put(at(w, "cgroup.procs"), "10\n11\n")?
+        std.sys.Fs.create_dir(at(w, "nested"))?
+        put(at(w, "nested/cgroup.procs"), "12\n")?
+        let pids = m.workload_pids(3)
+        pids.sort()
+        assert pids == [10, 11, 12]
+    }
+}
+
+test "session_control_plane_is_omitted_and_workload_can_be_chosen" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let (root, _m) = fake(3)?
+        assert xattr(at(root, "session-3"), "user.oomd_omit")? == .Some("1")
+        assert xattr(at(root, "session-3/supervisor"), "user.oomd_omit")? == .Some("1")
+        // the pane causing the pressure must be a candidate before other apps
+        assert xattr(at(root, "session-3/workload"), "user.oomd_avoid")? == .None
+        // a last-resort oomd kill must still be able to reach the agent
+        assert xattr(at(root, "session-3/workload"), "user.oomd_omit")? == .None
+    }
+}
+
+test "parses_only_the_unified_cgroup_entry" {
+    let text = "11:memory:/legacy\n0::/user.slice/user-1000.slice/user@1000.service/app.slice/amber.service\n"
+    assert parse_unified_path(text)? == "/user.slice/user-1000.slice/user@1000.service/app.slice/amber.service"
+}
+
+test "rejects_parent_and_non_normal_components" {
+    assert (try validate_relative("../escape")).is_err()
+    assert (try validate_relative("session-1/../../escape")).is_err()
+}
+
+test "slot_paths_never_include_session_names" {
+    let paths = SessionPaths.new("/sys/fs/cgroup/x", 7)?
+    assert paths.parent == "/sys/fs/cgroup/x/session-7"
+    assert paths.supervisor == at(paths.parent, "supervisor")
+    assert paths.workload == at(paths.parent, "workload")
+}
+
+test "launcher_derives_only_supported_service_roots_and_numeric_targets" {
+    let service = "/run/cgroup/user.slice/amber.service"
+    assert placement_target(at(service, "_daemon"), 7, .Workload) == .Some(at(service, "session-7/workload"))
+    assert placement_target(at(service, "session-4/supervisor"), 7, .Supervisor) == .Some(at(service, "session-7/supervisor"))
+    assert placement_target(service, 7, .Workload) == .None
+    assert placement_target(at(service, "other/supervisor"), 7, .Workload) == .None
+}
+
+test "workload_kill_target_requires_the_matching_supervisor_slot" {
+    let service = "/run/cgroup/amber.service"
+    assert workload_from_current(at(service, "session-7/supervisor"), 7) == .Some(at(service, "session-7/workload"))
+    assert workload_from_current(at(service, "session-7/supervisor"), 8) == .None
+    assert workload_from_current(at(service, "session-7/workload"), 7) == .None
+    assert workload_from_current(at(service, "_daemon"), 7) == .None
+}
+
+test "fake_root_accounts_for_session_directories_without_claiming_kernel_support" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let root = temp()?
+        let manager = CgroupManager.test_root(root)?
+        assert !manager.is_enabled()
+
+        manager.prepare_session(3)?
+        assert is_dir(at(root, "session-3/supervisor"))
+        assert is_dir(at(root, "session-3/workload"))
+        assert !manager.kill_session(3)?
+
+        manager.remove_session(3)?
+        assert !exists(at(root, "session-3"))
+    }
+}
+
+test "parse_memory_stat_by_key_is_order_independent_and_skips_malformed" {
+    // Reordered fields, shared-page keys, a malformed line, a negative value,
+    // and a 3-field line: only well-formed pairs survive, keyed by name.
+    let text = "swap 2048\nfile 1048576\nanon 2097152\nkernel 524288\nmalformed-line\npgfault notanumber\nnegative -5\nthree fields here\nfile_mapped 4096\n"
+    let parsed = parse_memory_stat_by_key(text)
+    assert parsed.lookup("anon") == .Some(2097152)
+    assert parsed.lookup("file") == .Some(1048576)
+    assert parsed.lookup("kernel") == .Some(524288)
+    assert parsed.lookup("swap") == .Some(2048)
+    assert parsed.lookup("file_mapped") == .Some(4096)
+    assert !parsed.contains("malformed-line")
+    assert !parsed.contains("pgfault")
+    assert !parsed.contains("negative")
+    assert !parsed.contains("three")
+    assert parse_memory_stat_by_key("").len() == 0
+}
+
+test "session_memory_sample_reads_parent_counters_and_absent_files_stay_absent" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let (root, manager) = fake(3)?
+        let parent = at(root, "session-3")
+        put(at(parent, "memory.current"), "3145728\n")?
+        put(at(parent, "memory.stat"), "anon 1048576\nfile 2097152\nkernel 524288\n")?
+
+        let .Some(sample) = manager.session_memory_sample(3)? else {
+            assert false
+            return
+        }
+        assert sample.current_kib == .Some(3072)
+        assert sample.stat.lookup("anon") == .Some(1048576)
+        // `swap` was never written: absent, not zero.
+        assert !sample.stat.contains("swap")
+
+        // No files at all: still a sample, with every field absent.
+        manager.prepare_session(4)?
+        let .Some(empty) = manager.session_memory_sample(4)? else {
+            assert false
+            return
+        }
+        assert empty.current_kib == .None
+        assert empty.stat.len() == 0
+
+        // Containment disabled entirely: no sample (caller falls back).
+        let disabled = CgroupManager.disabled()
+        assert disabled.session_memory_sample(3)?.is_none()
+    }
+}
+
+test "removes_nested_session_cgroups_without_touching_other_slots" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let (root, manager) = fake(3)?
+        manager.prepare_session(4)?
+        for child in ["workload/_daemon", "supervisor/nested/leaf", "extra/leaf"] {
+            let path = at(at(root, "session-3"), child)
+            std.sys.Fs.make_dir_all(path)?
+            put(at(path, "cgroup.procs"), "")?
+        }
+
+        manager.remove_session(3)?
+        manager.remove_session(3)?
+        assert !exists(at(root, "session-3"))
+        assert is_dir(at(root, "session-4/workload"))
+    }
+}
+
+test "session_cleanup_does_not_follow_symlinks" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let outside = temp()?
+        let (root, manager) = fake(3)?
+        put(at(outside, "keep"), "untouched")?
+        std.sys.Fs.symlink(outside, at(root, "session-3/workload/link"))?
+
+        assert (try manager.remove_session(3)).is_err()
+        assert raw(at(outside, "keep"))? == "untouched"
+    }
+}
+
+test "memory_delegation_stays_active_when_cpu_is_unavailable" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let root = temp()?
+        fake_delegated_root(root, "memory pids")?
+
+        let manager = CgroupManager.activate_at(root, root)?
+
+        // memory containment must remain active
+        assert manager.is_enabled()
+        // CPU weighting is optional
+        assert !manager.cpu_enabled()
+        assert raw(at(root, "cgroup.subtree_control"))? == "+memory"
+    }
+}
+
+test "cpu_delegation_enables_weights_and_prioritizes_the_foreground_slot" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let root = temp()?
+        fake_delegated_root(root, "cpu memory pids")?
+
+        let manager = CgroupManager.activate_at(root, root)?
+        assert manager.is_enabled()
+        assert manager.cpu_enabled()
+        assert raw(at(root, "cgroup.subtree_control"))? == "+cpu +memory"
+        assert raw(at(root, "_daemon/cpu.weight"))? == "10000"
+
+        let weights = CgroupManager.test_root_with_cpu(root)?
+        weights.prepare_session(1)?
+        weights.prepare_session(2)?
+        weights.reconcile_cpu_weights(2)
+
+        assert raw(at(root, "session-1/cpu.weight"))? == "100"
+        assert raw(at(root, "session-2/cpu.weight"))? == "1000"
+    }
+}
+
+test "cpu_weight_reconcile_reports_directory_entry_errors" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = temp()?
+        let session = at(root, "session-1")
+        std.sys.Fs.create_dir(session)?
+        put(at(session, "cpu.weight"), "")?
+
+        let entries: Vec<Result<(str, str), Error>> = [
+            .Ok(("session-1", session.clone())),
+            .Err(error_of(.Other, "broken read_dir entry")),
+        ]
+        let .Some(error) = reconcile_session_cpu_weights(move entries, 1) else {
+            // directory entry errors must be reported
+            assert false
+            return
+        }
+
+        assert "${error}" == "broken read_dir entry"
+        // valid entries must still be reconciled before reporting the diagnostic
+        assert raw(at(session, "cpu.weight"))? == "1000"
+    }
+}
+
+test "resolves_cgroup2_mount_without_assuming_sys_fs_cgroup" {
+    let mountinfo = "31 22 0:27 / /run/cgroup rw,nosuid,nodev,noexec - cgroup2 cgroup rw\n"
+    let unified = "/user.slice/amber.service"
+    let mount = parse_cgroup2_mount(mountinfo, unified)?
+    assert resolve_cgroup_path(mount, unified)? == "/run/cgroup/user.slice/amber.service"
+}
+
+test "selects_the_cgroup2_mount_whose_root_contains_the_unified_path" {
+    let mountinfo = "31 22 0:27 /other /wrong rw - cgroup2 cgroup rw\n32 22 0:28 /user.slice /right rw - cgroup2 cgroup rw\n"
+    let unified = "/user.slice/amber.service"
+    let mount = parse_cgroup2_mount(mountinfo, unified)?
+    assert resolve_cgroup_path(mount, unified)? == "/right/amber.service"
+}
+
+test "resolves_mount_root_prefix_and_proc_escapes" {
+    let mountinfo = "31 22 0:27 /user.slice /run/cgroup\\040v2 rw - cgroup2 cgroup rw\n"
+    let unified = "/user.slice/amber.service"
+    let mount = parse_cgroup2_mount(mountinfo, unified)?
+    assert resolve_cgroup_path(mount, unified)? == "/run/cgroup v2/amber.service"
+    assert (try resolve_cgroup_path(mount, "/other/amber.service")).is_err()
+}
+
+priv fn proc_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let text: Result<str, std.Malformed> = try std.text.from_utf8_slice(bytes.view_of())
+    match move text {
+        .Ok(found) => move found,
+        .Err(bad) => "",
+    }
+}
+
+test "memory_high_writer_is_nonblocking" {
+    provide { std.sys.Host, std.os.Libc } {
+        let file = at(temp()?, "control")
+        put(file, "")?
+        let opened = open_control_nonblocking(file)?
+        let number = opened.borrow().raw_fd()
+        let read: Result<str, std.sys.IoError> = try proc_text("/proc/self/fdinfo/$number")
+        std.os.close(move opened)?
+        let .Ok(info) = move read else {
+            assert false
+            return
+        }
+        let flags: u64 = 0
+        let found = false
+        for line in text_lines(info) {
+            if line.starts_with("flags:") {
+                found = true
+                // octal
+                let digits = amber.trim_white_space(line[6..line.len()].clone())
+                for i in 0..digits.len() {
+                    flags = flags * 8 + (digits.byte(i) - ZERO).to_u64()
+                }
+            }
+        }
+        assert found
+        // O_NONBLOCK is 0o4000.
+        assert flags / 2048 % 2 == 1
+    }
+}
+
+test "reads_the_lowest_finite_ancestor_limit" {
+    provide { std.sys.Host } {
+        let root = temp()?
+        let service = at(root, "parent/service")
+        std.sys.Fs.make_dir_all(service)?
+        put(at(root, "memory.high"), "max\n")?
+        put(at(root, "memory.max"), "8388608\n")?
+        put(at(root, "parent/memory.high"), "4194304\n")?
+        put(at(root, "parent/memory.max"), "max\n")?
+        put(at(service, "memory.high"), "6291456\n")?
+        put(at(service, "memory.max"), "max\n")?
+
+        let manager = CgroupManager.of(.Some(service.clone()), .Some(root.clone()), false)
+        assert manager.lowest_finite_limit_kb()? == .Some(4096)
+    }
+}
+
+test "finite_limit_scan_stops_at_the_cgroup2_mount_point" {
+    provide { std.sys.Host } {
+        let root = temp()?
+        let mount = at(root, "mount")
+        let service = at(mount, "parent/service")
+        std.sys.Fs.make_dir_all(service)?
+        put(at(root, "memory.max"), "1048576\n")?
+        put(at(mount, "memory.max"), "8388608\n")?
+        put(at(mount, "memory.high"), "max\n")?
+        put(at(mount, "parent/memory.high"), "4194304\n")?
+        put(at(mount, "parent/memory.max"), "max\n")?
+        put(at(service, "memory.high"), "6291456\n")?
+        put(at(service, "memory.max"), "max\n")?
+
+        let manager = CgroupManager.of(.Some(service.clone()), .Some(mount.clone()), false)
+        assert manager.lowest_finite_limit_kb()? == .Some(4096)
+    }
+}
+
+test "fallback_pid_traversal_honors_an_expired_deadline" {
+    provide { std.sys.Host, Sys } {
+        let root = temp()?
+        put(at(root, "cgroup.procs"), "2147483647\n")?
+        assert !kill_all_pids(root, std.time.Timer.start(), 0)?
+    }
+}
+
+test "disabled_manager_is_harmless_and_a_failed_prepare_leaves_nothing" {
+    provide { std.sys.Host, std.os.Libc, Sys } {
+        let disabled = CgroupManager.disabled()
+        assert !disabled.is_enabled()
+        assert disabled.aggregate_current_kb()? == .None
+        assert disabled.session_current_kb(1)? == .None
+        assert !disabled.kill_workload(1)?
+        assert !disabled.kill_session(1)?
+        disabled.remove_session(1)?
+        disabled.prepare_session(1)?
+
+        let root = temp()?
+        let enabled = CgroupManager.of(.Some(root.clone()), .Some(root.clone()), false)
+        assert (try enabled.prepare_session(1)).is_err()
+        assert !exists(at(root, "session-1"))
+    }
+}
+
+// Blood only.
+
+test "a_signal_is_only_ever_sent_to_one_process" {
+    assert signal_target("0") == .None
+    assert signal_target("-1") == .None
+    assert signal_target("4294967295") == .None
+    assert signal_target("1e3") == .None
+    assert signal_target("42") == .Some(42)
+}
+
+test "fields_are_split_at_unicode_white_space_as_rust_does" {
+    assert white_space_fields("\u{b}a\u{a0}5  ") == ["a", "5"]
+    assert parse_memory_stat_by_key("anon\u{a0}7\n").lookup("anon") == .Some(7)
+}

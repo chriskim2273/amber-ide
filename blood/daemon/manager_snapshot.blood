@@ -1,0 +1,454 @@
+/// Snapshots: one pane's persist, the periodic and final passes, and health.
+namespace amber.manager
+
+/// One independent part of a pane's persist. `NotApplicable` is never a
+/// failure; `Unchanged` is a verified no-op.
+@derive(Eq)
+pub enum ComponentOutcome {
+    Saved
+    Unchanged
+    NotApplicable
+    Failed { message: str }
+}
+
+/// A pane counts as captured only when NO part failed: a partial capture must
+/// never read as `SnapshotOk`, and blocks automatic suspension.
+pub struct PersistOutcome {
+    pub metadata: ComponentOutcome
+    pub recording: ComponentOutcome
+    pub history: ComponentOutcome
+}
+
+fn add_failure(mut parts: Vec<str>, part: str, outcome: ComponentOutcome) {
+    if outcome is .Failed { message } {
+        parts.push("$part: $message")
+    }
+}
+
+fn PersistOutcome.error(o: PersistOutcome) -> Option<str> {
+    let parts: Vec<str> = []
+    add_failure(mut parts, "metadata", o.metadata)
+    add_failure(mut parts, "recording", o.recording)
+    add_failure(mut parts, "history", o.history)
+    if parts.is_empty() {
+        return .None
+    }
+    let all: str = ""
+    for i in 0..parts.len() {
+        if i > 0 {
+            all.push("; ")
+        }
+        all.push(parts[i])
+    }
+    .Some(all)
+}
+
+fn PersistOutcome.is_success(o: PersistOutcome) -> bool {
+    o.error().is_none()
+}
+
+/// Upgrade at once when the agent is seen; downgrade only after `threshold`
+/// consecutive absences, so one transient miss cannot drop a live pane.
+fn decide_resume(current: bool, detected: bool, streak: u32, threshold: u32) -> (bool, u32) {
+    if detected {
+        (true, 0u32)
+    } else if !current {
+        (false, 0u32)
+    } else {
+        let next: u32 = streak.saturating_add(1)
+        if next >= threshold { (false, 0u32) } else { (true, next) }
+    }
+}
+
+/// A DIFFERENT primary agent is a real switch and clears the flag at once;
+/// hysteresis covers absence only.
+fn update_resume_flag(streaks: std.sync.Mutex<Map<str, u32>>, name: str, current: bool, primary: Option<str>, agent: str) -> bool {
+    let detected: bool = false
+    if primary is .Some(found) {
+        if found != agent {
+            streaks.with { mut map => let _ = map.remove(name.clone()) }
+            return false
+        }
+        detected = true
+    }
+    streaks.with { mut map =>
+        let streak: u32 = map.lookup(name.clone()) ?? 0u32
+        let (flag, next) = decide_resume(current, detected, streak, CLAUDE_ABSENT_THRESHOLD)
+        if next == 0u32 {
+            let _ = map.remove(name.clone())
+        } else {
+            let _ = map.replace(name.clone(), next)
+        }
+        flag
+    }
+}
+
+pub fn SessionManager.snapshot(m: SessionManager) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.os.FdAtSys, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { amber.Error } {
+    m.maintenance.with { mut _g => m.snapshot_locked(false)? }
+}
+
+/// The last snapshot before a shutdown. It keeps the stored agent flags: the
+/// agents are already being killed, and re-detecting would drop a live pane.
+pub fn SessionManager.snapshot_final(m: SessionManager) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.os.FdAtSys, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { amber.Error } {
+    m.maintenance.with { mut _g => m.snapshot_locked(true)? }
+}
+
+fn retain_live<V>(mut map: Map<str, V>, live: Set<str>) {
+    map.retain { name, _ => live.contains(name.clone()) }
+}
+
+fn SessionManager.snapshot_locked(m: SessionManager, is_final: bool) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.os.FdAtSys, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { amber.Error } {
+    m.finish_pending_rename()?
+    // A cheap copy of the handles: the table is not held while writing, or
+    // every input frame would wait for the disk.
+    let live: Vec<Entry> = m.handles()
+    let names: Set<str> = Set.new()
+    let any_pid: bool = false
+    for i in 0..live.len_linear() {
+        let _ = names.insert(live[i].name.clone())
+        if std.sync.Shared.with(live[i].session, { p => p.pid().is_some() }) {
+            any_pid = true
+        }
+    }
+    m.claude_absent.with { mut map => retain_live(mut map, names) }
+    m.muse_absent.with { mut map => retain_live(mut map, names) }
+    m.codex_absent.with { mut map => retain_live(mut map, names) }
+    m.persisted_scrollback.with { mut map => retain_live(mut map, names) }
+    m.last_snapshot.with { mut map => retain_live(mut map, names) }
+    m.component_snapshot.with { mut map => retain_live(mut map, names) }
+    // One process table for the whole pass; none for a final one.
+    let table: Vec<amber.procinfo.ProcEntry> = if is_final || !any_pid { [] } else { amber.procinfo.process_table_lite() }
+    // One pane's failure must not starve the rest.
+    let failures: Vec<str> = []
+    for i in 0..live.len_linear() {
+        let outcome: PersistOutcome = std.sync.Shared.with(live[i].session, { p => m.persist_one(live[i].name, p, is_final, table.view_of()) })
+        m.record_persist_outcome(live[i].name, outcome)
+        if outcome.error() is .Some(error) {
+            let _ = m.snapshot_failures.fetch_add(1u64, .SeqCst)
+            std.sys.Stdio.eprintln("amber daemon: snapshot failed for ${live[i].name}: $error")
+            failures.push(live[i].name.clone())
+        } else {
+            let stamp: u64 = now()
+            m.last_snapshot.with { mut map => let _ = map.replace(live[i].name.clone(), stamp) }
+        }
+    }
+    release_entries(move live)
+    m.last_pass_failed.with { mut last => last = failures.clone() }
+    m.write_snapshot_health()
+    if !failures.is_empty() {
+        let list: str = ""
+        for i in 0..failures.len() {
+            if i > 0 {
+                list.push(", ")
+            }
+            list.push(failures[i])
+        }
+        fail amber.Error { message: "snapshot failed for ${failures.len()} session(s): $list" }
+    }
+}
+
+/// Each saved part stamps its own clock; the error mirrors whether any part is
+/// failing now.
+fn SessionManager.record_persist_outcome(m: SessionManager, name: str, outcome: PersistOutcome) needs { std.sys.Clock } {
+    let stamp: u64 = now()
+    m.component_snapshot.with { mut components =>
+        let entry: amber.state.SessionComponentHealth = components.get_cloned(name.clone()) ?? amber.state.SessionComponentHealth { error: .None }
+        if outcome.metadata == .Saved {
+            entry.metadata = stamp
+        }
+        if outcome.history == .Saved {
+            entry.history = stamp
+        }
+        if outcome.recording == .Saved {
+            entry.recording = stamp
+        }
+        entry.error = outcome.error()
+        let _ = components.replace(name.clone(), move entry)
+    }
+}
+
+/// History stands alone; metadata and recording share one read of the stored
+/// record. A failure in one part never skips the others.
+fn SessionManager.persist_one(m: SessionManager, name: str, p: amber.pty.PtySession, is_final: bool, table: [amber.procinfo.ProcEntry]) -> PersistOutcome needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Process } {
+    let written: Result<bool, amber.Error> = try m.persist_scrollback_if_changed(name, p)
+    let history: ComponentOutcome = match written {
+        .Ok(saved) => if saved { .Saved } else { .Unchanged },
+        .Err(error) => .Failed { message: error.message.clone() },
+    }
+    let read: Result<Option<amber.state.SessionMeta>, amber.Error> = try m.effective_meta_for(name, p.id())
+    // A live session with no record has lost required state. Writing a default
+    // over it would change what a reboot brings back.
+    let lost: str = match read {
+        .Ok(found) => match found {
+            .Some(meta) => {
+                let (metadata, scan_cwd) = m.persist_live_cwd(name, p, is_final, table, meta)
+                let recorded: Result<ComponentOutcome, amber.Error> = try m.persist_muse_recording(name, p, is_final, table, meta, scan_cwd)
+                let recording: ComponentOutcome = match recorded {
+                    .Ok(outcome) => outcome,
+                    .Err(error) => .Failed { message: error.message.clone() },
+                }
+                return PersistOutcome { metadata, recording, history }
+            }
+            .None => "no stored session metadata for $name",
+        },
+        .Err(error) => "could not read session metadata for $name: ${error}",
+    }
+    PersistOutcome { metadata: .Failed { message: lost.clone() }, recording: .Failed { message: lost.clone() }, history }
+}
+
+/// An agent pane in `shell-fallback` IS a plain shell.
+fn in_fallback(meta: amber.state.SessionMeta, p: amber.pty.PtySession) -> bool {
+    meta.kind.is_agent() && state_is(p.run_state(), "shell-fallback")
+}
+
+/// A shell's (or fallback pane's) live directory and hand-started-agent flags.
+/// Returns this pass's cwd too: the recording scan binds by it, so a `cd` plus
+/// a hand-started muse in one tick land together.
+fn SessionManager.persist_live_cwd(m: SessionManager, name: str, p: amber.pty.PtySession, is_final: bool, table: [amber.procinfo.ProcEntry], meta: amber.state.SessionMeta) -> (ComponentOutcome, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if meta.kind != .Shell && !in_fallback(meta, p) {
+        return (.NotApplicable, meta.cwd.clone())
+    }
+    let new_cwd: str = meta.cwd.clone()
+    if p.live_cwd() is .Some(dir) {
+        if path_is_dir(dir) {
+            new_cwd = dir.clone()
+        }
+    }
+    let claude: bool = meta.resume_as_claude
+    let muse: bool = meta.resume_as_muse
+    let codex: bool = meta.resume_as_codex
+    // A final snapshot keeps the stored flags: detection is unreliable then.
+    if !is_final {
+        let primary: Option<str> = p.primary_agent_in(table)
+        claude = update_resume_flag(m.claude_absent, name, meta.resume_as_claude, primary, "claude")
+        muse = update_resume_flag(m.muse_absent, name, meta.resume_as_muse, primary, "muse")
+        codex = update_resume_flag(m.codex_absent, name, meta.resume_as_codex, primary, "codex")
+    }
+    if new_cwd == meta.cwd && claude == meta.resume_as_claude && muse == meta.resume_as_muse && codex == meta.resume_as_codex {
+        return (.Unchanged, new_cwd)
+    }
+    let updated: amber.state.SessionMeta = meta.clone()
+    updated.cwd = new_cwd.clone()
+    updated.resume_as_claude = claude
+    updated.resume_as_muse = muse
+    updated.resume_as_codex = codex
+    updated.updated = now()
+    let written: Result<(), amber.Error> = try m.store.write_session(updated)
+    match written {
+        .Ok(_) => (.Saved, new_cwd),
+        .Err(error) => (.Failed { message: error.message.clone() }, new_cwd),
+    }
+}
+
+/// Muse has no hook, so its conversation id is found in its own store, bound by
+/// the CLI's pid and the pane's cwd.
+fn SessionManager.persist_muse_recording(
+    m: SessionManager,
+    name: str,
+    p: amber.pty.PtySession,
+    is_final: bool,
+    table: [amber.procinfo.ProcEntry],
+    meta: amber.state.SessionMeta,
+    scan_cwd: str,
+) -> ComponentOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } fails { amber.Error } {
+    if is_final {
+        return .NotApplicable
+    }
+    if meta.kind != .Shell && meta.kind != .Muse && !in_fallback(meta, p) {
+        return .NotApplicable
+    }
+    let pids: Vec<u32> = p.muse_descendant_pids(table)
+    if meta.kind != .Muse && pids.is_empty() {
+        return .NotApplicable
+    }
+    // `?` on purpose: an unreadable recording must not be overwritten with
+    // whatever the scan finds. Only the muse tag proves a recording names a
+    // muse conversation; a claude id is a UUID too.
+    if m.store.read_claude(name)? is .Some(recording) {
+        if recording.agent_kind == .Some(.Muse) && amber.muse.is_session_id(recording.session_id) {
+            return .Unchanged
+        }
+    }
+    if pids.is_empty() {
+        return .NotApplicable
+    }
+    match amber.muse.find_session_for_pids(scan_cwd, pids.view_of()) {
+        .Some(found) => {
+            amber.muse.record_session(m.store, name, found)?
+            .Saved
+        }
+        // No entry for this pane yet; tried again next tick.
+        .None => .NotApplicable,
+    }
+}
+
+/// "Unchanged" may skip the rewrite only if the file that stamp describes still
+/// exists: one deleted meanwhile must be written again.
+fn SessionManager.capture_history_rechecking(m: SessionManager, name: str, p: amber.pty.PtySession, saved: Option<amber.ring.HistoryStamp>) -> Option<(amber.ring.HistoryStamp, Vec<u8>)> needs { std.sys.Fs } {
+    let captured: Option<(amber.ring.HistoryStamp, Vec<u8>)> = p.capture_history(saved)
+    if captured.is_some() {
+        return captured
+    }
+    if m.store.scrollback_exists(name) { .None } else { p.capture_history(.None) }
+}
+
+/// Write the scrollback unless the file already holds this ring's bytes up to
+/// its counter. The stamp (ring epoch and byte counter) is read with the bytes,
+/// recorded only after a durable write and only while `name` is still this
+/// pane. The stamp lock is never held across the disk or the table.
+fn SessionManager.persist_scrollback_if_changed(m: SessionManager, name: str, p: amber.pty.PtySession) -> bool needs { std.sys.Fs, std.sys.Process } fails { amber.Error } {
+    let stamped: Option<amber.ring.HistoryStamp> = m.persisted_scrollback.with { mut map => map.lookup(name.clone()) }
+    let saved: Option<amber.ring.HistoryStamp> = if m.store.scrollback_exists(name) { stamped } else { .None }
+    let .Some(captured) = m.capture_history_rechecking(name, p, saved) else { return false }
+    let stamp: amber.ring.HistoryStamp = captured.0
+    m.store.write_scrollback(name, captured.1.view_of())?
+    let current: bool = m.holds(name, p.id())
+    m.persisted_scrollback.with { mut map =>
+        if current {
+            let _ = map.replace(name.clone(), stamp)
+        } else {
+            let _ = map.remove(name.clone())
+        }
+    }
+    true
+}
+
+/// Current snapshot health, counts read live so that a failed health write
+/// shows even though the file could not record it.
+pub fn SessionManager.snapshot_health(m: SessionManager) -> amber.state.SnapshotHealth needs { std.sys.Clock } {
+    let sessions: Map<str, u64> = m.last_snapshot.with { mut map => map.clone() }
+    let components: Map<str, amber.state.SessionComponentHealth> = m.component_snapshot.with { mut map => map.clone() }
+    let failed: Vec<str> = m.last_pass_failed.with { mut last => last.clone() }
+    amber.state.SnapshotHealth {
+        updated: now(),
+        failures: m.snapshot_failures.load(.SeqCst),
+        sessions,
+        components,
+        health_write_failures: m.health_write_failures.load(.SeqCst),
+        last_pass_failed_sessions: failed,
+    }
+}
+
+/// Best effort: advisory proof, so its failure never fails the snapshot, but it
+/// is counted and logged.
+fn SessionManager.write_snapshot_health(m: SessionManager) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let written: Result<(), amber.Error> = try m.store.write_snapshot_health(m.snapshot_health())
+    if written is .Err(error) {
+        let _ = m.health_write_failures.fetch_add(1u64, .SeqCst)
+        std.sys.Stdio.eprintln("amber daemon: could not write snapshot health (advisory only; on-disk health is stale): ${error}")
+    }
+}
+
+// ---- Event-driven capture ----
+
+/// Capture ONE session now: after a hook or a phase change. The incarnation is
+/// anchored at enrollment, so a rotation or replacement that lands later is
+/// never acknowledged by this capture.
+pub fn SessionManager.snapshot_session(m: SessionManager, name: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.os.FdAtSys, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { amber.Error } {
+    let session: std.sync.Shared<amber.pty.PtySession> = m.require(name)?
+    let (id, incarnation) = std.sync.Shared.with(session, { p => (p.id(), p.scrollback_epoch()) })
+    release_handle(move session)
+    let payload = amber.capture_queue.CapturePayload { name: name.clone(), session_id: id, incarnation }
+    let enrolled: amber.capture_queue.Enroll = m.capture_queue.enroll("$name\n$incarnation", incarnation, move payload)?
+    let (leading, handle) = enrolled.parts()
+    if move leading is .Some(batch) {
+        m.lead_batch(move batch)
+    }
+    let result: Result<str, str> = m.await_capture(move handle)
+    if result is .Err(error) {
+        fail amber.Error { message: error.clone() }
+    }
+}
+
+/// Wait without any lock; lead the next batch if leadership comes here.
+fn SessionManager.await_capture(m: SessionManager, move handle: amber.capture_queue.WaitHandle) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.os.FdAtSys, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let answer: Result<str, str> = .Err("capture leader did not resolve this request")
+    loop {
+        let (leading, done) = handle.wait(m.capture_queue).parts()
+        if move leading is .Some(batch) {
+            m.lead_batch(move batch)
+        }
+        if done is .Some(result) {
+            answer = result.clone()
+            break
+        }
+    }
+    handle.release()
+    answer
+}
+
+/// One batch under `maintenance`, as the periodic and final passes are, so a
+/// batch never runs beside them.
+fn SessionManager.lead_batch(m: SessionManager, move batch: amber.capture_queue.Batch) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.os.FdAtSys, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let waiting: Vec<amber.capture_queue.Batch> = Vec.new_linear()
+    waiting.push_linear(move batch)
+    m.maintenance.with { mut _g =>
+        waiting.drain_with { move b =>
+            let items: Vec<amber.capture_queue.CapturedItem> = b.collect_window(m.capture_queue, amber.capture_queue.MAX_BATCH_COLLECT_MS)
+            let results: Map<u64, Result<str, str>> = m.execute_capture_batch(items.view_of())
+            b.finish(m.capture_queue, results)
+        }
+    }
+}
+
+fn answer_all(items: [amber.capture_queue.CapturedItem], answers: Map<str, Result<str, str>>, missing: str) -> Map<u64, Result<str, str>> {
+    let results: Map<u64, Result<str, str>> = Map.new()
+    for i in 0..items.len() {
+        let answer: Result<str, str> = answers.lookup(items[i].distinct.clone()) ?? .Err(missing.clone())
+        let _ = results.replace(items[i].key.generation, move answer)
+    }
+    results
+}
+
+/// `maintenance` is held. One rename recovery, one process table, one persist
+/// per distinct pane (duplicate waiters share it, and its single absence
+/// observation), one health write.
+fn SessionManager.execute_capture_batch(m: SessionManager, items: [amber.capture_queue.CapturedItem]) -> Map<u64, Result<str, str>> needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.os.FdAtSys, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let answers: Map<str, Result<str, str>> = Map.new()
+    let recovered: Result<(), amber.Error> = try m.finish_pending_rename()
+    if recovered is .Err(error) {
+        // Nothing is captured while rename recovery is incomplete.
+        return answer_all(items, answers, error.message)
+    }
+    let live: Vec<Entry> = m.handles()
+    let table: Vec<amber.procinfo.ProcEntry> = amber.procinfo.process_table_lite()
+    let attempted: bool = false
+    let seen: Set<str> = Set.new()
+    for i in 0..items.len() {
+        if !seen.insert(items[i].distinct.clone()) {
+            continue
+        }
+        let name: str = items[i].payload.name.clone()
+        let result: Result<str, str> = .Err("session $name changed incarnation before capture")
+        for at in 0..live.len_linear() {
+            if live[at].name != name {
+                continue
+            }
+            let outcome: Option<PersistOutcome> = std.sync.Shared.with(live[at].session, { p =>
+                if p.id() == items[i].payload.session_id && p.scrollback_epoch() == items[i].payload.incarnation {
+                    .Some(m.persist_one(name, p, false, table.view_of()))
+                } else {
+                    .None
+                }
+            })
+            if outcome is .Some(done) {
+                attempted = true
+                m.record_persist_outcome(name, done)
+                if done.error() is .Some(error) {
+                    let _ = m.snapshot_failures.fetch_add(1u64, .SeqCst)
+                    result = .Err(error.clone())
+                } else {
+                    let stamp: u64 = now()
+                    m.last_snapshot.with { mut map => let _ = map.replace(name.clone(), stamp) }
+                    result = .Ok("")
+                }
+            }
+        }
+        let _ = answers.replace(items[i].distinct.clone(), move result)
+    }
+    release_entries(move live)
+    if attempted {
+        m.write_snapshot_health()
+    }
+    answer_all(items, answers, "capture leader did not resolve this request")
+}

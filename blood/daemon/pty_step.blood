@@ -1,0 +1,344 @@
+//! One pane's work in a turn of the `pty` thread.
+namespace amber.pty
+
+const EAGAIN: i32 = 11
+const EINTR: i32 = 4
+
+/// Set what the master is watched for. One that may not be read now is taken
+/// out, or level-triggered readiness would spin.
+fn interest(mut p: Pane, mut poller: std.sys.Poller, now: u64) needs { std.sys.Poll, std.os.Libc } {
+    let reading: bool = !p.eof && may_read(p) && (p.retry_at == 0 || now >= p.retry_at)
+    let writing: bool = !p.eof && std.sync.Shared.with(p.session, { s => s.input.with { q => q.wants_write() } })
+    let want: u32 = (if reading { 1u32 } else { 0u32 }) + (if writing { 2u32 } else { 0u32 })
+    if want == p.watched {
+        return
+    }
+    if want == 0 {
+        unwatch(mut poller, p.fd)
+        p.watched = 0
+    } else if watch(mut poller, p.fd, p.id.saturating_mul(2), want, p.watched == 0) {
+        p.watched = want
+    }
+}
+
+/// A pane whose subscribers are all full still reads into its next batch, up
+/// to one batch's size, as Rust's reader thread does: output that is waiting is
+/// stamped, so the guardian does not take the pane for idle. Then it stops and
+/// the child blocks.
+fn may_read(p: Pane) -> bool {
+    p.held.is_empty_linear() || p.batch.len() < BATCH_MAX_BYTES
+}
+
+/// One `read`, with the last-output stamp made under `transition`, so the
+/// guardian sees either the stamp or the unread bytes. `.None` if the lock is
+/// busy.
+fn read_once(p: Pane, mut scratch: Vec<u8>, now: u64) -> Option<Result<i64, std.os.Errno>> needs { std.os.Libc } {
+    let fd: i32 = p.fd
+    std.sync.Shared.with(p.session, { s => s.transition.try_with { _t => {
+        let got: Result<i64, std.os.Errno> = try std.os.Libc.read(fd, mut scratch)
+        if got is .Ok(n) {
+            if n > 0 {
+                s.last_output_ms.store(std.num.max(now, 1), std.sync.Ordering.SeqCst)
+            }
+        }
+        got
+    } } })
+}
+
+/// Take a turn's share of the output into the batch.
+fn read_output(mut p: Pane, mut scratch: Vec<u8>, now: u64) needs { std.os.Libc } {
+    let taken: u64 = 0
+    while !p.eof && may_read(p) && taken < TURN_BYTES {
+        let .Some(got) = read_once(p, mut scratch, now) else {
+            p.retry_at = now.saturating_add(STALL_POLL)
+            return
+        }
+        p.retry_at = 0
+        match got {
+            .Ok(n) => {
+                if n <= 0 {
+                    p.eof = true
+                } else {
+                    let count: u64 = std.num.min(n.to_u64(), scratch.len())
+                    take(mut p, scratch.slice(0, count), now)
+                    taken += count
+                }
+            },
+            .Err(e) => {
+                if e.code == EAGAIN {
+                    return
+                }
+                // EIO: the last holder of the terminal is gone.
+                if e.code != EINTR {
+                    p.eof = true
+                }
+            },
+        }
+    }
+}
+
+/// The window of a batch, by how long the pane was quiet before it.
+fn batch_window_for_idle(idle_ms: u64) -> u64 {
+    if idle_ms >= IDLE_FLUSH_THRESHOLD_MS { QUIET_BATCH_WINDOW } else { BATCH_WINDOW }
+}
+
+fn quiet_batch_wants_bulk_window(quiet: bool, len: u64) -> bool {
+    quiet && len > QUIET_FLUSH_MAX_BYTES
+}
+
+/// Bytes of a pane, on their way out. The first of a batch open its window:
+/// short after a quiet time, so a keystroke's echo is not held back.
+fn take(mut p: Pane, move chunk: Vec<u8>, now: u64) {
+    if p.batch.is_empty() {
+        let idle: u64 = now.saturating_sub(p.last_flush)
+        p.quiet = idle >= IDLE_FLUSH_THRESHOLD_MS
+        p.batch_start = now
+        p.deadline = now.saturating_add(batch_window_for_idle(idle))
+        p.batch = chunk
+    } else {
+        p.batch.append_copy(chunk)
+    }
+    if quiet_batch_wants_bulk_window(p.quiet, p.batch.len()) {
+        p.deadline = p.batch_start.saturating_add(BATCH_WINDOW)
+    }
+    if p.batch.len() >= BATCH_MAX_BYTES && p.held.is_empty_linear() {
+        flush(mut p, now)
+    }
+}
+
+/// Push the batch to the ring and hand it to every subscriber. All three locks
+/// together, in `subscribe_from`'s order, so no subscriber gets a byte twice.
+fn flush(mut p: Pane, now: u64) {
+    p.deadline = 0
+    if p.batch.is_empty() {
+        return
+    }
+    let chunk: Vec<u8> = std.mem.replace(mut p.batch, [])
+    let held: Vec<Held> = Vec.new_linear()
+    let accepted: bool = std.sync.Shared.with(p.session, { s => s.ring.with { r => {
+        r.push(chunk.view_of())
+        s.modes.with { m => m.feed(chunk.view_of()) }
+        s.subs.with { subs => offer(mut subs, mut chunk, mut held) }
+    } } })
+    if !held.is_empty_linear() {
+        p.accepted_at = if accepted { now } else { 0 }
+    }
+    std.mem.replace(mut p.held, move held).drain_with { move h => release_held(move h) }
+    if p.held.is_empty_linear() {
+        flushed(mut p, now)
+    }
+}
+
+/// Try every subscriber once. A sole one gets the chunk itself, not a copy.
+/// Full ones go into `held`; true if anybody took it.
+fn offer(mut subs: Subscribers, mut chunk: Vec<u8>, mut held: Vec<Held>) -> bool {
+    let accepted: bool = false
+    let i: u64 = 0
+    while i < subs.list.len_linear() {
+        let payload: Vec<u8> = if i + 1 == subs.list.len_linear() { std.mem.replace(mut chunk, []) } else { chunk.clone() }
+        let sent: Result<(), std.sync.SendError<Vec<u8>>> = subs.list[i].sink.try_send(move payload)
+        match move sent {
+            .Ok(_) => {
+                accepted = true
+                i += 1
+            },
+            .Err(e) => match move e {
+                .Full { item } => {
+                    held.push_linear(Held { id: subs.list[i].id, sink: subs.list[i].sink.share(), chunk: item })
+                    i += 1
+                },
+                // The receiver is gone. Keep the order: the last one gets the
+                // chunk itself.
+                .Closed { item } => {
+                    chunk = item
+                    if subs.list.try_remove(i) is .Some(sub) {
+                        release_sub(move sub)
+                    }
+                },
+            },
+        }
+    }
+    accepted
+}
+
+/// Retry the held chunk. A subscriber still full `STALL_LIMIT_MS` after
+/// another took it is dropped; with nobody taking it, the pane waits: the
+/// child blocks and memory stays flat.
+fn deliver_held(mut p: Pane, now: u64) {
+    let i: u64 = 0
+    while i < p.held.len_linear() {
+        let .Some(h) = p.held.try_remove(i) else { break }
+        let Held { id, sink, chunk } = move h
+        let sent: Result<(), std.sync.SendError<Vec<u8>>> = sink.try_send(move chunk)
+        match move sent {
+            .Ok(_) => {
+                if p.accepted_at == 0 {
+                    p.accepted_at = now
+                }
+                std.sync.Sink.release(move sink)
+            },
+            .Err(e) => match move e {
+                .Full { item } => {
+                    put_back(mut p.held, i, Held { id: id, sink: sink, chunk: item })
+                    i += 1
+                },
+                .Closed { item } => {
+                    let _ = item
+                    std.sync.Sink.release(move sink)
+                    drop_subscriber(p, id)
+                },
+            },
+        }
+    }
+    if p.held.is_empty_linear() {
+        flushed(mut p, now)
+    } else if p.accepted_at != 0 && now.saturating_sub(p.accepted_at) >= STALL_LIMIT_MS {
+        loop {
+            let .Some(h) = p.held.try_pop() else { break }
+            drop_subscriber(p, h.id)
+            release_held(move h)
+        }
+        flushed(mut p, now)
+    }
+}
+
+/// Put back what was just taken from `at`; the order of the rest is kept.
+fn put_back(mut held: Vec<Held>, at: u64, move h: Held) {
+    held.push_linear(move h)
+    let i: u64 = held.len_linear() - 1
+    while i > at {
+        held.swap(i, i - 1)
+        i -= 1
+    }
+}
+
+fn drop_subscriber(p: Pane, id: u64) {
+    std.sync.Shared.with(p.session, { s => s.unsubscribe(id) })
+}
+
+/// A frame is out: note the time and tell the watchers, at most twice a second.
+/// `last_hook == 0` means never, so the first output is told at once.
+fn flushed(mut p: Pane, now: u64) {
+    p.accepted_at = 0
+    p.last_flush = now
+    if p.last_hook != 0 && now.saturating_sub(p.last_hook) < ACTIVITY_MIN_INTERVAL_MS {
+        return
+    }
+    p.last_hook = std.num.max(now, 1)
+    std.sync.Shared.with(p.session, { s => s.activity.with { slot => {
+        if slot.len_linear() > 0 {
+            let name: str = slot[0].name.clone()
+            std.sync.Shared.with(slot[0].watchers, { w => w.broadcast(.Activity { name: name.clone() }) })
+        }
+    } } })
+}
+
+/// Do what is due: retry delivery, close the batch, end the stream.
+fn advance(mut p: Pane, now: u64) {
+    if !p.held.is_empty_linear() {
+        deliver_held(mut p, now)
+    }
+    let drained: bool = p.exited_at != 0 && now >= p.exited_at.saturating_add(EXIT_OUTPUT_DRAIN_GRACE)
+    if p.held.is_empty_linear() && !p.batch.is_empty() && (p.eof || now >= p.deadline || drained && !p.ended) {
+        flush(mut p, now)
+    }
+    if p.retry_at != 0 && now >= p.retry_at {
+        p.retry_at = 0
+    }
+    // The child is gone and so is its output, or it has had its grace: close
+    // the subscribers' channels. A held chunk is still delivered.
+    let stream_over: bool = p.eof && p.batch.is_empty() && p.held.is_empty_linear()
+    if !p.ended && (stream_over || drained) {
+        p.ended = p.exited_at != 0
+        end_stream(p.session)
+        if p.ended {
+            std.sync.Shared.with(p.session, { s => s.torn_down.notify_all() })
+        }
+    }
+}
+
+/// Nobody may register a sender from now on, and the registered ones go.
+fn end_stream(session: std.sync.Shared<PtySession>) {
+    let old: Vec<Subscriber> = std.sync.Shared.with(session, { s => s.subs.with { subs => {
+        subs.done = true
+        std.mem.replace(mut subs.list, Vec.new_linear())
+    } } })
+    old.drain_with { move sub => release_sub(move sub) }
+}
+
+/// Write queued input until the kernel takes no more. The outcomes go out
+/// after the lock is left.
+fn write_input(mut p: Pane) needs { std.os.Libc } {
+    if p.eof {
+        return
+    }
+    let fd: i32 = p.fd
+    let done: Vec<amber.input_queue.Done> = std.sync.Shared.with(p.session, { s => s.input.with { q => {
+        let written: u64 = 0
+        while written < BATCH_MAX_BYTES {
+            let .Some(chunk) = q.next_chunk() else { break }
+            let sent: Result<i64, std.os.Errno> = try std.os.Libc.write(fd, chunk.view_of())
+            match sent {
+                .Ok(n) => {
+                    let count: u64 = if n > 0 { n.to_u64() } else { 0 }
+                    q.wrote(count)
+                    written += count
+                    if count < chunk.len() {
+                        break
+                    }
+                },
+                .Err(e) => {
+                    if e.code == EAGAIN {
+                        break
+                    }
+                    if e.code != EINTR {
+                        let text: str = e.message()
+                        q.fail_write("$text (os error ${e.code})")
+                        break
+                    }
+                },
+            }
+        }
+        q.take_done()
+    } } })
+    amber.input_queue.deliver(move done)
+}
+
+/// The child is gone: one last try at the frame being written, then the queue
+/// ends and reports what it could not deliver.
+fn PtySession.fail_input(s: PtySession, error: str) {
+    let (counts, done) = s.input.with { q => (q.abort(error), q.take_done()) }
+    amber.input_queue.deliver(move done)
+    let _ = counts
+}
+
+/// Collect the exit status, if the child has ended.
+fn reap(mut p: Pane, mut poller: std.sys.Poller, now: u64) needs { std.sys.Poll, std.sys.Stdio, std.os.Libc, pty.PtySys } {
+    if p.exited_at != 0 {
+        return
+    }
+    let .Some(status) = p.child.try_wait() else { return }
+    let code: u32 = match status {
+        .Exited(c) => c,
+        // As portable-pty reports a death by signal.
+        .Signaled(_) => 1,
+        .Unknown => 1,
+    }
+    p.exited_at = std.num.max(now, 1)
+    if p.pidfd >= 0 {
+        unwatch(mut poller, p.pidfd)
+    }
+    // Queued input must not linger against a dead pane. What the kernel still
+    // takes of the frame in flight counts as written.
+    let (frames, bytes) = std.sync.Shared.with(p.session, { s => {
+        s.exit.store(code.to_u64() + 1, std.sync.Ordering.SeqCst)
+        let (counts, done) = s.input.with { q => (q.close(), q.take_done()) }
+        amber.input_queue.deliver(move done)
+        counts
+    } })
+    write_input(mut p)
+    std.sync.Shared.with(p.session, { s => s.fail_input("the child has exited") })
+    if bytes > 0 {
+        std.sys.Stdio.eprintln("amber: child exited with $bytes queued input bytes cancelled ($frames frames)")
+    }
+}

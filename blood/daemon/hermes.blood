@@ -1,0 +1,183 @@
+//! Hermes Agent supervision helpers: build resume/fresh argv and install the
+//! global plugin that records Hermes session ids. The supervisor loop lives in
+//! `supervisor`; `select_hermes_start` (supervisor.rs:668) is here because it
+//! needs nothing but this module.
+//!
+//! The Windows branch of `resolve_hermes` (hermes.rs:68-71) is deferred.
+namespace amber.hermes
+
+/// How to start Hermes: reopen a recorded conversation, or begin a new one.
+@derive(std.Eq)
+pub enum HermesStart {
+    Resume { id: str }
+    Fresh
+}
+
+pub const PLUGIN_NAME: str = "amber-session-hook"
+
+priv const PLUGIN_MANIFEST: str = r#"name: amber-session-hook
+version: 1.0.0
+description: Records Hermes CLI session ids for Amber pane recovery.
+provides_hooks:
+  - on_session_start
+  - on_session_reset
+"#
+
+priv const PLUGIN_INIT: str = r#"# Amber-owned Hermes plugin. Records only sessions running in an Amber pane.
+import json
+import os
+import subprocess
+import threading
+
+def _record(session_id, platform, **_kwargs):
+    if platform not in ("cli", "tui") or not os.environ.get("AMBER_SESSION"):
+        return
+    payload = json.dumps({"session_id": session_id, "cwd": os.getcwd()}).encode()
+    binary = os.environ.get("AMBER_BIN", "amber")
+    def write_record():
+        try:
+            subprocess.run([binary, "hook"], input=payload, stdin=subprocess.PIPE,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=2, check=False)
+        except Exception:
+            pass
+    threading.Thread(target=write_record, daemon=True).start()
+
+def register(ctx):
+    ctx.register_hook("on_session_start", _record)
+    ctx.register_hook("on_session_reset", _record)
+"#
+
+/// Build Hermes's argument vector (excluding program itself).
+pub fn hermes_argv(start: HermesStart) -> Vec<str> {
+    let argv: Vec<str> = ["--yolo"]
+    match start {
+        .Resume { id } => {
+            argv.push("--resume")
+            argv.push(id.clone())
+        }
+        .Fresh => {}
+    }
+    argv
+}
+
+/// A recorded id is resumed on the first attempt only.
+pub fn select_hermes_start(session_id: Option<str>, escalation: u32) -> HermesStart {
+    match session_id {
+        .Some(id) => {
+            if escalation == 0 && is_session_id(id) {
+                .Resume { id: id.clone() }
+            } else {
+                .Fresh
+            }
+        }
+        .None => .Fresh,
+    }
+}
+
+priv fn all_digits(s: str, from: u64, to: u64) -> bool {
+    for i in from..to {
+        if s.byte(i) < '0' || s.byte(i) > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// Hermes CLI/TUI session id: `YYYYMMDD_HHMMSS_<6-or-8-hex>`. Reject titles,
+/// prefixes, and `latest`: any could silently resume another detached pane.
+pub fn is_session_id(id: str) -> bool {
+    if id.len() != 22 && id.len() != 24 {
+        return false
+    }
+    if !all_digits(id, 0, 8) || id.byte(8) != '_' || !all_digits(id, 9, 15) || id.byte(15) != '_' {
+        return false
+    }
+    for i in 16..id.len() {
+        let b = id.byte(i)
+        let hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !hex {
+            return false
+        }
+    }
+    true
+}
+
+/// Resolve Hermes through user's login shell, never daemon's own PATH.
+pub fn resolve_hermes() -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    amber.claude.resolve_bin("hermes")
+}
+
+priv fn hermes_home() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("HERMES_HOME") is .Some(p) {
+        if !p.is_empty() {
+            return .Some(p.clone())
+        }
+    }
+    let .Some(home) = amber.platform.user_home() else { return .None }
+    .Some(std.path.join(home, ".hermes"))
+}
+
+/// Install recorder then enable it through Hermes CLI, never hand-merge user
+/// YAML. No time limit, as in the Rust build.
+pub fn ensure_global_hermes_plugin(hermes_bin: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let .Some(home) = hermes_home() else { return }
+    ensure_plugin_in(home)
+    let command = std.sys.command(hermes_bin)
+    command.args = ["plugins", "enable", PLUGIN_NAME.clone()]
+    command.stdout = .Null
+    command.stderr = .Null
+    try {
+        let output = std.sys.Process.run_status(command)?
+        match output.status {
+            .Code { code } => {
+                if code != 0 {
+                    std.sys.Stdio.eprintln("amber: Hermes plugin enable exited exit status: $code")
+                }
+            }
+            .Signal { number } => std.sys.Stdio.eprintln("amber: Hermes plugin enable exited signal: $number"),
+            .Unknown => std.sys.Stdio.eprintln("amber: Hermes plugin enable exited unknown exit status"),
+        }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let error = std.sys.IoError { kind, path }
+            std.sys.Stdio.eprintln("amber: failed to enable Hermes plugin: ${error}")
+        }
+    }
+}
+
+/// Testable installer core. Only Amber-owned files are changed.
+pub fn ensure_plugin_in(home: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let dir = std.path.join(std.path.join(home, "plugins"), PLUGIN_NAME)
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let error = std.sys.IoError { kind, path }
+            std.sys.Stdio.eprintln("amber: failed to create Hermes plugin dir $dir: ${error}")
+            return
+        }
+    }
+    write_plugin_file(std.path.join(dir, "plugin.yaml"), PLUGIN_MANIFEST)
+    write_plugin_file(std.path.join(dir, "__init__.py"), PLUGIN_INIT)
+}
+
+priv fn write_plugin_file(path: str, contents: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let current: bool = try {
+        std.sys.Fs.read_text(path)? == contents
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+    }
+    if current {
+        return
+    }
+    try {
+        amber.platform.write_file(path, contents)?
+    } catch {
+        std.sys.IoError { kind, path: at } => {
+            let error = std.sys.IoError { kind, path: at }
+            std.sys.Stdio.eprintln("amber: failed to write Hermes plugin $path: ${error}")
+        }
+    }
+}

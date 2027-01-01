@@ -1,0 +1,269 @@
+namespace amber.manager
+
+/// "name:slot" for every session in the live table, by name.
+fn slots(m: SessionManager) -> Vec<str> needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let infos: Vec<amber.proto.SessionInfo> = infos_of(m)
+    let rows: Vec<str> = []
+    for i in 0..infos.len() {
+        rows.push("${infos[i].name}:${infos[i].slot}")
+    }
+    move rows
+}
+
+fn used(values: [u32]) -> Set<u32> {
+    let set: Set<u32> = Set.new()
+    for i in 0..values.len() {
+        let _ = set.insert(values[i])
+    }
+    move set
+}
+
+test "alloc_slot_takes_the_lowest_free_number" {
+    assert alloc_slot(used([])) == 1
+    assert alloc_slot(used([1, 2, 4])) == 3
+    assert alloc_slot(used([1, 2, 3])) == 4
+    assert alloc_slot(used([2, 3])) == 1
+}
+
+test "slots_are_stable_across_another_sessions_death" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        for n in ["a", "b", "c"] {
+            assert m.make(n, "/tmp", .Shell)
+        }
+        assert slots(m) == ["a:1", "b:2", "c:3"]
+        assert removed(m, "b")
+        assert slots(m) == ["a:1", "c:3"]
+        assert m.make("d", "/tmp", .Shell)
+        assert slots(m) == ["a:1", "c:3", "d:2"]
+        m.close()
+        rig.finish()
+    }
+}
+
+test "killing_an_already_exited_shell_is_idempotent" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.attach(open_manager(rig.dir())).with_test_shell("/bin/sh")
+        assert m.make("exited", "/tmp", .Shell)
+        assert m.send("exited", "exit\n")
+        m.await_dead("exited", 10_000)
+        m.on_pane("exited", { p =>
+            let killed: Result<(), amber.Error> = try p.kill()
+            assert killed is .Ok(_)
+        })
+        m.close()
+        rig.finish()
+    }
+}
+
+test "a_dead_but_unreaped_session_keeps_its_slot_reserved" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        assert m.make("dies", "/tmp", .Shell)
+        assert m.make("lives", "/tmp", .Shell)
+        kill_and_wait(m, "dies")
+        assert m.make("fresh", "/tmp", .Shell)
+        assert slots(m) == ["dies:1", "fresh:3", "lives:2"]
+        assert reap(m) == ["dies"]
+        assert m.make("after", "/tmp", .Shell)
+        assert slots(m) == ["after:1", "fresh:3", "lives:2"]
+        for name in ["lives", "fresh", "after"] {
+            assert removed(m, name)
+        }
+        m.close()
+        rig.finish()
+    }
+}
+
+test "rename_carries_the_slot_across_unchanged" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        assert m.make("amber-1-1-0-a", "/tmp", .Shell)
+        assert m.make("amber-1-1-1-b", "/tmp", .Shell)
+        let .Some(info) = rename(m, "amber-1-1-1-b", "amber-1-2-0-b") else {
+            assert false
+        }
+        assert info.slot == 2
+        assert slots(m) == ["amber-1-1-0-a:1", "amber-1-2-0-b:2"]
+        m.close()
+        rig.finish()
+    }
+}
+
+fn titled(m: SessionManager, name: str, title: str) needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, amber.host.Native, amber.cgroup.Sys } {
+    let made: Result<std.sync.Shared<amber.pty.PtySession>, amber.Error> = try m.create_with_title(name, "/tmp", .Shell, .Some(title.clone()))
+    match move made {
+        .Ok(session) => amber.pty.PtySession.release(move session),
+        .Err(_) => assert false
+    }
+}
+
+fn retitle(m: SessionManager, name: str, title: str) -> amber.proto.SessionInfo needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio } {
+    let done: Result<amber.proto.SessionInfo, amber.Error> = try m.set_title(name, .Some(title.clone()))
+    match move done {
+        .Ok(info) => move info,
+        .Err(_) => { assert false }
+    }
+}
+
+test "friendly_title_is_persisted_and_survives_identity_rename" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        let from: str = "amber-1-1-0-title"
+        let to: str = "amber-1-2-0-title"
+        titled(m, from, "  Build monitor  ")
+        let created: u64 = infos_of(m)[0].updated
+        assert infos_of(m)[0].title == .Some("Build monitor")
+        let updated: amber.proto.SessionInfo = retitle(m, from, "Tests")
+        assert updated.updated == created
+        assert updated.title == .Some("Tests")
+        assert m.meta_named(from).title == .Some("Tests")
+        let .Some(renamed) = rename(m, from, to) else {
+            assert false
+        }
+        assert renamed.title == .Some("Tests")
+        assert m.meta_named(to).title == .Some("Tests")
+        assert retitle(m, to, "  ").title == .None
+        assert m.meta_named(to).title == .None
+        assert removed(m, to)
+        m.close()
+        rig.finish()
+    }
+}
+
+test "friendly_title_survives_restart_and_identity_rename" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let first: SessionManager = rig.quiet()
+        titled(first, "amber-1-1-0-persistent-title", "Build monitor")
+        assert snap(first) == .None
+        first.close()
+        let second: SessionManager = rig.quiet()
+        assert restored(second)
+        assert infos_of(second)[0].title == .Some("Build monitor")
+        assert rename(second, "amber-1-1-0-persistent-title", "amber-1-2-0-persistent-title").is_some()
+        assert snap(second) == .None
+        second.close()
+        let m: SessionManager = rig.quiet()
+        assert restored(m)
+        let info: Vec<amber.proto.SessionInfo> = infos_of(m)
+        assert info[0].name == "amber-1-2-0-persistent-title"
+        assert info[0].title == .Some("Build monitor")
+        assert removed(m, "amber-1-2-0-persistent-title")
+        m.close()
+        rig.finish()
+    }
+}
+
+fn checked_title(title: Option<str>) -> Result<Option<str>, str> {
+    let done: Result<Option<str>, amber.Error> = try SessionManager.validate_title(title)
+    match done {
+        .Ok(value) => .Ok(value.clone()),
+        .Err(error) => .Err("$error"),
+    }
+}
+
+fn repeated(piece: str, n: u64) -> str {
+    let out: str = ""
+    for i in 0..n {
+        out.push(piece)
+    }
+    move out
+}
+
+fn accepted_len(title: str) -> u64 {
+    match checked_title(.Some(title.clone())) {
+        .Ok(value) => match value {
+            .Some(text) => text.len(),
+            .None => 0,
+        },
+        .Err(_) => 0,
+    }
+}
+
+test "friendly_title_rejects_controls_and_absurd_lengths" {
+    assert checked_title(.None) == .Ok(.None)
+    assert checked_title(.Some(" \t ")) == .Ok(.None)
+    assert checked_title(.Some("\u{0085} Build \u{0085}")) == .Ok(.Some("Build"))
+    assert checked_title(.Some("\u{FEFF} Build \u{FEFF}")) == .Ok(.Some("\u{FEFF} Build \u{FEFF}"))
+    assert accepted_len(repeated("x", 120)) == 120
+    assert checked_title(.Some(repeated("x", 121))) is .Err(_)
+    assert accepted_len(repeated("é", 60)) == 120
+    assert checked_title(.Some(repeated("é", 61))) is .Err(_)
+    assert checked_title(.Some("line\nnext")) is .Err(_)
+    assert checked_title(.Some("bad\u{0085}title")) is .Err(_)
+}
+
+test "session_infos_never_emits_an_invalid_stored_friendly_title" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        let name: str = "amber-1-1-0-invalid-live-title"
+        assert m.make(name, "/tmp", .Shell)
+        let meta: amber.state.SessionMeta = m.meta_named(name)
+        meta.title = .Some("forged\nrow")
+        m.put_meta(meta)
+        assert infos_of(m)[0].title == .None
+        assert removed(m, name)
+        m.close()
+        rig.finish()
+    }
+}
+
+test "restore_clears_and_persists_an_invalid_friendly_title" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        let rows: Vec<(str, str, u32)> = [("amber-1-1-0-invalid-title", "forged\nrow", 1), ("amber-1-1-1-healthy-title", "Healthy", 2), ("amber-1-1-2-overflow-title", repeated("é", 61), 3)]
+        for i in 0..rows.len() {
+            let meta: amber.state.SessionMeta = base_meta(rows[i].0, "/tmp", .Shell, rows[i].2)
+            meta.title = .Some(rows[i].1.clone())
+            m.put_meta(meta)
+        }
+        assert restored(m)
+        let infos: Vec<amber.proto.SessionInfo> = infos_of(m)
+        assert infos.len() == 3
+        assert infos[0].title == .None
+        assert infos[1].title == .Some("Healthy")
+        assert infos[2].title == .None
+        assert m.meta_named(rows[0].0).title == .None
+        assert m.meta_named(rows[2].0).title == .None
+        for i in 0..rows.len() {
+            assert removed(m, rows[i].0)
+        }
+        m.close()
+        rig.finish()
+    }
+}
+
+test "restore_keeps_stored_slots_and_repairs_missing_or_duplicate_ones" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        m.put_meta(base_meta("keeps", "/tmp", .Shell, 7))
+        m.put_meta(base_meta("zero", "/tmp", .Shell, 0))
+        m.put_meta(base_meta("dupe", "/tmp", .Shell, 7))
+        assert restored(m)
+        // By-name order: dupe keeps 7, keeps is repaired to 1, zero takes 2.
+        assert slots(m) == ["dupe:7", "keeps:1", "zero:2"]
+        assert stored_slot(m, "keeps") == 1
+        assert stored_slot(m, "zero") == 2
+        m.close()
+        rig.finish()
+    }
+}
+
+test "create_rejects_absurdly_long_names" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        assert !m.make(repeated("x", 256), "/tmp", .Shell)
+        m.close()
+        rig.finish()
+    }
+}

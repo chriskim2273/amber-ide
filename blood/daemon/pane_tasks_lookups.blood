@@ -1,0 +1,281 @@
+namespace amber.pane_tasks
+
+/// How long a list waits for the scripts, folders and ports of its processes.
+pub const LOOKUP_TIME_NS: u64 = 1_000_000_000
+/// More are only needed when some of them are stuck.
+pub const MAX_LOOKUPS: u64 = 4
+
+/// What finds the script and folder of a process. `Stub` is for the tests: it
+/// counts, can take its time, and can hang on one process until `open` is set.
+pub enum Find {
+    Process
+    Stub { stuck: u32, open: std.sync.Shared<std.sync.Atomic<bool>>, looked: std.sync.Shared<std.sync.Atomic<u64>>, delay_ms: u64 }
+}
+
+fn Find.duplicate(f: Find) -> Find {
+    match f {
+        .Process => Find.Process,
+        .Stub { stuck, open, looked, delay_ms } => Find.Stub { stuck, open: open.share(), looked: looked.share(), delay_ms },
+    }
+}
+
+fn Find.details(f: Find, pid: u32) -> amber.proc_facts.Details needs { std.sys.Clock, std.os.Libc } {
+    match f {
+        .Process => amber.proc_facts.details(pid),
+        .Stub { stuck, open, looked, delay_ms } => {
+            let end = std.sys.Clock.now().saturating_add(10_000_000_000)
+            while pid == stuck && !std.sync.Shared.with(open, { o => o.load(std.sync.Ordering.SeqCst) }) && std.sys.Clock.now() < end {
+                std.time.sleep(std.time.millis(5i64))
+            }
+            std.time.sleep(std.time.millis(delay_ms.to_i64()))
+            std.sync.Shared.with(looked, { n =>
+                let _ = n.fetch_add(1, std.sync.Ordering.SeqCst)
+            })
+            amber.proc_facts.Details { script: .Some("found"), folder: .None }
+        }
+    }
+}
+
+struct Known {
+    script: Option<str>
+    folder: Option<str>
+    ports: Vec<u16>
+    at: u64
+}
+
+struct LookupState {
+    known: Map<str, Known>
+    /// With the time it started. One that is stuck stays here.
+    running: Map<str, u64>
+    threads: u64
+}
+
+/// Finds out what takes longer: script, folder and ports of a process. Shared by
+/// everyone who asks for the same list.
+pub struct Lookups {
+    priv find: Find
+    priv state: std.sync.Mutex<LookupState>
+}
+
+fn Lookups.new(move find: Find) -> Lookups {
+    let known: Map<str, Known> = Map.new()
+    let running: Map<str, u64> = Map.new()
+    Lookups {
+        find: move find,
+        state: std.sync.Mutex.new(LookupState { known: move known, running: move running, threads: 0 }),
+    }
+}
+
+fn Lookups.close(move l: Lookups) {
+    let Lookups { find, state } = move l
+    let _ = std.sync.Mutex.into_inner(move state)
+    match move find {
+        .Process => {}
+        .Stub { stuck, open, looked, delay_ms } => {
+            std.sync.Shared.release_atomic(move open)
+            std.sync.Shared.release_atomic(move looked)
+        }
+    }
+}
+
+@derive(Copy)
+struct ProcessId {
+    pid: u32
+    start_time: u64
+}
+
+fn ProcessId.key(id: ProcessId) -> str {
+    "${id.pid}:${id.start_time}"
+}
+
+/// Complete the processes in this report. What isn't found in time is left out,
+/// or as old as it is.
+fn Tasks.add_details(t: Tasks, mut report: amber.tasks.TasksReport, sampled_at: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Threads, std.os.Libc, std.os.FdAtSys, amber.host.Native } {
+    let ids: Vec<ProcessId> = []
+    for i in 0..report.panes.len() {
+        if report.panes[i].processes is .Some(list) {
+            for j in 0..list.len() {
+                ids.push(ProcessId { pid: list[j].pid, start_time: list[j].start_time })
+            }
+        }
+    }
+    join_finished(t.workers)
+    look_up(t.lookups, t.workers, ids.view_of(), sampled_at)
+    fill(t.lookups, mut report)
+}
+
+/// Put what is known about the processes into the report.
+fn fill(held: view std.sync.Shared<Lookups>, mut report: amber.tasks.TasksReport) needs { std.os.Libc } {
+    std.sync.Shared.with(held, { lookups =>
+        std.sync.Mutex.with(lookups.state, { mut state =>
+            for i in 0..report.panes.len() {
+                let processes: Option<Vec<amber.tasks.TaskProcess>> = std.mem.replace(mut report.panes[i].processes, .None)
+                if move processes is .Some(list) {
+                    for j in 0..list.len() {
+                        list[j].age_s = amber.proc_facts.age_seconds(list[j].start_time)
+                        let id = ProcessId { pid: list[j].pid, start_time: list[j].start_time }
+                        if state.known.get_view(id.key()) is .Some(found) {
+                            let (name, script) = name_and_script(list[j].name.clone(), found.script.clone())
+                            list[j].name = move name
+                            list[j].script = move script
+                            list[j].folder = found.folder.clone()
+                            list[j].ports = found.ports.clone()
+                        }
+                    }
+                    report.panes[i].processes = .Some(move list)
+                }
+            }
+        })
+    })
+}
+
+/// and its processes are never looked at again.
+fn join_finished(held: std.sync.Mutex<Vec<amber.host.Worker>>) needs { amber.host.Native } {
+    std.sync.Mutex.with(held, { mut workers =>
+        let waiting: Vec<amber.host.Worker> = Vec.new_linear()
+        std.mem.swap(mut workers, mut waiting)
+        Vec.drain_with(move waiting) { move worker =>
+            if amber.host.finished(worker) {
+                let _ = amber.host.join(move worker)
+            } else {
+                workers.push_linear(move worker)
+            }
+        }
+    })
+}
+
+/// Look at the processes nobody has looked at since `since`, and wait for it,
+/// but not for long.
+fn look_up(lookups: view std.sync.Shared<Lookups>, workers: std.sync.Mutex<Vec<amber.host.Worker>>, ids: [ProcessId], since: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Threads, std.os.Libc, amber.host.Native } {
+    std.sync.Shared.with(lookups, { l =>
+        let wanted: Vec<ProcessId> = []
+        std.sync.Mutex.with(l.state, { mut state =>
+            let asked: Set<str> = Set.new()
+            for i in 0..ids.len {
+                asked.insert(ids[i].key())
+            }
+            let keys: Vec<str> = state.known.keys()
+            for i in 0..keys.len() {
+                let fresh = if state.known.get_view(keys[i]) is .Some(k) { k.at >= since } else { false }
+                if !fresh && !state.running.contains(keys[i]) && !asked.contains(keys[i]) {
+                    let _ = state.known.remove(keys[i])
+                }
+            }
+            let listed: Set<str> = Set.new()
+            for i in 0..ids.len {
+                let key = ids[i].key()
+                let old = if state.known.get_view(key) is .Some(k) { k.at < since } else { true }
+                if !state.running.contains(key) && old && listed.insert(key.clone()) {
+                    wanted.push(ids[i])
+                }
+            }
+            if !wanted.is_empty() && state.threads < MAX_LOOKUPS {
+                let work = amber.host.Work.TaskLookup { args: LookupArgs { lookups: lookups.share(), ids: wanted.clone() } }
+                let spawned: Result<amber.host.Worker, amber.Error> = try amber.host.spawn("task-lookup", move work, [])
+                match move spawned {
+                    .Ok(worker) => {
+                        state.threads += 1
+                        let now = std.sys.Clock.now()
+                        for i in 0..wanted.len() {
+                            state.running.insert(wanted[i].key(), now)
+                        }
+                        std.sync.Mutex.with(workers, { mut held => held.push_linear(move worker) })
+                    }
+                    .Err(_) => {}
+                }
+            }
+        })
+        // Poll: std has no condition variable with a timeout.
+        let waiting = true
+        while waiting {
+            waiting = std.sync.Mutex.with(l.state, { mut state =>
+                let now = std.sys.Clock.now()
+                let some_left = false
+                for i in 0..ids.len {
+                    if state.running.lookup(ids[i].key()) is .Some(started) {
+                        if now.saturating_sub(started) < LOOKUP_TIME_NS {
+                            some_left = true
+                        }
+                    }
+                }
+                some_left
+            })
+            if waiting {
+                std.time.sleep(std.time.millis(2i64))
+            }
+        }
+    })
+}
+
+pub struct LookupArgs {
+    lookups: std.sync.Shared<Lookups>
+    ids: Vec<ProcessId>
+}
+
+pub fn lookup_main(move args: LookupArgs, scope: amber.host.Scope) -> u32 needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.os.FdAtSys } {
+    let LookupArgs { lookups, ids } = move args
+    std.sync.Shared.with(lookups, { l =>
+        let pids: Vec<u32> = []
+        for i in 0..ids.len() {
+            pids.push(ids[i].pid)
+        }
+        let ports: Map<u32, Vec<u16>> = amber.proc_facts.listening_ports(pids.view_of())
+        for i in 0..ids.len() {
+            let details = l.find.details(ids[i].pid)
+            let amber.proc_facts.Details { script, folder } = move details
+            let shown: Option<str> = .None
+            if move folder is .Some(path) {
+                shown = .Some(folder_text(path))
+            }
+            let own: Vec<u16> = ports.remove(ids[i].pid) ?? []
+            let key = ids[i].key()
+            std.sync.Mutex.with(l.state, { mut state =>
+                state.known.insert(key.clone(), Known { script: move script, folder: move shown, ports: move own, at: std.sys.Clock.now() })
+                let _ = state.running.remove(key)
+            })
+        }
+        std.sync.Mutex.with(l.state, { mut state =>
+            state.threads = state.threads.saturating_sub(1)
+        })
+    })
+    std.sync.Shared.release_with(move lookups, { move l => l.close() })
+    0u32
+}
+
+pub fn lookup_discard(move args: LookupArgs) {
+    let LookupArgs { lookups, ids } = move args
+    std.sync.Shared.release_with(move lookups, { move l => l.close() })
+}
+
+priv fn folder_text(path: std.path.OsPath) -> str {
+    let folder = amber.proc_facts.printable(path.to_str_lossy())
+    while folder.ends_with(" (deleted)") {
+        folder = folder[0..folder.len() - " (deleted)".len()].clone()
+    }
+    let count: u64 = 0
+    let end = folder.len()
+    for found in std.text.char_indices(folder) {
+        let (at, c) = found
+        if count == MAX_FOLDER_CHARS {
+            end = at
+            break
+        }
+        count += 1
+    }
+    folder[0..end].clone()
+}
+
+/// A script that is run directly has its own name, cut after 15 bytes.
+fn name_and_script(move name: str, move script: Option<str>) -> (str, Option<str>) {
+    let longest_name: u64 = 15
+    if move script is .Some(found) {
+        if found == name {
+            return (move found, .None)
+        }
+        if name.len() >= longest_name && found.starts_with(name) {
+            return (move found, .None)
+        }
+        return (move name, .Some(move found))
+    }
+    (move name, .None)
+}

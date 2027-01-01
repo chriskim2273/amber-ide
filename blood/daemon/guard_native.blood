@@ -1,0 +1,29 @@
+/// `guard_shim.c`. Stateless and thread-safe.
+namespace amber.memory_guard
+
+pub shareable extern service Guard {
+    /// A descriptor, or `-errno`.
+    fn pidfd_open(pid: u32) -> i32 = "amber_guard_pidfd_open"
+    /// 0, or `-errno`.
+    fn pidfd_signal(fd: i32, signal: i32) -> i32 = "amber_guard_pidfd_signal"
+    /// Bytes locked, or `-errno`. Locks the program and the caller's stack.
+    fn lock_memory() -> i64 = "amber_guard_lock_memory"
+}
+
+/// The user this daemon runs as. 0 where `/proc` doesn't say.
+pub fn current_uid() -> u32 needs { std.sys.Fs } {
+    let read: Result<std.Vec<u8>, std.sys.IoError> = try std.sys.Fs.read("/proc/self/status")
+    let .Ok(status) = read else { return 0 }
+    let text = status.view_of()
+    let at: u64 = 0
+    loop {
+        let .Some((start, end)) = amber.procinfo.next_line(text, mut at) else { return 0 }
+        let line = text[start..end]
+        if amber.procinfo.has_prefix(line, "Uid:") {
+            let rest = line[4..line.len]
+            let cursor: u64 = 0
+            let .Some((a, b)) = amber.procinfo.next_word(rest, mut cursor) else { return 0 }
+            return amber.procinfo.parse_u32(rest[a..b]) ?? 0
+        }
+    }
+}

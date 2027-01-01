@@ -1,0 +1,13 @@
+//! Killing a process tree from outside the `pty` thread (`amber run`).
+namespace amber.pty
+
+/// SIGKILL to `pid`'s process group, its session and every descendant. The
+/// table of processes is read before the first signal: killing the child first
+/// reparents its tree and erases the links. `pid` is the caller's own child and
+/// not yet collected; 0, 1 and this program's own ids are refused.
+pub fn kill_process_tree(pid: u32) needs { pty.PtySys } {
+    if pid <= 1 || pid > 2147483647 {
+        return
+    }
+    let _: i32 = pty.PtySys.kill_tree(pid.to_i64().to_i32(), 0)
+}

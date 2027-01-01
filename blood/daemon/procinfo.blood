@@ -1,0 +1,760 @@
+/// Process introspection: live cwd + ad-hoc-claude detection, over `/proc`, and
+/// the ancestor walk, which is pure. Every primitive degrades to `None`/empty on
+/// failure and never traps (matches the daemon's contract).
+///
+/// Linux only. Deferred: the macOS `libc` branches (procinfo.rs:420-606) and the
+/// empty fallbacks for other systems (procinfo.rs:608-641).
+///
+/// The scan runs several times a minute for every process of the machine, so it
+/// reads through raw descriptors into one buffer and allocates little.
+namespace amber.procinfo
+
+/// One process as seen by the OS process table.
+@derive(std.Eq)
+pub struct ProcEntry {
+    pub pid: u32
+    pub ppid: u32
+    /// argv0 / exec basename, e.g. "claude".
+    pub comm: str
+    /// Resident set size in KiB (0 if unreadable). Summed per session subtree
+    /// by [[subtree_rss_kb]] for the memory monitor.
+    pub rss_kb: u64
+}
+
+/// No entry: the end of a chain of siblings.
+const NONE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// A read-only index over one process-table snapshot: PID lookup plus
+/// parent-to-child edges, built ONCE and reused for every traversal of that
+/// snapshot.
+///
+/// Every traversal keeps these rules:
+/// - a self-parented entry (`pid == ppid`) is never its own child;
+/// - duplicate PIDs resolve last-entry-wins for point lookups, while walks
+///   dedupe by PID, so a recycled PID in a racy snapshot can neither loop nor
+///   double-count;
+/// - a missing root still yields its recorded children for descendant walks,
+///   but has no RSS, no parent, and no ancestors.
+pub struct ProcessIndex {
+    priv table: view [ProcEntry]
+    priv by_pid: Map<u32, u64>
+    /// The first child of each parent; `next` links the rest in table order.
+    priv first: Map<u32, u64>
+    priv next: Vec<u64>
+}
+
+/// Index `table` without modifying it. O(table).
+pub fn ProcessIndex.new(table: view [ProcEntry]) -> ProcessIndex from { table } {
+    let by_pid: Map<u32, u64> = Map.with_capacity(table.len)
+    let first: Map<u32, u64> = Map.with_capacity(table.len)
+    let next: Vec<u64> = Vec.filled(table.len, NONE)
+    loop (i: u64 = table.len) {
+        if i == 0 {
+            break
+        }
+        let at = i - 1
+        let pid = table[at].pid
+        let ppid = table[at].ppid
+        // Backwards, so the first entry seen for a pid must not win.
+        if !by_pid.contains(pid) {
+            by_pid.insert(pid, at)
+        }
+        if pid != ppid {
+            next[at] = first.lookup(ppid) ?? NONE
+            first.insert(ppid, at)
+        }
+        continue(at)
+    }
+    ProcessIndex { table, by_pid, first, next }
+}
+
+/// The position in the table of `pid` (last duplicate wins).
+fn ProcessIndex.at(x: ProcessIndex, pid: u32) -> Option<u64> {
+    x.by_pid.lookup(pid)
+}
+
+/// The entry for `pid` (last duplicate wins), or `None` when absent.
+pub fn ProcessIndex.get(x: ProcessIndex, pid: u32) -> Option<view ProcEntry> from { x } {
+    let .Some(i) = x.at(pid) else { return .None }
+    .Some(x.table[i])
+}
+
+/// Whether `pid` is present in the snapshot.
+pub fn ProcessIndex.contains(x: ProcessIndex, pid: u32) -> bool {
+    x.by_pid.contains(pid)
+}
+
+/// Number of distinct PIDs in the snapshot.
+pub fn ProcessIndex.len(x: ProcessIndex) -> u64 {
+    x.by_pid.len()
+}
+
+pub fn ProcessIndex.is_empty(x: ProcessIndex) -> bool {
+    x.by_pid.len() == 0
+}
+
+/// Direct-child PIDs of `pid`, in table order, duplicates removed (a recycled
+/// PID recorded twice keeps its first position).
+pub fn ProcessIndex.children_of(x: ProcessIndex, pid: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let seen: Set<u32> = Set.new()
+    loop (i: u64 = x.first.lookup(pid) ?? NONE) {
+        if i == NONE {
+            break
+        }
+        if seen.insert(x.table[i].pid) {
+            out.push(x.table[i].pid)
+        }
+        continue(x.next[i])
+    }
+    out
+}
+
+/// Recorded parent of `pid`, or `None` when `pid` is absent.
+pub fn ProcessIndex.parent_of(x: ProcessIndex, pid: u32) -> Option<u32> {
+    let .Some(i) = x.at(pid) else { return .None }
+    .Some(x.table[i].ppid)
+}
+
+/// Ancestors of `pid`, nearest first, following recorded `ppid` links while they
+/// stay in the snapshot. The last recorded parent is included once even when it
+/// has already vanished from the table; the walk stops there, at a self-parent,
+/// or when a PID repeats (malformed cycle). An absent `pid` has no ancestors.
+pub fn ProcessIndex.ancestors_of(x: ProcessIndex, pid: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let seen: Set<u32> = Set.new()
+    seen.insert(pid)
+    let current = pid
+    loop {
+        let .Some(parent) = x.parent_of(current) else { break }
+        if parent == current || !seen.insert(parent) {
+            break
+        }
+        out.push(parent)
+        current = parent
+    }
+    out
+}
+
+/// Every descendant of `root`, deepest-last, EXCLUDING `root`.
+pub fn ProcessIndex.descendants_of(x: ProcessIndex, root: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let seen: Set<u32> = Set.new()
+    seen.insert(root)
+    // `out` doubles as the queue.
+    let pid = root
+    let head: u64 = 0
+    loop {
+        let i = x.first.lookup(pid) ?? NONE
+        while i != NONE {
+            let child = x.table[i].pid
+            if seen.insert(child) {
+                out.push(child)
+            }
+            i = x.next[i]
+        }
+        if head >= out.len() {
+            break
+        }
+        pid = out[head]
+        head += 1
+    }
+    out
+}
+
+/// Total RSS (KiB) of `root` plus every descendant; 0 when `root` is absent.
+pub fn ProcessIndex.subtree_rss_kb(x: ProcessIndex, root: u32) -> u64 {
+    let .Some(at) = x.at(root) else { return 0 }
+    let total = x.table[at].rss_kb
+    for pid in x.descendants_of(root) {
+        if x.at(pid) is .Some(i) {
+            total = total.saturating_add(x.table[i].rss_kb)
+        }
+    }
+    total
+}
+
+/// Nearest named descendant of `root`. See [[nearest_named_descendant]].
+pub fn ProcessIndex.nearest_named_descendant(x: ProcessIndex, root: u32, names: [str]) -> Option<(u32, str)> {
+    x.nearest_matching_descendant(root) { comm =>
+        let found = false
+        for name in names {
+            if name == comm {
+                found = true
+            }
+        }
+        found
+    }
+}
+
+/// Nearest descendant matching a predicate, no deeper than 64; two at the same
+/// nearest depth are ambiguous.
+pub fn ProcessIndex.nearest_matching_descendant(
+    x: ProcessIndex,
+    root: u32,
+    matches: |str| -> bool,
+) -> Option<(u32, str)> {
+    let seen: Set<u32> = Set.new()
+    seen.insert(root)
+    let queue: Vec<(u32, u64)> = []
+    queue.push((root, 0u64))
+    let head: u64 = 0
+    let nearest_depth: u64 = NONE
+    let nearest: Option<(u32, str)> = .None
+    let conflict = false
+    while head < queue.len() {
+        let (pid, depth) = queue[head]
+        head += 1
+        if depth >= nearest_depth {
+            continue
+        }
+        let i = x.first.lookup(pid) ?? NONE
+        while i != NONE {
+            let at = i
+            i = x.next[i]
+            let child = x.table[at].pid
+            if !seen.insert(child) {
+                continue
+            }
+            let child_depth = depth + 1
+            if child_depth > 64 {
+                continue
+            }
+            if matches(x.table[at].comm) {
+                if child_depth < nearest_depth {
+                    nearest_depth = child_depth
+                    nearest = .Some((child, x.table[at].comm.clone()))
+                    conflict = false
+                } else if child_depth == nearest_depth {
+                    conflict = true
+                }
+            }
+            if child_depth < nearest_depth {
+                queue.push((child, child_depth))
+            }
+        }
+    }
+    if conflict {
+        .None
+    } else {
+        nearest
+    }
+}
+
+/// Total RSS (KiB) of `root` plus every descendant in `table`. Pure over the
+/// table. A `seen` set bounds it so a malformed ppid cycle can't loop. Returns 0
+/// if `root` is absent. This is the per-session figure the monitor broadcasts: a
+/// pane's child pty runs one process which may fork a whole tree.
+pub fn subtree_rss_kb(table: [ProcEntry], root: u32) -> u64 {
+    ProcessIndex.new(table).subtree_rss_kb(root)
+}
+
+/// The nearest named descendant of `root`, together with its pid.
+///
+/// The nearest process is the pane's primary agent. A Pi process may launch a
+/// nested Pi/Claude worker, but that worker must not be allowed to replace the
+/// pane's recording. If two different named agents occur at the same nearest
+/// depth, the result is ambiguous and is `None` rather than a guess.
+pub fn nearest_named_descendant(table: [ProcEntry], root: u32, names: [str]) -> Option<(u32, str)> {
+    ProcessIndex.new(table).nearest_named_descendant(root, names)
+}
+
+/// Same walk as [[nearest_named_descendant]] but matching on a predicate instead
+/// of an exact name set. Exists for Muse: the launcher execs a versioned
+/// `muse-bin-<version>` ELF, so no fixed name list can match it.
+pub fn nearest_matching_descendant(table: [ProcEntry], root: u32, matches: |str| -> bool) -> Option<(u32, str)> {
+    ProcessIndex.new(table).nearest_matching_descendant(root, matches)
+}
+
+/// Is any process named `claude` a descendant of `root` within `table`?
+pub fn claude_descends_from_table(table: [ProcEntry], root: u32) -> bool {
+    nearest_named_descendant(table, root, ["claude"]).is_some()
+}
+
+/// Every descendant of `root` in `table`, deepest-last, EXCLUDING `root`.
+///
+/// This is what "kill the session" has to reach. Signalling the process group is
+/// not enough: an INTERACTIVE shell has job control on, so `cmd &` puts the job
+/// in a NEW process group that `killpg` on the pty child never touches (measured
+/// live: a `nohup sleep &` started in a pane outlived the pane). Parentage still
+/// links it, so the descendant walk finds it.
+pub fn descendants_of(table: [ProcEntry], root: u32) -> Vec<u32> {
+    ProcessIndex.new(table).descendants_of(root)
+}
+
+/// Sustained-growth (leak) detector over `samples` (oldest to newest RSS KiB).
+/// True when there are enough samples, the newest exceeds the oldest by more
+/// than `min_growth_kb`, AND it never dipped by more than `noise_kb` along the
+/// way (a stable-but-big process stays flat and is NOT flagged).
+pub fn is_growing(samples: [u64], min_growth_kb: u64, noise_kb: u64) -> bool {
+    if samples.len < 3 {
+        return false
+    }
+    let first = samples[0]
+    let last = samples[samples.len - 1]
+    if last <= first.saturating_add(min_growth_kb) {
+        return false
+    }
+    for i in 1..samples.len {
+        if samples[i - 1] > samples[i].saturating_add(noise_kb) {
+            return false // a material dip breaks the "sustained rise"
+        }
+    }
+    true
+}
+
+// ---- text as Rust's `str` splits it ----
+
+/// How many bytes of Unicode White_Space start at `at`; 0 for none. Only whole
+/// characters match, also in text that is not valid UTF-8.
+fn space_len(b: [u8], at: u64) -> u64 {
+    let c = b[at]
+    if c == 32 || (c >= 9 && c <= 13) {
+        return 1
+    }
+    if c < 0xC2 || at + 1 >= b.len {
+        return 0
+    }
+    let d = b[at + 1]
+    if c == 0xC2 {
+        return if d == 0x85 || d == 0xA0 { 2 } else { 0 }
+    }
+    if at + 2 >= b.len {
+        return 0
+    }
+    let e = b[at + 2]
+    let three = (c == 0xE1 && d == 0x9A && e == 0x80)
+        || (c == 0xE2 && d == 0x80 && ((e >= 0x80 && e <= 0x8A) || e == 0xA8 || e == 0xA9 || e == 0xAF))
+        || (c == 0xE2 && d == 0x81 && e == 0x9F)
+        || (c == 0xE3 && d == 0x80 && e == 0x80)
+    if three { 3 } else { 0 }
+}
+
+/// The bounds of the next word at or after `at`, as `split_whitespace` finds it.
+/// `at` moves past it.
+pub fn next_word(b: [u8], mut at: u64) -> Option<(u64, u64)> {
+    while at < b.len {
+        let n = space_len(b, at)
+        if n == 0 {
+            break
+        }
+        at += n
+    }
+    if at >= b.len {
+        return .None
+    }
+    let start = at
+    while at < b.len && space_len(b, at) == 0 {
+        at += 1
+    }
+    .Some((start, at))
+}
+
+/// The bounds of the next line, as `str::lines` splits: at `\n`, without the
+/// `\r` of a `\r\n`. A last line with no `\n` keeps its `\r`.
+pub fn next_line(b: [u8], mut at: u64) -> Option<(u64, u64)> {
+    if at >= b.len {
+        return .None
+    }
+    let start = at
+    let end = std.bytes.find_byte(b, start, b.len, '\n')
+    if end == b.len {
+        at = b.len
+        return .Some((start, end))
+    }
+    at = end + 1
+    if end > start && b[end - 1] == '\r' {
+        end -= 1
+    }
+    .Some((start, end))
+}
+
+/// Whether `text` is exactly the bytes of `word`.
+pub fn is_text(text: [u8], word: str) -> bool {
+    let w: [u8] = word
+    text == w
+}
+
+pub fn has_prefix(text: [u8], prefix: str) -> bool {
+    let p: [u8] = prefix
+    text.len >= p.len && text[0..p.len] == p
+}
+
+/// A number as Rust's `from_str_radix` reads an unsigned one: an optional `+`,
+/// then digits, nothing else, and no overflow.
+pub fn parse_radix(text: [u8], radix: u64) -> Option<u64> {
+    let start: u64 = if text.len > 1 && text[0] == '+' { 1 } else { 0 }
+    if start >= text.len {
+        return .None
+    }
+    let value: u64 = 0
+    for i in start..text.len {
+        let c = text[i]
+        let digit: u64 = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if c >= 'a' && c <= 'f' {
+            (c - 'a').to_u64() + 10
+        } else if c >= 'A' && c <= 'F' {
+            (c - 'A').to_u64() + 10
+        } else {
+            return .None
+        }
+        if digit >= radix || value > (std.u64.MAX - digit) / radix {
+            return .None
+        }
+        value = value * radix + digit
+    }
+    .Some(value)
+}
+
+pub fn parse_u64(text: [u8]) -> Option<u64> {
+    parse_radix(text, 10)
+}
+
+pub fn parse_u32(text: [u8]) -> Option<u32> {
+    let .Some(n) = parse_radix(text, 10) else { return .None }
+    if n > 0xFFFF_FFFF {
+        return .None
+    }
+    .Some(n.to_u32())
+}
+
+/// Whether the bytes are a `str`, as `read_to_string` demands.
+pub fn is_utf8(data: [u8]) -> bool {
+    std.bytes.validate_utf8(data) catch { std.Malformed { .. } => return false }
+    true
+}
+
+// ---- /proc/meminfo ----
+
+pub fn parse_memtotal_kb(meminfo: str) -> Option<u64> {
+    parse_meminfo_kb(meminfo, "MemTotal")
+}
+
+/// One line of `/proc/meminfo`, such as `MemAvailable`.
+pub fn parse_meminfo_kb(meminfo: str, key: str) -> Option<u64> {
+    let text: [u8] = meminfo
+    meminfo_field(text, key)
+}
+
+fn meminfo_field(text: [u8], key: str) -> Option<u64> {
+    let k: [u8] = key
+    let at: u64 = 0
+    loop {
+        let .Some((start, end)) = next_line(text, mut at) else { return .None }
+        let line = text[start..end]
+        if !has_prefix(line, key) || line.len <= k.len || line[k.len] != ':' {
+            continue
+        }
+        let fields = line[k.len + 1..line.len]
+        let cursor: u64 = 0
+        let .Some((a, b)) = next_word(fields, mut cursor) else { return .None }
+        let .Some(kb) = parse_u64(fields[a..b]) else { return .None }
+        let .Some((c, d)) = next_word(fields, mut cursor) else { return .None }
+        return if is_text(fields[c..d], "kB") { .Some(kb) } else { .None }
+    }
+}
+
+// ---- reading /proc ----
+
+/// More than any file read here; a longer one counts as unreadable.
+const MAX_FILE: u64 = 67_108_864
+
+/// `/proc/<pid>/<leaf>`.
+pub fn proc_path(pid: u32, leaf: str) -> str {
+    "/proc/$pid/$leaf"
+}
+
+/// Reads from `fd` to the end, or until `stop` has been seen. `.None` when a
+/// read fails, as for a process that ended meanwhile.
+fn drain(fd: std.os.Fd, mut buf: Vec<u8>, stop: Option<u8>) -> Option<u64> needs { std.os.Libc } {
+    let total: u64 = 0
+    loop {
+        if total == buf.len() {
+            if total >= MAX_FILE {
+                return .None
+            }
+            std.Vec.resize_u8(mut buf, total * 2, 0u8)
+        }
+        let n = fd.read(mut buf.items.slice_mut(total, buf.len())) catch { std.os.Errno { .. } => return .None }
+        if n == 0 {
+            return .Some(total)
+        }
+        if stop is .Some(byte) {
+            if std.bytes.find_byte(buf.view_of(), total, total + n, byte) < total + n {
+                return .Some(total + n)
+            }
+        }
+        total += n
+    }
+}
+
+/// Reads the whole file into the start of `buf`, which is reused and grows as
+/// needed, and answers its length. `.None` when it can't be read.
+pub fn read_into(path: str, mut buf: Vec<u8>) -> Option<u64> needs { std.os.Libc } {
+    read_until(path, mut buf, .None)
+}
+
+fn read_until(path: str, mut buf: Vec<u8>, stop: Option<u8>) -> Option<u64> needs { std.os.Libc } {
+    if buf.len() < 4096 {
+        std.Vec.resize_u8(mut buf, 4096, 0u8)
+    }
+    let fd = std.os.open(path, std.os.O_RDONLY, 0u32) catch { std.os.Errno { .. } => return .None }
+    let n = drain(fd, mut buf, stop)
+    std.os.close_quiet(move fd)
+    n
+}
+
+/// A buffer for [[read_into]].
+pub fn scratch() -> Vec<u8> {
+    Vec.filled(4096, 0u8)
+}
+
+/// The target of a symbolic link, by its absolute path.
+pub fn read_link(path: str) -> Option<Vec<u8>> needs { std.os.Libc } {
+    // The directory is not used for an absolute path, and not owned.
+    let cwd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    let buf: Vec<u8> = Vec.filled(256, 0u8)
+    let target: Option<Vec<u8>> = .None
+    loop {
+        let n = std.os.readlinkat(cwd, path, mut buf) catch { std.os.Errno { .. } => break }
+        if n < buf.len() {
+            buf.truncate(n)
+            target = .Some(move buf)
+            break
+        }
+        if n >= 65_536 {
+            break
+        }
+        buf = Vec.filled(n * 4, 0u8)
+    }
+    let _ = cwd.into_raw()
+    target
+}
+
+/// Calls `visit` with each name in the open directory, without `.` and `..`,
+/// until it answers false. Nothing is allocated per entry.
+pub fn each_name(dir: std.os.DirFd, mut records: Vec<u8>, visit: |[u8]| -> bool) needs { std.os.FdAtSys } {
+    loop {
+        let got = std.os.getdents64(dir.borrow_dir().raw_fd(), mut records.items.slice_mut(0, records.len())) catch {
+            std.os.Errno { .. } => return
+        }
+        if got <= 0 || got.to_u64() > records.len() {
+            return
+        }
+        let end = got.to_u64()
+        // struct linux_dirent64: ino u64, off u64, reclen u16, type u8, name.
+        let at: u64 = 0
+        while at + 19 < end {
+            let reclen = records[at + 16].to_u64() + records[at + 17].to_u64() * 256
+            if reclen < 20 || reclen > end - at {
+                return
+            }
+            let from = at + 19
+            let to = std.bytes.find_byte(records.view_of(), from, at + reclen, 0u8)
+            let name = records.view_of()[from..to]
+            at += reclen
+            if is_text(name, ".") || is_text(name, "..") {
+                continue
+            }
+            if !visit(name) {
+                return
+            }
+        }
+    }
+}
+
+/// The names in a directory, handed to `visit`. False when it can't be opened.
+pub fn for_each_name(path: str, visit: |[u8]| -> bool) -> bool needs { std.os.Libc, std.os.FdAtSys } {
+    let dir = std.os.DirFd.open_dir(path) catch { std.os.Errno { .. } => return false }
+    let records: Vec<u8> = Vec.filled(32_768, 0u8)
+    each_name(dir, mut records, visit)
+    dir.close_quiet()
+    true
+}
+
+pub fn total_memory_kb() -> Option<u64> needs { std.os.Libc } {
+    let buf = scratch()
+    let .Some(n) = read_into("/proc/meminfo", mut buf) else { return .None }
+    let text = buf.view_of()[0..n]
+    if !is_utf8(text) {
+        return .None
+    }
+    meminfo_field(text, "MemTotal")
+}
+
+pub fn process_table() -> Vec<ProcEntry> needs { std.os.Libc, std.os.FdAtSys } {
+    process_table_inner(true)
+}
+
+/// The process table WITHOUT resident-set sizes (`rss_kb` is left 0).
+///
+/// Only the memory monitor needs RSS, and reading it is what the scan actually
+/// costs: `/proc/<pid>/smaps_rollup` makes the kernel walk a process's whole
+/// address space, which is brutal for the multi-GB ones (Electron, node). On a
+/// 781-process desktop, measured: 45 ms for pid/ppid/argv0, **446 ms** more for
+/// the RSS reads. Parentage-only callers (the ad-hoc-claude check, the kill
+/// sweep) pay 10 times less by skipping them.
+pub fn process_table_lite() -> Vec<ProcEntry> needs { std.os.Libc, std.os.FdAtSys } {
+    process_table_inner(false)
+}
+
+fn process_table_inner(with_rss: bool) -> Vec<ProcEntry> needs { std.os.Libc, std.os.FdAtSys } {
+    let pids: Vec<u32> = Vec.with_capacity(1024)
+    let listed = for_each_name("/proc") { name =>
+        if parse_u32(name) is .Some(pid) {
+            pids.push(pid)
+        }
+        true
+    }
+    let out: Vec<ProcEntry> = Vec.with_capacity(pids.len())
+    if !listed {
+        return out
+    }
+    let buf = scratch()
+    for pid in pids {
+        let .Some(ppid) = read_ppid(pid, mut buf) else { continue }
+        let comm = argv0_in(pid, mut buf) ?? ""
+        let rss_kb = if with_rss { rss_in(pid, mut buf) ?? 0 } else { 0 }
+        out.push(ProcEntry { pid, ppid, comm, rss_kb })
+    }
+    out
+}
+
+/// Resident set size (KiB) of one `pid`, distinguishing a measured value from an
+/// unreadable/dead/denied process: `None` means unknown, never a fabricated 0.
+/// Lets bounded callers pay the `smaps_rollup` walk only for pids they inspect.
+pub fn process_rss_kb(pid: u32) -> Option<u64> needs { std.os.Libc } {
+    let buf = scratch()
+    rss_in(pid, mut buf)
+}
+
+/// `smaps_rollup` aggregates the whole address space and reports `Rss:` already
+/// in KiB. Falls back to `statm` (resident pages x 4 KiB) if rollup is
+/// unavailable (very old kernel / permissions).
+fn rss_in(pid: u32, mut buf: Vec<u8>) -> Option<u64> needs { std.os.Libc } {
+    if read_into(proc_path(pid, "smaps_rollup"), mut buf) is .Some(n) {
+        if rollup_rss(buf.view_of()[0..n]) is .Some(kb) {
+            return .Some(kb)
+        }
+    }
+    // Fallback: statm field 2 (resident pages) x 4 KiB (assumes 4 KiB pages).
+    let .Some(n) = read_into(proc_path(pid, "statm"), mut buf) else { return .None }
+    statm_rss(buf.view_of()[0..n])
+}
+
+/// The `Rss:` line of `smaps_rollup`, in KiB.
+pub fn rollup_rss(text: [u8]) -> Option<u64> {
+    if !is_utf8(text) {
+        return .None
+    }
+    let at: u64 = 0
+    loop {
+        let .Some((start, end)) = next_line(text, mut at) else { return .None }
+        let line = text[start..end]
+        if has_prefix(line, "Rss:") {
+            let rest = line[4..line.len]
+            let cursor: u64 = 0
+            if next_word(rest, mut cursor) is .Some((a, b)) {
+                if parse_u64(rest[a..b]) is .Some(kb) {
+                    return .Some(kb)
+                }
+            }
+        }
+    }
+}
+
+/// The resident pages of `statm`, in KiB.
+pub fn statm_rss(text: [u8]) -> Option<u64> {
+    if !is_utf8(text) {
+        return .None
+    }
+    let cursor: u64 = 0
+    let .Some(_) = next_word(text, mut cursor) else { return .None }
+    let .Some((a, b)) = next_word(text, mut cursor) else { return .None }
+    let .Some(pages) = parse_u64(text[a..b]) else { return .None }
+    .Some(pages.saturating_mul(4))
+}
+
+/// The ppid in `/proc/<pid>/stat`: after the last `)`, the second field (the
+/// state is first). A name that is not UTF-8 leaves the process out, as
+/// `read_to_string` does in Rust.
+pub fn stat_ppid(stat: [u8]) -> Option<u32> {
+    if !is_utf8(stat) {
+        return .None
+    }
+    loop (i: u64 = stat.len) {
+        if i == 0 {
+            return .None
+        }
+        if stat[i - 1] == ')' {
+            let rest = stat[i..stat.len]
+            let cursor: u64 = 0
+            let .Some(_) = next_word(rest, mut cursor) else { return .None }
+            let .Some((a, b)) = next_word(rest, mut cursor) else { return .None }
+            return parse_u32(rest[a..b])
+        }
+        continue(i - 1)
+    }
+}
+
+fn read_ppid(pid: u32, mut buf: Vec<u8>) -> Option<u32> needs { std.os.Libc } {
+    let .Some(n) = read_into(proc_path(pid, "stat"), mut buf) else { return .None }
+    stat_ppid(buf.view_of()[0..n])
+}
+
+/// Kernel process-start identity used to reject a stale hook after PID reuse:
+/// clock ticks since boot, `/proc/<pid>/stat` field 22.
+pub fn process_start_time(pid: u32) -> Option<u64> needs { std.os.Libc } {
+    let .Some(stat) = amber.proc_facts.read_stat(pid) else { return .None }
+    .Some(stat.start_time)
+}
+
+/// The working directory. Bytes, not `str`: a directory name can be anything.
+pub fn cwd_of(pid: u32) -> Option<std.path.OsPath> needs { std.os.Libc } {
+    let .Some(target) = read_link(proc_path(pid, "cwd")) else { return .None }
+    .Some(std.path.OsPath.from_bytes(target.view_of()))
+}
+
+/// Whether `/proc/<pid>/comm` says `pi`.
+pub fn comm_is_pi(comm: [u8]) -> bool {
+    if !is_utf8(comm) {
+        return false
+    }
+    let cursor: u64 = 0
+    let .Some((a, b)) = next_word(comm, mut cursor) else { return false }
+    is_text(comm[a..b], "pi") && next_word(comm, mut cursor).is_none()
+}
+
+/// The file name of the first word of a command line.
+pub fn argv0_of(cmdline: [u8]) -> Option<str> {
+    let end = std.bytes.find_byte(cmdline, 0, cmdline.len, 0u8)
+    if end == 0 {
+        return .None
+    }
+    let from = end
+    while from > 0 && cmdline[from - 1] != '/' {
+        from -= 1
+    }
+    // Neither '/' nor NUL is part of a longer sequence, so decoding the name
+    // alone gives what decoding the whole command line would.
+    .Some(std.text.from_utf8_lossy(cmdline[from..end]))
+}
+
+pub fn argv0_basename(pid: u32) -> Option<str> needs { std.os.Libc } {
+    let buf = scratch()
+    argv0_in(pid, mut buf)
+}
+
+fn argv0_in(pid: u32, mut buf: Vec<u8>) -> Option<str> needs { std.os.Libc } {
+    // Pi sets process.title; support its comm without changing the historical
+    // argv0-based detection of other agents (comm can be truncated to 15 bytes).
+    if read_into(proc_path(pid, "comm"), mut buf) is .Some(n) {
+        if comm_is_pi(buf.view_of()[0..n]) {
+            return .Some("pi")
+        }
+    }
+    // Only the first word matters; a command line can be megabytes long.
+    let .Some(n) = read_until(proc_path(pid, "cmdline"), mut buf, .Some(0u8)) else { return .None }
+    argv0_of(buf.view_of()[0..n])
+}

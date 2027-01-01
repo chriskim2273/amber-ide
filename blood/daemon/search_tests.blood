@@ -1,0 +1,366 @@
+namespace amber.search
+
+priv fn bytes(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+priv fn pane(name: str, body: str) -> (str, Vec<u8>) {
+    (name.clone(), bytes(body))
+}
+
+priv fn strs(a: str, b: str) -> Vec<str> {
+    [a.clone(), b.clone()]
+}
+
+priv fn one(a: str) -> Vec<str> {
+    [a.clone()]
+}
+
+priv fn run(query: str, sessions: [(str, Vec<u8>)], names: [str], limit: u16) -> Vec<amber.proto.SearchResult> {
+    match (try search_snapshots(query, sessions, names, limit)) {
+        .Ok(v) => move v,
+        .Err(e) => {
+            assert false
+            []
+        }
+    }
+}
+
+priv fn all(query: str, sessions: [(str, Vec<u8>)], limit: u16) -> Vec<amber.proto.SearchResult> {
+    let none: Vec<str> = []
+    run(query, sessions, none, limit)
+}
+
+priv fn hit(name: str, line: u32, preview: str) -> amber.proto.SearchResult {
+    amber.proto.SearchResult { name: name.clone(), line, preview: preview.clone() }
+}
+
+priv fn same(a: Vec<amber.proto.SearchResult>, b: Vec<amber.proto.SearchResult>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i].name != b[i].name || a[i].line != b[i].line || a[i].preview != b[i].preview {
+            return false
+        }
+    }
+    true
+}
+
+priv fn chars_of(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        if (s.byte(i) & 0xC0u8) != 0x80u8 {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn valid(query: str) -> bool {
+    (try validate_query(query)).is_ok()
+}
+
+test "strips_terminal_controls_without_emulating_a_screen" {
+    let input = bytes("plain \x1b[31mred\x1b[0m\n\x1b]2;secret title\x07next\x1bPignored\x1b\\ end\r\n")
+    assert sanitize_scrollback(input) == "plain red\nnext end\n"
+}
+
+test "strips_c0_backspace_and_survives_invalid_utf8" {
+    let input = bytes("a\x08b\x00c")
+    input.push(0xffu8)
+    input.push(10u8)
+    assert sanitize_scrollback(input) == "abc\u{FFFD}\n"
+}
+
+test "search_is_scoped_ordered_case_insensitive_and_globally_limited" {
+    let sessions = [pane("z", "Needle z\n"), pane("a", "one\nNEEDLE a\nneedle b\n"), pane("skip", "needle hidden\n")]
+    let results = run("needle", sessions, strs("z", "a"), 2u16)
+    assert same(results, [hit("a", 2u32, "NEEDLE a"), hit("a", 3u32, "needle b")])
+}
+
+test "empty_scope_means_all_and_preview_is_normalized_and_capped" {
+    let long = "  needle\t${"x".repeat(400)}  "
+    let results = all(" needle ", [pane("s", long)], 0u16)
+    assert results.len() == 1
+    assert results[0].preview.starts_with("needle x")
+    assert chars_of(results[0].preview) <= 240
+}
+
+test "rejects_empty_and_oversized_queries" {
+    let sessions: Vec<(str, Vec<u8>)> = []
+    let none: Vec<str> = []
+    assert (try search_snapshots("   ", sessions, none, 10u16)).is_err()
+    assert (try search_snapshots("x".repeat(257), sessions, none, 10u16)).is_err()
+}
+
+priv fn counted(query: str, sessions: [(str, Vec<u8>)], limit: u16, at_most: u64) -> Option<Vec<amber.proto.SearchResult>> {
+    let checks: u64 = 0
+    let none: Vec<str> = []
+    let out = try search_snapshots_cancellable(query, sessions, none, limit, { =>
+        checks += 1
+        checks >= at_most
+    })
+    match move out {
+        .Ok(v) => move v,
+        .Err(e) => {
+            assert false
+            .None
+        }
+    }
+}
+
+test "cancellable_search_abandons_a_superseded_scan" {
+    assert counted("needle", [pane("s", "one\ntwo\nneedle\n")], 10u16, 3).is_none()
+}
+
+/// Independent reimplementation of the simple algorithm: sanitize, lines,
+/// lowercase contains, word-join preview.
+priv fn reference_search(query: str, sessions: [(str, Vec<u8>)], names: [str], limit: u16) -> Vec<amber.proto.SearchResult> {
+    let needle = to_lowercase(amber.trim_white_space(query))
+    let cap: u64 = if limit == 0u16 { 100 } else { std.num.min(limit.to_u64(), 200) }
+    let order: Vec<(str, u64)> = []
+    for i in 0..sessions.len() {
+        order.push((sessions[i].0.clone(), i))
+    }
+    order.sort_by({ a, b => a.0.cmp(b.0) })
+    let results: Vec<amber.proto.SearchResult> = []
+    for entry in order {
+        let name: str = entry.0.clone()
+        if names.len() > 0 {
+            let wanted = false
+            for i in 0..names.len() {
+                wanted = wanted || names[i] == name
+            }
+            if !wanted {
+                continue
+            }
+        }
+        let lines = std.text.lines(sanitize_scrollback(sessions[entry.1].1.view_of()))
+        for index in 0..lines.len() {
+            if to_lowercase(lines[index]).contains(needle) {
+                let joined = std.text.join(std.text.split_whitespace(lines[index]), " ")
+                let cut: str = ""
+                let at: u64 = 0
+                let taken: u64 = 0
+                while at < joined.len() && taken < 240 {
+                    let decoded = std.text.decode_char(joined, at)
+                    std.text.push_char(mut cut, decoded.c)
+                    at += decoded.len
+                    taken += 1
+                }
+                results.push(hit(name, (index + 1).to_u32(), cut))
+                if results.len() == cap {
+                    return results
+                }
+            }
+        }
+    }
+    results
+}
+
+test "search_matches_reference_on_differential_corpus" {
+    let invalid = bytes("bad ")
+    invalid.push(0xffu8)
+    for b in bytes(" needle ") {
+        invalid.push(b)
+    }
+    invalid.push(0xfeu8)
+    for b in bytes(" bytes\n") {
+        invalid.push(b)
+    }
+    let sessions: Vec<(str, Vec<u8>)> = [
+        pane("b-ansi", "\x1b[1;31mNEEDLE red\x1b[0m plain\nsecond needle line\n"),
+        pane("a-osc", "\x1b]8;;http://x\x07link needle\x1b]8;;\x07 end\nother\n"),
+        pane("c-kitty", "\x1b_Ga=T,f=100;QUJD\x1b\\needle after kitty\n"),
+        ("d-invalid", move invalid),
+        pane("e-unicode", "İSTANBUL needle\nΣΣ needle\nKELVIN \u{212A} needle\n"),
+        pane("f-crlf", "first\r\nneedle crlf\r\nlast no newline needle"),
+        pane("g-huge", "${"x".repeat(50000)}needle tail\n"),
+        pane("h-empty", ""),
+        pane("i-escapes-only", "\x1b[31m\x1b[0m\n"),
+    ]
+    let queries: Vec<str> = ["needle", "NEEDLE", "Needle", "istanbul", "İ", "σς", "σσ", "ς", "k", "\u{212A}",
+        "red", "link", "tail", "missing", "a", " "]
+    let absent: Vec<str> = []
+    for query in queries {
+        if !valid(query) {
+            continue
+        }
+        let scopes: Vec<(Vec<str>, u16)> = [
+            (absent.clone(), 0u16),
+            (strs("e-unicode", "b-ansi"), 3u16),
+            (one("g-huge"), 200u16),
+            (one("absent"), 10u16),
+        ]
+        for scope in scopes {
+            assert same(run(query, sessions, scope.0, scope.1), reference_search(query, sessions, scope.0, scope.1))
+        }
+    }
+}
+
+test "expanded_lowercase_and_final_sigma_keep_old_unicode_behavior" {
+    // U+0130 lowercases to "i" + combining dot above (two chars).
+    let sessions = [pane("s", "İSTANBUL\n")]
+    assert all("İ", sessions, 10u16).len() == 1
+    assert all("i\u{307}", sessions, 10u16).len() == 1
+    assert all("istanbul", sessions, 10u16).len() == 0
+    // Final sigma: "ΣΣ" lowercases to end in ς.
+    let greek = [pane("s", "ΣΣ word\n")]
+    assert all("σσ", greek, 10u16).len() == 0
+    assert all("σς", greek, 10u16).len() == 1
+    assert all("ς", greek, 10u16).len() == 1
+    // Kelvin sign U+212A lowercases to ASCII "k".
+    assert all("k", [pane("s", "\u{212A}ELVIN\n")], 10u16).len() == 1
+}
+
+test "ascii_fast_path_matches_reference_with_reused_scratch" {
+    let cases: Vec<(str, str)> = [
+        ("needle", "NEEDLE"),
+        ("needle", "a NeEdLe here"),
+        ("needle", "needl"),
+        ("needle", ""),
+        ("needle", "x".repeat(500)),
+        ("aaab", "a".repeat(500)),
+        ("aaab", "${"a".repeat(500)}aaab"),
+        ("aaab", "aaabaaaa"),
+        ("NEEDLE", "nothing here"),
+        ("İ", "İSTANBUL"),
+        ("k", "\u{212A}ELVIN"),
+        ("σσ", "ΣΣ"),
+        ("σς", "ΣΣ"),
+        ("istanbul", "İSTANBUL"),
+    ]
+    let scratch: str = "STALE NEEDLE CONTENT LONGER THAN ANY LINE"
+    for entry in cases {
+        let query: str = entry.0.clone()
+        let line: str = entry.1.clone()
+        let prepared = match (try prepare_search(query, 10u16)) {
+            .Ok(p) => move p,
+            .Err(e) => {
+                assert false
+                continue
+            }
+        }
+        let expected = to_lowercase(line).contains(to_lowercase(amber.trim_white_space(query)))
+        assert line_matches(line, prepared, mut scratch) == expected
+    }
+}
+
+test "ascii_no_hit_near_miss_and_short_lines_do_not_match" {
+    let near_miss = "a".repeat(10000)
+    let hits = all("aaab", [pane("s", "$near_miss\nshort\nxxxxAAAB\n")], 10u16)
+    assert hits.len() == 1
+    assert hits[0].line == 3u32
+    assert hits[0].preview == "xxxxAAAB"
+}
+
+test "sanitize_chunk_boundaries_preserve_state_machine" {
+    let input = bytes("ab\tcd\ref\x7fg\x00h\x1b[31mi\x1b]osc\x07j\x1bPcan\x1b\\k\x1bXl\x1b_vel\x1b\\m")
+    assert sanitize_scrollback(input) == "ab cdefghijkm"
+    // Incomplete sequences at EOF swallow only themselves.
+    assert sanitize_scrollback(bytes("keep\x1b[31")) == "keep"
+    assert sanitize_scrollback(bytes("a\x1b]unterminated")) == "a"
+    assert sanitize_scrollback(bytes("x\x1bPy\x1b")) == "x"
+    assert sanitize_scrollback(bytes("a\x1b[0mb")) == "ab"
+    // ESC followed by an ordinary byte consumes that byte.
+    assert sanitize_scrollback(bytes("a\x1bzb")) == "ab"
+}
+
+test "query_cannot_match_across_lines_and_last_line_needs_no_newline" {
+    let sessions = [pane("s", "needle\nsplit here")]
+    assert all("needle\nsplit", sessions, 10u16).is_empty()
+    let hits = all("split", sessions, 10u16)
+    assert hits.len() == 1
+    assert hits[0].line == 2u32
+}
+
+test "line_numbers_count_empty_lines_and_preview_caps_by_chars" {
+    let hits = all("needle", [pane("s", "a\n\n\nneedle here\n")], 10u16)
+    assert hits[0].line == 4u32
+    let long = "needle ${"é".repeat(400)}"
+    let capped = all("needle", [pane("s", long)], 10u16)
+    assert chars_of(capped[0].preview) == MAX_PREVIEW_CHARS
+    assert capped[0].preview.starts_with("needle é")
+}
+
+test "huge_single_line_finds_late_hit_with_capped_preview" {
+    let line = "${"x".repeat(100000)}needle${"y".repeat(100000)}"
+    let hits = all("needle", [pane("s", line)], 10u16)
+    assert hits.len() == 1
+    assert hits[0].line == 1u32
+    assert chars_of(hits[0].preview) == MAX_PREVIEW_CHARS
+}
+
+test "limits_default_to_100_and_cap_at_200" {
+    let sessions = [pane("s", "needle\n".repeat(250))]
+    assert all("needle", sessions, 0u16).len() == 100
+    assert all("needle", sessions, 1u16).len() == 1
+    assert all("needle", sessions, 200u16).len() == 200
+    assert all("needle", sessions, 500u16).len() == 200
+    assert all("needle", sessions, 65535u16).len() == 200
+}
+
+test "query_cap_counts_chars_not_bytes" {
+    assert valid("é".repeat(256))
+    assert !valid("é".repeat(257))
+    assert valid("needle")
+    assert (try validate_query("  needle  ")) is .Ok(q) && q == "needle"
+}
+
+test "inverted_scope_and_duplicate_scope_names_and_unsorted_sessions" {
+    let sessions = [pane("z", "needle z\n"), pane("a", "needle a\n"), pane("m", "needle m\n")]
+    let hits = run("needle", sessions, one("z"), 10u16)
+    assert hits.len() == 1 && hits[0].name == "z"
+    let two = run("needle", sessions, ["z", "a", "a"], 10u16)
+    assert two.len() == 2 && two[0].name == "a" && two[1].name == "z"
+    assert run("needle", sessions, one("nope"), 10u16).is_empty()
+}
+
+test "crlf_and_bare_cr_are_dropped_before_line_splitting" {
+    let hits = all("needle", [pane("s", "one needle\r\ntwo\rneedle\n")], 10u16)
+    assert hits.len() == 2
+    assert hits[0].line == 1u32
+    assert hits[1].line == 2u32
+    assert hits[1].preview == "twoneedle"
+}
+
+test "cancellation_between_rings_and_before_first_line" {
+    let sessions = [pane("a", "needle a\n"), pane("b", "needle b\n")]
+    // Cancelled immediately: no results, even with a hit on line 1.
+    assert counted("needle", sessions, 10u16, 0).is_none()
+    // Cancelled after the first ring was scanned: still None, not partial.
+    assert counted("needle", sessions, 10u16, 3).is_none()
+    // Reaching the limit before cancellation fires returns the hits.
+    let hits = counted("needle", sessions, 1u16, 99)
+    assert hits is .Some(found) && found.len() == 1
+}
+
+test "cancellation_releases_scratch_and_next_search_is_clean" {
+    let sessions = [pane("a", "one needle\ntwo needle\n"), pane("b", "three needle\n")]
+    assert counted("needle", sessions, 10u16, 0).is_none()
+    let hits = all("needle", sessions, 10u16)
+    assert hits.len() == 3
+    assert hits[0].name == "a" && hits[0].line == 1u32
+    assert hits[1].name == "a" && hits[1].line == 2u32
+    assert hits[2].name == "b" && hits[2].line == 1u32
+}
+
+test "escape_sequences_at_eof_and_lone_escapes_do_not_hide_text" {
+    assert all("needle", [pane("s", "needle\x1b")], 10u16).len() == 1
+    assert all("needle", [pane("s", "\x1b[31")], 10u16).is_empty()
+    // Unterminated OSC swallows the rest of the ring.
+    let hits = all("needle", [pane("s", "kept needle\n\x1b]0;hidden needle")], 10u16)
+    assert hits.len() == 1
+    assert hits[0].line == 1u32
+}
+
+test "search_equivalence_for_inverted_scope" {
+    let sessions = [pane("z", "NEEDLE z\n"), pane("a", "needle a\nneedle a2\n")]
+    let every = all("needle", sessions, 10u16)
+    let only_z = run("needle", sessions, one("z"), 10u16)
+    let only_a = run("needle", sessions, one("a"), 10u16)
+    assert only_z.len() == 1 && only_z[0].name == "z"
+    assert only_a.len() == 2 && only_a[0].name == "a" && only_a[1].name == "a"
+    assert only_a.len() + only_z.len() == every.len()
+}

@@ -1,0 +1,355 @@
+/// Hard pane limits, the memory budget and what the kernel is charging.
+namespace amber.manager
+
+/// Only rejects nonsense: 1 TiB.
+const MAX_BUDGET_MB: u64 = 1048576
+
+/// The limit a pane should have, given the user's own choice for it if any.
+/// `None` when limits are off or this machine's memory size is unknown.
+fn SessionManager.wanted_limit_kb(m: SessionManager, custom_mb: Option<u64>) -> Option<u64> needs { std.os.Libc } {
+    let physical_kb: Option<u64> = amber.procinfo.total_memory_kb()
+    let config: amber.state.MemoryConfig = m.memory_settings()
+    let .Some(default) = amber.pane_limit.configured_pane_max_kb(config, physical_kb) else { return .None }
+    let .Some(mb) = custom_mb else { return .Some(default) }
+    // The stored value may come from a machine with more memory.
+    let .Some(physical) = physical_kb else { return .None }
+    let largest: u64 = amber.pane_limit.largest_pane_limit_kb(physical)
+    .Some(std.num.min(std.num.max(mb.saturating_mul(1024), amber.pane_limit.MIN_EXPLICIT_KB), largest))
+}
+
+/// The limit the kernel is enforcing for a slot, 0 for none.
+fn SessionManager.pane_limit_in_force_kb(m: SessionManager, slot: u32) -> u64 {
+    m.pane_limits.with { mut limits => limits.in_force_kb.lookup(slot) ?? 0 }
+}
+
+/// Write a pane's limit into its group. A refused write never stops the pane:
+/// it runs without a limit and is shown that way.
+fn SessionManager.apply_pane_limit(m: SessionManager, slot: u32, custom_mb: Option<u64>) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio } {
+    let limit_kb: Option<u64> = m.wanted_limit_kb(custom_mb)
+    let outcome: Result<amber.cgroup.LimitOutcome, amber.cgroup.Error> = try m.cgroups.set_workload_limit(slot, limit_kb)
+    let failure: Option<str> = match outcome {
+        .Ok(done) => match done {
+            .Applied => .None,
+            .AppliedWithoutSwapCap => .None,
+            .Unavailable => .Some("this system has no memory.max"),
+        },
+        .Err(error) => .Some(error.message.clone()),
+    }
+    let has_workload: bool = m.cgroups.workload_path(slot).is_some()
+    let report: bool = m.pane_limits.with { mut limits =>
+        let in_force: u64 = if failure.is_none() { limit_kb ?? 0 } else { 0 }
+        let _ = limits.in_force_kb.replace(slot, in_force)
+        let _ = limits.waiting.remove(slot)
+        let tell: bool = failure.is_some() && limit_kb.is_some() && has_workload && !limits.failure_reported
+        if tell {
+            limits.failure_reported = true
+        }
+        tell
+    }
+    if report {
+        if failure is .Some(reason) {
+            m.record_recovery_event("warning", "memory.limit_unavailable", .None, "panes run without a memory limit: $reason", .None)
+        }
+    }
+}
+
+/// Change one pane's hard limit (`None` = the default). Stored with the
+/// session; refused when it would kill something right away.
+pub fn SessionManager.set_pane_memory_limit(m: SessionManager, name: str, mb: Option<u64>) -> amber.proto.SessionInfo needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio } fails { amber.Error } {
+    m.maintenance.with { mut _g => m.set_limit_locked(name, mb)? }
+}
+
+fn SessionManager.set_limit_locked(m: SessionManager, name: str, mb: Option<u64>) -> amber.proto.SessionInfo needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio } fails { amber.Error } {
+    m.finish_pending_rename()?
+    let meta: amber.state.SessionMeta = m.stored_meta_of_live(name)?
+    if m.cgroups.workload_path(meta.slot).is_none() {
+        fail amber.Error { message: "memory limits are not available on this system" }
+    }
+    let held_kb: u64 = lift(try m.cgroups.workload_held_kb(meta.slot))? ?? 0
+    if mb is .Some(asked) {
+        let .Some(physical_kb) = amber.procinfo.total_memory_kb() else {
+            fail amber.Error { message: "could not read this machine's memory size" }
+        }
+        let checked: Result<u64, amber.pane_limit.LimitError> = try amber.pane_limit.validate_pane_limit_kb(asked.saturating_mul(1024), physical_kb, held_kb)
+        if checked is .Err(error) {
+            fail amber.Error { message: "${error}" }
+        }
+    }
+    let .Some(wanted_kb) = m.wanted_limit_kb(mb) else {
+        fail amber.Error { message: "memory limits are turned off ([memory] pane_limit in config.toml)" }
+    }
+    if wanted_kb < held_kb {
+        let error = amber.pane_limit.LimitError.BelowCurrentUse { current_kb: held_kb }
+        fail amber.Error { message: "${error}" }
+    }
+    let slot: u32 = meta.slot
+    let previous_mb: Option<u64> = meta.memory_limit_mb
+    m.apply_pane_limit(slot, mb)
+    if m.pane_limit_in_force_kb(slot) != wanted_kb {
+        m.apply_pane_limit(slot, previous_mb)
+        fail amber.Error { message: "this system refused the memory limit" }
+    }
+    meta.memory_limit_mb = mb
+    let written: Result<(), amber.Error> = try m.store.write_session(meta)
+    if written is .Err(error) {
+        m.apply_pane_limit(slot, previous_mb)
+        fail amber.Error { message: error.message.clone() }
+    }
+    m.session_info(name)?
+}
+
+/// The `[memory]` settings in force.
+pub fn SessionManager.memory_settings(m: SessionManager) -> amber.state.MemoryConfig {
+    m.pane_limits.with { mut limits => limits.config }
+}
+
+/// Pick up edits to `[memory]`. A file that cannot be read, such as one saved
+/// halfway, keeps the last good settings. Also gives panes that were using too
+/// much their lower limit.
+pub fn SessionManager.reload_memory_settings(m: SessionManager) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio } {
+    let stamp: Option<(i64, u64)> = m.store.config_stamp()
+    let (unchanged, idle) = m.pane_limits.with { mut limits =>
+        let same: bool = limits.config_stamp == stamp
+        limits.config_stamp = stamp
+        (same, limits.waiting.is_empty())
+    }
+    if unchanged {
+        if idle {
+            return
+        }
+        let config: amber.state.MemoryConfig = m.memory_settings()
+        m.reapply_pane_limits(config)
+        return
+    }
+    let loaded: Result<amber.state.Config, amber.Error> = try m.store.load_config()
+    match loaded {
+        .Ok(config) => {
+            for line in m.store.unusable_memory_settings() {
+                std.sys.Stdio.eprintln("amber daemon: warning: $line")
+            }
+            m.reapply_pane_limits(config.memory)
+        }
+        .Err(error) => std.sys.Stdio.eprintln("amber daemon: keeping the memory settings in use: ${error}"),
+    }
+}
+
+/// Follow changed settings on every live pane. One that uses more than its new
+/// limit keeps the old one until it uses less: the kernel would kill something
+/// in it at once.
+pub fn SessionManager.reapply_pane_limits(m: SessionManager, config: amber.state.MemoryConfig) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio } {
+    m.pane_limits.with { mut limits => limits.config = config }
+    let live: Vec<Entry> = m.handles()
+    for i in 0..live.len_linear() {
+        let read: Result<Option<amber.state.SessionMeta>, amber.Error> = std.sync.Shared.with(live[i].session, { p => try m.effective_meta_for(live[i].name, p.id()) })
+        if read is .Ok(found) {
+            if found is .Some(meta) {
+                if !m.waits_for_lower_limit(live[i].name, meta) {
+                    m.apply_pane_limit(meta.slot, meta.memory_limit_mb)
+                }
+            }
+        }
+    }
+    release_entries(move live)
+}
+
+fn SessionManager.waits_for_lower_limit(m: SessionManager, name: str, meta: amber.state.SessionMeta) -> bool needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio } {
+    let slot: u32 = meta.slot
+    let .Some(wanted_kb) = m.wanted_limit_kb(meta.memory_limit_mb) else { return false }
+    let old_kb: u64 = m.pane_limit_in_force_kb(slot)
+    let held_kb: u64 = m.pane_held_kb(slot) ?? 0
+    if held_kb <= wanted_kb || (old_kb > 0 && old_kb <= wanted_kb) {
+        return false
+    }
+    let fresh: bool = m.pane_limits.with { mut limits => limits.waiting.insert(slot) }
+    if fresh {
+        let old: str = if old_kb == 0 { "goes on without a limit" } else { "keeps its limit of ${amber.pane_limit.format_memory(old_kb)}" }
+        let detail: str = "$old for now: it uses ${amber.pane_limit.format_memory(held_kb)}, more than the new limit of ${amber.pane_limit.format_memory(wanted_kb)}"
+        m.record_recovery_event("warning", "memory.limit_waiting", .Some(name.clone()), detail, .None)
+    }
+    true
+}
+
+/// Seed the guardian's live budget (startup). `None` = no usable aggregate:
+/// automatic parking stays off until a budget is set.
+pub fn SessionManager.store_effective_budget_kb(m: SessionManager, kb: Option<u64>) {
+    m.budget_kb.store(kb ?? 0, .SeqCst)
+}
+
+/// The guardian's current aggregate budget, read fresh every tick.
+pub fn SessionManager.effective_budget_kb(m: SessionManager) -> Option<u64> {
+    let value: u64 = m.budget_kb.load(.SeqCst)
+    if value == 0 { .None } else { .Some(value) }
+}
+
+/// The whole budget truth, from the stored config rather than the startup copy.
+pub fn SessionManager.get_memory_budget(m: SessionManager) -> BudgetStatus needs { std.sys.Fs, std.os.Libc } fails { amber.Error } {
+    let cfg: amber.state.Config = m.store.load_config()?
+    let physical_kb: Option<u64> = amber.procinfo.total_memory_kb()
+    let lowest: Result<Option<u64>, amber.cgroup.Error> = try m.cgroups.lowest_finite_limit_kb()
+    let cgroup_limit_kb: Option<u64> = match lowest {
+        .Ok(limit) => limit,
+        .Err(_) => .None,
+    }
+    BudgetStatus {
+        configured_mb: cfg.memory.budget_mb,
+        effective_budget_kb: cfg.memory.budget_kb(physical_kb, cgroup_limit_kb),
+        cgroup_limit_kb,
+        session_high_kb: amber.pane_limit.configured_pane_max_kb(cfg.memory, physical_kb) ?? 0,
+        physical_kb,
+        enabled: cfg.memory.enabled,
+    }
+}
+
+/// Change the budget (`None` = auto) and make it live: persisted, re-derived
+/// against the current service cap, handed to the guardian. No restart.
+pub fn SessionManager.set_memory_budget(m: SessionManager, mb: Option<u64>) -> BudgetStatus needs { std.sys.Fs, std.os.Libc, std.sys.Process } fails { amber.Error } {
+    if mb is .Some(asked) {
+        if asked > MAX_BUDGET_MB {
+            fail amber.Error { message: "budget $asked MiB exceeds the sanity ceiling of $MAX_BUDGET_MB MiB" }
+        }
+    }
+    // The file, not the startup copy: saving that back would undo any setting
+    // edited since the daemon started.
+    let cfg: amber.state.Config = m.store.load_config()?
+    cfg.memory.budget_mb = mb
+    m.store.save_config(cfg)?
+    let status: BudgetStatus = m.get_memory_budget()?
+    m.store_effective_budget_kb(status.effective_budget_kb)
+    status
+}
+
+fn require_cgroup_aggregate(current_kb: Option<u64>) -> u64 fails { amber.Error } {
+    let .Some(value) = current_kb else {
+        fail amber.Error { message: "cgroup containment is enabled but aggregate memory.current is unavailable" }
+    }
+    value
+}
+
+pub fn SessionManager.cgroup_memory_sample(m: SessionManager) -> Option<(u64, Map<str, u64>)> needs { std.sys.Fs, std.os.Libc } fails { amber.Error } {
+    if !m.cgroups.is_enabled() {
+        return .None
+    }
+    let live: Vec<Entry> = m.handles()
+    let sampled: Result<(u64, Map<str, u64>), amber.Error> = try m.sample_panes(live.view_of())
+    release_entries(move live)
+    .Some(sampled?)
+}
+
+fn SessionManager.sample_panes(m: SessionManager, live: [Entry]) -> (u64, Map<str, u64>) needs { std.sys.Fs } fails { amber.Error } {
+    let current_kb: u64 = require_cgroup_aggregate(lift(try m.cgroups.aggregate_current_kb())?)?
+    let per_session: Map<str, u64> = Map.new()
+    for i in 0..live.len() {
+        let found: Result<Option<amber.state.SessionMeta>, amber.Error> = std.sync.Shared.with(live[i].session, { p =>
+            if p.is_alive() { try m.effective_meta_for(live[i].name, p.id()) } else { .Ok(.None) }
+        })
+        if found? is .Some(meta) {
+            if lift(try m.cgroups.session_current_kb(meta.slot))? is .Some(kb) {
+                let _ = per_session.replace(live[i].name.clone(), kb)
+            }
+        }
+    }
+    (current_kb, per_session)
+}
+
+pub fn SessionManager.cgroup_memory_enabled(m: SessionManager) -> bool {
+    m.cgroups.is_enabled()
+}
+
+/// A read-only detailed memory snapshot. Identities are taken first and no lock
+/// is held while counters are read; each row is then checked again, so a reused
+/// slot or recycled pid drops the stale sample.
+pub fn SessionManager.memory_details(m: SessionManager) -> amber.proto.MemoryDetailsReport needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.os.FdAtSys } fails { amber.Error } {
+    let snapshot: Vec<Entry> = m.handles()
+    let live: Vec<amber.memory_details.LiveSession> = Vec.new_linear()
+    let failed: Option<str> = .None
+    snapshot.drain_with { move entry =>
+        let Entry { name, session } = move entry
+        let found: Result<Option<amber.memory_details.ObservationKey>, amber.Error> = std.sync.Shared.with(session, { p => try m.observation(name, p) })
+        match found {
+            .Ok(key) => match key {
+                .Some(value) => live.push_linear(amber.memory_details.LiveSession { key: value.clone(), session: move session }),
+                .None => release_handle(move session),
+            },
+            .Err(error) => {
+                failed = .Some(error.message.clone())
+                release_handle(move session)
+            }
+        }
+    }
+    if failed is .Some(message) {
+        live.drain_with { move row =>
+            let amber.memory_details.LiveSession { key, session } = move row
+            let _ = key
+            release_handle(move session)
+        }
+        fail amber.Error { message: message.clone() }
+    }
+    amber.memory_details.collect_cached(m.details, m.root, m.cgroups.duplicate(), move live, { key => m.observation_current(key) })
+}
+
+fn SessionManager.observation(m: SessionManager, name: str, p: amber.pty.PtySession) -> Option<amber.memory_details.ObservationKey> needs { std.sys.Fs, std.os.Libc } fails { amber.Error } {
+    if !p.is_alive() {
+        return .None
+    }
+    let .Some(meta) = m.effective_meta_for(name, p.id())? else { return .None }
+    let pid: Option<u32> = p.pid()
+    .Some(amber.memory_details.ObservationKey {
+        name: name.clone(),
+        slot: meta.slot,
+        incarnation: p.scrollback_epoch(),
+        pid,
+        pid_start_time: start_time_of(pid),
+    })
+}
+
+fn start_time_of(pid: Option<u32>) -> Option<u64> needs { std.os.Libc } {
+    match pid {
+        .Some(p) => amber.procinfo.process_start_time(p),
+        .None => .None,
+    }
+}
+
+/// Whether `key` still describes the incarnation it was taken from.
+fn SessionManager.observation_current(m: SessionManager, key: amber.memory_details.ObservationKey) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let .Some(session) = m.session(key.name) else { return false }
+    let found: Result<Option<amber.memory_details.ObservationKey>, amber.Error> = std.sync.Shared.with(session, { p => try m.observation(key.name, p) })
+    release_handle(move session)
+    let .Ok(now_key) = found else { return false }
+    let .Some(current) = now_key else { return false }
+    current.incarnation == key.incarnation && current.slot == key.slot && current.pid == key.pid
+        && current.pid_start_time == key.pid_start_time
+}
+
+/// `(usage, limit)` of a pane's workload.
+pub fn SessionManager.pane_usage_kb(m: SessionManager, slot: u32) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    m.cgroups.workload_usage_kb(slot)
+}
+
+pub fn SessionManager.pane_held_kb(m: SessionManager, slot: u32) -> Option<u64> needs { std.sys.Fs } {
+    let held: Result<Option<u64>, amber.cgroup.Error> = try m.cgroups.workload_held_kb(slot)
+    match held {
+        .Ok(kb) => kb,
+        .Err(_) => .None,
+    }
+}
+
+pub fn SessionManager.pane_cpu_usec(m: SessionManager, slot: u32) -> Option<u64> needs { std.sys.Fs } {
+    m.cgroups.workload_cpu_usec(slot)
+}
+
+/// Kills in a pane's workload so far, and how often its own limit was hit.
+pub fn SessionManager.pane_kills(m: SessionManager, slot: u32) -> Option<(u64, u64)> needs { std.sys.Fs, amber.cgroup.Sys } {
+    let kills: Result<Option<u64>, amber.cgroup.Error> = try m.cgroups.workload_kills(slot)
+    let .Ok(found) = kills else { return .None }
+    let .Some(count) = found else { return .None }
+    .Some((count, m.cgroups.workload_limit_hits(slot) ?? 0))
+}
+
+/// Every process in a pane's workload.
+pub fn SessionManager.pane_pids(m: SessionManager, slot: u32) -> Vec<u32> needs { std.sys.Fs } {
+    m.cgroups.workload_pids(slot)
+}
+
+pub fn SessionManager.cgroup_location(m: SessionManager) -> Option<(str, str)> {
+    m.cgroups.location()
+}

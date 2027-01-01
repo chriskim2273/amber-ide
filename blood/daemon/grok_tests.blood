@@ -1,0 +1,64 @@
+namespace amber.grok
+
+priv fn position(argv: Vec<str>, want: str) -> Option<u64> {
+    for i in 0..argv.len() {
+        if argv[i] == want {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn has(argv: Vec<str>, want: str) -> bool {
+    position(argv, want).is_some()
+}
+
+priv fn after(argv: Vec<str>, flag: str) -> Option<str> {
+    let .Some(i) = position(argv, flag) else { return .None }
+    if i + 1 < argv.len() {
+        .Some(argv[i + 1].clone())
+    } else {
+        .None
+    }
+}
+
+test "argv_resumes_a_recorded_id" {
+    let argv = grok_argv(.Resume { id: "9d5ed578-38af-420e-9cb5-80b0d0b68c77" })
+    assert after(argv, "--resume") == .Some("9d5ed578-38af-420e-9cb5-80b0d0b68c77")
+    assert !has(argv, "--session-id")
+    assert has(argv, "bypassPermissions")
+}
+
+test "argv_fresh_assigns_a_new_id" {
+    // A fresh start must NAME its conversation, so the next launch can resume
+    // it. Never `--resume` with no value and never `--continue`.
+    let argv = grok_argv(.Fresh { id: "11111111-2222-4333-8444-555555555555" })
+    assert after(argv, "--session-id") == .Some("11111111-2222-4333-8444-555555555555")
+    assert !has(argv, "--resume")
+    assert !has(argv, "--continue")
+}
+
+test "minted_ids_are_uuids_and_unique" {
+    provide { std.sys.Host } {
+        let a = new_session_id()?
+        let b = new_session_id()?
+        // should be a uuid
+        assert is_session_id(a)
+        assert is_session_id(b)
+        // a fresh start must never reuse an id (grok rejects it)
+        assert a != b
+        // uuid version nibble
+        assert a.byte(14) == '4'
+    }
+}
+
+test "rejects_ids_that_would_make_resume_hijack" {
+    // Anything not UUID-shaped must be refused rather than handed to
+    // `--resume`, whose value is optional.
+    assert !is_session_id("")
+    assert !is_session_id("latest")
+    assert !is_session_id("9d5ed578-38af-420e-9cb5")
+    assert !is_session_id("9d5ed578-38af-420e-9cb5-80b0d0b68c77-extra")
+    assert !is_session_id("9d5ed578_38af_420e_9cb5_80b0d0b68c77")
+    assert !is_session_id("zd5ed578-38af-420e-9cb5-80b0d0b68c77")
+}

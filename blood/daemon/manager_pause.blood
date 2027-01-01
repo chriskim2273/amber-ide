@@ -1,0 +1,121 @@
+/// A pane paused because the machine is low on memory: thawing it.
+namespace amber.manager
+
+/// Let a paused pane go on. False, without touching the group, when it isn't
+/// paused: whoever comes first does it, and only once.
+fn SessionManager.thaw_paused(m: SessionManager, slot: u32, p: amber.pty.PtySession) -> bool needs { std.os.Libc } fails { amber.cgroup.Error } {
+    p.paused.with { mut pause => m.thaw_held(slot, mut pause)? }
+}
+
+fn SessionManager.thaw_held(m: SessionManager, slot: u32, mut pause: Option<amber.pty.Pause>) -> bool needs { std.os.Libc } fails { amber.cgroup.Error } {
+    if pause.is_none() {
+        return false
+    }
+    let _ = m.cgroups.set_workload_frozen(slot, false)?
+    pause = .None
+    true
+}
+
+/// Resume every paused pane, including any another daemon left behind.
+pub fn SessionManager.thaw_all_workloads(m: SessionManager) needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } {
+    let panes: Vec<amber.memory_guard.PaneRef> = m.guard_panes()
+    panes.drain_with { move pane =>
+        let amber.memory_guard.PaneRef { slot, name, session, limit_kb, can_freeze, protected, workload } = move pane
+        let _ = (name, limit_kb, can_freeze, protected, workload)
+        // `thaw_all` covers the ones that fail here.
+        std.sync.Shared.with(session, { p => { let _ = try m.thaw_paused(slot, p) } })
+        release_handle(move session)
+    }
+    let swept: Result<u64, amber.cgroup.Error> = try m.cgroups.thaw_all()
+    if swept is .Err(error) {
+        std.sys.Stdio.eprintln("amber daemon: could not resume a paused pane: ${error.message}")
+    }
+}
+
+/// Resume whatever is paused in a pane without anyone knowing why.
+pub fn SessionManager.thaw_stray(m: SessionManager, slot: u32) needs { std.sys.Fs, std.os.Libc } fails { amber.Error } {
+    let done: Result<bool, amber.cgroup.Error> = try m.cgroups.set_workload_frozen(slot, false)
+    if done is .Err(error) {
+        fail amber.Error { message: error.message.clone() }
+    }
+}
+
+pub fn SessionManager.pane_frozen(m: SessionManager, slot: u32) -> bool needs { std.sys.Fs } {
+    m.cgroups.workload_frozen(slot)
+}
+
+/// Do what the user chose for a pane paused for lack of memory. `since` is the
+/// pause they were looking at.
+pub fn SessionManager.resolve_pause(m: SessionManager, name: str, action: amber.proto.PauseAction, since: u64) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, pty.PtySys, amber.cgroup.Sys } fails { amber.Error } {
+    let session: std.sync.Shared<amber.pty.PtySession> = m.require(name)?
+    let done: Result<(), amber.Error> = std.sync.Shared.with(session, { p => try m.resolve_pane(name, p, action, since) })
+    release_handle(move session)
+    done?
+}
+
+fn SessionManager.resolve_pane(m: SessionManager, name: str, p: amber.pty.PtySession, action: amber.proto.PauseAction, since: u64) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, pty.PtySys, amber.cgroup.Sys } fails { amber.Error } {
+    let choice: Option<(amber.proto.PauseInfo, Option<amber.pane_jobs.JobTree>)> = p.paused.with { mut pause =>
+        match pause {
+            .Some(held) => .Some((held.info.clone(), held.job.clone())),
+            .None => .None,
+        }
+    }
+    let .Some(chosen) = choice else {
+        fail amber.Error { message: "session is not paused: $name" }
+    }
+    let (info, job) = chosen
+    if info.since != since {
+        fail amber.Error { message: "session was paused again in the meantime: $name" }
+    }
+    let detail: str = "continued by the user"
+    match action {
+        .Freeze => {
+            let meta: Option<amber.state.SessionMeta> = m.effective_meta_for(name, p.id())?
+            let freezable: bool = match meta {
+                .Some(found) => m.can_freeze(found),
+                .None => false,
+            }
+            if !freezable {
+                fail amber.Error { message: "only an agent with a recorded conversation can be frozen" }
+            }
+            m.suspend(name, .Manual)?
+            m.record_recovery_event("info", "session.suspended", .Some(name.clone()), "manually suspended while paused for lack of memory", .None)
+            return
+        }
+        .Continue => {}
+        .StopBiggestJob => {
+            let shown: Option<amber.proto.JobInfo> = info.biggest.clone()
+            if job.is_none() || shown.is_none() {
+                fail amber.Error { message: "there is no job to stop" }
+            }
+            // It may have started something just before it was paused.
+            let pids: Vec<u32> = match m.effective_meta_for(name, p.id())? {
+                .Some(meta) => m.pane_pids(meta.slot),
+                .None => [],
+            }
+            let members: Vec<amber.pane_jobs.JobProcess> = amber.pane_jobs.sample(pids.view_of())
+            if job is .Some(tree) {
+                amber.pane_jobs.stop(amber.pane_jobs.with_new_children(tree.clone(), members.view_of()))
+            }
+            if shown is .Some(biggest) {
+                detail = "continued after the user stopped ${biggest.label} (${amber.pane_limit.format_memory(biggest.rss_kb)})"
+            }
+        }
+    }
+    p.transition.with { mut _g => m.resume_paused_locked(name, p, action, detail)? }
+}
+
+fn SessionManager.resume_paused_locked(m: SessionManager, name: str, p: amber.pty.PtySession, action: amber.proto.PauseAction, detail: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio } fails { amber.Error } {
+    m.ensure_current_session(name, p)?
+    let meta: amber.state.SessionMeta = m.meta_of(name, p)?
+    if action == .Continue {
+        p.set_continued()
+    }
+    let thawed: Result<bool, amber.cgroup.Error> = try m.thaw_paused(meta.slot, p)
+    match thawed {
+        // It went on by itself just now, which is what the user wanted.
+        .Ok(resumed) => if !resumed { return },
+        .Err(error) => fail amber.Error { message: "could not resume $name: ${error.message}" },
+    }
+    m.record_recovery_event("info", "memory.resumed", .Some(name.clone()), detail.clone(), .None)
+}

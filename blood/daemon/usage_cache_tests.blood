@@ -1,0 +1,378 @@
+namespace amber.usage
+
+// The rest of usage.rs's tests; the helpers are in usage_tests.blood.
+
+test "grok_is_unavailable_by_construction" {
+    let g = grok_usage(0)
+    assert g.provider == "grok"
+    assert g.state == "unavailable"
+    assert g.gauges.is_empty()
+    assert detail_of(g) == "grok exposes no quota data"
+}
+
+test "collect_all_returns_one_row_per_provider_in_order" {
+    provide { std.sys.Host } {
+    provide { std.sys.ProcSys } {
+        let cache = UsageCache.new()
+        let rows = cache.with({ c => collect_all(0, { _ => reply("{}") }, .None, c) })
+        let names: Vec<str> = []
+        for row in rows {
+            names.push(row.provider.clone())
+        }
+        assert std.text.join(names, ",") == "claude,codex,grok,muse,antigravity"
+        UsageCache.release(move cache)
+    }
+    }
+}
+
+test "muse_is_unavailable_by_construction" {
+    let m = muse_usage(0)
+    assert m.provider == "muse"
+    assert m.state == "unavailable"
+    assert m.gauges.is_empty()
+    assert detail_of(m) == "muse exposes no quota data"
+}
+
+test "one_providers_failure_never_blanks_the_others" {
+    provide { std.sys.Host } {
+    provide { std.sys.ProcSys } {
+        // A runner that always fails stands in for a dead network.
+        let cache = UsageCache.new()
+        let rows = cache.with({ c => collect_all(0, { _ => .Err("no network") }, .None, c) })
+        assert rows.len() == 5
+        assert rows[0].provider == "claude"
+        assert rows[0].state == "error" || rows[0].state == "unavailable"
+        assert rows[2].state == "unavailable"
+        assert rows[3].provider == "muse"
+        assert rows[3].state == "unavailable"
+        assert rows[4].provider == "antigravity"
+        assert rows[4].state == "error" || rows[4].state == "unavailable"
+        UsageCache.release(move cache)
+    }
+    }
+}
+
+priv fn live_codex_row() -> amber.proto.ProviderUsage {
+    let parsed = try {
+        let body = amber.json.parse_str("{\"rateLimits\":{\"primary\":{\"usedPercent\":81,\"windowDurationMins\":10080}}}")?
+        amber.codex_usage.parse_live(body, 1000)?
+    }
+    match move parsed {
+        .Ok(row) => move row,
+        .Err(e) => {
+            assert false
+            grok_usage(0)
+        }
+    }
+}
+
+test "failed_live_poll_retains_sample_time_but_never_live_numbers" {
+    let cache = UsageCache.new()
+    let rows = cache.with({ c =>
+        c.store([live_codex_row()])
+        c.store([errored("codex", "offline", 1100)])
+        c.snapshot_at(1100)
+    })
+    assert rows[0].updated == 1000
+    assert rows[0].state == "error"
+    assert rows[0].gauges[0].stale
+    assert detail_of(rows[0]) == "offline"
+    UsageCache.release(move cache)
+}
+
+test "old_live_snapshot_expires_even_when_poller_stalls" {
+    let cache = UsageCache.new()
+    let (before, after, queued, left) = cache.with({ c =>
+        c.store([live_codex_row()])
+        let before = c.snapshot_at(1180)
+        let after = c.snapshot_at(1181)
+        c.request_refresh()
+        c.request_refresh()
+        let queued = c.wake.len()
+        c.wait_for_refresh()
+        (move before, move after, queued, c.wake.len())
+    })
+    assert before[0].state == "ok"
+    assert after[0].state == "error"
+    assert after[0].updated == 1000
+    assert queued == 1
+    assert left == 0
+    UsageCache.release(move cache)
+}
+
+test "the_cache_hands_back_what_was_stored" {
+    provide { std.sys.Host } {
+        let cache = UsageCache.new()
+        let (at_first, snap) = cache.with({ c =>
+            let at_first = c.snapshot()
+            c.store([grok_usage(7)])
+            (move at_first, c.snapshot())
+        })
+        assert at_first.is_empty()
+        assert snap.len() == 1
+        assert snap[0].updated == 7
+        UsageCache.release(move cache)
+    }
+}
+
+/// A fake `$PI_AGENT_DIR` holding one unexpired antigravity credential.
+priv fn ag_creds_dir(token: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = temp_dir()?
+    put(dir, "auth.json", "{\"google-antigravity\":{\"access\":\"$token\",\"expires\":9999999999999,\"projectId\":\"rising-fact-p41fc\"}}")?
+    dir
+}
+
+/// The live `retrieveUserQuotaSummary` shape, captured 2026-09-22.
+priv const AG_LIVE_BODY: str = "{\"groups\": [\n{\"displayName\": \"Gemini Models\",\n\"description\": \"Models within this group: Gemini Flash, Gemini Pro\",\n\"buckets\": [\n{\"bucketId\": \"gemini-weekly\", \"window\": \"weekly\", \"resetTime\": \"2026-09-25T10:04:23Z\", \"remainingFraction\": 0.0165918},\n{\"bucketId\": \"gemini-5h\", \"window\": \"5h\", \"resetTime\": \"2026-09-23T03:51:44Z\", \"remainingFraction\": 1.0}\n]},\n{\"displayName\": \"Claude and GPT models\",\n\"description\": \"Models within this group: Claude Opus, Claude Sonnet, GPT-OSS\",\n\"buckets\": [\n{\"bucketId\": \"3p-weekly\", \"window\": \"weekly\", \"resetTime\": \"2026-09-29T22:51:44Z\", \"remainingFraction\": 1.0},\n{\"bucketId\": \"3p-5h\", \"window\": \"5h\", \"resetTime\": \"2026-09-23T03:51:44Z\", \"remainingFraction\": 1.0}\n]}\n]}"
+
+priv fn ag_rows(body: str, now: i64) -> Vec<amber.proto.Gauge> {
+    match (try parse_antigravity_quota(body, now)) {
+        .Ok(v) => move v,
+        .Err(e) => {
+            assert false
+            []
+        }
+    }
+}
+
+priv fn reset_is(g: amber.proto.Gauge, want: i64) -> bool {
+    g.resets_at is .Some(at) && at == want
+}
+
+test "antigravity_reports_four_gauges_with_inverted_percents" {
+    // The endpoint states REMAINING; the wire carries USED.
+    let gauges = ag_rows(AG_LIVE_BODY, 1790000000)
+    assert gauges.len() == 4
+    assert gauges[0].kind == "gemini-weekly"
+    assert gauges[0].label == "Gemini weekly"
+    let off = gauges[0].percent - 98.34082
+    assert off < 0.000000001 && off > -0.000000001
+    assert reset_is(gauges[0], 1790330663)
+    assert !gauges[0].stale
+    assert gauges[1].kind == "gemini-5h"
+    assert gauges[1].label == "Gemini 5h"
+    assert gauges[1].percent == 0.0
+    assert reset_is(gauges[1], 1790135504)
+    assert gauges[2].kind == "claude-gpt-weekly"
+    assert gauges[2].label == "Claude+GPT weekly"
+    assert gauges[2].percent == 0.0
+    assert reset_is(gauges[2], 1790722304)
+    assert gauges[3].kind == "claude-gpt-5h"
+    assert gauges[3].label == "Claude+GPT 5h"
+    assert gauges[3].percent == 0.0
+}
+
+test "antigravity_skips_buckets_it_cannot_name_or_measure" {
+    // Unknown prefixes are codename keys: skip, never invent. Buckets without a
+    // remaining fraction carry no number to report.
+    let body = "{\"groups\": [{\"buckets\": [{\"bucketId\": \"mystery-5h\", \"window\": \"5h\", \"resetTime\": \"2026-09-23T03:51:44Z\", \"remainingFraction\": 0.5},{\"bucketId\": \"gemini-5h\", \"window\": \"5h\", \"resetTime\": \"2026-09-23T03:51:44Z\"},{\"bucketId\": \"gemini-weekly\", \"window\": \"weekly\", \"resetTime\": \"2026-09-25T10:04:23Z\", \"remainingFraction\": 0.5}]}]}"
+    let gauges = ag_rows(body, 1790000000)
+    assert gauges.len() == 1
+    assert gauges[0].kind == "gemini-weekly"
+    assert gauges[0].percent == 50.0
+}
+
+test "antigravity_clamps_a_wild_fraction_to_the_wire_contract" {
+    let body = "{\"groups\": [{\"buckets\": [{\"bucketId\": \"gemini-5h\", \"window\": \"5h\", \"resetTime\": \"2026-09-23T03:51:44Z\", \"remainingFraction\": 1.5},{\"bucketId\": \"gemini-weekly\", \"window\": \"weekly\", \"resetTime\": \"2026-09-25T10:04:23Z\", \"remainingFraction\": -0.5}]}]}"
+    let gauges = ag_rows(body, 1790000000)
+    assert gauges[0].percent == 0.0
+    assert gauges[1].percent == 100.0
+}
+
+test "antigravity_without_windows_is_an_error" {
+    let empty = try parse_antigravity_quota("{\"groups\": []}", 0)
+    assert empty is .Err(e) && e.message == "usage response carried no readable windows"
+    assert (try parse_antigravity_quota("<html>502</html>", 0)).is_err()
+}
+
+test "antigravity_429_names_the_rate_limit" {
+    provide { std.sys.Host } {
+        let dir = ag_creds_dir("SECRET-TOKEN")?
+        let u = antigravity_usage_with(.Some(dir.clone()), 1000, { _ => http(429u16, RATE_LIMIT_BODY) })
+        assert u.state == "error"
+        let d = detail_of(u)
+        assert d.contains("rate")
+        assert !d.contains("no readable windows")
+        gone(dir)
+    }
+}
+
+test "antigravity_401_is_needs_auth" {
+    provide { std.sys.Host } {
+        let dir = ag_creds_dir("SECRET-TOKEN")?
+        let body = "{\"error\":{\"code\":401,\"message\":\"Request had invalid authentication credentials.\"}}"
+        let u = antigravity_usage_with(.Some(dir.clone()), 1000, { _ => http(401u16, body) })
+        assert u.state == "needs-auth"
+        gone(dir)
+    }
+}
+
+test "antigravity_403_names_the_server_message_instead_of_blaming_the_token" {
+    provide { std.sys.Host } {
+        // A 403 with a fresh token is a license/client gate, not an expired
+        // credential.
+        let dir = ag_creds_dir("SECRET-TOKEN")?
+        let body = "{\"error\":{\"code\":403,\"message\":\"You do not have a valid license of this product.\",\"status\":\"PERMISSION_DENIED\"}}"
+        let u = antigravity_usage_with(.Some(dir.clone()), 1000, { _ => http(403u16, body) })
+        assert u.state == "error"
+        let d = detail_of(u)
+        assert d.contains("HTTP 403")
+        assert d.contains("valid license")
+        gone(dir)
+    }
+}
+
+test "antigravity_sends_the_post_shape_the_backend_requires" {
+    provide { std.sys.Host } {
+        // The UA prefix is load-bearing: without it the backend 403s.
+        let seen: str = ""
+        let dir = ag_creds_dir("SECRET-TOKEN")?
+        let u = antigravity_usage_with(.Some(dir.clone()), 1790000000, { a =>
+            for i in 0..a.len() {
+                if i > 0 {
+                    seen.push(" ")
+                }
+                seen.push(a[i])
+            }
+            http(200u16, AG_LIVE_BODY)
+        })
+        assert u.state == "ok"
+        assert u.provider == "antigravity"
+        assert u.gauges.len() == 4
+        assert seen.contains("-X POST")
+        assert seen.contains("-A antigravity/amber-quota")
+        assert seen.contains("retrieveUserQuotaSummary")
+        assert seen.contains("{\"project\":\"rising-fact-p41fc\"}")
+        gone(dir)
+    }
+}
+
+test "antigravity_expired_token_is_needs_auth_and_never_spawns" {
+    provide { std.sys.Host } {
+        let dir = temp_dir()?
+        put(dir, "auth.json", "{\"google-antigravity\":{\"access\":\"sk-expired\",\"expires\":1000,\"projectId\":\"p\"}}")?
+        let called = false
+        let u = antigravity_usage_with(.Some(dir.clone()), 2000, { _ =>
+            called = true
+            reply("")
+        })
+        assert u.state == "needs-auth"
+        assert !called
+        gone(dir)
+    }
+}
+
+test "antigravity_missing_login_is_unavailable" {
+    provide { std.sys.Host } {
+        let empty = temp_dir()?
+        let u = antigravity_usage_with(.Some(empty.clone()), 0, { _ => reply("{}") })
+        assert u.state == "unavailable"
+        assert u.gauges.is_empty()
+        let other = temp_dir()?
+        put(other, "auth.json", "{\"openrouter\":{\"type\":\"api_key\"}}")?
+        let v = antigravity_usage_with(.Some(other.clone()), 0, { _ => reply("{}") })
+        assert v.state == "unavailable"
+        gone(empty)
+        gone(other)
+    }
+}
+
+test "antigravity_render_never_contains_the_token" {
+    provide { std.sys.Host } {
+        let dir = ag_creds_dir("SECRET-TOKEN")?
+        let u = antigravity_usage_with(.Some(dir.clone()), 1790000000, { _ => reply(AG_LIVE_BODY) })
+        assert u.state == "ok"
+        assert !rendered(u).contains("SECRET")
+        let bad = "{\"error\":{\"message\":\"bad key SECRET-TOKEN rejected\"}}"
+        let v = antigravity_usage_with(.Some(dir.clone()), 1000, { _ => http(500u16, bad) })
+        assert !rendered(v).contains("SECRET")
+        gone(dir)
+    }
+}
+
+test "antigravity_fetches_at_most_once_per_window_and_reuses_the_row" {
+    provide { std.sys.Host } {
+        let calls: u64 = 0
+        let dir = ag_creds_dir("SECRET-TOKEN")?
+        let cache = UsageCache.new()
+        cache.with({ c =>
+            let first = antigravity_poll(c, .Some(dir.clone()), 10000, { _ =>
+                calls += 1
+                reply(AG_LIVE_BODY)
+            })
+            assert first.state == "ok"
+            c.store([first.clone()])
+            let reused = antigravity_poll(c, .Some(dir.clone()), 10100, { _ =>
+                calls += 1
+                reply(AG_LIVE_BODY)
+            })
+            assert calls == 1
+            assert reused.updated == first.updated
+            let _later = antigravity_poll(c, .Some(dir.clone()), 10000 + ANTIGRAVITY_POLL_SECS, { _ =>
+                calls += 1
+                reply(AG_LIVE_BODY)
+            })
+            assert calls == 2
+        })
+        UsageCache.release(move cache)
+        gone(dir)
+    }
+}
+
+test "antigravity_backoff_is_independent_and_refresh_cannot_punch_through" {
+    provide { std.sys.Host } {
+        let calls: u64 = 0
+        let dir = ag_creds_dir("SECRET-TOKEN")?
+        let cache = UsageCache.new()
+        cache.with({ c =>
+            let first = antigravity_poll(c, .Some(dir.clone()), 20000, { _ =>
+                calls += 1
+                http(429u16, RATE_LIMIT_BODY)
+            })
+            assert first.state == "error"
+            c.store([first.clone()])
+            let _a = antigravity_poll(c, .Some(dir.clone()), 20060, { _ =>
+                calls += 1
+                http(429u16, RATE_LIMIT_BODY)
+            })
+            assert calls == 1
+            c.request_refresh()
+            let _b = antigravity_poll(c, .Some(dir.clone()), 20061, { _ =>
+                calls += 1
+                http(429u16, RATE_LIMIT_BODY)
+            })
+            assert calls == 1
+            let _d = antigravity_poll(c, .Some(dir.clone()), 20000 + ANTIGRAVITY_BACKOFF_SECS, { _ =>
+                calls += 1
+                http(429u16, RATE_LIMIT_BODY)
+            })
+            assert calls == 2
+        })
+        UsageCache.release(move cache)
+        gone(dir)
+    }
+}
+
+test "antigravity_manual_refresh_forces_a_fetch_inside_the_window" {
+    provide { std.sys.Host } {
+        let calls: u64 = 0
+        let dir = ag_creds_dir("SECRET-TOKEN")?
+        let cache = UsageCache.new()
+        cache.with({ c =>
+            let first = antigravity_poll(c, .Some(dir.clone()), 30000, { _ =>
+                calls += 1
+                reply(AG_LIVE_BODY)
+            })
+            c.store([first.clone()])
+            c.request_refresh()
+            let second = antigravity_poll(c, .Some(dir.clone()), 30060, { _ =>
+                calls += 1
+                reply(AG_LIVE_BODY)
+            })
+            assert calls == 2
+            assert second.updated == 30060
+        })
+        UsageCache.release(move cache)
+        gone(dir)
+    }
+}

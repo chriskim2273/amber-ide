@@ -1,0 +1,1023 @@
+//! Codex (OpenAI Codex CLI) supervision helpers: build resume/fresh argv and
+//! install the global SessionStart hook. The supervisor loop lives in
+//! `supervisor`.
+//!
+//! Codex is Claude-shaped, not Grok-shaped: it does not let amber assign a
+//! session id on create (`codex resume <id>` only). Amber therefore installs a
+//! global SessionStart hook in `$CODEX_HOME/hooks.json` (default
+//! `~/.codex/hooks.json`) that runs `amber hook`, reusing the same recorder
+//! path as claude (`claude/<name>.json` + `AMBER_SESSION`).
+//!
+//! Windows is deferred (codex.rs:57-60, 565-571, 671-687, 703, 783-801, 820-826).
+namespace amber.codex
+
+/// How to start `codex`: reopen a recorded conversation, or begin a new one.
+@derive(Eq)
+pub enum CodexStart {
+    Resume { id: str }
+    Fresh
+}
+
+/// Build codex's argument vector (excluding the program itself).
+///
+/// `--dangerously-bypass-approvals-and-sandbox` is codex's unattended equivalent
+/// of claude's `--dangerously-skip-permissions`.
+/// `--dangerously-bypass-hook-trust` is required so an untrusted SessionStart
+/// hook cannot hang a detached pane waiting for interactive trust.
+pub fn codex_argv(start: CodexStart) -> Vec<str> {
+    let argv: Vec<str> = []
+    if start is .Resume { .. } {
+        argv.push("resume")
+    }
+    argv.push("--dangerously-bypass-approvals-and-sandbox")
+    argv.push("--dangerously-bypass-hook-trust")
+    if start is .Resume { id } {
+        argv.push("--")
+        argv.push(id.clone())
+    }
+    argv
+}
+
+/// Non-empty id suitable for `codex resume <id>`. An empty or blank one would
+/// make clap take the next flag as the session id or open the interactive
+/// picker, both wrong for a detached supervisor.
+pub fn is_session_id(id: str) -> bool {
+    !amber.trim_white_space(id).is_empty()
+}
+
+/// Resolve the codex binary via the user's login shell, never the daemon's own
+/// PATH.
+pub fn resolve_codex() -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    let none: Vec<(str, str)> = []
+    amber.claude.resolve_bin_with(amber.platform.default_shell(), true, "codex", none.view_of())
+}
+
+priv fn stat_follow(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let found: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    match move found {
+        .Ok(st) => .Some(st),
+        .Err(_) => .None,
+    }
+}
+
+/// Codex home directory: `$CODEX_HOME` when set to an existing directory,
+/// otherwise `~/.codex` (matches codex's own `find_codex_home`).
+pub fn codex_home() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("CODEX_HOME") is .Some(home) {
+        if stat_follow(home) is .Some(st) {
+            if st.kind is .Dir {
+                return .Some(home.clone())
+            }
+        }
+    }
+    match amber.platform.user_home() {
+        .Some(home) => .Some(std.path.join(home, ".codex")),
+        .None => .None,
+    }
+}
+
+/// Path of the Codex hooks file amber merges into.
+pub fn hooks_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    match codex_home() {
+        .Some(home) => .Some(std.path.join(home, "hooks.json")),
+        .None => .None,
+    }
+}
+
+/// Pre-accept Codex's interactive directory-trust dialog for `cwd`.
+///
+/// A codex session runs detached in the daemon's pty; an untrusted cwd blocks
+/// forever on "Do you trust the contents of this directory?" and SessionStart
+/// never fires, so the resume id is never recorded. Setting
+/// `[projects."<cwd>"] trust_level = "trusted"` in `$CODEX_HOME/config.toml` is
+/// what accepting the dialog does. Best-effort: any failure leaves codex to
+/// prompt as usual.
+pub fn ensure_cwd_trusted(cwd: str) needs { std.sys.Env, std.sys.Fs } {
+    if codex_home() is .Some(home) {
+        trust_cwd_in(std.path.join(home, "config.toml"), cwd)
+    }
+}
+
+priv fn parent_of(path: str) -> str {
+    let parent = std.path.parent(path) catch { std.NotFound { .. } => return "" }
+    parent.clone()
+}
+
+/// `Path::with_extension`.
+priv fn with_extension(path: str, extension: str) -> str {
+    let .Some(name) = amber.platform.file_name_of(path) else { return path.clone() }
+    let stem = name.len()
+    for i in 1..name.len() {
+        if name.byte(i) == '.' {
+            stem = i
+        }
+    }
+    let file = "${name[0..stem]}.$extension"
+    let parent = parent_of(path)
+    if parent.is_empty() { file } else { std.path.join(parent, file) }
+}
+
+/// Testable core of `ensure_cwd_trusted`.
+pub fn trust_cwd_in(config: str, cwd: str) needs { std.sys.Fs } {
+    let resolved: Result<str, std.sys.IoError> = try std.sys.Fs.resolve(cwd)
+    let key: str = match move resolved {
+        .Ok(abs) => abs.clone(),
+        .Err(_) => cwd.clone(),
+    }
+    // TOML basic-string key: escape \ and ".
+    let escaped = key.replace("\\", "\\\\").replace("\"", "\\\"")
+    let header = "[projects.\"$escaped\"]"
+
+    // A missing file is empty. Anything else that cannot be read is left
+    // alone: rewriting it would lose the user's configuration.
+    let original: str = std.sys.Fs.read_text(config) catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .NotFound) {
+                return
+            }
+            ""
+        }
+        std.Malformed { .. } => return,
+    }
+    let .Some(updated) = merge_project_trust(original, header) else { return }
+    let parent = parent_of(config)
+    if !parent.is_empty() {
+        let _maked = (try std.sys.Fs.make_dir_all(parent)).is_ok()
+    }
+    let tmp = with_extension(config, "toml.amber-tmp")
+    let written: Result<(), std.sys.IoError> = try std.sys.write_text(tmp, updated)
+    if written.is_ok() {
+        let _renamed = (try std.sys.Fs.rename(tmp, config)).is_ok()
+    }
+}
+
+/// `str::lines`: split at `\n`, and drop a `\r` only where a `\n` followed it.
+priv fn lines_of(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' {
+            let end = if i > from && text.byte(i - 1) == '\r' { i - 1 } else { i }
+            lines.push(text[from..end].clone())
+            from = i + 1
+        }
+    }
+    if from < text.len() {
+        lines.push(text[from..text.len()].clone())
+    }
+    lines
+}
+
+/// Insert or update a `[projects."<cwd>"] trust_level = "trusted"` table.
+/// Returns `None` when the file already grants trust (no rewrite).
+priv fn merge_project_trust(original: str, header: str) -> Option<str> {
+    // Find an existing table for this cwd. Section headers are line-based.
+    let lines = lines_of(original)
+    let start: Option<u64> = .None
+    let end = lines.len()
+    for i in 0..lines.len() {
+        let t = amber.trim_white_space(lines[i])
+        if t == header {
+            start = .Some(i)
+            continue
+        }
+        if start.is_some() && t.starts_with("[") {
+            end = i
+            break
+        }
+    }
+
+    // The lines to join, or the file with a new table appended.
+    let text: str = ""
+    if start is .Some(s) {
+        for i in (s + 1)..end {
+            let t = amber.trim_white_space(lines[i])
+            if t == "trust_level = \"trusted\"" || t == "trust_level='trusted'" {
+                return .None
+            }
+        }
+        // Rewrite the table body to set trust_level, keep other keys.
+        let kept: Vec<str> = []
+        for i in 0..s {
+            kept.push(lines[i].clone())
+        }
+        kept.push(header.clone())
+        let wrote_trust = false
+        for i in (s + 1)..end {
+            if amber.trim_white_space(lines[i]).starts_with("trust_level") {
+                if !wrote_trust {
+                    kept.push("trust_level = \"trusted\"")
+                    wrote_trust = true
+                }
+            } else {
+                kept.push(lines[i].clone())
+            }
+        }
+        if !wrote_trust {
+            kept.push("trust_level = \"trusted\"")
+        }
+        for i in end..lines.len() {
+            kept.push(lines[i].clone())
+        }
+        let joined = std.text.join(kept, "\n")
+        text = if joined.ends_with("\n") { joined } else { "$joined\n" }
+    } else {
+        // Append a new table.
+        let end_line = if !original.is_empty() && !original.ends_with("\n") { "\n" } else { "" }
+        let gap = if original.is_empty() { "" } else { "\n" }
+        text = "$original$end_line$gap$header\ntrust_level = \"trusted\"\n"
+    }
+    .Some(text)
+}
+
+/// Outcome of ensuring the global Codex `SessionStart` hook. Reported without
+/// file contents or the hook command so callers can log it safely.
+@derive(Eq, Copy)
+pub enum HookInstallOutcome {
+    /// Already registered and nothing to clean up; the file was not rewritten.
+    Unchanged
+    /// Registered by an atomic same-directory replacement.
+    Installed
+    /// An existing config is malformed (not UTF-8, not JSON, or the wrong
+    /// shape); it was left byte-identical.
+    Invalid
+    /// The config is a symlink or not a regular file, is owned by another user,
+    /// or kept changing under us; it was left intact.
+    Conflict
+    /// The install could not complete (permission or IO error); any
+    /// pre-existing config was left intact.
+    Failed
+}
+
+/// Refuse to read or merge an implausibly large hooks file; leave it intact.
+priv const MAX_HOOKS_BYTES: u64 = 16777216
+/// Bounded retries when an uncooperative external writer changes the file
+/// between our read and the replace.
+priv const MAX_INSTALL_ATTEMPTS: u64 = 8
+/// How long an install may wait for the cooperating-process lock before
+/// reporting `Conflict` instead of blocking startup forever, and how often it
+/// retries meanwhile.
+priv const LOCK_WAIT_NS: u64 = 5000000000
+priv const LOCK_POLL_NS: u64 = 5000000
+priv const ELOOP: i32 = 40
+
+/// Ensure a global Codex `SessionStart` hook running `hook_command` exists in
+/// the Codex hooks file. Idempotent and merge-preserving. Shape (Codex rejects
+/// root-level event keys):
+///
+/// `{ "hooks": { "SessionStart": [{ "hooks": [{ "type": "command", "command": "…" }] }] } }`
+pub fn ensure_global_codex_hook(hook_command: str) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let _ = ensure_global_codex_hook_checked(hook_command)
+}
+
+/// `ensure_global_codex_hook` with the typed outcome for callers (doctor,
+/// supervision). A failure here never modifies a malformed or symlinked config.
+pub fn ensure_global_codex_hook_checked(hook_command: str) -> HookInstallOutcome needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let .Some(path) = hooks_path() else {
+        std.sys.Stdio.eprintln("amber: could not locate Codex hooks file; skipping Codex SessionStart hook install")
+        return .Failed
+    }
+    let outcome = add_global_hook_in(path, hook_command)
+    match outcome {
+        .Unchanged => {}
+        .Installed => {}
+        .Invalid => std.sys.Stdio.eprintln("amber: $path is not a valid Codex hooks object; leaving it unchanged and skipping Codex SessionStart hook install"),
+        .Conflict => std.sys.Stdio.eprintln("amber: Codex SessionStart hook install conflicts with the current state of $path; leaving it unchanged"),
+        .Failed => std.sys.Stdio.eprintln("amber: failed to install Codex SessionStart hook in $path"),
+    }
+    outcome
+}
+
+/// Read-only classification of the global Codex `SessionStart` hook for
+/// `amber ctl doctor`. Unlike installation this never creates the parent
+/// directory, a lock file or a temp file, never follows a symlinked hooks file,
+/// and only ever reads the hooks file itself (never credentials).
+@derive(Eq, Copy)
+pub enum HookDiagnostic {
+    /// A `command` SessionStart hook for amber is registered.
+    Present
+    /// No hooks file, or a valid one with no amber hook: Codex session ids will
+    /// not be recorded until the hook is installed.
+    Missing
+    /// The hooks file is malformed (not UTF-8/JSON, wrong shape, oversized).
+    Invalid
+    /// A symlink or non-regular file, foreign-owned, or kept changing while
+    /// being checked; installation would leave it intact.
+    Conflict
+    /// Could not be checked for installation (read-only, or an IO error);
+    /// installation would leave it intact.
+    Failed
+}
+
+/// Concise, redacted one-line summary: no file contents, no hook command, no
+/// owner or inode identity.
+pub fn HookDiagnostic.summary(d: HookDiagnostic) -> str {
+    match d {
+        .Present => "SessionStart hook registered",
+        .Missing => "no SessionStart hook registered; Codex resume ids will not be recorded until the daemon installs it",
+        .Invalid => "not a valid Codex hooks object; it is left unchanged",
+        .Conflict => "unsafe or conflicting hooks file (symlink, non-regular, foreign-owned, or changing); it is left unchanged",
+        .Failed => "hooks file cannot be checked for installation (read-only or I/O error); it is left unchanged",
+    }
+}
+
+/// Diagnose the configured global Codex hooks file. `expected` is the exact
+/// hook command the running binary would install, when known; a different amber
+/// hook command also counts as registered.
+pub fn diagnose_global_codex_hook(expected: Option<str>) -> Option<HookDiagnostic> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    match hooks_path() {
+        .Some(path) => .Some(diagnose_global_codex_hook_in(path, expected)),
+        .None => .None,
+    }
+}
+
+/// Testable, strictly read-only core of `diagnose_global_codex_hook`: reuses the
+/// installer's no-follow snapshot. Bounded retries while the file changes under
+/// the read; a still-changing file is `Conflict`, never a guess.
+pub fn diagnose_global_codex_hook_in(config: str, expected: Option<str>) -> HookDiagnostic needs { std.sys.Fs, std.os.Libc } {
+    for _ in 0..3 {
+        let taken: Result<HookSnapshot, SnapFail> = try snapshot(config)
+        let snap: HookSnapshot = match move taken {
+            .Ok(snap) => move snap,
+            .Err(fail_) => match fail_ {
+                .Changed => continue,
+                .Outcome { outcome } => return match outcome {
+                    .Invalid => HookDiagnostic.Invalid,
+                    .Conflict => HookDiagnostic.Conflict,
+                    _ => HookDiagnostic.Failed,
+                },
+            },
+        }
+        let .Some(bytes) = snap.bytes else { return .Missing }
+        let registered: Result<bool, Wrong> = try hook_registered(bytes.view_of(), expected)
+        match move registered {
+            .Ok(true) => return .Present,
+            .Ok(false) => {
+                // Registering is the write the installer would refuse here: a
+                // foreign-owned file is a Conflict and a read-only one a Failed
+                // install, not a plain Missing.
+                if foreign_owned(snap.uid) {
+                    return .Conflict
+                }
+                if (snap.mode & 128) == 0 {
+                    return .Failed
+                }
+                return .Missing
+            }
+            .Err(_) => return .Invalid,
+        }
+    }
+    .Conflict
+}
+
+priv fn foreign_owned(uid: u32) -> bool {
+    match std.os.current_euid() {
+        .Some(me) => uid != me,
+        .None => false,
+    }
+}
+
+/// The hooks file has a shape Codex would not accept.
+@derive(Copy)
+priv struct Wrong {}
+
+priv fn parsed_object(bytes: [u8]) -> amber.json.Value fails { Wrong } {
+    let parsed: Result<amber.json.Value, amber.Error> = try amber.json.parse(bytes)
+    let .Ok(value) = move parsed else { fail Wrong {} }
+    if !value.is_object() {
+        fail Wrong {}
+    }
+    value
+}
+
+priv fn string_member(v: amber.json.Value, key: str) -> Option<str> {
+    match v.get(key) {
+        .Some(found) => found.as_str(),
+        .None => .None,
+    }
+}
+
+/// The `hooks` array of a hook group; `None` when it has none.
+priv fn group_hooks(group: amber.json.Value) -> Option<Vec<amber.json.Value>> {
+    match group.get("hooks") {
+        .Some(.List { items }) => .Some(items.clone()),
+        _ => .None,
+    }
+}
+
+/// Whether a parsed hooks file registers an amber `SessionStart` command hook.
+/// Wrong-shaped structures fail, mirroring the installer's merge checks; absent
+/// `hooks`/`SessionStart` keys are simply unregistered.
+priv fn hook_registered(bytes: [u8], expected: Option<str>) -> bool fails { Wrong } {
+    let value = parsed_object(bytes)?
+    let .Some(hooks) = value.get("hooks") else { return false }
+    if !hooks.is_object() {
+        fail Wrong {}
+    }
+    let .Some(session_start) = hooks.get("SessionStart") else { return false }
+    let groups: Vec<amber.json.Value> = match session_start {
+        .List { items } => items.clone(),
+        _ => fail Wrong {},
+    }
+    for group in groups {
+        let .Some(commands) = group_hooks(group) else { continue }
+        for hook in commands {
+            if string_member(hook, "type") != Option<str>.Some("command") {
+                continue
+            }
+            let .Some(command) = string_member(hook, "command") else { continue }
+            let exact = match expected {
+                .Some(want) => want == command,
+                .None => false,
+            }
+            if exact || is_amber_hook_command(command) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// String-only twin of the dangling-hook check in `claude`: `"<path> hook"`
+/// whose file name is one amber is built or installed as. No filesystem probe,
+/// so doctor can classify a registered hook without touching the path it names.
+priv fn is_amber_hook_command(command: str) -> bool {
+    if !command.ends_with(" hook") {
+        return false
+    }
+    let raw = command[0..command.len() - 5].clone()
+    let path = raw.clone()
+    if raw.len() >= 2 && raw.starts_with("\"") && raw.ends_with("\"") {
+        path = raw[1..raw.len() - 1].clone()
+        if path.is_empty() || path.contains("\"") {
+            return false
+        }
+    } else {
+        let at: u64 = 0
+        while at < raw.len() {
+            let decoded = std.text.decode_char(raw, at)
+            if std.text.is_whitespace(decoded.c) {
+                return false
+            }
+            at += decoded.len
+        }
+    }
+    match amber.platform.file_name_of(path) {
+        .Some(name) => amber.claude.is_amber_executable_name(name),
+        .None => false,
+    }
+}
+
+/// Journal a failed Codex hook installation to the bounded recovery journal so
+/// the failure outlives its stderr line. Success outcomes record nothing. The
+/// detail carries only the outcome category: never the hooks path, file
+/// contents, hook command or file identity.
+pub fn record_hook_install_failure(store: amber.state.StateStore, outcome: HookInstallOutcome, session: Option<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let detail: str = match outcome {
+        .Unchanged => return,
+        .Installed => return,
+        .Invalid => "Codex SessionStart hook install failed: hooks file is not a valid Codex hooks object; left unchanged",
+        .Conflict => "Codex SessionStart hook install failed: hooks file is unsafe or conflicting; left unchanged",
+        .Failed => "Codex SessionStart hook install failed: I/O or permission error; left unchanged",
+    }
+    let now = std.time.wall_ns() / 1000000000
+    let event = amber.proto.RecoveryEvent {
+        at: if now < 0 { 0u64 } else { now.to_u64() },
+        sequence: 0,
+        level: "warning",
+        event: "codex.hook_install_failed",
+        session: session.clone(),
+        detail,
+        code: .None,
+    }
+    let appended: Result<amber.proto.RecoveryEvent, amber.Error> = try store.append_recovery_event(event)
+    if appended.err() is .Some(e) {
+        std.sys.Stdio.eprintln("amber: could not journal Codex hook install failure: ${e.message}")
+    }
+}
+
+/// Testable core of `ensure_global_codex_hook`. Cooperating processes are
+/// serialized on a stable sibling lock file (`<config>.lock`, never the inode
+/// being replaced); the new config is published by same-directory atomic
+/// replacement only after re-checking that the source is unchanged. A semantic
+/// no-op performs no write. Only a genuinely missing config is treated as new:
+/// malformed, symlinked, read-only or foreign-owned files are left intact.
+pub fn add_global_hook_in(config: str, hook_command: str) -> HookInstallOutcome needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } {
+    add_global_hook_in_with_probe(config, hook_command, LOCK_WAIT_NS) { => () }
+}
+
+priv fn add_global_hook_in_with_probe(config: str, hook_command: str, lock_wait_ns: u64, after_read: () -> ()) -> HookInstallOutcome needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } {
+    let .Some(file_name) = amber.platform.file_name_of(config) else { return .Failed }
+    let parent = parent_of(config)
+    if !parent.is_empty() {
+        let made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(parent)
+        if made.is_err() {
+            return .Failed
+        }
+    }
+    let lock_path = sibling_path(config, file_name, ".lock")
+    match acquire_hook_lock(lock_path, lock_wait_ns) {
+        .Refused { outcome } => outcome,
+        .Held { fd } => {
+            let outcome = install_locked(config, file_name, hook_command) { => after_read() }
+            // Closing releases the lock.
+            std.sys.Fs.close_quiet(move fd)
+            outcome
+        }
+    }
+}
+
+priv fn install_locked(config: str, file_name: str, hook_command: str, after_read: () -> ()) -> HookInstallOutcome needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    for _ in 0..MAX_INSTALL_ATTEMPTS {
+        let taken: Result<HookSnapshot, SnapFail> = try snapshot(config)
+        let snap: HookSnapshot = match move taken {
+            .Ok(snap) => move snap,
+            .Err(fail_) => match fail_ {
+                .Changed => continue,
+                .Outcome { outcome } => return outcome,
+            },
+        }
+        after_read()
+        let merged: Result<Option<Vec<u8>>, Wrong> = try merge_hook_bytes(snap.bytes, hook_command)
+        let bytes: Vec<u8> = match move merged {
+            .Ok(.Some(bytes)) => move bytes,
+            .Ok(.None) => return .Unchanged,
+            .Err(_) => return .Invalid,
+        }
+        // A write is required below; refuse to clobber a read-only file (rename
+        // would otherwise bypass its mode) or change its owner.
+        if snap.bytes.is_some() {
+            if (snap.mode & 128) == 0 {
+                return .Failed
+            }
+            if foreign_owned(snap.uid) {
+                return .Conflict
+            }
+        }
+        if !snapshot_unchanged(config, snap) {
+            continue
+        }
+        // Preserve the existing file's (restrictive) mode on its replacement; a
+        // new file starts owner-only.
+        let mode: u32 = if snap.bytes.is_some() { snap.mode & 511 } else { 384u32 }
+        let .Some(tmp) = write_tmp_file(config, file_name, bytes.view_of(), mode) else {
+            return .Failed
+        }
+        // Last revision check before the replacement: an uncooperative edit in
+        // the meantime retries the merge instead of being overwritten.
+        if !snapshot_unchanged(config, snap) {
+            let _removed = (try std.sys.Fs.remove(tmp)).is_ok()
+            continue
+        }
+        let renamed: Result<(), std.sys.IoError> = try std.sys.Fs.rename(tmp, config)
+        if renamed.is_err() {
+            let _removed = (try std.sys.Fs.remove(tmp)).is_ok()
+            return .Failed
+        }
+        // The replacement is visible but its durability is uncertain if this
+        // fails; never delete the visible target to hide that.
+        let parent = parent_of(config)
+        let dir = if parent.is_empty() { "." } else { parent.clone() }
+        let synced: Result<(), std.sys.IoError> = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))
+        return if synced.is_err() { .Failed } else { .Installed }
+    }
+    .Conflict
+}
+
+/// Merge the hook into the existing config; `None` bytes mean it is missing.
+/// Answers what to write, or `None` when nothing changes. Anything malformed
+/// fails, so that the caller leaves the file untouched.
+priv fn merge_hook_bytes(existing: Option<Vec<u8>>, hook_command: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Wrong } {
+    let root: amber.json.Value = match existing {
+        .None => amber.json.object(),
+        .Some(bytes) => parsed_object(bytes.view_of())?,
+    }
+    let members = match move root {
+        .Object { members } => move members,
+        _ => fail Wrong {},
+    }
+    let hooks_value: amber.json.Value = members.remove("hooks") ?? amber.json.object()
+    let hooks = match move hooks_value {
+        .Object { members } => move members,
+        _ => fail Wrong {},
+    }
+    let session_start: amber.json.Value = hooks.remove("SessionStart") ?? amber.json.Value.List { items: [] }
+    let groups: Vec<amber.json.Value> = match move session_start {
+        .List { items } => move items,
+        _ => fail Wrong {},
+    }
+
+    // GC dangling amber hooks first (same class as claude's global settings),
+    // then drop the groups that are empty.
+    let gc_changed = false
+    let kept: Vec<amber.json.Value> = []
+    let already = false
+    for group in groups {
+        let .Some(commands) = group_hooks(group) else {
+            kept.push(group.clone())
+            continue
+        }
+        let live: Vec<amber.json.Value> = []
+        for hook in commands {
+            let dangling = match string_member(hook, "command") {
+                .Some(command) => amber.claude.is_dangling_amber_hook(command),
+                .None => false,
+            }
+            if dangling {
+                gc_changed = true
+                continue
+            }
+            if string_member(hook, "command") == Option<str>.Some(hook_command.clone()) && string_member(hook, "type") == Option<str>.Some("command") {
+                already = true
+            }
+            live.push(hook.clone())
+        }
+        if live.is_empty() {
+            gc_changed = true
+            continue
+        }
+        let changed = match group.clone() {
+            .Object { members } => {
+                let fields = members.clone()
+                let _ = fields.remove("hooks")
+                fields.insert("hooks", amber.json.Value.List { items: move live })
+                amber.json.Value.Object { members: move fields }
+            }
+            _ => group.clone(),
+        }
+        kept.push(move changed)
+    }
+    if already && !gc_changed {
+        return .None
+    }
+    if !already {
+        let fields = std.BTreeMap.new<str, amber.json.Value>()
+        fields.insert("type", amber.json.string("command"))
+        fields.insert("command", amber.json.string(hook_command))
+        let entry = amber.json.Value.Object { members: move fields }
+        let group_members = std.BTreeMap.new<str, amber.json.Value>()
+        group_members.insert("hooks", amber.json.Value.List { items: [move entry] })
+        kept.push(amber.json.Value.Object { members: move group_members })
+    }
+    hooks.insert("SessionStart", amber.json.Value.List { items: move kept })
+    members.insert("hooks", amber.json.Value.Object { members: move hooks })
+    let text = amber.json.Value.Object { members: move members }.to_pretty()
+    .Some(std.bytes.of_str(text).view_of().to_vec())
+}
+
+priv struct HookSnapshot {
+    bytes: Option<Vec<u8>>
+    len: u64
+    modified: i64
+    changed: i64
+    device: u64
+    inode: u64
+    mode: u32
+    uid: u32
+}
+
+@derive(Copy)
+priv enum SnapFail {
+    Outcome { outcome: HookInstallOutcome }
+    /// The file was replaced while being read; retry the snapshot.
+    Changed
+}
+
+priv fn refuse(outcome: HookInstallOutcome) -> SnapFail {
+    .Outcome { outcome }
+}
+
+priv fn same_file(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.len == b.len && a.modified.ns == b.modified.ns && a.changed.ns == b.changed.ns && a.dev == b.dev && a.inode == b.inode
+}
+
+priv fn snapshot(config: str) -> HookSnapshot needs { std.sys.Fs, std.os.Libc } fails { SnapFail } {
+    let looked: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(config)
+    let meta: std.sys.Stat = match move looked {
+        .Ok(meta) => meta,
+        .Err(e) => {
+            if e.kind is .NotFound {
+                return HookSnapshot { bytes: .None, len: 0, modified: 0, changed: 0, device: 0, inode: 0, mode: 0, uid: 0 }
+            }
+            fail refuse(.Failed)
+        }
+    }
+    if !(meta.kind is .File) {
+        fail refuse(.Conflict)
+    }
+    if meta.len > MAX_HOOKS_BYTES {
+        fail refuse(.Invalid)
+    }
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_os(std.path.OsPath.from_str(config), .ReadNonBlockNoFollow)
+    match move opened {
+        .Err(e) => {
+            let raced = match e.kind {
+                .NotFound => true,
+                .Other { code } => code == ELOOP || code == 4,
+                _ => false,
+            }
+            if raced {
+                fail .Changed
+            }
+            fail refuse(.Failed)
+        }
+        .Ok(fd) => {
+            let read: Result<(Vec<u8>, u32, u32), SnapFail> = try read_snapshot(fd, meta)
+            std.sys.Fs.close_quiet(move fd)
+            match move read {
+                .Err(e) => fail e,
+                .Ok((bytes, mode, uid)) => {
+                    let after: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(config)
+                    let unchanged = match move after {
+                        .Ok(now) => same_file(now, meta),
+                        .Err(_) => false,
+                    }
+                    if !unchanged {
+                        fail .Changed
+                    }
+                    HookSnapshot {
+                        bytes: .Some(bytes.clone()),
+                        len: meta.len,
+                        modified: meta.modified.ns,
+                        changed: meta.changed.ns,
+                        device: meta.dev,
+                        inode: meta.inode,
+                        mode,
+                        uid,
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Contents, mode and owner of the opened file, which must still be `meta`.
+priv fn read_snapshot(fd: std.os.Fd, meta: std.sys.Stat) -> (Vec<u8>, u32, u32) needs { std.sys.Fs, std.os.Libc } fails { SnapFail } {
+    let stat: Result<std.sys.CStat, std.os.Errno> = try fd.fstat()
+    let .Ok(raw) = move stat else { fail refuse(.Failed) }
+    let opened = std.sys.stat_meta(raw)
+    if !(opened.kind is .File) || !same_file(opened, meta) {
+        fail .Changed
+    }
+    // Capped even if the file grows after the metadata check.
+    let bytes: Vec<u8> = []
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let got: Result<u64, std.sys.IoError> = try std.sys.Fs.read_some(fd, mut chunk)
+        let .Ok(n) = move got else { fail refuse(.Failed) }
+        if n == 0 {
+            break
+        }
+        for b in chunk.view_of() {
+            bytes.push(b)
+        }
+        if bytes.len() > MAX_HOOKS_BYTES {
+            fail refuse(.Invalid)
+        }
+    }
+    (bytes, std.sys.stat_mode(raw).to_u32(), std.sys.stat_uid(raw))
+}
+
+priv fn snapshot_unchanged(config: str, snap: HookSnapshot) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let taken: Result<HookSnapshot, SnapFail> = try snapshot(config)
+    let .Ok(current) = move taken else { return false }
+    if current.len != snap.len || current.modified != snap.modified || current.changed != snap.changed {
+        return false
+    }
+    if current.device != snap.device || current.inode != snap.inode || current.mode != snap.mode || current.uid != snap.uid {
+        return false
+    }
+    match current.bytes {
+        .Some(now) => match snap.bytes {
+            .Some(before) => now.view_of() == before.view_of(),
+            .None => false,
+        },
+        .None => snap.bytes.is_none(),
+    }
+}
+
+priv fn sibling_path(config: str, file_name: str, suffix: str) -> str {
+    let name = "$file_name$suffix"
+    let parent = parent_of(config)
+    if parent.is_empty() { name } else { std.path.join(parent, name) }
+}
+
+/// Write `bytes` to a fresh same-directory temp file (exclusive create, so a
+/// stranger's temp is never removed) with `mode` applied before any rename.
+priv fn write_tmp_file(config: str, file_name: str, bytes: [u8], mode: u32) -> Option<str> needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let pid = std.sys.Process.pid()
+    for _ in 0..8 {
+        let seq = std.sync.next_unique_id()
+        let tmp = sibling_path(config, file_name, ".amber-tmp-$pid-$seq")
+        let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, mode)
+        match move opened {
+            .Err(e) => {
+                if !(e.kind is .Exists) {
+                    return .None
+                }
+            }
+            .Ok(fd) => {
+                if write_with_mode(move fd, bytes, mode) {
+                    return .Some(tmp)
+                }
+                let _removed = (try std.sys.Fs.remove(tmp)).is_ok()
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+/// The creation mode is masked by the umask; set the exact mode before writing
+/// so that the rename never widens or tightens it.
+priv fn write_with_mode(move fd: std.os.Fd, bytes: [u8], mode: u32) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let chmod: Result<(), std.os.Errno> = try std.os.fchmod(fd.borrow().raw_fd(), mode)
+    let ok = chmod.is_ok()
+    if ok {
+        let written: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, bytes)
+        ok = written.is_ok()
+    }
+    if ok {
+        let synced: Result<(), std.sys.IoError> = try std.sys.Fs.sync(fd, .Stable)
+        ok = synced.is_ok()
+    }
+    std.sys.Fs.close_quiet(move fd)
+    ok
+}
+
+priv enum HookLock {
+    /// Closing `fd` releases the lock.
+    Held { fd: std.os.Fd }
+    Refused { outcome: HookInstallOutcome }
+}
+
+priv enum LockFile {
+    Open { fd: std.os.Fd }
+    /// The path raced us (created or swapped between checks): try again.
+    Raced
+    Refused { outcome: HookInstallOutcome }
+}
+
+/// Open the stable sibling lock file, creating it owner-only on first use. A
+/// symlinked or non-regular lock path is a `Conflict` and is never followed.
+priv fn open_hook_lock_file(lock_path: str) -> LockFile needs { std.sys.Fs } {
+    let looked: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(lock_path)
+    match move looked {
+        .Ok(meta) => {
+            if !(meta.kind is .File) {
+                return .Refused { outcome: .Conflict }
+            }
+        }
+        .Err(e) => {
+            if !(e.kind is .NotFound) {
+                return .Refused { outcome: .Failed }
+            }
+            // 384 = 0o600.
+            let made: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), .CreateNew, 384)
+            match move made {
+                .Ok(fd) => std.sys.Fs.close_quiet(move fd),
+                .Err(e) => {
+                    if !(e.kind is .Exists) {
+                        return .Refused { outcome: .Failed }
+                    }
+                }
+            }
+        }
+    }
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_os(std.path.OsPath.from_str(lock_path), .ReadWriteNoFollow)
+    match move opened {
+        .Ok(fd) => {
+            if lock_path_current(fd, lock_path) {
+                .Open { fd: move fd }
+            } else {
+                std.sys.Fs.close_quiet(move fd)
+                .Raced
+            }
+        }
+        .Err(e) => match e.kind {
+            .NotFound => .Raced,
+            .Other { code } => .Refused { outcome: if code == ELOOP { .Conflict } else { .Failed } },
+            _ => .Refused { outcome: .Failed },
+        },
+    }
+}
+
+/// Whether `fd` is still the inode named by `lock_path`. A lock taken on a
+/// swapped path would not contend with other cooperating processes.
+priv fn lock_path_current(fd: std.os.Fd, lock_path: str) -> bool needs { std.sys.Fs } {
+    let opened: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_fd(fd)
+    let named: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(lock_path)
+    let .Ok(a) = move opened else { return false }
+    let .Ok(b) = move named else { return false }
+    a.kind is .File && !(b.kind is .Symlink) && a.dev == b.dev && a.inode == b.inode
+}
+
+/// Acquire the cooperating-process lock, waiting at most `wait_ns` by polling a
+/// non-blocking `flock`, so a holder that never finishes cannot block startup
+/// forever. The lock file is created once and never replaced, so every
+/// cooperating process locks the same inode while the config inode is swapped
+/// by renames. Contention past the bound is a `Conflict`.
+priv fn acquire_hook_lock(lock_path: str, wait_ns: u64) -> HookLock needs { std.sys.Fs, std.sys.Clock } {
+    let began = std.time.Timer.start()
+    loop {
+        match open_hook_lock_file(lock_path) {
+            .Refused { outcome } => return .Refused { outcome },
+            .Open { fd } => {
+                let locked: Result<(), std.sys.IoError> = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
+                match move locked {
+                    .Ok(_) => {
+                        if lock_path_current(fd, lock_path) {
+                            return .Held { fd: move fd }
+                        }
+                        std.sys.Fs.close_quiet(move fd)
+                    }
+                    .Err(e) => {
+                        std.sys.Fs.close_quiet(move fd)
+                        let contended = match e.kind {
+                            .WouldBlock => true,
+                            .Other { code } => code == 4,
+                            _ => false,
+                        }
+                        if !contended {
+                            return .Refused { outcome: .Failed }
+                        }
+                    }
+                }
+            }
+            .Raced => {}
+        }
+        let waited = began.elapsed_ns()
+        if waited >= wait_ns {
+            return .Refused { outcome: .Conflict }
+        }
+        std.time.sleep(std.time.nanos(std.num.min(LOCK_POLL_NS, wait_ns - waited)))
+    }
+}
+
+/// What `configure_shell` adds to the command that starts the user's shell.
+pub struct ShellSetup {
+    /// Appended to the shell's arguments.
+    pub args: Vec<str>
+    /// Set in the shell's environment.
+    pub env: Vec<(str, str)>
+}
+
+priv fn write_init(path: str, text: str) needs { std.sys.Fs, std.sys.Process } fails { amber.Error } {
+    let bytes = std.bytes.of_str(text)
+    amber.state.StateStore.atomic_write(path, bytes.view_of())?
+}
+
+/// Keep hand-started Codex hooks in the pane's process tree. A shared Codex
+/// app-server inherits its first launcher's AMBER_SESSION, so later panes can
+/// overwrite that pane's recording. The same hook-trust override used by our
+/// supervisor selects Codex's embedded server and keeps SessionStart runnable.
+/// Source the user's startup file first; only the Codex launcher is wrapped.
+pub fn configure_shell(root: str, shell: str) -> ShellSetup needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { amber.Error } {
+    let setup = ShellSetup { args: [], env: [] }
+    let name: str = amber.platform.file_name_of(shell) ?? ""
+    if name != "bash" && name != "zsh" {
+        return setup
+    }
+    let dir = std.path.join(root, "shell-init")
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        std.sys.IoError { kind, path } => fail amber.Error { message: "${std.sys.IoError { kind, path }}" }
+    }
+    // `function name` (LAUNCHER) avoids expanding a user's alias while defining
+    // the function; the alias still supplies its normal options when invoked.
+    if name == "bash" {
+        let path = std.path.join(dir, "bashrc")
+        write_init(path, "if [ -r \"$$HOME/.bashrc\" ]; then . \"$$HOME/.bashrc\"; fi\n$LAUNCHER")?
+        setup.args.push("--rcfile")
+        setup.args.push(path)
+    } else {
+        let configured: Option<str> = std.sys.Env.var("ZDOTDIR")
+        let original: str = match configured {
+            .Some(value) => value.clone(),
+            .None => "",
+        }
+        if original.is_empty() {
+            let .Some(home) = amber.platform.user_home() else {
+                fail amber.Error { message: "cannot resolve zsh startup directory" }
+            }
+            original = home.clone()
+        }
+        setup.env.push(("AMBER_ORIGINAL_ZDOTDIR", original))
+        setup.env.push(("AMBER_SHELL_INIT", dir.clone()))
+        setup.env.push(("ZDOTDIR", dir.clone()))
+        write_init(std.path.join(dir, ".zshenv"), ZSHENV)?
+        write_init(std.path.join(dir, ".zshrc"), "$ZSHRC_HEAD$LAUNCHER")?
+    }
+    setup
+}
+
+priv const ZSHENV: str = r#"ZDOTDIR="$AMBER_ORIGINAL_ZDOTDIR"
+if [ -r "$ZDOTDIR/.zshenv" ]; then . "$ZDOTDIR/.zshenv"; fi
+AMBER_ORIGINAL_ZDOTDIR="${ZDOTDIR:-$AMBER_ORIGINAL_ZDOTDIR}"
+ZDOTDIR="$AMBER_SHELL_INIT"
+"#
+
+priv const ZSHRC_HEAD: str = r#"ZDOTDIR="$AMBER_ORIGINAL_ZDOTDIR"
+if [ -r "$ZDOTDIR/.zshrc" ]; then . "$ZDOTDIR/.zshrc"; fi
+"#

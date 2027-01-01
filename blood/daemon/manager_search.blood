@@ -1,0 +1,40 @@
+/// Search the retained history, one pane at a time.
+namespace amber.manager
+
+pub fn SessionManager.search_scrollback(m: SessionManager, query: str, names: Vec<str>, limit: u16, cancel: std.sync.Atomic<bool>) -> Option<Vec<amber.proto.SearchResult>> needs { std.os.Libc } fails { amber.Error } {
+    m.search_scrollback_cancellable(query, names.view_of(), limit, { => cancel.load(.SeqCst) })?
+}
+
+/// `.None` when cancelled. One ring is held at a time, copied and scanned with
+/// the table unlocked; results come back in name order.
+pub fn SessionManager.search_scrollback_cancellable(m: SessionManager, query: str, names: [str], limit: u16, cancelled: || -> bool) -> Option<Vec<amber.proto.SearchResult>> needs { std.os.Libc } fails { amber.Error } {
+    // Refuse a bad request before copying a single ring.
+    let prepared: amber.search.PreparedSearch = amber.search.prepare_search(query, limit)?
+    let wanted: Set<str> = Set.new()
+    for i in 0..names.len() {
+        let _ = wanted.insert(names[i].clone())
+    }
+    let live: Vec<str> = m.names()
+    let results: Vec<amber.proto.SearchResult> = []
+    for i in 0..live.len() {
+        let name: str = live[i].clone()
+        if !wanted.is_empty() && !wanted.contains(name.clone()) {
+            continue
+        }
+        if results.len() >= prepared.limit() {
+            break
+        }
+        if cancelled() {
+            return .None
+        }
+        let found: Option<std.sync.Shared<amber.pty.PtySession>> = m.session(name)
+        if move found is .Some(session) {
+            let bytes: Vec<u8> = std.sync.Shared.with(session, { p => p.scrollback() })
+            release_handle(move session)
+            if amber.search.search_ring_cancellable(name, bytes.view_of(), prepared, cancelled, mut results) {
+                return .None
+            }
+        }
+    }
+    .Some(move results)
+}

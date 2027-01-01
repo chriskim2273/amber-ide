@@ -1,0 +1,13 @@
+namespace amber.task_actions
+
+test "refusals_by_the_system_are_explained" {
+    assert explain(ESRCH) == ENDED
+    assert explain(EPERM) == NOT_ALLOWED
+    assert explain(ENOSYS).starts_with("That didn't work: ")
+}
+
+test "a_process_that_ends_at_the_first_signal_was_reached" {
+    assert deliver([SIGTERM, SIGCONT], { signal => if signal == SIGTERM { 0 } else { ESRCH } }) == 0
+    let failed = deliver([SIGTERM, SIGCONT], { _signal => ESRCH })
+    assert explain(failed) == ENDED
+}

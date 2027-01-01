@@ -1,0 +1,197 @@
+/// What clients are told about sessions, and the user's own marks on them.
+namespace amber.manager
+
+/// The git branch of `cwd`. A found repository is trusted while its HEAD has
+/// the same mtime and length; "no repository" is asked again after a while.
+fn SessionManager.branch_for(m: SessionManager, cwd: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms: u64 = m.branch_clock.with { mut clock => clock[0].elapsed_ms() }
+    m.branch_cache.with { mut cache =>
+        let answer: Option<str> = .None
+        let known: bool = false
+        match cache.get_view(cwd.clone()) {
+            .Some(entry) => match entry.head {
+                .Some(head) => {
+                    if stat_of(head) is .Some(st) {
+                        if st.modified.ns == entry.mtime && st.len == entry.len {
+                            answer = entry.branch.clone()
+                            known = true
+                        }
+                    }
+                }
+                .None => {
+                    known = now_ms.saturating_sub(entry.probed_ms) < BRANCH_NEGATIVE_TTL_MS
+                }
+            },
+            .None => {}
+        }
+        if !known {
+            let entry = BranchEntry { head: amber.git.head_path(cwd), mtime: 0i64, len: 0u64, branch: .None, probed_ms: now_ms }
+            if entry.head is .Some(path) {
+                if stat_of(path) is .Some(st) {
+                    entry.mtime = st.modified.ns
+                    entry.len = st.len
+                }
+                let read: Option<str> = try std.sys.Fs.read_text_os(std.path.OsPath.from_str(path))
+                if read is .Some(contents) {
+                    entry.branch = amber.git.parse_head(contents)
+                }
+            }
+            answer = entry.branch.clone()
+            let _ = cache.replace(cwd.clone(), move entry)
+        }
+        answer
+    }
+}
+
+fn SessionManager.info_for(m: SessionManager, meta: amber.state.SessionMeta, p: amber.pty.PtySession, limit_kb: u64) -> amber.proto.SessionInfo needs { pty.PtySys, std.sys.Fs, std.sys.Clock } {
+    let state: Option<str> = p.run_state()
+    let shown: Option<str> = match state {
+        .Some(s) => {
+            if s == "suspended" && p.suspend_origin() == .Pressure {
+                .Some("resource-suspended")
+            } else {
+                .Some(s.clone())
+            }
+        }
+        .None => .None,
+    }
+    m.describe(meta, p, limit_kb, shown)
+}
+
+fn SessionManager.describe(m: SessionManager, meta: amber.state.SessionMeta, p: amber.pty.PtySession, limit_kb: u64, run_state: Option<str>) -> amber.proto.SessionInfo needs { pty.PtySys, std.sys.Fs, std.sys.Clock } {
+    let recording: Result<Option<amber.state.ClaudeMeta>, amber.Error> = try m.store.read_claude(meta.name)
+    let claude_id: Option<str> = match recording {
+        .Ok(found) => match found {
+            .Some(c) => .Some(c.session_id.clone()),
+            .None => .None,
+        },
+        .Err(_) => .None,
+    }
+    let (rows, cols) = p.size()
+    amber.proto.SessionInfo {
+        name: meta.name.clone(),
+        cwd: meta.cwd.clone(),
+        kind: meta.kind.as_str().clone(),
+        alive: p.is_alive(),
+        updated: meta.updated,
+        branch: m.branch_for(meta.cwd),
+        title: safe_title(meta),
+        run_state: run_state.clone(),
+        claude_id,
+        cols,
+        rows,
+        // A rename carries the slot across: it keys off the session.
+        slot: meta.slot,
+        protected: meta.protected,
+        memory_limit_kb: limit_kb,
+        memory_limit_custom: meta.memory_limit_mb.is_some(),
+        paused: p.pause_info(),
+    }
+}
+
+/// One entry per live session, sorted by name: existence and liveness from the
+/// table, cwd and kind from the store.
+pub fn SessionManager.session_infos(m: SessionManager) -> Vec<amber.proto.SessionInfo> needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { amber.Error } {
+    let stored: Vec<amber.state.SessionMeta> = m.store.list_sessions()?
+    let handles: Vec<Entry> = m.handles()
+    let limits: Map<u32, u64> = m.pane_limits.with { mut limits => limits.in_force_kb.clone() }
+    let index: Map<str, u64> = Map.new()
+    for i in 0..handles.len_linear() {
+        let _ = index.replace(handles[i].name.clone(), i)
+    }
+    let infos: Vec<amber.proto.SessionInfo> = []
+    for i in 0..stored.len() {
+        let .Some(at) = index.lookup(stored[i].name.clone()) else { continue }
+        infos.push(std.sync.Shared.with(handles[at].session, { p =>
+            let meta: amber.state.SessionMeta = match m.deferred_meta_for(stored[i].name, p.id()) {
+                .Some(found) => found,
+                .None => stored[i].clone(),
+            }
+            let limit: u64 = limits.lookup(meta.slot) ?? 0
+            m.info_for(meta, p, limit)
+        }))
+    }
+    release_entries(move handles)
+    infos.sort_by({ a, b => a.name.cmp(b.name) })
+    infos
+}
+
+pub fn SessionManager.session_info(m: SessionManager, name: str) -> amber.proto.SessionInfo needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { amber.Error } {
+    let infos: Vec<amber.proto.SessionInfo> = m.session_infos()?
+    for i in 0..infos.len() {
+        if infos[i].name == name {
+            return infos[i].clone()
+        }
+    }
+    fail amber.Error { message: "no such session: $name" }
+}
+
+/// The effective kind of a session; during a pending rename cleanup it may be
+/// newer than the journal-owned stored record.
+pub fn SessionManager.session_kind(m: SessionManager, name: str) -> Option<amber.state.SessionKind> needs { std.sys.Fs, std.os.Libc } {
+    let found: Result<Option<amber.state.SessionMeta>, amber.Error> = match move m.session(name) {
+        .Some(session) => {
+            let read: Result<Option<amber.state.SessionMeta>, amber.Error> = std.sync.Shared.with(session, { p => try m.effective_meta_for(name, p.id()) })
+            release_handle(move session)
+            read
+        }
+        .None => try m.store.read_session(name),
+    }
+    match found {
+        .Ok(meta) => match meta {
+            .Some(value) => .Some(value.kind),
+            .None => .None,
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// `title`, protection and limit changes are not session activity: `updated`
+/// stays, so `amber attach`'s newest-session order does not move.
+fn SessionManager.stored_meta_of_live(m: SessionManager, name: str) -> amber.state.SessionMeta needs { std.sys.Fs, std.os.Libc } fails { amber.Error } {
+    let session: std.sync.Shared<amber.pty.PtySession> = m.require(name)?
+    let read: Result<Option<amber.state.SessionMeta>, amber.Error> = std.sync.Shared.with(session, { p => try m.effective_meta_for(name, p.id()) })
+    release_handle(move session)
+    let .Some(meta) = read? else {
+        fail amber.Error { message: "session $name vanished from the store" }
+    }
+    meta.clone()
+}
+
+fn SessionManager.info_after(m: SessionManager, name: str, what: str) -> amber.proto.SessionInfo needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { amber.Error } {
+    let infos: Vec<amber.proto.SessionInfo> = m.session_infos()?
+    for i in 0..infos.len() {
+        if infos[i].name == name {
+            return infos[i].clone()
+        }
+    }
+    fail amber.Error { message: "session $name vanished after $what update" }
+}
+
+/// Set or clear a session's friendly title without changing its identity.
+pub fn SessionManager.set_title(m: SessionManager, name: str, title: Option<str>) -> amber.proto.SessionInfo needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio } fails { amber.Error } {
+    let checked: Option<str> = SessionManager.validate_title(title)?
+    m.maintenance.with { mut _g => m.set_title_locked(name, checked)? }
+}
+
+fn SessionManager.set_title_locked(m: SessionManager, name: str, title: Option<str>) -> amber.proto.SessionInfo needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio } fails { amber.Error } {
+    m.finish_pending_rename()?
+    let meta: amber.state.SessionMeta = m.stored_meta_of_live(name)?
+    meta.title = title.clone()
+    m.store.write_session(meta)?
+    m.info_after(name, "title")?
+}
+
+/// A protected pane is never parked by the automatic guardians; a manual
+/// suspend still applies.
+pub fn SessionManager.set_protected(m: SessionManager, name: str, protected: bool) -> amber.proto.SessionInfo needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio } fails { amber.Error } {
+    m.maintenance.with { mut _g => m.set_protected_locked(name, protected)? }
+}
+
+fn SessionManager.set_protected_locked(m: SessionManager, name: str, protected: bool) -> amber.proto.SessionInfo needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio } fails { amber.Error } {
+    m.finish_pending_rename()?
+    let meta: amber.state.SessionMeta = m.stored_meta_of_live(name)?
+    meta.protected = protected
+    m.store.write_session(meta)?
+    m.info_after(name, "protection")?
+}

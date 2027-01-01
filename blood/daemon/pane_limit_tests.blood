@@ -1,0 +1,78 @@
+namespace amber.pane_limit
+
+const GB: u64 = 1048576
+const MB: u64 = 1024
+
+priv fn config(pane_max_mb: Option<u64>, pane_limit: bool) -> amber.state.MemoryConfig {
+    let base = amber.state.MemoryConfig.default()
+    base.pane_max_mb = pane_max_mb
+    base.pane_limit = pane_limit
+    base
+}
+
+priv fn refusal(requested_kb: u64, physical_kb: u64, current_kb: u64) -> Option<LimitError> {
+    let answer: Result<u64, LimitError> = try validate_pane_limit_kb(requested_kb, physical_kb, current_kb)
+    match answer {
+        .Ok(kb) => .None,
+        .Err(why) => .Some(why),
+    }
+}
+
+test "default_limit_is_a_quarter_of_ram_rounded_with_a_floor" {
+    assert default_pane_max_kb(32620692) == 8 * GB
+    assert default_pane_max_kb(64 * GB) == 16 * GB
+    assert default_pane_max_kb(4 * GB) == 2 * GB
+    assert swap_max_kb(8 * GB) == GB
+}
+
+test "the_slow_down_zone_is_a_sliver_below_the_limit" {
+    for pair in [(512 * MB, 16 * MB), (GB, 16 * MB), (2 * GB, 32 * MB), (64 * GB, 32 * MB)] {
+        let (limit_kb, gap) = pair
+        assert limit_kb - slow_down_kb(limit_kb) == gap
+    }
+    assert slow_down_kb(0) == 0
+}
+
+test "explicit_limits_are_bounded_and_never_below_current_use" {
+    let ram = 32 * GB
+    assert validate_pane_limit_kb(16 * GB, ram, 3 * GB)? == 16 * GB
+    assert validate_pane_limit_kb(24 * GB, ram, 0)? == 24 * GB
+    assert refusal(25 * GB, ram, 0) == .Some(.TooLarge { max_kb: 24 * GB })
+    assert refusal(10 * 1024, ram, 0) == .Some(.TooSmall { min_kb: 512 * 1024 })
+    assert refusal(2 * GB, ram, 3 * GB) == .Some(.BelowCurrentUse { current_kb: 3 * GB })
+}
+
+test "a_refused_limit_says_why_in_plain_words" {
+    let below: LimitError = .BelowCurrentUse { current_kb: 3 * GB }
+    assert "${below}" == "this pane is using 3.0 GiB now, so a lower limit would kill something"
+    let large: LimitError = .TooLarge { max_kb: 24 * GB }
+    assert "${large}" == "the largest limit on this machine is 24.0 GiB"
+    let small: LimitError = .TooSmall { min_kb: 512 * 1024 }
+    assert "${small}" == "the smallest limit is 512 MiB"
+}
+
+test "the_configured_default_can_be_changed_or_switched_off" {
+    let auto = amber.state.MemoryConfig.default()
+    assert configured_pane_max_kb(auto, .Some(32 * GB)) == .Some(8 * GB)
+    assert configured_pane_max_kb(auto, .None) == .None
+    let custom = config(.Some(4096), true)
+    assert configured_pane_max_kb(custom, .Some(32 * GB)) == .Some(4 * GB)
+    let absurd = config(.Some(999999), true)
+    assert configured_pane_max_kb(absurd, .Some(32 * GB)) == .Some(24 * GB)
+    let off = config(.None, false)
+    assert configured_pane_max_kb(off, .Some(32 * GB)) == .None
+}
+
+test "suggestion_doubles_until_the_ceiling" {
+    assert suggested_limit_kb(8 * GB, 32 * GB) == .Some(16 * GB)
+    assert suggested_limit_kb(16 * GB, 32 * GB) == .Some(24 * GB)
+    assert suggested_limit_kb(24 * GB, 32 * GB) == .None
+}
+
+test "jobs_always_outrank_the_agent_by_the_smallest_margin_that_works" {
+    assert job_oom_score_adj(200, 500 * 1024, 8 * GB) == 300
+    assert job_oom_score_adj(200, 172 * 1024, 400 * 1024) == 737
+    assert job_oom_score_adj(200, 7 * GB, 8 * GB) == 800
+    assert job_oom_score_adj(900, 7 * GB, 8 * GB) == 1000
+    assert job_oom_score_adj(200, 500 * 1024, 0) == 800
+}

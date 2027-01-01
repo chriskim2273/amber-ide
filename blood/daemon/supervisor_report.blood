@@ -1,0 +1,262 @@
+//! Telling the daemon the pane's phase: one ordered queue per `amber run`, each
+//! report retried until acknowledged, so a later state cannot overtake an
+//! earlier one.
+namespace amber.supervisor
+
+/// Bounds one report attempt.
+const REPORT_TIMEOUT_MS: i64 = 2000i64
+const REPORT_RETRY_DELAY_MS: i64 = 100i64
+/// An older daemon never acknowledges, so the shell fallback must not wait for
+/// the retry loop.
+pub const REPORT_FINAL_WAIT_MS: u64 = 2000u64
+const ACK_POLL_MS: i64 = 5i64
+/// `recv_timeout` counts nanoseconds.
+const IDLE_WAIT_NS: u64 = 1_000_000_000u64
+
+pub struct ReportQueue {
+    pub waiting: std.sync.Mutex<Vec<str>>
+    pub wake: std.sync.Channel<u8>
+    /// The last sequence number the daemon acknowledged.
+    pub acked: std.sync.Atomic<u64>
+}
+
+pub struct ReporterArgs {
+    pub socket: str
+    pub name: str
+    pub queue: std.sync.Shared<ReportQueue>
+}
+
+pub struct RunStateReporter {
+    pub queue: std.sync.Shared<ReportQueue>
+    /// Reports queued so far; the n-th has sequence number n.
+    pub queued: u64
+}
+
+pub fn ReportQueue.new() -> std.sync.Shared<ReportQueue> {
+    std.sync.Shared.new(ReportQueue {
+        waiting: std.sync.Mutex.new(Vec.new<str>()),
+        wake: std.sync.Channel.new<u8>(1u64),
+        acked: std.sync.Atomic.new(0u64),
+    })
+}
+
+fn ReportQueue.release(move q: std.sync.Shared<ReportQueue>) {
+    std.sync.Shared.release_with(move q, { move queue =>
+        let ReportQueue { waiting, wake, acked: _acked } = move queue
+        std.sync.Channel.release(move wake)
+        let _left = std.sync.Mutex.into_inner(move waiting)
+    })
+}
+
+pub fn reporter_discard(move args: ReporterArgs) {
+    let ReporterArgs { socket: _socket, name: _name, queue } = move args
+    ReportQueue.release(move queue)
+}
+
+/// The reporting thread. It lives as long as the process: `exec` ends it.
+pub fn reporter_main(move args: ReporterArgs, _scope: amber.host.Scope) -> u32 needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let seq = 1u64
+    let running = true
+    while running {
+        let next: Option<str> = args.queue.with({ q => q.waiting.with({ mut w =>
+            if w.is_empty() { .None } else { .Some(w.remove(0u64) ?? "") }
+        }) })
+        match move next {
+            .Some(state) => {
+                report_until_acked(args.socket, args.name, state, seq)
+                args.queue.with({ q => q.acked.store(seq, .SeqCst) })
+                seq = seq.saturating_add(1u64)
+            }
+            .None => {
+                let _woken = args.queue.with({ q => q.wake.recv_timeout(IDLE_WAIT_NS) })
+            }
+        }
+    }
+    reporter_discard(move args)
+    0u32
+}
+
+pub fn RunStateReporter.start(socket: str, name: str) -> RunStateReporter needs { std.sys.Threads, std.os.Libc, std.sys.Fs, amber.host.Native } fails { amber.Error } {
+    let queue = ReportQueue.new()
+    let args = ReporterArgs { socket: socket.clone(), name: name.clone(), queue: queue.share() }
+    let fds: Vec<i32> = []
+    let spawned: Result<amber.host.Worker, amber.Error> = try amber.host.spawn("amber-run-state", amber.host.Work.RunState { args }, fds)
+    if move spawned is .Err(error) {
+        ReportQueue.release(move queue)
+        fail error
+    }
+    RunStateReporter { queue, queued: 0u64 }
+}
+
+pub fn RunStateReporter.report(mut r: RunStateReporter, state: str) {
+    let owned: str = state.clone()
+    r.queue.with({ q => q.waiting.with({ mut w => w.push(owned.clone()) }) })
+    r.queued = r.queued.saturating_add(1u64)
+    // A full wake channel means the worker has not slept yet.
+    let _sent = r.queue.with({ q => q.wake.try_send(1u8) })
+}
+
+/// Queues a state behind all earlier ones and waits at most `timeout_ms` for
+/// its acknowledgement. The worker goes on retrying after that.
+pub fn RunStateReporter.report_and_wait_for(mut r: RunStateReporter, state: str, timeout_ms: u64) -> bool needs { std.sys.Clock } {
+    r.report(state)
+    let mine = r.queued
+    let clock = std.time.Timer.start()
+    while true {
+        if r.queue.with({ q => q.acked.load(.SeqCst) }) >= mine {
+            return true
+        }
+        if clock.elapsed_ms() >= timeout_ms {
+            break
+        }
+        std.time.sleep(std.time.millis(ACK_POLL_MS))
+    }
+    false
+}
+
+pub fn RunStateReporter.report_and_wait(mut r: RunStateReporter, state: str) needs { std.sys.Clock, std.sys.Stdio } {
+    if !r.report_and_wait_for(state, REPORT_FINAL_WAIT_MS) {
+        std.sys.Stdio.eprintln("amber run: run_state $state was not acknowledged before shell fallback; continuing")
+    }
+}
+
+pub fn RunStateReporter.release(move r: RunStateReporter) {
+    let RunStateReporter { queue, queued: _queued } = move r
+    ReportQueue.release(move queue)
+}
+
+/// `amber run`'s stderr is the pane's pty, shared with a full-screen TUI: one
+/// line per failure streak, not a running log.
+pub fn should_log_retry(consecutive_failures: u32) -> bool {
+    consecutive_failures == 0u32
+}
+
+pub fn report_until_acked(socket: str, name: str, state: str, seq: u64) needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let failures = 0u32
+    while true {
+        let frame = amber.proto.Frame.Control(amber.proto.ControlMsg.ReportRunState { name: name.clone(), state: state.clone(), seq: .Some(seq) })
+        let words = Replies {
+            rejected: "daemon rejected run_state",
+            timed_out: "timed out waiting for run_state acknowledgement",
+            closed: "daemon closed before run_state acknowledgement",
+        }
+        let answered = ask_daemon(socket, frame, REPORT_TIMEOUT_MS, REPORT_TIMEOUT_MS, words, { message =>
+            match message {
+                .RunStateAck { name: acked_name, seq: acked_seq } => acked_name == name && acked_seq == seq,
+                _ => false,
+            }
+        })
+        let .Err(error) = answered else { return }
+        if should_log_retry(failures) {
+            std.sys.Stdio.eprintln("amber run: run_state $state seq $seq for $name not acknowledged: $error; retrying quietly")
+        }
+        failures = failures.saturating_add(1u32)
+        std.time.sleep(std.time.millis(REPORT_RETRY_DELAY_MS))
+    }
+}
+
+/// The wording of one request's failures.
+pub struct Replies {
+    pub rejected: str
+    pub timed_out: str
+    pub closed: str
+}
+
+/// Sends one frame on a new connection and reads until `accepts` says a reply
+/// is the awaited one, the daemon answers `Error`, or `wait_ms` is over.
+pub fn ask_daemon(socket: str, move frame: amber.proto.Frame, write_ms: i64, wait_ms: i64, words: Replies, accepts: amber.proto.ControlMsg -> bool) -> Result<(), str> needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let connected: Result<std.os.Fd, std.sys.IoError> = try amber.transport.connect(socket)
+    let fd = match move connected {
+        .Ok(fd) => move fd,
+        .Err(e) => return .Err(connect_error(e)),
+    }
+    let unblocked: Result<(), std.os.Errno> = try std.os.set_nonblocking(fd)
+    if move unblocked is .Err(e) {
+        std.os.close_quiet(move fd)
+        return .Err("$e")
+    }
+    let raw = std.os.into_raw(move fd)
+    let result = talk(raw, frame, write_ms, wait_ms, words, accepts)
+    std.os.close_quiet(std.os.from_raw(raw))
+    result
+}
+
+/// Rust's wording for the two failures a hook retries.
+fn connect_error(e: std.sys.IoError) -> str {
+    match e.kind {
+        .NotFound => "No such file or directory (os error 2)",
+        .Other(code) if code == 111i32 => "Connection refused (os error 111)",
+        _ => "$e",
+    }
+}
+
+fn talk(raw: i32, frame: amber.proto.Frame, write_ms: i64, wait_ms: i64, words: Replies, accepts: amber.proto.ControlMsg -> bool) -> Result<(), str> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    // A daemon that stops reading must not hold a hook or the reporter.
+    let bytes = std.bytes.Bytes.from_vec(amber.proto.encode(frame))
+    let sent: Result<(), amber.Error> = try amber.daemon.write_bounded(raw, bytes, write_ms.to_u64())
+    if move sent is .Err(e) {
+        return .Err("$e")
+    }
+    let clock = std.time.Timer.start()
+    let decoder = amber.proto.Decoder.new()
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    while true {
+        let next: Result<Option<amber.proto.Decoded>, amber.Error> = try decoder.next_decoded()
+        match move next {
+            .Err(e) => return .Err("$e"),
+            .Ok(.Some(decoded)) => {
+                if move decoded is .Frame(.Control(message)) {
+                    if message is .Error { msg } {
+                        return .Err("${words.rejected}: $msg")
+                    }
+                    if accepts(message) {
+                        return .Ok(())
+                    }
+                }
+                continue
+            }
+            .Ok(.None) => {}
+        }
+        let waited = clock.elapsed_ms().to_i64()
+        if waited >= wait_ms {
+            return .Err(words.timed_out.clone())
+        }
+        buf.clear()
+        match read_within(raw, mut buf, wait_ms - waited) {
+            .Got => decoder.feed(buf.view_of()),
+            .Ended => return .Err(words.closed.clone()),
+            .Failed { message } => return .Err(message.clone()),
+            // A silent daemon is Rust's socket read timeout, EAGAIN. Its
+            // "timed out" words are only for one that kept talking, and the
+            // Pi hook retries on those words.
+            .Nothing => if clock.elapsed_ms().to_i64() >= wait_ms {
+                return .Err("Resource temporarily unavailable (os error 11)")
+            },
+        }
+    }
+    .Err(words.closed.clone())
+}
+
+enum Received {
+    Got
+    Ended
+    Nothing
+    Failed { message: str }
+}
+
+/// One read from the non-blocking descriptor `raw`, waiting at most `wait_ms`.
+fn read_within(raw: i32, mut into: std.bytes.Bytes, wait_ms: i64) -> Received needs { std.sys.Net, std.os.Libc } {
+    amber.daemon.wait_fd(raw, std.os.POLLIN, wait_ms.to_u64())
+    // Lent for the one call: the number stays the caller's.
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut into, 4096u64)
+    let _raw = std.os.into_raw(move fd)
+    match move got {
+        .Ok(n) => if n == 0u64 { .Ended } else { .Got },
+        .Err(e) => match e.kind {
+            .WouldBlock => .Nothing,
+            .Other(code) => if code == std.os.EINTR { .Nothing } else { .Failed { message: "$e" } },
+            _ => .Failed { message: "$e" },
+        },
+    }
+}

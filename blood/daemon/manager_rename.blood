@@ -1,0 +1,219 @@
+/// Rename (a cross-tab move) and reaping of exited children.
+namespace amber.manager
+
+/// Move the table entry to its new name, keeping the handle.
+fn SessionManager.rekey(m: SessionManager, from: str, to: str) {
+    m.sessions.with { mut table =>
+        for i in 0..table.len_linear() {
+            if table[i].name == from {
+                table[i].name = to.clone()
+            }
+        }
+    }
+}
+
+/// What the old pane had, needed to move it or to put it back.
+struct RenamePlan {
+    from: str
+    to: str
+    old: amber.state.SessionMeta
+    size: (u16, u16)
+    suspension: Option<Suspension>
+}
+
+/// Rename a session: the daemon half of a cross-tab pane move. A shell moves in
+/// place (same pty, child and history). An agent is respawned, because its
+/// supervisor is bound to its name, and resumes the same conversation from the
+/// moved recording.
+pub fn SessionManager.rename(m: SessionManager, from: str, to: str) -> amber.proto.SessionInfo needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, amber.host.Native, amber.cgroup.Sys } fails { amber.Error } {
+    validate_name(to)?
+    let done: Result<amber.proto.SessionInfo, amber.Error> = m.maintenance.with { mut _g => try m.rename_locked(from, to) }
+    done?
+}
+
+fn SessionManager.rename_locked(m: SessionManager, from: str, to: str) -> amber.proto.SessionInfo needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, amber.host.Native, amber.cgroup.Sys } fails { amber.Error } {
+    m.finish_pending_rename()?
+    if m.contains(to) || m.store.read_session(to)?.is_some() {
+        fail amber.Error { message: "session already exists: $to" }
+    }
+    let session: std.sync.Shared<amber.pty.PtySession> = m.require(from)?
+    let done: Result<amber.proto.SessionInfo, amber.Error> = std.sync.Shared.with(session, { p => try m.rename_pane(from, to, p) })
+    release_handle(move session)
+    done?
+}
+
+fn SessionManager.rename_pane(m: SessionManager, from: str, to: str, p: amber.pty.PtySession) -> amber.proto.SessionInfo needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, amber.host.Native, amber.cgroup.Sys } fails { amber.Error } {
+    let old: amber.state.SessionMeta = m.meta_of(from, p)?
+    let size: (u16, u16) = p.size()
+    let suspension: Option<Suspension> = if p.suspend_origin() == .None {
+        .None
+    } else {
+        .Some(Suspension { origin: p.suspend_origin(), started_ms: p.memory_suspend_started_ms() })
+    }
+    // If this fails the pane still says that it is paused.
+    let _ = try m.thaw_paused(old.slot, p)
+    let plan = RenamePlan { from: from.clone(), to: to.clone(), old: old.clone(), size, suspension }
+    let agent: bool = old.kind.is_agent()
+    let moved: Result<amber.proto.SessionInfo, amber.Error> = if agent {
+        p.transition.with { mut _g => try m.move_agent(plan, p) }
+    } else {
+        try m.move_shell(plan, p)
+    }
+    m.reconcile_cpu_weights()
+    moved?
+}
+
+fn SessionManager.move_shell(m: SessionManager, plan: RenamePlan, p: amber.pty.PtySession) -> amber.proto.SessionInfo needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { amber.Error } {
+    m.store.rename_session(plan.from, plan.to)?
+    // Only the name baked into the activity notice is stale.
+    if m.watchers.len_linear() > 0 {
+        p.set_activity(m.watchers[0].share(), plan.to.clone())
+    }
+    m.rekey(plan.from, plan.to)
+    m.clear_persist_state(plan.from)
+    m.clear_persist_state(plan.to)
+    m.renamed_info(plan, p)
+}
+
+fn SessionManager.move_agent(m: SessionManager, plan: RenamePlan, p: amber.pty.PtySession) -> amber.proto.SessionInfo needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, amber.host.Native, amber.cgroup.Sys } fails { amber.Error } {
+    m.stop_session_locked(plan.old.slot, p)?
+    let stored: Result<(), amber.Error> = try m.store.rename_session(plan.from, plan.to)
+    if stored is .Err(error) {
+        m.rollback_or_report(plan, false, error.message)?
+    }
+    // A new incarnation: drop both names' stamps before the restore, which
+    // seeds `to` again from the history it loads.
+    m.clear_persist_state(plan.from)
+    m.clear_persist_state(plan.to)
+    let meta: amber.state.SessionMeta = plan.old.clone()
+    meta.name = plan.to.clone()
+    let respawned: Result<std.sync.Shared<amber.pty.PtySession>, amber.Error> = try m.respawn(meta, plan.suspension)
+    match move respawned {
+        .Ok(fresh) => {
+            let info: amber.proto.SessionInfo = std.sync.Shared.with(fresh, { f => m.resized_info(plan, f) })
+            m.discard_entry(plan.from)
+            m.insert(plan.to, move fresh)
+            m.clear_persist_state(plan.from)
+            info
+        }
+        .Err(error) => {
+            m.rollback_or_report(plan, true, error.message)?
+            fail amber.Error { message: error.message.clone() }
+        }
+    }
+}
+
+fn SessionManager.respawn(m: SessionManager, meta: amber.state.SessionMeta, suspension: Option<Suspension>) -> std.sync.Shared<amber.pty.PtySession> needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, amber.host.Native, amber.cgroup.Sys } fails { amber.Error } {
+    let leaf: Result<(), amber.cgroup.Error> = try m.cgroups.prepare_session(meta.slot)
+    if leaf is .Err(error) {
+        fail amber.Error { message: error.message.clone() }
+    }
+    m.apply_pane_limit(meta.slot, meta.memory_limit_mb)
+    m.restore_one(meta, suspension)?
+}
+
+/// A failed resize is ignored: the next client resize repairs it.
+fn SessionManager.resized_info(m: SessionManager, plan: RenamePlan, f: amber.pty.PtySession) -> amber.proto.SessionInfo needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let (rows, cols) = plan.size
+    if rows != 0 && cols != 0 {
+        let _ = try f.resize(rows, cols)
+    }
+    let meta: amber.state.SessionMeta = plan.old.clone()
+    meta.name = plan.to.clone()
+    m.describe_renamed(meta, f)
+}
+
+fn SessionManager.renamed_info(m: SessionManager, plan: RenamePlan, p: amber.pty.PtySession) -> amber.proto.SessionInfo needs { pty.PtySys, std.sys.Fs, std.sys.Clock } {
+    let meta: amber.state.SessionMeta = plan.old.clone()
+    meta.name = plan.to.clone()
+    m.describe_renamed(meta, p)
+}
+
+/// The slot and its limit move unchanged with the session. A rename reports
+/// the raw run state, as Rust does.
+fn SessionManager.describe_renamed(m: SessionManager, meta: amber.state.SessionMeta, p: amber.pty.PtySession) -> amber.proto.SessionInfo needs { pty.PtySys, std.sys.Fs, std.sys.Clock } {
+    m.describe(meta, p, m.pane_limit_in_force_kb(meta.slot), p.run_state())
+}
+
+/// Put the old pane back after `error`, then fail with it.
+fn SessionManager.rollback_or_report(m: SessionManager, plan: RenamePlan, store_moved: bool, error: str) needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, amber.host.Native, amber.cgroup.Sys } fails { amber.Error } {
+    let rolled: Result<(), amber.Error> = try m.rollback_agent_rename(plan, store_moved)
+    if rolled is .Err(rollback) {
+        fail amber.Error { message: "$error; rename rollback failed: ${rollback}" }
+    }
+    fail amber.Error { message: error.clone() }
+}
+
+fn SessionManager.rollback_agent_rename(m: SessionManager, plan: RenamePlan, store_moved: bool) needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, amber.host.Native, amber.cgroup.Sys } fails { amber.Error } {
+    // Neither name may keep its stamp; the restore seeds `from` again.
+    m.clear_persist_state(plan.from)
+    m.clear_persist_state(plan.to)
+    let cleanup: Result<(), amber.Error> = try m.stop_slot(plan.old.slot)
+    if store_moved {
+        m.finish_pending_rename()?
+        m.store.rename_session(plan.to, plan.from)?
+    }
+    let restored: std.sync.Shared<amber.pty.PtySession> = m.respawn(plan.old, plan.suspension)?
+    let _ = std.sync.Shared.with(restored, { f => m.resized_info(plan, f) })
+    m.insert(plan.from, move restored)
+    if cleanup is .Err(error) {
+        std.sys.Stdio.eprintln("amber daemon: rename rollback initial cleanup failed: ${error}")
+    }
+}
+
+// ---- Reap ----
+
+/// Remove sessions whose child has exited, with their persisted files, so they
+/// are not respawned on the next start. Returns their names.
+pub fn SessionManager.reap(m: SessionManager) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } fails { amber.Error } {
+    m.maintenance.with { mut _g => m.reap_locked()? }
+}
+
+fn SessionManager.reap_locked(m: SessionManager) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } fails { amber.Error } {
+    m.finish_pending_rename()?
+    let live: Vec<Entry> = m.handles()
+    let reaped: Vec<str> = []
+    for i in 0..live.len_linear() {
+        let name: str = live[i].name.clone()
+        let exit: Option<(Option<i32>, Result<(), amber.Error>)> = std.sync.Shared.with(live[i].session, { p =>
+            if p.is_alive() {
+                .None
+            } else {
+                let code: Option<i32> = match p.exit_code() {
+                    .Some(c) => .Some(c.to_i64().to_i32()),
+                    .None => .None,
+                }
+                .Some((code, try m.reap_pane(name, p)))
+            }
+        })
+        if exit is .Some((code, result)) {
+            match result {
+                .Ok(_) => {
+                    m.clear_persist_state(name)
+                    m.record_recovery_event("warning", "session.exited", .Some(name.clone()), "session child exited and was reaped", code)
+                    reaped.push(name.clone())
+                }
+                .Err(error) => std.sys.Stdio.eprintln("amber daemon: could not reap session $name: ${error}"),
+            }
+        }
+    }
+    release_entries(move live)
+    if !reaped.is_empty() {
+        m.reconcile_cpu_weights()
+    }
+    move reaped
+}
+
+fn SessionManager.reap_pane(m: SessionManager, name: str, p: amber.pty.PtySession) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, amber.cgroup.Sys } fails { amber.Error } {
+    p.transition.with { mut _g => m.reap_held(name, p)? }
+}
+
+fn SessionManager.reap_held(m: SessionManager, name: str, p: amber.pty.PtySession) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, amber.cgroup.Sys } fails { amber.Error } {
+    let .Some(meta) = m.effective_meta_for(name, p.id())? else {
+        fail amber.Error { message: "dead session $name has no metadata" }
+    }
+    m.stop_session_locked(meta.slot, p)?
+    m.store.remove_session(name)?
+    m.discard_entry(name)
+    m.clear_foreground_slot(meta.slot)
+}

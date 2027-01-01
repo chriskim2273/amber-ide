@@ -1,0 +1,334 @@
+//! What other threads do with a session: read its history, subscribe, type,
+//! resize and kill.
+namespace amber.pty
+
+/// Feed persisted bytes into the ring (restore on daemon start). Call before
+/// any client attaches; nobody is told.
+pub fn PtySession.preload(s: PtySession, bytes: [u8]) {
+    s.ring.with { r => {
+        r.push(bytes)
+        s.modes.with { m => m.feed(bytes) }
+    } }
+}
+
+/// Current scrollback contents, oldest byte first.
+pub fn PtySession.scrollback(s: PtySession) -> Vec<u8> {
+    s.ring.with { r => r.snapshot() }
+}
+
+/// Total bytes ever written into the scrollback ring.
+pub fn PtySession.scrollback_written(s: PtySession) -> u64 {
+    s.ring.with { r => r.written() }
+}
+
+/// The ring's identity: a client's watermark is only good against the same one.
+pub fn PtySession.scrollback_epoch(s: PtySession) -> u64 {
+    s.ring.with { r => r.epoch() }
+}
+
+pub fn PtySession.history_stamp(s: PtySession) -> amber.ring.HistoryStamp {
+    s.ring.with { r => r.stamp() }
+}
+
+/// The history and its stamp, unless `saved` already names it.
+pub fn PtySession.capture_history(s: PtySession, saved: Option<amber.ring.HistoryStamp>) -> Option<(amber.ring.HistoryStamp, Vec<u8>)> {
+    s.ring.with { r => r.capture_history(saved) }
+}
+
+/// The child's current directory, which tracks a shell's `cd`.
+pub fn PtySession.live_cwd(s: PtySession) -> Option<str> needs { std.sys.Fs } {
+    if s.pid == 0 {
+        return .None
+    }
+    let link: Result<str, std.sys.IoError> = try std.sys.Fs.read_link("/proc/${s.pid}/cwd")
+    match link {
+        .Ok(path) => .Some(path),
+        .Err(_) => .None,
+    }
+}
+
+const AGENTS: [str; 6] = ["claude", "pi", "codex", "opencode", "hermes", "grok"]
+
+fn is_agent_process(comm: str) -> bool {
+    for i in 0..AGENTS.len() {
+        if AGENTS[i] == comm {
+            return true
+        }
+    }
+    amber.muse.is_muse_process(comm)
+}
+
+/// The process name of the nearest supported agent below this pane's child.
+/// Nearest only: a subagent must not reclassify the pane.
+pub fn PtySession.primary_agent_in(s: PtySession, table: [amber.procinfo.ProcEntry]) -> Option<str> {
+    if s.pid == 0 {
+        return .None
+    }
+    match amber.procinfo.nearest_matching_descendant(table, s.pid, { comm => is_agent_process(comm) }) {
+        .Some(found) => {
+            if amber.muse.is_muse_process(found.1) {
+                .Some("muse")
+            } else {
+                .Some(found.1.clone())
+            }
+        },
+        .None => .None,
+    }
+}
+
+fn PtySession.is_running(s: PtySession, table: [amber.procinfo.ProcEntry], agent: str) -> bool {
+    match s.primary_agent_in(table) {
+        .Some(name) => name == agent,
+        .None => false,
+    }
+}
+
+pub fn PtySession.is_running_claude_in(s: PtySession, table: [amber.procinfo.ProcEntry]) -> bool {
+    s.is_running(table, "claude")
+}
+
+pub fn PtySession.is_running_pi_in(s: PtySession, table: [amber.procinfo.ProcEntry]) -> bool {
+    s.is_running(table, "pi")
+}
+
+pub fn PtySession.is_running_muse_in(s: PtySession, table: [amber.procinfo.ProcEntry]) -> bool {
+    s.is_running(table, "muse")
+}
+
+/// Every Muse CLI process below this pane's child.
+pub fn PtySession.muse_descendant_pids(s: PtySession, table: [amber.procinfo.ProcEntry]) -> Vec<u32> {
+    let found: Vec<u32> = []
+    if s.pid == 0 {
+        return found
+    }
+    let below: Vec<u32> = amber.procinfo.descendants_of(table, s.pid)
+    let set: Set<u32> = Set.new()
+    for i in 0..below.len() {
+        let _ = set.insert(below[i])
+    }
+    for i in 0..table.len() {
+        if set.contains(table[i].pid) && amber.muse.is_muse_process(table[i].comm) {
+            found.push(table[i].pid)
+        }
+    }
+    found
+}
+
+/// A new subscriber: the scrollback it is missing and the channel of what
+/// comes after. The watermark is honoured only against this ring; otherwise the
+/// whole ring is sent, led by the modes the ring can no longer show.
+pub fn PtySession.subscribe_from(s: PtySession, epoch: u64, offset: u64) -> Subscription {
+    // Same lock order as the pty thread (ring, modes, subs), so a chunk is
+    // never both in the backlog and on the channel.
+    s.ring.with { r => {
+        let missing: Option<Vec<u8>> = if epoch != 0 && epoch == r.epoch() { r.since(offset) } else { .None }
+        let full: bool = missing is .None
+        let backlog: Vec<u8> = match move missing {
+            .Some(b) => b,
+            .None => r.snapshot(),
+        }
+        let preamble: Vec<u8> = if full { s.modes.with { m => m.replay_preamble() } } else { [] }
+        let end_offset: u64 = r.written()
+        let rx: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(SUBSCRIBER_QUEUE_DEPTH)
+        let sink: std.sync.Sink<Vec<u8>> = rx.sink()
+        let id: u64 = s.subs.with { subs => {
+            let id: u64 = subs.next_id
+            subs.next_id += 1
+            if subs.done {
+                // Releasing the only sender closes the channel.
+                std.sync.Sink.release(move sink)
+            } else {
+                subs.list.push_linear(Subscriber { id: id, sink: move sink })
+            }
+            id
+        } }
+        Subscription { id: id, full: full, backlog: backlog, preamble: preamble, end_offset: end_offset, rx: rx }
+    } }
+}
+
+fn remove_subscriber(mut subs: Subscribers, id: u64) {
+    let i: u64 = 0
+    while i < subs.list.len_linear() {
+        if subs.list[i].id == id {
+            match subs.list.try_remove(i) {
+                .Some(sub) => release_sub(move sub),
+                .None => {},
+            }
+        } else {
+            i += 1
+        }
+    }
+}
+
+pub fn PtySession.unsubscribe(s: PtySession, id: u64) {
+    s.subs.with { subs => remove_subscriber(mut subs, id) }
+}
+
+pub fn PtySession.subscriber_count(s: PtySession) -> u64 {
+    s.subs.with { subs => subs.list.len_linear() }
+}
+
+/// A subscriber took a chunk: a paused pane may read again.
+pub fn PtySession.drained(s: PtySession) {
+    if !s.drain_sent.swap(true, std.sync.Ordering.SeqCst) {
+        discard_refused(s.send(Command.Drained { id: s.id }))
+    }
+}
+
+fn discard_refused(move refused: Option<Command>) {
+    match move refused {
+        .Some(command) => discard_command(move command),
+        .None => {},
+    }
+}
+
+/// Admit bytes to this pane's input queue without blocking on the child reading
+/// them. A rejection is an error and no byte was accepted. The outcome goes to
+/// `notify` with `tag`, the session name.
+pub fn PtySession.enqueue_input(s: PtySession, bytes: [u8], tag: str, move notify: Option<amber.input_queue.Notify>) -> u64 fails { amber.Error } {
+    let slot: Vec<amber.input_queue.Notify> = Vec.new_linear()
+    match move notify {
+        .Some(n) => slot.push_linear(move n),
+        .None => {},
+    }
+    let admitted: (Result<u64, amber.Error>, Vec<amber.input_queue.Done>) = s.input.with { q => {
+        let given: Option<amber.input_queue.Notify> = slot.try_pop()
+        let ticket: Result<u64, amber.Error> = try q.enqueue(bytes, tag, move given)
+        (ticket, q.take_done())
+    } }
+    slot.drain_with { move n => n.release() }
+    let (ticket, done) = move admitted
+    amber.input_queue.deliver(move done)
+    let number: u64 = match move ticket {
+        .Ok(t) => t,
+        .Err(e) => fail e,
+    }
+    discard_refused(s.send(Command.Input { id: s.id }))
+    number
+}
+
+/// Write bytes to the child and wait until they are delivered. A partial
+/// delivery is an error and is never retried.
+pub fn PtySession.write(s: PtySession, bytes: [u8]) fails { amber.Error } {
+    let reports: std.sync.Channel<amber.input_queue.Report> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move reports)
+    let dropped: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move dropped)
+    let sink: std.sync.Sink<amber.input_queue.Report> = reports.sink()
+    let _: u64 = s.enqueue_input(bytes, "", .Some(amber.input_queue.Notify.new(sink, std.sync.Shared.share(dropped))))?
+    let report: Result<amber.input_queue.Report, std.sync.RecvTimeoutError> = loop {
+        let got: Result<amber.input_queue.Report, std.sync.RecvTimeoutError> = reports.recv_timeout(1000000000)
+        if !(got is .Err(.Timeout)) {
+            break got
+        }
+    }
+    let outcome: amber.input_queue.Outcome = match move report {
+        .Ok(r) => r.outcome,
+        .Err(_) => .Cancelled,
+    }
+    let len: u64 = bytes.len()
+    match outcome {
+        .Written => {},
+        .Failed { error } => fail amber.Error { message: "pty input write failed: $error" },
+        .Partial { written, error } => fail amber.Error { message: "pty input write partially delivered ($written of $len bytes): $error" },
+        .Cancelled => fail amber.Error { message: "pty input cancelled before delivery" },
+    }
+}
+
+fn PtySession.log(s: PtySession, move line: str) {
+    discard_refused(s.send(Command.Log { line: line }))
+}
+
+/// Close this pane's input (kill). Cancelled amounts are reported.
+fn PtySession.cancel_input(s: PtySession, reason: str) {
+    let (counts, done) = s.input.with { q => (q.close(), q.take_done()) }
+    amber.input_queue.deliver(move done)
+    if counts.1 > 0 {
+        s.log("amber: cancelled ${counts.1} queued input bytes (${counts.0} frames) for pty pid Some(${s.pid}): $reason")
+    }
+}
+
+/// Cancel what is queued without closing the queue: at a supervisor phase
+/// transition the old suffix must not cross into the next child.
+pub fn PtySession.cancel_pending_input(s: PtySession, reason: str) {
+    let (counts, done) = s.input.with { q => (q.cancel_pending(), q.take_done()) }
+    amber.input_queue.deliver(move done)
+    if counts.1 > 0 {
+        s.log("amber: cancelled ${counts.1} queued input bytes (${counts.0} frames) at phase transition for pty pid Some(${s.pid}): $reason")
+    }
+}
+
+/// Bytes queued or being written.
+pub fn PtySession.input_outstanding_bytes(s: PtySession) -> u64 {
+    s.input.with { q => q.outstanding_bytes() }
+}
+
+/// Wait, at most `timeout_ms`, until the input queue is drained.
+pub fn PtySession.wait_input_drained(s: PtySession, timeout_ms: u64) -> bool needs { std.sys.Clock } {
+    let waited = std.time.Timer.start()
+    loop {
+        let drained: bool = s.input.with { q => q.is_drained() }
+        if drained {
+            return true
+        }
+        if waited.elapsed_ns() >= timeout_ms.saturating_mul(1000000) {
+            return false
+        }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+/// Resize the pty (SIGWINCH to the foreground group).
+pub fn PtySession.resize(s: PtySession, rows: u16, cols: u16) needs { pty.PtySys, std.os.Libc } fails { amber.Error } {
+    let code: i32 = pty.PtySys.resize(s.master, pack_size(rows, cols), 0u32)
+    if code != 0 {
+        fail failed("cannot resize the pty", code)
+    }
+}
+
+/// (rows, cols) as the terminal has them now: the program in the pane can set
+/// them too. (0, 0) if the terminal can't be asked.
+pub fn PtySession.size(s: PtySession) -> (u16, u16) needs { pty.PtySys } {
+    let both: u32 = 0u32
+    if pty.PtySys.get_size(s.master, mut both) != 0 {
+        return (0u16, 0u16)
+    }
+    ((both >> 16u32).to_u16(), (both & 65535u32).to_u16())
+}
+
+/// Have the pty thread tell `to` about output of this session, at most every
+/// half second.
+pub fn PtySession.set_activity(s: PtySession, move to: std.sync.Shared<amber.watchers.Watchers>, name: str) {
+    let old: Vec<Activity> = s.activity.with { slot => {
+        let fresh: Vec<Activity> = Vec.new_linear()
+        fresh.push_linear(Activity { watchers: to, name: name.clone() })
+        std.mem.replace(mut slot, move fresh)
+    } }
+    old.drain_with { move a => release_activity(move a) }
+}
+
+/// SIGKILL the child and everything below it, and its session. The `pty` thread
+/// does it, because it alone knows whether the child is already reaped.
+pub fn PtySession.kill(s: PtySession) needs { std.os.Libc } fails { amber.Error } {
+    s.cancel_input("session killed")
+    let reply: std.sync.Channel<i32> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move reply)
+    let refused: Option<Command> = s.send(Command.Kill { pid: s.pid, id: s.id, reply: reply.sink() })
+    match move refused {
+        // The thread is gone, and it killed its children when it stopped.
+        .Some(command) => {
+            discard_command(move command)
+            return
+        },
+        .None => {},
+    }
+    let got: Result<i32, std.sync.RecvTimeoutError> = reply.recv_timeout(5000000000)
+    match got {
+        .Ok(code) => {
+            if code != 0 {
+                fail failed("cannot kill the pane", code)
+            }
+        },
+        .Err(_) => fail amber.Error { message: "the pty thread did not answer a kill" },
+    }
+}

@@ -1,0 +1,159 @@
+//! OpenCode supervision helpers: build resume/fresh argv and install the
+//! global plugin that records the session id. The supervisor loop lives in
+//! `supervisor`.
+//!
+//! OpenCode is Claude-shaped, not Grok-shaped: `-s` / `--session` continues an
+//! existing conversation and does not assign an id on create. Amber therefore
+//! installs a global plugin at `~/.config/opencode/plugins/amber-hook.js` that
+//! fires on `session.created` and runs `amber hook`, reusing the same recorder
+//! path as claude (`claude/<name>.json` + `AMBER_SESSION`).
+//!
+//! Resume is `opencode --auto -s <ses_…>`. Fresh is `opencode --auto`. Never
+//! `-c` / `--continue` (that hijacks the most recent conversation in the cwd).
+//!
+//! The Windows branch of `resolve_opencode` (opencode.rs:89-92) is deferred.
+namespace amber.opencode
+
+/// How to start `opencode`: reopen a recorded conversation, or begin a new one.
+@derive(std.Eq)
+pub enum OpenCodeStart {
+    Resume { id: str }
+    Fresh
+}
+
+/// Plugin filename under the OpenCode plugins directory. Stable so we can
+/// overwrite our own file on upgrade without touching anyone else's plugins.
+pub const PLUGIN_FILE: str = "amber-hook.js"
+
+/// The plugin amber installs. It is env-driven (`AMBER_SESSION` / `AMBER_BIN`)
+/// so a dangling binary path never accumulates the way a hardcoded hook
+/// command does. Subagent sessions (`parentID` set) are ignored so a child
+/// conversation cannot clobber the pane's recorded id.
+pub const PLUGIN_JS: str = r#"// amber-hook.js — records OpenCode session ids for amber resume.
+// Loaded from the OpenCode plugins directory. Uses AMBER_SESSION / AMBER_BIN
+// set by `amber run`; does nothing outside an amber pane.
+export const AmberHook = async ({ directory }) => ({
+  event: async ({ event }) => {
+    if (event.type !== "session.created") return
+    if (!process.env.AMBER_SESSION) return
+    const props = event.properties || {}
+    if (props.info && props.info.parentID) return
+    const id = props.sessionID || (props.info && props.info.id)
+    if (!id) return
+    const cwd = (props.info && props.info.directory) || directory || process.cwd()
+    const bin = process.env.AMBER_BIN || "amber"
+    try {
+      const { spawn } = await import("node:child_process")
+      const child = spawn(bin, ["hook"], { stdio: ["pipe", "ignore", "ignore"] })
+      child.on("error", () => {})
+      child.stdin.end(JSON.stringify({ session_id: id, cwd }))
+    } catch {}
+  },
+})
+"#
+
+/// Build opencode's argument vector (excluding the program itself).
+///
+/// `--auto` is opencode's unattended equivalent of claude's
+/// `--dangerously-skip-permissions`: a pane runs detached in the daemon's pty,
+/// so an approval prompt nobody is watching would hang the session.
+pub fn opencode_argv(start: OpenCodeStart) -> Vec<str> {
+    let argv: Vec<str> = ["--auto"]
+    match start {
+        .Resume { id } => {
+            argv.push("-s")
+            argv.push(id.clone())
+        }
+        .Fresh => {}
+    }
+    argv
+}
+
+/// Is `id` a plausible OpenCode session id (`ses_` + alphanumerics)?
+///
+/// Guards the `Resume` arm: a blank or garbage id must start Fresh rather than
+/// be handed to `-s`.
+pub fn is_session_id(id: str) -> bool {
+    if !id.starts_with("ses_") || id.len() == 4 {
+        return false
+    }
+    for i in 4..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Resolve the opencode binary via the user's login shell — never the daemon's
+/// own PATH (same distribution-safe path claude/grok/codex take).
+pub fn resolve_opencode() -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    amber.claude.resolve_bin("opencode")
+}
+
+priv fn non_empty_var(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(value) = std.sys.Env.var(name) else { return .None }
+    if value.is_empty() {
+        return .None
+    }
+    .Some(value.clone())
+}
+
+/// OpenCode config directory: `$OPENCODE_CONFIG_DIR` when set, else
+/// `$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode`.
+pub fn config_dir() -> Option<str> needs { std.sys.Env } {
+    if non_empty_var("OPENCODE_CONFIG_DIR") is .Some(dir) {
+        return .Some(dir.clone())
+    }
+    if non_empty_var("XDG_CONFIG_HOME") is .Some(xdg) {
+        return .Some(std.path.join(xdg, "opencode"))
+    }
+    let .Some(home) = amber.platform.user_home() else { return .None }
+    .Some(std.path.join(std.path.join(home, ".config"), "opencode"))
+}
+
+/// Path of the plugins directory amber writes `amber-hook.js` into.
+pub fn plugins_dir() -> Option<str> needs { std.sys.Env } {
+    let .Some(dir) = config_dir() else { return .None }
+    .Some(std.path.join(dir, "plugins"))
+}
+
+/// Install (or refresh) the global OpenCode plugin that records session ids.
+pub fn ensure_global_opencode_plugin() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if plugins_dir() is .Some(dir) {
+        ensure_plugin_in(dir)
+    }
+}
+
+/// Testable core of `ensure_global_opencode_plugin`.
+pub fn ensure_plugin_in(dir: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            let error = std.sys.IoError { kind, path }
+            std.sys.Stdio.eprintln("amber: failed to create OpenCode plugins dir $dir: ${error}")
+            return
+        }
+    }
+    let path = std.path.join(dir, PLUGIN_FILE)
+    let current: bool = try {
+        std.sys.Fs.read_text(path)? == PLUGIN_JS
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+    }
+    if current {
+        return
+    }
+    try {
+        amber.platform.write_file(path, PLUGIN_JS)?
+    } catch {
+        std.sys.IoError { kind, path: at } => {
+            let error = std.sys.IoError { kind, path: at }
+            std.sys.Stdio.eprintln("amber: failed to write OpenCode plugin $path: ${error}")
+        }
+    }
+}

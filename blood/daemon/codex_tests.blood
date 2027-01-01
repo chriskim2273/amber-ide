@@ -1,0 +1,706 @@
+namespace amber.codex
+
+priv fn temp() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.test.TempDir.with_prefix("amber-codex")?
+    std.test.TempDir.keep(move dir)
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, text)?
+}
+
+priv fn put_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, bytes.to_vec())?
+}
+
+priv fn text_of(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.lstat(path)).is_ok()
+}
+
+priv fn mtime(path: str) -> i64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lstat(path)?.modified.ns
+}
+
+priv fn mode_of(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lstat(path)?.mode.to_u32() & 511
+}
+
+priv fn run(program: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn chmod(mode: str, path: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    run("chmod", [mode.clone(), path.clone()])?
+}
+
+priv fn link(target: str, at: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    run("ln", ["-s", target.clone(), at.clone()])?
+}
+
+priv fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(dir)? {
+        names.push(entry.name.clone())
+    }
+    names.sort()
+    names
+}
+
+priv fn resolved(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.resolve(path)?
+}
+
+priv fn toml_project_header(path: str) -> str {
+    let escaped = path.replace("\\", "\\\\").replace("\"", "\\\"")
+    "[projects.\"$escaped\"]"
+}
+
+priv fn json_of(path: str) -> amber.json.Value needs { std.sys.Fs } fails { amber.Error, std.sys.IoError } {
+    amber.json.parse(std.sys.Fs.read(path)?.view_of())?
+}
+
+priv fn at_key(v: amber.json.Value, key: str) -> amber.json.Value {
+    v.get(key) ?? amber.json.Value.Null
+}
+
+priv fn items(v: amber.json.Value) -> Vec<amber.json.Value> {
+    match v {
+        .List { items } => items.clone(),
+        _ => [],
+    }
+}
+
+priv fn text_at(v: amber.json.Value, key: str) -> str {
+    at_key(v, key).as_str() ?? ""
+}
+
+priv fn session_start_commands(config: str) -> Vec<str> needs { std.sys.Fs } fails { amber.Error, std.sys.IoError } {
+    let commands: Vec<str> = []
+    for group in items(at_key(at_key(json_of(config)?, "hooks"), "SessionStart")) {
+        for hook in items(at_key(group, "hooks")) {
+            if at_key(hook, "command").as_str() is .Some(c) {
+                commands.push(c.clone())
+            }
+        }
+    }
+    commands
+}
+
+priv fn probe_event() -> amber.proto.RecoveryEvent {
+    amber.proto.RecoveryEvent { at: 0, sequence: 0, level: "", event: "unreadable", session: .None, detail: "", code: .None }
+}
+
+priv fn count(all: Vec<str>, one: str) -> u64 {
+    let n: u64 = 0
+    for item in all {
+        if item == one {
+            n += 1
+        }
+    }
+    n
+}
+
+/// A hook command whose binary exists, so the dangling-hook GC leaves it alone.
+priv fn existing_amber_hook(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let exe = std.path.join(dir, "amber")
+    put(exe, "")?
+    "$exe hook"
+}
+
+priv fn group_of(command: str) -> str {
+    "{\"hooks\":{\"SessionStart\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$command\"}]}]}}"
+}
+
+test "shell_launcher_does_not_duplicate_an_explicit_hook_override" {
+    provide { std.sys.Host } {
+        let dir = temp()?
+        let fake = std.path.join(dir, "codex")
+        put(fake, "#!/bin/sh\nprintf 'ARGS:%s\\n' \"$$*\"\n")?
+        chmod("755", fake)?
+        put(std.path.join(dir, ".bashrc"), "alias codex='codex --yolo'\n")?
+        let setup = configure_shell(dir, "/bin/bash")?
+        let command = std.sys.command("/bin/bash")
+        command.args = setup.args.clone()
+        command.args.push("-ic")
+        command.args.push("codex --dangerously-bypass-hook-trust resume exact-id")
+        command.env = .Some(["HOME=$dir", "PATH=$dir:/usr/bin:/bin"])
+        let output = std.sys.run_bytes(command, 0)?
+        assert output.status is .Code { code: 0 }
+        let stdout = std.text.from_utf8_lossy(output.stdout.view_of())
+        let args = ""
+        for line in stdout.lines() {
+            if line.starts_with("ARGS:") {
+                args = line.clone()
+                break
+            }
+        }
+        assert args.split("--dangerously-bypass-hook-trust").len() == 2
+        assert args.contains("--yolo") // "user alias options must survive"
+        assert args.ends_with("resume exact-id") // "caller arguments must survive"
+    }
+}
+
+test "argv_fresh_is_unattended_without_resume" {
+    let argv = codex_argv(.Fresh)
+    assert !argv.contains("resume")
+    assert !argv.contains("--last")
+    assert argv.contains("--dangerously-bypass-approvals-and-sandbox")
+    assert argv.contains("--dangerously-bypass-hook-trust")
+}
+
+test "argv_resumes_a_recorded_id" {
+    let id = "7f9f9a2e-1b3c-4c7a-9b0e-example-id"
+    let argv = codex_argv(.Resume { id: id.clone() })
+    let want: Vec<str> = [
+        "resume",
+        "--dangerously-bypass-approvals-and-sandbox",
+        "--dangerously-bypass-hook-trust",
+        "--",
+        id,
+    ]
+    assert argv.view_of() == want.view_of()
+    assert !argv.contains("--last")
+}
+
+test "argv_treats_option_shaped_id_as_literal" {
+    let want: Vec<str> = [
+        "resume",
+        "--dangerously-bypass-approvals-and-sandbox",
+        "--dangerously-bypass-hook-trust",
+        "--",
+        "--last",
+    ]
+    assert codex_argv(.Resume { id: "--last" }).view_of() == want.view_of()
+}
+
+test "session_id_rejects_empty" {
+    assert !is_session_id("")
+    assert !is_session_id("   ")
+    assert is_session_id("7f9f9a2e-1b3c-4c7a-9b0e-example-id")
+    assert is_session_id("my-named-session")
+}
+
+test "installs_session_start_hook_under_hooks_key" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp()?
+        let config = std.path.join(dir, "hooks.json")
+        let _ = add_global_hook_in(config, "/opt/amber hook")
+
+        let v = json_of(config)?
+        let groups = items(at_key(at_key(v, "hooks"), "SessionStart"))
+        let hook = items(at_key(groups[0], "hooks"))[0].clone()
+        assert text_at(hook, "command") == "/opt/amber hook"
+        assert text_at(hook, "type") == "command"
+        // Root-level SessionStart would be rejected by Codex.
+        assert v.get("SessionStart").is_none()
+    }
+}
+
+test "dedupes_exact_command" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp()?
+        let config = std.path.join(dir, "hooks.json")
+        let _ = add_global_hook_in(config, "/opt/amber hook")
+        let _ = add_global_hook_in(config, "/opt/amber hook")
+
+        assert items(at_key(at_key(json_of(config)?, "hooks"), "SessionStart")).len() == 1
+    }
+}
+
+test "preserves_unrelated_hooks_and_events" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp()?
+        let config = std.path.join(dir, "hooks.json")
+        put(config, r#"{
+              "description": "user hooks",
+              "hooks": {
+                "PreToolUse": [{ "hooks": [{ "type": "command", "command": "echo pre" }] }],
+                "SessionStart": [{ "hooks": [{ "type": "command", "command": "other hook" }] }]
+              }
+            }"#)?
+
+        let _ = add_global_hook_in(config, "/opt/amber hook")
+
+        let v = json_of(config)?
+        assert text_at(v, "description") == "user hooks"
+        let pre = items(at_key(at_key(v, "hooks"), "PreToolUse"))
+        assert text_at(items(at_key(pre[0], "hooks"))[0], "command") == "echo pre"
+        let cmds = session_start_commands(config)?
+        assert cmds.contains("other hook")
+        assert cmds.contains("/opt/amber hook")
+    }
+}
+
+test "gcs_dangling_amber_hook" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp()?
+        let config = std.path.join(dir, "hooks.json")
+        let missing = std.path.join(std.path.join(dir, "gone"), "amber")
+        put(config, "{\"hooks\":{\"SessionStart\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$missing hook\"},{\"type\":\"command\",\"command\":\"other\"}]}]}}")?
+
+        let _ = add_global_hook_in(config, "/opt/amber hook")
+
+        let cmds = session_start_commands(config)?
+        for c in cmds {
+            assert !c.contains("gone")
+        }
+        assert cmds.contains("other")
+        assert cmds.contains("/opt/amber hook")
+    }
+}
+
+priv struct Installer {
+    config: str
+    hook: str
+    stop: str
+}
+
+priv fn install_often(move job: Installer) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } {
+    let good = true
+    for _ in 0..25 {
+        let outcome = add_global_hook_in(job.config, job.hook)
+        if outcome != HookInstallOutcome.Installed && outcome != HookInstallOutcome.Unchanged {
+            good = false
+        }
+    }
+    good
+}
+
+/// Counts reads that saw a missing, truncated or half-written file.
+priv fn watch_reads(move job: Installer) -> u64 needs { std.sys.Fs } {
+    let failures: u64 = 0
+    while !exists(job.stop) {
+        let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(job.config)
+        match move read {
+            .Ok(bytes) => {
+                if bytes.is_empty() || (try amber.json.parse(bytes.view_of())).is_err() {
+                    failures += 1
+                }
+            }
+            .Err(e) => {
+                if !(e.kind is .NotFound) {
+                    failures += 1
+                }
+            }
+        }
+    }
+    failures
+}
+
+test "concurrent_hook_install_preserves_valid_json" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let dir = temp()?
+        let config = std.path.join(dir, "hooks.json")
+        let hook = existing_amber_hook(dir)?
+        let stop = std.path.join(dir, "stop")
+        put(config, r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"echo pre"}]}],"SessionStart":[{"hooks":[{"type":"command","command":"foreign hook"}]}]}}"#)?
+        chmod("600", config)?
+
+        let reader_job = Installer { config: config.clone(), hook: hook.clone(), stop: stop.clone() }
+        let reader = match std.sys.Thread.spawn(move reader_job, std.sys.Thread.Options {}, { move j => watch_reads(move j) }) {
+            .Ok(thread) => thread,
+            .Err(_) => {
+                assert false // "could not start the reader"
+                return
+            }
+        }
+        let installers = Vec.new_linear<std.sys.Thread<bool>>()
+        for _ in 0..8 {
+            let job = Installer { config: config.clone(), hook: hook.clone(), stop: stop.clone() }
+            match std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, { move j => install_often(move j) }) {
+                .Ok(thread) => installers.push_linear(move thread),
+                .Err(_) => assert false, // "could not start an installer"
+            }
+        }
+        installers.drain_with { move thread => assert thread.join() }
+        assert (try put(stop, "")).is_ok()
+        assert reader.join() == 0
+        std.sys.Fs.remove(stop)?
+
+        let cmds = session_start_commands(config)?
+        assert count(cmds, hook) == 1
+        assert cmds.contains("foreign hook")
+        let pre = items(at_key(at_key(json_of(config)?, "hooks"), "PreToolUse"))
+        assert text_at(items(at_key(pre[0], "hooks"))[0], "command") == "echo pre"
+        assert mode_of(config)? == 384 // "restrictive mode must survive atomic replacement"
+        for name in names_in(dir)? {
+            assert !name.contains("amber-tmp") // "leftover temp file"
+        }
+    }
+}
+
+priv fn check_untouched(case: [u8]) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let dir = temp()?
+    let config = std.path.join(dir, "hooks.json")
+    put_bytes(config, case)?
+    assert add_global_hook_in(config, "/opt/amber hook") == HookInstallOutcome.Invalid
+    assert std.sys.Fs.read(config)?.view_of() == case
+}
+
+test "malformed_config_stays_byte_identical" {
+    provide { std.sys.Host, std.os.Libc } {
+        let cases: Vec<str> = [
+            r#"{"hooks": {"SessionStart": ["#,
+            "",
+            r#"["not","an","object"]"#,
+            r#"{"hooks": []}"#,
+            r#"{"hooks":{"SessionStart":{}}}"#,
+        ]
+        for case in cases {
+            check_untouched(std.bytes.of_str(case).view_of())?
+        }
+        let binary: Vec<u8> = [255, 254, 0, 127]
+        check_untouched(binary.view_of())?
+    }
+}
+
+test "unchanged_second_install_does_not_rewrite_the_file" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp()?
+        let config = std.path.join(dir, "hooks.json")
+        let hook = existing_amber_hook(dir)?
+
+        assert add_global_hook_in(config, hook) == HookInstallOutcome.Installed
+        let bytes = text_of(config)?
+        let modified = mtime(config)?
+        assert add_global_hook_in(config, hook) == HookInstallOutcome.Unchanged
+        assert text_of(config)? == bytes
+        assert mtime(config)? == modified // "a semantic no-op must not touch mtime"
+
+        // A compact (hand-formatted) file that already has the hook is also a
+        // no-op: no reformatting rewrite.
+        let compact = json_of(config)?.to_compact()
+        put(config, compact)?
+        let modified = mtime(config)?
+        assert add_global_hook_in(config, hook) == HookInstallOutcome.Unchanged
+        assert text_of(config)? == compact
+        assert mtime(config)? == modified
+    }
+}
+
+test "symlink_config_is_a_conflict_left_intact" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp()?
+        let target = std.path.join(dir, "real-hooks.json")
+        let seed = r#"{"hooks":{"SessionStart":[]}}"#
+        put(target, seed)?
+        let config = std.path.join(dir, "hooks.json")
+        link(target, config)?
+
+        assert add_global_hook_in(config, "/opt/amber hook") == HookInstallOutcome.Conflict
+        assert text_of(target)? == seed
+        assert std.sys.Fs.read_link(config)? == target
+
+        // A dangling symlink is left alone too; its target is not created.
+        let missing_target = std.path.join(dir, "not-created.json")
+        let dangling = std.path.join(dir, "dangling.json")
+        link(missing_target, dangling)?
+        assert add_global_hook_in(dangling, "/opt/amber hook") == HookInstallOutcome.Conflict
+        assert !exists(missing_target)
+        assert std.sys.Fs.read_link(dangling)? == missing_target
+    }
+}
+
+test "preserves_restrictive_mode_on_install" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp()?
+        let config = std.path.join(dir, "hooks.json")
+        put(config, r#"{"hooks":{"SessionStart":[]}}"#)?
+        chmod("640", config)?
+
+        assert add_global_hook_in(config, "/opt/amber hook") == HookInstallOutcome.Installed
+        assert mode_of(config)? == 416
+    }
+}
+
+test "readonly_config_is_failed_and_left_intact" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp()?
+        let config = std.path.join(dir, "hooks.json")
+        let seed = r#"{"hooks":{"SessionStart":[]}}"#
+        put(config, seed)?
+        chmod("400", config)?
+
+        assert add_global_hook_in(config, "/opt/amber hook") == HookInstallOutcome.Failed
+        assert text_of(config)? == seed
+        assert mode_of(config)? == 256
+    }
+}
+
+/// Simulate an uncooperative external editor landing a whole-file rewrite (once).
+priv fn edit_once(config: str, marker: str) needs { std.sys.Fs } {
+    if exists(marker) {
+        return
+    }
+    let edited: Result<(), std.sys.IoError> = try {
+        put(marker, "")?
+        put(config, r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"foreign-a"}]},{"hooks":[{"type":"command","command":"foreign-b"}]}]}}"#)?
+    }
+    assert edited.is_ok()
+}
+
+test "external_edit_during_install_is_merged_on_retry" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp()?
+        let config = std.path.join(dir, "hooks.json")
+        let hook = existing_amber_hook(dir)?
+        put(config, group_of("foreign-a"))?
+
+        let marker = std.path.join(dir, "edited")
+        let outcome = add_global_hook_in_with_probe(config, hook, LOCK_WAIT_NS) { => edit_once(config, marker) }
+
+        assert exists(marker)
+        assert outcome == HookInstallOutcome.Installed
+        let cmds = session_start_commands(config)?
+        assert cmds.contains("foreign-a")
+        assert cmds.contains("foreign-b")
+        assert count(cmds, hook) == 1
+    }
+}
+
+test "held_lock_install_is_bounded_and_loses_no_edits" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp()?
+        let config = std.path.join(dir, "hooks.json")
+        let hook = existing_amber_hook(dir)?
+        let seed = group_of("foreign-a")
+        put(config, seed)?
+
+        // Hold the cooperating-process lock the way another installer would, so
+        // the bounded wait below genuinely contends.
+        let lock_path = sibling_path(config, "hooks.json", ".lock")
+        let holder = std.sys.Fs.open(lock_path, .ReadWriteCreate)?
+        assert (try std.sys.Fs.lock(holder, .ExclusiveNonBlocking)).is_ok()
+
+        // Startup must not block forever on the holder: the install gives up
+        // within its bound, as Conflict, with the config untouched.
+        let started = std.time.Timer.start()
+        let outcome = add_global_hook_in_with_probe(config, hook, 250000000) { => () }
+        let waited = started.elapsed_ns()
+        assert outcome == HookInstallOutcome.Conflict
+        assert waited < 2000000000 // "install blocked past its bound"
+        assert waited >= 150000000 // "install gave up without waiting"
+        assert (text_of(config) ?? "") == seed
+
+        // An uncooperative external edit lands while the lock is held; it must
+        // survive the install that succeeds once the lock frees.
+        assert (try put(config, r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"foreign-a"}]},{"hooks":[{"type":"command","command":"foreign-b"}]}]}}"#)).is_ok()
+        std.sys.Fs.close_quiet(move holder)
+
+        assert add_global_hook_in(config, hook) == HookInstallOutcome.Installed
+        let cmds = session_start_commands(config)?
+        assert cmds.contains("foreign-a")
+        assert cmds.contains("foreign-b")
+        assert count(cmds, hook) == 1
+        for name in names_in(dir)? {
+            assert !name.contains("amber-tmp") // "leftover temp file"
+        }
+    }
+}
+
+test "leaves_wrong_shape_file_untouched" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp()?
+        let config = std.path.join(dir, "hooks.json")
+        let original = r#"["not","an","object"]"#
+        put(config, original)?
+
+        let _ = add_global_hook_in(config, "/opt/amber hook")
+
+        assert text_of(config)? == original
+    }
+}
+
+priv fn check_diagnosis(dir: str, config: str, hook: str, case: [u8], expected: HookDiagnostic) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    put_bytes(config, case)?
+    let modified = mtime(config)?
+    let before = names_in(dir)?
+    assert diagnose_global_codex_hook_in(config, .None) == expected
+    // Nothing was touched: no rewrite, no mtime change, no lock or temp file.
+    assert std.sys.Fs.read(config)?.view_of() == case
+    assert mtime(config)? == modified
+    assert names_in(dir)?.view_of() == before.view_of() // "diagnosis must not create files"
+    assert !expected.summary().contains("do-not-print")
+    assert !expected.summary().contains(hook)
+}
+
+test "diagnose_classifies_without_mutating_or_creating_files" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp()?
+        let config = std.path.join(dir, "hooks.json")
+        let hook = existing_amber_hook(dir)?
+        // Registered, with unrelated content that must never be echoed.
+        let registered = "{\"secret\":\"do-not-print\",\"hooks\":{\"SessionStart\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"$hook\"}]}]}}"
+        check_diagnosis(dir, config, hook, std.bytes.of_str(registered).view_of(), .Present)?
+        let texts: Vec<str> = [
+            // A different amber hook also counts when no exact command is known.
+            r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/elsewhere/amber hook"}]}]}}"#,
+            r#"{"hooks":{"SessionStart":[]}}"#,
+            r#"{}"#,
+            r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"foreign hook"}]}]}}"#,
+            r#"not json"#,
+        ]
+        let expected: Vec<HookDiagnostic> = [.Present, .Missing, .Missing, .Missing, .Invalid]
+        for i in 0..texts.len() {
+            check_diagnosis(dir, config, hook, std.bytes.of_str(texts[i]).view_of(), expected[i])?
+        }
+        let binary: Vec<u8> = [255, 254]
+        check_diagnosis(dir, config, hook, binary.view_of(), .Invalid)?
+        let shapes: Vec<str> = [
+            r#"["not","an","object"]"#,
+            r#"{"hooks":[]}"#,
+            r#"{"hooks":{"SessionStart":{}}}"#,
+        ]
+        for shape in shapes {
+            check_diagnosis(dir, config, hook, std.bytes.of_str(shape).view_of(), .Invalid)?
+        }
+        // The last case above is Invalid, with or without an exact command.
+        assert diagnose_global_codex_hook_in(config, .Some(hook.clone())) == HookDiagnostic.Invalid
+        put(config, group_of(hook))?
+        assert diagnose_global_codex_hook_in(config, .Some(hook.clone())) == HookDiagnostic.Present
+    }
+}
+
+test "diagnose_missing_file_creates_nothing" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp()?
+        let home = std.path.join(dir, "codex-home")
+        let config = std.path.join(home, "hooks.json")
+        assert diagnose_global_codex_hook_in(config, .None) == HookDiagnostic.Missing
+        assert !exists(home) // "doctor must not create the Codex home"
+    }
+}
+
+test "diagnose_symlink_is_conflict_and_target_untouched" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp()?
+        let target = std.path.join(dir, "real-hooks.json")
+        let seed = r#"{"secret":"do-not-print","hooks":{"SessionStart":[]}}"#
+        put(target, seed)?
+        let modified = mtime(target)?
+        let config = std.path.join(dir, "hooks.json")
+        link(target, config)?
+
+        assert diagnose_global_codex_hook_in(config, .None) == HookDiagnostic.Conflict
+        assert text_of(target)? == seed
+        assert mtime(target)? == modified
+        assert std.sys.Fs.read_link(config)? == target
+        assert !exists(std.path.join(dir, "hooks.json.lock")) // "diagnosis must not create the install lock"
+    }
+}
+
+test "diagnose_readonly_missing_hook_is_failed_but_present_is_present" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = temp()?
+        let config = std.path.join(dir, "hooks.json")
+        let hook = existing_amber_hook(dir)?
+
+        put(config, r#"{"hooks":{"SessionStart":[]}}"#)?
+        chmod("400", config)?
+        assert diagnose_global_codex_hook_in(config, .None) == HookDiagnostic.Failed // "installing into a read-only file would fail"
+        assert text_of(config)? == r#"{"hooks":{"SessionStart":[]}}"#
+
+        chmod("600", config)?
+        put(config, group_of(hook))?
+        chmod("400", config)?
+        assert diagnose_global_codex_hook_in(config, .None) == HookDiagnostic.Present // "a registered hook needs no write, read-only or not"
+    }
+}
+
+test "hook_install_failure_journals_category_only_and_success_records_nothing" {
+    provide { std.sys.Host } {
+        let dir = temp()?
+        let store = amber.state.StateStore.new(dir)
+        record_hook_install_failure(store, .Installed, .Some("amber-1-1-0-a"))
+        record_hook_install_failure(store, .Unchanged, .None)
+        let before = store.list_recovery_events(10) ?? [probe_event()]
+        assert before.is_empty()
+
+        record_hook_install_failure(store, .Invalid, .Some("amber-1-1-0-a"))
+        let events = store.list_recovery_events(10) ?? []
+        assert events.len() == 1
+        assert events[0].event == "codex.hook_install_failed"
+        assert events[0].level == "warning"
+        assert events[0].session == Option<str>.Some("amber-1-1-0-a")
+        assert events[0].detail.contains("not a valid Codex hooks object")
+        assert !events[0].detail.contains("hooks.json") // "no path identity"
+        store.close()
+    }
+}
+
+test "trust_appends_project_table" {
+    provide { std.sys.Host } {
+        let dir = temp()?
+        let config = std.path.join(dir, "config.toml")
+        put(config, "model = \"gpt-5\"\n")?
+        let cwd = std.path.join(dir, "proj")
+        std.sys.Fs.create_dir(cwd)?
+
+        trust_cwd_in(config, cwd)
+
+        let text = text_of(config)?
+        assert text.contains("model = \"gpt-5\"")
+        assert text.contains(toml_project_header(resolved(cwd)?))
+        assert text.contains("trust_level = \"trusted\"")
+    }
+}
+
+test "trust_is_idempotent_when_already_trusted" {
+    provide { std.sys.Host } {
+        let dir = temp()?
+        let config = std.path.join(dir, "config.toml")
+        let cwd = std.path.join(dir, "proj")
+        std.sys.Fs.create_dir(cwd)?
+        let header = toml_project_header(resolved(cwd)?)
+        let original = "model = \"x\"\n\n$header\ntrust_level = \"trusted\"\nother = 1\n"
+        put(config, original)?
+
+        trust_cwd_in(config, cwd)
+
+        assert text_of(config)? == original
+    }
+}
+
+test "trust_upgrades_existing_project_table" {
+    provide { std.sys.Host } {
+        let dir = temp()?
+        let config = std.path.join(dir, "config.toml")
+        let cwd = std.path.join(dir, "proj")
+        std.sys.Fs.create_dir(cwd)?
+        let header = toml_project_header(resolved(cwd)?)
+        put(config, "$header\ntrust_level = \"untrusted\"\nnote = \"keep\"\n")?
+
+        trust_cwd_in(config, cwd)
+
+        let text = text_of(config)?
+        assert text.contains("trust_level = \"trusted\"")
+        assert !text.contains("untrusted")
+        assert text.contains("note = \"keep\"")
+    }
+}
+
+// Blood only: the generated launcher, and the guard for a file that cannot be
+// read.
+test "embedded launcher is the Rust constant" {
+    provide { std.sys.Host } {
+        let source = text_of("../crates/amber/src/codex.rs")?
+        assert source.contains("let launcher = r#\"${LAUNCHER}\"#;") // "run daemon/gen_embedded.py"
+    }
+}
+
+test "trust leaves a config that is not UTF-8" {
+    provide { std.sys.Host } {
+        let dir = temp()?
+        let config = std.path.join(dir, "config.toml")
+        let bytes: Vec<u8> = [109, 255, 10]
+        put_bytes(config, bytes.view_of())?
+        trust_cwd_in(config, dir)
+        assert std.sys.Fs.read(config)?.view_of() == bytes.view_of()
+    }
+}

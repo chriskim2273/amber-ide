@@ -1,0 +1,255 @@
+/// Per-connection reporting of input that did not reach its pane.
+///
+/// Admission is asynchronous: a frame's final outcome arrives long after the
+/// connection reader has moved on, and a refusal at admission has no outcome at
+/// all. Both go, without ever blocking, into one bounded channel per
+/// connection, and one lazily started writer thread turns them into `Error`
+/// frames.
+///
+/// Bounded, and no spam:
+/// - refusals repeat the same session and error for every keystroke aimed at a
+///   dead or suspended pane, so repeats are coalesced at the source, until an
+///   accepted frame or a late outcome for that session;
+/// - identical messages queued behind one another are written once;
+/// - when the channel is full, reports are only counted, and one overflow
+///   notice follows once the backlog has drained.
+namespace amber.daemon
+
+const INPUT_OUTCOME_CHANNEL_CAPACITY: u64 = 128
+
+/// Marks a refusal inside `Outcome.Failed`. No error text starts with it.
+const REFUSED: str = "\0"
+
+/// The reader's side.
+pub linear struct InputWatch {
+    /// None until the first report could be needed.
+    sinks: Vec<std.sync.Sink<amber.input_queue.Report>>
+    dropped: std.sync.Shared<std.sync.Atomic<u64>>
+    last_rejected: std.sync.Shared<std.sync.Mutex<Option<(str, str)>>>
+}
+
+pub fn InputWatch.new() -> InputWatch {
+    InputWatch {
+        sinks: Vec.new_linear<std.sync.Sink<amber.input_queue.Report>>(),
+        dropped: std.sync.Shared.new(std.sync.Atomic.new(0u64)),
+        last_rejected: std.sync.Shared.new(std.sync.Mutex.new(Option<(str, str)>.None)),
+    }
+}
+
+priv fn drop_counter(move c: std.sync.Shared<std.sync.Atomic<u64>>) {
+    c.release_with { move v => let _ = v.into_inner() }
+}
+
+priv fn drop_last(move l: std.sync.Shared<std.sync.Mutex<Option<(str, str)>>>) {
+    l.release_with { move v => let _ = v.into_inner() }
+}
+
+/// The writer ends once this and every queued frame's handle are gone.
+pub fn InputWatch.close(move w: InputWatch) {
+    let InputWatch { sinks, dropped, last_rejected } = move w
+    sinks.drain_with { move s => s.release() }
+    drop_counter(move dropped)
+    drop_last(move last_rejected)
+}
+
+/// What the writer thread owns.
+pub linear struct InputWriterArgs {
+    rx: std.sync.Channel<amber.input_queue.Report>
+    conn: std.sync.Shared<amber.watchers.Conn>
+    dropped: std.sync.Shared<std.sync.Atomic<u64>>
+    last_rejected: std.sync.Shared<std.sync.Mutex<Option<(str, str)>>>
+}
+
+pub fn input_writer_discard(move args: InputWriterArgs) {
+    let InputWriterArgs { rx, conn, dropped, last_rejected } = move args
+    rx.close_drain { move _report => {} }
+    amber.watchers.Conn.release(move conn)
+    drop_counter(move dropped)
+    drop_last(move last_rejected)
+}
+
+/// Starts the writer if there is none yet.
+priv fn InputWatch.open(
+    mut w: InputWatch,
+    conn: view std.sync.Shared<amber.watchers.Conn>,
+    started: std.sync.Sink<amber.crew.Started>,
+) needs { std.sys.Threads, std.os.Libc, std.sys.Fs, std.sys.Stdio, amber.host.Native } {
+    if !w.sinks.is_empty() {
+        return
+    }
+    let rx: std.sync.Channel<amber.input_queue.Report> = std.sync.Channel.new(INPUT_OUTCOME_CHANNEL_CAPACITY)
+    let sink = rx.sink()
+    let args = InputWriterArgs {
+        rx: move rx,
+        conn: conn.share(),
+        dropped: w.dropped.share(),
+        last_rejected: w.last_rejected.share(),
+    }
+    let key: u64 = conn.with { c => c.id }
+    match try amber.crew.launch(
+        "input-$key",
+        amber.host.Work.Conn { job: ConnJob.InputWriter { args: move args } },
+        [],
+        amber.crew.OnTrap.Connection { id: key },
+        started,
+    ) {
+        .Ok(_) => w.sinks.push_linear(move sink),
+        .Err(e) => {
+            std.sys.Stdio.eprintln("amber daemon: could not serve a connection: ${e.message}")
+            sink.release()
+        }
+    }
+}
+
+/// The handles an admitted frame carries to its final outcome.
+pub fn InputWatch.notify(
+    mut w: InputWatch,
+    conn: view std.sync.Shared<amber.watchers.Conn>,
+    started: std.sync.Sink<amber.crew.Started>,
+) -> Option<amber.input_queue.Notify> needs { std.sys.Threads, std.os.Libc, std.sys.Fs, std.sys.Stdio, amber.host.Native } {
+    w.open(conn, started)
+    if w.sinks.is_empty() {
+        return .None
+    }
+    .Some(amber.input_queue.Notify.new(w.sinks.view_linear()[0u64].share(), w.dropped.share()))
+}
+
+priv fn forget_rejected(mut last: Option<(str, str)>, session: str) {
+    let same: bool = match last {
+        .Some((s, _)) => s == session,
+        .None => false,
+    }
+    if same {
+        last = .None
+    }
+}
+
+/// An accepted frame ends the coalescing of that session's refusals: the pane
+/// is alive again, so a later refusal is new.
+pub fn InputWatch.note_accepted(w: InputWatch, session: str) {
+    w.last_rejected.with_mutex { mut last => forget_rejected(mut last, session) }
+}
+
+/// Reports one refusal on the originating connection, never blocking.
+pub fn InputWatch.report_rejected(
+    mut w: InputWatch,
+    conn: view std.sync.Shared<amber.watchers.Conn>,
+    started: std.sync.Sink<amber.crew.Started>,
+    session: str,
+    error: str,
+) needs { std.sys.Threads, std.os.Libc, std.sys.Fs, std.sys.Stdio, amber.host.Native } {
+    let repeat: bool = w.last_rejected.with_mutex { mut last =>
+        let same: bool = match last {
+            .Some((s, e)) => s == session && e == error,
+            .None => false,
+        }
+        if !same {
+            last = .Some((session.clone(), error.clone()))
+        }
+        same
+    }
+    if repeat {
+        return
+    }
+    w.open(conn, started)
+    if w.sinks.is_empty() {
+        return
+    }
+    let marked: str = REFUSED.concat(error)
+    let report = amber.input_queue.Report { session: session.clone(), outcome: amber.input_queue.Outcome.Failed { error: move marked } }
+    if w.sinks.view_linear()[0u64].try_send(move report) is .Err(e) {
+        if e is .Full(_) {
+            w.dropped.with { d => let _ = d.fetch_add(1u64, .SeqCst) }
+        }
+    }
+}
+
+/// The `Error` text for a report, or `.None` for the outcomes that report
+/// nothing: only non-delivery is news.
+pub fn outcome_message(report: amber.input_queue.Report) -> Option<str> {
+    let session: str = report.session.clone()
+    match report.outcome {
+        .Written => .None,
+        .Failed { error } => if error.starts_with(REFUSED) {
+            let reason: str = error.strip_prefix(REFUSED) ?? ""
+            .Some("input for session $session rejected: $reason")
+        } else {
+            .Some("input for session $session failed: $error")
+        },
+        .Partial { written, error } => .Some("input for session $session partially delivered ($written bytes): $error"),
+        .Cancelled => .Some("input for session $session cancelled before delivery"),
+    }
+}
+
+/// A late outcome (not a refusal) ends the coalescing for its session.
+priv fn is_late(report: amber.input_queue.Report) -> bool {
+    match report.outcome {
+        .Written => false,
+        .Failed { error } => !error.starts_with(REFUSED),
+        .Partial { written: _, error: _ } => true,
+        .Cancelled => true,
+    }
+}
+
+priv fn log_and_send(conn: amber.watchers.Conn, move msg: str) -> bool needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("amber daemon: $msg")
+    write_frame(conn, amber.proto.Frame.Control(amber.proto.ControlMsg.Error { msg })) is .Ok
+}
+
+/// The one overflow summary for the reports counted since the last one. False
+/// when the write failed.
+priv fn write_overflow_notice(args: InputWriterArgs) -> bool needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    let count: u64 = args.dropped.with { d => d.swap(0u64, .SeqCst) }
+    if count == 0 {
+        return true
+    }
+    let msg: str = "input outcome reporting overflow on this connection: $count input outcome(s) could not be reported"
+    args.conn.with { c => log_and_send(c, msg.clone()) }
+}
+
+pub fn input_writer_main(move args: InputWriterArgs) -> u32 needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    let closed: bool = false
+    while !closed {
+        let received = try args.rx.recv()
+        let current: amber.input_queue.Report = match move received {
+            .Ok(report) => move report,
+            .Err(_) => break,
+        }
+        // Everything already queued goes out as one batch, identical
+        // neighbours once.
+        let last_written: str = ""
+        let gone: bool = false
+        loop {
+            if is_late(current) {
+                args.last_rejected.with_mutex { mut last => forget_rejected(mut last, current.session) }
+            }
+            if outcome_message(current) is .Some(msg) {
+                if msg != last_written {
+                    last_written = msg.clone()
+                    if (!args.conn.with { c => log_and_send(c, msg.clone()) }) {
+                        gone = true
+                        break
+                    }
+                }
+            }
+            match args.rx.try_recv() {
+                .Ok(queued) => current = move queued,
+                .Err(e) => {
+                    closed = e is .Closed
+                    break
+                }
+            }
+        }
+        // The summary waits for a drained backlog: swapping the count out on
+        // every report would break one overflow into many small ones.
+        if gone || !write_overflow_notice(args) {
+            closed = false
+            break
+        }
+    }
+    if closed {
+        let _ = write_overflow_notice(args)
+    }
+    input_writer_discard(move args)
+    0u32
+}

@@ -1,0 +1,136 @@
+//! Flags and stamps the manager and the guard keep on a session.
+namespace amber.pty
+
+/// Milliseconds of the monotonic clock.
+pub fn monotonic_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000
+}
+
+pub fn PtySession.run_state(s: PtySession) -> Option<str> {
+    s.run_state.with { v => match v {
+        .Some(state) => .Some(state.clone()),
+        .None => .None,
+    } }
+}
+
+pub fn PtySession.set_run_state(s: PtySession, move state: Option<str>) {
+    let slot: Vec<Option<str>> = [state]
+    s.run_state.with { v => v = slot.try_pop() ?? .None }
+}
+
+pub fn PtySession.run_state_seq(s: PtySession) -> u64 {
+    s.run_state_seq.load(std.sync.Ordering.SeqCst)
+}
+
+pub fn PtySession.set_run_state_seq(s: PtySession, seq: u64) {
+    s.run_state_seq.store(seq, std.sync.Ordering.SeqCst)
+}
+
+pub fn PtySession.pause_info(s: PtySession) -> Option<amber.proto.PauseInfo> {
+    s.paused.with { v => match v {
+        .Some(pause) => .Some(pause.info.clone()),
+        .None => .None,
+    } }
+}
+
+pub fn PtySession.set_continued(s: PtySession) {
+    s.continued.store(true, std.sync.Ordering.SeqCst)
+}
+
+pub fn PtySession.take_continued(s: PtySession) -> bool {
+    s.continued.swap(false, std.sync.Ordering.SeqCst)
+}
+
+fn origin_code(origin: SuspendOrigin) -> u32 {
+    match origin {
+        .None => 0,
+        .Manual => 1,
+        .Pressure => 2,
+    }
+}
+
+fn origin_of(code: u32) -> SuspendOrigin {
+    match code {
+        1 => .Manual,
+        2 => .Pressure,
+        _ => .None,
+    }
+}
+
+pub fn PtySession.suspend_origin(s: PtySession) -> SuspendOrigin {
+    origin_of(s.suspend_origin.load(std.sync.Ordering.SeqCst))
+}
+
+/// Claim the right to park this pane. `.Some(previous)` if allowed: pressure
+/// only takes an unclaimed pane, a manual claim also takes one from pressure.
+pub fn PtySession.claim_suspend(s: PtySession, origin: SuspendOrigin) -> Option<SuspendOrigin> {
+    loop {
+        let previous: SuspendOrigin = s.suspend_origin()
+        let allowed: bool = match origin {
+            .Pressure => previous == .None,
+            .Manual => previous != .Manual,
+            .None => false,
+        }
+        if !allowed {
+            return .None
+        }
+        let (_, swapped): (u32, bool) = s.suspend_origin.compare_exchange(origin_code(previous), origin_code(origin), std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+        if swapped {
+            return .Some(previous)
+        }
+    }
+}
+
+pub fn PtySession.restore_suspend_origin(s: PtySession, expected: SuspendOrigin, previous: SuspendOrigin) {
+    let _ = s.suspend_origin.compare_exchange(origin_code(expected), origin_code(previous), std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+}
+
+pub fn PtySession.clear_suspend_origin(s: PtySession) {
+    s.suspend_origin.store(0, std.sync.Ordering.SeqCst)
+}
+
+pub fn PtySession.mark_user_activity(s: PtySession) needs { std.sys.Clock } {
+    s.last_user_ms.store(std.num.max(monotonic_ms(), 1), std.sync.Ordering.SeqCst)
+}
+
+/// The last direct focus or input, without pty output, so that host pressure
+/// can park a noisy background agent.
+pub fn PtySession.last_user_ms(s: PtySession) -> u64 {
+    s.last_user_ms.load(std.sync.Ordering.SeqCst)
+}
+
+pub fn PtySession.last_used_ms(s: PtySession) -> u64 {
+    std.num.max(s.last_user_ms.load(std.sync.Ordering.SeqCst), s.last_output_ms.load(std.sync.Ordering.SeqCst))
+}
+
+pub fn PtySession.memory_suspend_started_ms(s: PtySession) -> u64 {
+    s.memory_suspend_started_ms.load(std.sync.Ordering.SeqCst)
+}
+
+pub fn PtySession.set_memory_suspend_started_ms(s: PtySession, ms: u64) {
+    s.memory_suspend_started_ms.store(ms, std.sync.Ordering.SeqCst)
+}
+
+pub fn PtySession.await_initial_suspend_ready(s: PtySession) {
+    s.initial_suspend_ready.store(false, std.sync.Ordering.SeqCst)
+}
+
+pub fn PtySession.initial_suspend_ready(s: PtySession) -> bool {
+    s.initial_suspend_ready.load(std.sync.Ordering.SeqCst)
+}
+
+pub fn PtySession.mark_initial_suspend_ready(s: PtySession) {
+    s.initial_suspend_ready.store(true, std.sync.Ordering.SeqCst)
+}
+
+pub fn PtySession.queue_pending_resume(s: PtySession) {
+    s.pending_resume.store(true, std.sync.Ordering.SeqCst)
+}
+
+pub fn PtySession.take_pending_resume(s: PtySession) -> bool {
+    s.pending_resume.swap(false, std.sync.Ordering.SeqCst)
+}
+
+pub fn PtySession.restore_pending_resume(s: PtySession) {
+    s.pending_resume.store(true, std.sync.Ordering.SeqCst)
+}

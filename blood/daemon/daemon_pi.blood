@@ -1,0 +1,132 @@
+/// The Pi graphical bridge.
+namespace amber.daemon
+
+pub linear struct PiCommandArgs {
+    conn: std.sync.Shared<amber.watchers.Conn>
+    registration: amber.pi_bridge.Registration
+}
+
+pub fn pi_commands_discard(move args: PiCommandArgs) needs { std.os.Libc } {
+    let PiCommandArgs { conn, registration } = move args
+    registration.release()
+    amber.watchers.Conn.release(move conn)
+}
+
+/// Ends when the registration is replaced or removed, or the client is gone.
+priv fn pi_commands(move args: PiCommandArgs) needs {
+    pty.PtySys, std.sys.Clock, std.sys.Net, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.os.FdAtSys,
+    amber.cgroup.Sys, amber.host.Native,
+} {
+    loop {
+        let received = try args.registration.rx.recv()
+        let command: amber.proto.PiCommand = match move received {
+            .Ok(c) => move c,
+            .Err(_) => break,
+        }
+        let frame: amber.proto.Frame = amber.proto.Frame.Control(amber.proto.ControlMsg.PiBridgeCommand {
+            name: args.registration.name.clone(),
+            command: move command,
+        })
+        let written: amber.watchers.Written = args.conn.with { c => write_frame(c, move frame.clone()) }
+        if !(written is .Ok) {
+            break
+        }
+    }
+    pi_commands_discard(move args)
+}
+
+priv fn is_pi(ctx: Ctx, name: str) -> bool needs {
+    pty.PtySys, std.sys.Fs, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, amber.cgroup.Sys, amber.host.Native,
+} {
+    let kind: Option<amber.state.SessionKind> = ctx.manager.with { m => m.session_kind(name) }
+    match kind {
+        .Some(k) => k == .Pi,
+        .None => false,
+    }
+}
+
+priv fn status(name: str, available: bool) -> amber.proto.ControlMsg {
+    amber.proto.ControlMsg.PiBridgeStatus { name: name.clone(), available }
+}
+
+pub fn pi_hello(ctx: Ctx, name: str) needs {
+    pty.PtySys, std.sys.Fs, std.sys.Threads, std.sys.Clock, std.sys.Net, std.sys.ProcSys, std.sys.Stdio,
+    std.os.Libc, std.os.FdAtSys, amber.cgroup.Sys, amber.host.Native,
+} {
+    if !is_pi(ctx, name) {
+        reply_error(ctx.conn, "Pi bridge rejected for non-Pi or missing session: $name")
+        return
+    }
+    let old: Option<PiOwner> = ctx.state.with { s =>
+        s.pi.with { mut pi =>
+            let had = pi.clone()
+            pi = .None
+            had
+        }
+    }
+    if old is .Some(owner) {
+        let _ = ctx.daemon.with { d => d.pi_bridges.unregister(owner.name, owner.generation) }
+    }
+    let registration: amber.pi_bridge.Registration = ctx.daemon.with { d => d.pi_bridges.register(name) }
+    let generation: u64 = registration.generation
+    let args: PiCommandArgs = PiCommandArgs { conn: ctx.conn.share(), registration: move registration }
+    if !start_job("pi", ctx.conn, ConnJob.PiCommands { args: move args }, ctx.started) {
+        let _ = ctx.daemon.with { d => d.pi_bridges.unregister(name, generation) }
+        ctx.conn.with { c => c.shutdown() }
+        return
+    }
+    let owner: PiOwner = PiOwner { name: name.clone(), generation }
+    ctx.state.with { s => s.pi.with { mut pi => pi = .Some(owner.clone()) } }
+    ctx.watchers.with { w => w.broadcast_pi(status(name, true)) }
+}
+
+pub fn pi_command(ctx: Ctx, name: str, move command: amber.proto.PiCommand) needs {
+    pty.PtySys, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.ProcSys, std.sys.Stdio, std.os.Libc,
+    std.os.FdAtSys, amber.cgroup.Sys, amber.host.Native,
+} {
+    if !is_pi(ctx, name) {
+        reply_error(ctx.conn, "not a Pi session: $name")
+        return
+    }
+    let valid: Result<(), amber.Error> = try amber.proto.validate_pi_command(command)
+    if valid is .Err(e) {
+        reply_error(ctx.conn, e.message.clone())
+        return
+    }
+    if (!ctx.daemon.with { d => d.pi_bridges.contains(name) }) {
+        reply(ctx.conn, status(name, false))
+        return
+    }
+    let sent: Result<(), amber.Error> = ctx.daemon.with { d => try d.pi_bridges.send(name, command.clone()) }
+    if sent is .Err(e) {
+        if (!ctx.daemon.with { d => d.pi_bridges.contains(name) }) {
+            reply(ctx.conn, status(name, false))
+            ctx.watchers.with { w => w.broadcast_pi(status(name, false)) }
+        } else {
+            reply_error(ctx.conn, e.message.clone())
+        }
+    }
+}
+
+pub fn pi_event(ctx: Ctx, name: str, seq: u64, event: str) needs {
+    pty.PtySys, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.ProcSys, std.sys.Stdio, std.os.Libc,
+    std.os.FdAtSys, amber.cgroup.Sys, amber.host.Native,
+} {
+    let owner: Option<PiOwner> = ctx.state.with { s => s.pi.with { mut pi => pi.clone() } }
+    let authorized: bool = match owner {
+        .Some(o) => o.name == name && is_pi(ctx, name) && ctx.daemon.with { d => d.pi_bridges.is_current(name, o.generation) },
+        .None => false,
+    }
+    if !authorized {
+        reply_error(ctx.conn, "unregistered Pi bridge event for session $name")
+        return
+    }
+    let valid: Result<(), amber.Error> = try validate_pi_event(event)
+    match valid {
+        .Ok(_) => {
+            let msg: amber.proto.ControlMsg = amber.proto.ControlMsg.PiEvent { name: name.clone(), seq, event: event.clone() }
+            ctx.watchers.with { w => w.broadcast_pi(msg.clone()) }
+        }
+        .Err(e) => reply_error(ctx.conn, e.message.clone()),
+    }
+}

@@ -1,0 +1,423 @@
+/// Bounded leader-coalesced queue for event-driven session captures.
+///
+/// A burst of identity events (SessionStart hooks, supervisor transitions, Pi
+/// hooks) used to serialize one capture at a time, each with its own process
+/// scan, persist and health publish, so a 45-pane burst queued seconds deep.
+/// Here ONE leader per batch collects for at most `MAX_BATCH_COLLECT_MS`,
+/// closes a cutoff, and executes one batch (one shared scan, one result per
+/// distinct session) resolving exactly the waiters enrolled by the cutoff.
+///
+/// Invariants: at most one active batch; a request enrolled after the cutoff is
+/// never acked by the closing batch and is captured again in the next; at most
+/// `MAX_DISTINCT_PER_BATCH` distinct sessions per batch (duplicates coalesce);
+/// at most `MAX_WAITERS` unresolved (beyond that, busy); leadership passes to a
+/// next-batch waiter on finish or on abandonment. A leader that trapped runs no
+/// cleanup: its waiters give up after `STALE_BATCH_MS` and the next enroll
+/// replaces the batch, by id, so a late `finish` of the old one does nothing.
+///
+/// A payload holds no handle, only the identity of one pane incarnation, so the
+/// queue owns nothing that has to be released.
+namespace amber.capture_queue
+
+/// How long a batch leader waits for more enrollments before closing the batch.
+pub const MAX_BATCH_COLLECT_MS: u64 = 5
+/// Maximum distinct sessions executed by one batch.
+pub const MAX_DISTINCT_PER_BATCH: u64 = 64
+/// Maximum unresolved requests (active batch + next-batch pending).
+pub const MAX_WAITERS: u64 = 256
+/// After this a batch's leader is taken to be dead.
+pub const STALE_BATCH_MS: u64 = 30000
+
+const UNRESOLVED: str = "capture leader did not resolve this request"
+const ABANDONED: str = "capture leader abandoned its batch"
+
+/// What the leader needs to capture one pane. `session_id` and `incarnation`
+/// are the anchor taken at enrollment; `text` is free for the caller.
+pub struct CapturePayload {
+    pub name: str
+    pub session_id: u64 = 0
+    pub incarnation: u64 = 0
+    pub text: str = ""
+}
+
+fn CapturePayload.duplicate(p: CapturePayload) -> CapturePayload {
+    CapturePayload { name: p.name.clone(), session_id: p.session_id, incarnation: p.incarnation, text: p.text.clone() }
+}
+
+@derive(Copy)
+pub struct CaptureKey {
+    pub incarnation: u64
+    pub generation: u64
+}
+
+/// One request closed into a batch.
+pub struct CapturedItem {
+    pub key: CaptureKey
+    pub distinct: str
+    pub payload: CapturePayload
+}
+
+pub enum Signal {
+    /// This request's batch was promoted; whoever claims it first leads.
+    Wake
+    Done { result: Result<str, str> }
+}
+
+linear struct Rec {
+    key: CaptureKey
+    distinct: str
+    payload: CapturePayload
+    wake: std.sync.Sink<Signal>
+}
+
+linear struct Active {
+    id: u64
+    items: Vec<Rec>
+    leader_present: bool
+    closed: bool
+    started_ms: u64
+}
+
+struct State {
+    /// Empty or one. A `Vec`, because a linear `Option` can't be overwritten.
+    active: Vec<Active>
+    pending: Vec<Rec>
+    next_generation: u64
+    next_batch_id: u64
+    unresolved: u64
+}
+
+pub struct CaptureQueue {
+    state: std.sync.Mutex<State>
+    clock: std.time.Timer
+}
+
+/// The leader's handle on the active batch. It ends with `finish` or `abandon`.
+pub linear struct Batch {
+    id: u64
+    leader_generation: u64
+}
+
+/// One caller's reservation. It ends with `release`, after `wait` answered.
+pub linear struct WaitHandle {
+    generation: u64
+    signals: std.sync.Channel<Signal>
+}
+
+pub linear enum Enroll {
+    Leader { batch: Batch, handle: WaitHandle }
+    Waiter { handle: WaitHandle }
+}
+
+pub linear enum WaitOutcome {
+    /// This request's batch executed; the result is its own.
+    Done { result: Result<str, str> }
+    /// Leadership of the next batch is this waiter's; it must execute that batch
+    /// (which includes its own request) and then wait again.
+    Lead { batch: Batch }
+}
+
+/// The batch to lead, if leadership is this caller's, and its reservation.
+pub fn Enroll.parts(move e: Enroll) -> (Option<Batch>, WaitHandle) {
+    match move e {
+        .Leader { batch, handle } => (.Some(move batch), move handle),
+        .Waiter { handle } => (.None, move handle),
+    }
+}
+
+/// A batch to lead before waiting again, or this request's result.
+pub fn WaitOutcome.parts(move o: WaitOutcome) -> (Option<Batch>, Option<Result<str, str>>) {
+    match move o {
+        .Done { result } => (.None, .Some(result.clone())),
+        .Lead { batch } => (.Some(move batch), .None),
+    }
+}
+
+pub fn CaptureQueue.new() -> CaptureQueue needs { std.sys.Clock } {
+    let active: Vec<Active> = Vec.new_linear()
+    let pending: Vec<Rec> = Vec.new_linear()
+    let state = State { active: move active, pending: move pending, next_generation: 0, next_batch_id: 0, unresolved: 0 }
+    CaptureQueue { state: std.sync.Mutex.new(move state), clock: std.time.Timer.start() }
+}
+
+pub fn CaptureQueue.close(move q: CaptureQueue) {
+    let CaptureQueue { state, clock } = move q
+    let _ = clock
+    let State { active, pending, next_generation, next_batch_id, unresolved } = std.sync.Mutex.into_inner(move state)
+    let _ = next_generation + next_batch_id + unresolved
+    active.drain_with { move a =>
+        let Active { id, items, leader_present, closed, started_ms } = move a
+        let _ = id + started_ms
+        let _ = leader_present || closed
+        items.drain_with { move rec => rec_release(move rec) }
+    }
+    pending.drain_with { move rec => rec_release(move rec) }
+}
+
+fn rec_release(move rec: Rec) {
+    let Rec { key, distinct, payload, wake } = move rec
+    let _ = key
+    let _ = distinct
+    let _ = payload
+    std.sync.Sink.release(move wake)
+}
+
+fn rec_resolve(move rec: Rec, result: Result<str, str>) {
+    let _ = std.sync.Sink.try_send(rec.wake, .Done { result: result.clone() })
+    rec_release(move rec)
+}
+
+fn distinct_count(items: [Rec]) -> u64 {
+    let seen: Set<str> = Set.new()
+    for i in 0..items.len() {
+        let _ = seen.insert(items[i].distinct.clone())
+    }
+    seen.len()
+}
+
+fn holds_distinct(items: [Rec], distinct: str) -> bool {
+    for i in 0..items.len() {
+        if items[i].distinct == distinct {
+            return true
+        }
+    }
+    false
+}
+
+fn holds_generation(items: [Rec], generation: u64) -> bool {
+    for i in 0..items.len() {
+        if items[i].key.generation == generation {
+            return true
+        }
+    }
+    false
+}
+
+/// Promote pending requests (FIFO) into the next active batch, capped at
+/// `MAX_DISTINCT_PER_BATCH` distinct keys: the first-seen keys plus every later
+/// duplicate of an included key. The rest stays pending in its order. Callers
+/// hold the state lock and have already resolved any predecessor.
+fn State.start_next_batch(mut st: State, leader_present: bool, now_ms: u64) {
+    if st.pending.len_linear() == 0 {
+        return
+    }
+    let pending: Vec<Rec> = std.mem.replace(mut st.pending, Vec.new_linear())
+    let head: Vec<Rec> = Vec.new_linear()
+    let rest: Vec<Rec> = Vec.new_linear()
+    let distincts: Set<str> = Set.new()
+    pending.drain_with { move rec =>
+        if distincts.contains(rec.distinct.clone()) || distincts.len() < MAX_DISTINCT_PER_BATCH {
+            let _ = distincts.insert(rec.distinct.clone())
+            head.push_linear(move rec)
+        } else {
+            rest.push_linear(move rec)
+        }
+    }
+    let previous: Vec<Rec> = std.mem.replace(mut st.pending, move rest)
+    previous.drain_with { move rec => rec_release(move rec) }
+    st.next_batch_id = st.next_batch_id.wrapping_add(1)
+    if !leader_present {
+        for i in 0..head.len_linear() {
+            let _ = std.sync.Sink.try_send(head[i].wake, .Wake)
+        }
+    }
+    st.active.push_linear(Active { id: st.next_batch_id, items: move head, leader_present, closed: false, started_ms: now_ms })
+}
+
+/// Resolve every waiter of the active batch and promote the next one. A missing
+/// entry in `results` resolves as `missing`, never as a success.
+fn State.resolve_active(mut st: State, results: Map<u64, Result<str, str>>, missing: str, now_ms: u64) {
+    let .Some(active) = st.take_active() else { return }
+    let Active { id, items, leader_present, closed, started_ms } = move active
+    let _ = id + started_ms
+    let _ = leader_present || closed
+    st.unresolved = st.unresolved.saturating_sub(items.len_linear())
+    items.drain_with { move rec =>
+        let result: Result<str, str> = match results.lookup(rec.key.generation) {
+            .Some(found) => found,
+            .None => .Err(missing.clone()),
+        }
+        rec_resolve(move rec, result)
+    }
+    st.start_next_batch(false, now_ms)
+}
+
+fn State.take_active(mut st: State) -> Option<Active> {
+    match try st.active.pop_linear() {
+        .Ok(a) => .Some(move a),
+        .Err(_) => .None,
+    }
+}
+
+fn CaptureQueue.now_ms(q: CaptureQueue) -> u64 needs { std.sys.Clock } {
+    // Offset so that "as old as the limit" can be written down at any time.
+    q.clock.elapsed_ms() + STALE_BATCH_MS
+}
+
+/// Enroll one request anchored to one incarnation, or fail when `MAX_WAITERS`
+/// requests are already unresolved. The first caller into an idle queue leads
+/// the batch; callers arriving before the cutoff join it, later ones pend.
+pub fn CaptureQueue.enroll(q: CaptureQueue, distinct: str, incarnation: u64, move payload: CapturePayload) -> Enroll needs { std.sys.Clock } fails { amber.Error } {
+    let now: u64 = q.now_ms()
+    let signals: std.sync.Channel<Signal> = std.sync.Channel.unbounded()
+    let wake: std.sync.Sink<Signal> = signals.sink()
+    // 0: busy, 1: leader, 2: waiter.
+    let placed: (u64, u64, u64) = q.state.with { mut st =>
+        if st.active.len_linear() > 0 && now.saturating_sub(st.active[0].started_ms) >= STALE_BATCH_MS {
+            let none: Map<u64, Result<str, str>> = Map.new()
+            st.resolve_active(none, ABANDONED, now)
+        }
+        if st.unresolved >= MAX_WAITERS {
+            std.sync.Sink.release(move wake)
+            (0u64, 0u64, 0u64)
+        } else {
+            st.next_generation = st.next_generation.wrapping_add(1)
+            let generation: u64 = st.next_generation
+            let rec = Rec {
+                key: CaptureKey { incarnation, generation },
+                distinct: distinct.clone(),
+                payload: payload.duplicate(),
+                wake: move wake,
+            }
+            st.unresolved += 1
+            if st.active.len_linear() > 0 {
+                let open: bool = !st.active[0].closed
+                    && (holds_distinct(st.active[0].items, distinct) || distinct_count(st.active[0].items) < MAX_DISTINCT_PER_BATCH)
+                if open {
+                    st.active[0].items.push_linear(move rec)
+                } else {
+                    st.pending.push_linear(move rec)
+                }
+                (2u64, generation, 0u64)
+            } else {
+                st.pending.push_linear(move rec)
+                // Idle implies no pending leftovers, so the batch started here
+                // is this request alone.
+                st.start_next_batch(true, now)
+                (1u64, generation, st.next_batch_id)
+            }
+        }
+    }
+    let (kind, generation, id) = placed
+    if kind == 0u64 {
+        std.sync.Channel.release(move signals)
+        fail amber.Error { message: "capture queue busy ($MAX_WAITERS captures pending)" }
+    }
+    let handle = WaitHandle { generation, signals: move signals }
+    if kind == 1u64 {
+        .Leader { batch: Batch { id, leader_generation: generation }, handle: move handle }
+    } else {
+        .Waiter { handle: move handle }
+    }
+}
+
+/// Wait out the collection window (ending early once the batch holds
+/// `MAX_DISTINCT_PER_BATCH` distinct keys), close the cutoff, and return the
+/// items in enrollment order. Empty when the batch was replaced meanwhile.
+pub fn Batch.collect_window(b: Batch, q: CaptureQueue, window_ms: u64) -> Vec<CapturedItem> needs { std.sys.Clock } {
+    let id: u64 = b.id
+    let deadline: u64 = q.now_ms().saturating_add(window_ms)
+    loop {
+        let full: bool = q.state.with { mut st =>
+            if st.active.len_linear() == 0 || st.active[0].id != id {
+                true
+            } else {
+                distinct_count(st.active[0].items) >= MAX_DISTINCT_PER_BATCH
+            }
+        }
+        if full || q.now_ms() >= deadline {
+            break
+        }
+        std.time.sleep(std.time.nanos(500000))
+    }
+    q.state.with { mut st =>
+        let items: Vec<CapturedItem> = []
+        if st.active.len_linear() > 0 && st.active[0].id == id {
+            st.active[0].closed = true
+            for i in 0..st.active[0].items.len_linear() {
+                items.push(CapturedItem {
+                    key: st.active[0].items[i].key,
+                    distinct: st.active[0].items[i].distinct.clone(),
+                    payload: st.active[0].items[i].payload.duplicate(),
+                })
+            }
+        }
+        items
+    }
+}
+
+/// Resolve every waiter in this batch from `results` (keyed by generation) and
+/// promote pending requests to the next batch.
+pub fn Batch.finish(move b: Batch, q: CaptureQueue, results: Map<u64, Result<str, str>>) needs { std.sys.Clock } {
+    let now: u64 = q.now_ms()
+    let Batch { id, leader_generation } = move b
+    let _ = leader_generation
+    q.state.with { mut st =>
+        if st.active.len_linear() > 0 && st.active[0].id == id {
+            st.resolve_active(results, UNRESOLVED, now)
+        }
+    }
+}
+
+/// Give the batch up without executing it: its waiters get an error.
+pub fn Batch.abandon(move b: Batch, q: CaptureQueue) needs { std.sys.Clock } {
+    let now: u64 = q.now_ms()
+    let Batch { id, leader_generation } = move b
+    let _ = leader_generation
+    q.state.with { mut st =>
+        if st.active.len_linear() > 0 && st.active[0].id == id {
+            let none: Map<u64, Result<str, str>> = Map.new()
+            st.resolve_active(none, ABANDONED, now)
+        }
+    }
+}
+
+pub fn WaitHandle.generation(h: WaitHandle) -> u64 {
+    h.generation
+}
+
+pub fn WaitHandle.release(move h: WaitHandle) {
+    let WaitHandle { generation, signals } = move h
+    let _ = generation
+    std.sync.Channel.release(move signals)
+}
+
+/// Block (holding no lock) until this request's batch resolves it, or
+/// leadership of its batch passes to this waiter. Gives up after
+/// `STALE_BATCH_MS` with an error.
+pub fn WaitHandle.wait(h: WaitHandle, q: CaptureQueue) -> WaitOutcome needs { std.sys.Clock } {
+    let generation: u64 = h.generation
+    let deadline: u64 = q.now_ms().saturating_add(STALE_BATCH_MS)
+    loop {
+        if std.sync.Channel.try_recv(h.signals) is .Ok(signal) {
+            if signal is .Done { result } {
+                return .Done { result: result.clone() }
+            }
+            continue
+        }
+        let claimed: u64 = q.state.with { mut st =>
+            if st.active.len_linear() > 0 && !st.active[0].leader_present && holds_generation(st.active[0].items, generation) {
+                st.active[0].leader_present = true
+                st.active[0].id
+            } else {
+                0u64
+            }
+        }
+        if claimed != 0u64 {
+            return .Lead { batch: Batch { id: claimed, leader_generation: generation } }
+        }
+        let now: u64 = q.now_ms()
+        if now >= deadline {
+            return .Done { result: .Err(ABANDONED.clone()) }
+        }
+        let slice_ns: u64 = std.num.min(deadline - now, 1000u64) * 1_000_000u64
+        match std.sync.Channel.recv_timeout(h.signals, slice_ns) {
+            .Ok(signal) => {
+                if signal is .Done { result } {
+                    return .Done { result: result.clone() }
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+}

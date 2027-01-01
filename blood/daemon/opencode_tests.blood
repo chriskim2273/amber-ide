@@ -1,0 +1,77 @@
+namespace amber.opencode
+
+priv fn has(argv: Vec<str>, want: str) -> bool {
+    for a in argv {
+        if a == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn temp_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("amber-opencode")?
+    std.r#test.TempDir.keep(move dir)
+}
+
+test "argv_fresh_is_unattended_without_session_or_continue" {
+    let argv = opencode_argv(.Fresh)
+    assert argv == ["--auto"]
+    assert !has(argv, "-s") && !has(argv, "--session")
+    assert !has(argv, "-c") && !has(argv, "--continue")
+}
+
+test "argv_resumes_a_recorded_id" {
+    let id = "ses_fd8f8accaffeTWUvgvTimbhECs"
+    let argv = opencode_argv(.Resume { id: id.clone() })
+    assert argv == ["--auto", "-s", id]
+    assert !has(argv, "-c") && !has(argv, "--continue")
+}
+
+test "accepts_the_documented_ses_id_shape" {
+    assert is_session_id("ses_fd8f8accaffeTWUvgvTimbhECs")
+    assert is_session_id("ses_0123456789abCDEfghijklmnop")
+}
+
+test "rejects_ids_that_would_make_resume_hijack" {
+    assert !is_session_id("")
+    assert !is_session_id("latest")
+    assert !is_session_id("ses_")
+    assert !is_session_id("ses_has space")
+    assert !is_session_id("ses_has-dash")
+    assert !is_session_id("SES_fd8f8accaffeTWUvgvTimbhECs")
+    assert !is_session_id("fd8f8accaffeTWUvgvTimbhECs")
+}
+
+test "plugin_install_is_idempotent_and_refreshes_drift" {
+    provide { std.sys.Host } {
+        let plugins = std.path.join(temp_dir()?, "plugins")
+        ensure_plugin_in(plugins)
+        let path = std.path.join(plugins, PLUGIN_FILE)
+        let first = std.sys.Fs.read_text(path)?
+        assert first == PLUGIN_JS
+        assert first.contains("session.created")
+        assert first.contains("AMBER_SESSION")
+        assert first.contains("amber")
+        assert first.contains("parentID")
+
+        ensure_plugin_in(plugins)
+        assert std.sys.Fs.read_text(path)? == PLUGIN_JS
+
+        std.sys.write_text(path, "// stale\n")?
+        ensure_plugin_in(plugins)
+        assert std.sys.Fs.read_text(path)? == PLUGIN_JS
+    }
+}
+
+test "plugin_install_leaves_other_plugins_alone" {
+    provide { std.sys.Host } {
+        let plugins = std.path.join(temp_dir()?, "plugins")
+        std.sys.Fs.make_dir_all(plugins)?
+        let other = std.path.join(plugins, "mine.js")
+        std.sys.write_text(other, "export const Mine = async () => ({})")?
+        ensure_plugin_in(plugins)
+        assert std.sys.Fs.read_text(other)? == "export const Mine = async () => ({})"
+        assert std.sys.Fs.stat(std.path.join(plugins, PLUGIN_FILE))?.kind is .File
+    }
+}

@@ -1,0 +1,306 @@
+namespace amber.pi
+
+priv fn temp() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.test.TempDir.with_prefix("amber-pi")?
+    std.test.TempDir.keep(move dir)
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, text)?
+}
+
+priv fn text_of(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(dir)? {
+        names.push(entry.name.clone())
+    }
+    names
+}
+
+priv fn meta(session_id: str, cwd: str, move session_file: Option<str>) -> amber.state.ClaudeMeta {
+    amber.state.ClaudeMeta {
+        session_id: session_id.clone(),
+        cwd: cwd.clone(),
+        updated: 1,
+        session_file,
+        agent_kind: .Some(.Pi),
+    }
+}
+
+test "argv_fresh_has_no_arguments" {
+    assert pi_argv(.Fresh).is_empty()
+}
+
+test "argv_resumes_an_exact_recorded_session_file" {
+    let file = "/home/user/.pi/agent/sessions/--home-user--/2026-08-27T00-00-00-0198f8ea.jsonl"
+    let argv = pi_argv(.Resume { id: file.clone() })
+    assert argv.len() == 2 && argv[0] == "--session" && argv[1] == file
+}
+
+test "session_ids_are_conservative_ascii_tokens" {
+    assert is_session_id("0198f8ea-9c13-7000-a123-0123456789ab")
+    let bad: Vec<str> = ["", "--continue", "../session.jsonl", "id with space", "id/slash"]
+    for id in bad {
+        assert !is_session_id(id) // "must not be resumed"
+    }
+}
+
+test "session_files_require_absolute_normalized_jsonl_paths" {
+    assert is_session_file("/home/user/.pi/agent/sessions/--home-user--/2026-08-27_0198f8ea.jsonl")
+    let bad: Vec<str> = [
+        "0198f8ea-9c13-7000-a123-0123456789ab",
+        "relative/session.jsonl",
+        "/tmp/../session.jsonl",
+        "/tmp/session.txt",
+        "/tmp/session.jsonl\0evil",
+    ]
+    for path in bad {
+        assert !is_session_file(path) // "must not be resumed"
+    }
+}
+
+test "recording_requires_matching_real_header_but_allows_main_fork_files" {
+    provide { std.sys.Host } {
+        let dir = temp()?
+        let path = std.path.join(dir, "forks/main.jsonl")
+        std.sys.Fs.create_dir(std.path.join(dir, "forks"))?
+        let recording = meta("parent-session", dir, .Some(path.clone()))
+        assert !valid_recording(recording) // "missing file is not a fresh launch"
+        put(path, "{\"type\":\"session\",\"id\":\"child-session\"}\n")?
+        assert !valid_recording(recording) // "file/ID mismatch"
+        put(path, "{\"type\":\"session\",\"id\":\"parent-session\"}\n")?
+        assert valid_recording(recording) // "a legitimate MAIN fork is allowed"
+        recording.agent_kind = .None
+        assert !valid_recording(recording) // "untagged legacy recording is ambiguous"
+    }
+}
+
+test "recording_defect_names_the_single_failed_predicate" {
+    // A Pi pane that fails this check silently becomes a bare shell, so the
+    // reason must be recoverable after the fact: the pane keeps no trace.
+    provide { std.sys.Host } {
+        let dir = temp()?
+        let path = std.path.join(dir, "2026-08-27_0198f8ea.jsonl")
+        put(path, "{\"type\":\"session\",\"id\":\"sid\"}\n")?
+        let good = meta("sid", dir, .Some(path.clone()))
+        assert recording_defect(good) == Option<str>.None
+
+        let untagged = meta("sid", dir, .Some(path.clone()))
+        untagged.agent_kind = .None
+        assert recording_defect(untagged) == Option<str>.Some("recording is not source-tagged for Pi")
+
+        let no_file = meta("sid", dir, .None)
+        assert recording_defect(no_file) == Option<str>.Some("recording has no session file")
+
+        let bad_shape = meta("sid", dir, .Some("relative/session.jsonl"))
+        assert recording_defect(bad_shape) == Option<str>.Some("session file is not a Pi session path")
+
+        // A deleted worktree is the realistic way a live pane loses its cwd.
+        let gone_cwd = meta("sid", std.path.join(dir, "deleted-worktree"), .Some(path.clone()))
+        assert recording_defect(gone_cwd) == Option<str>.Some("recorded cwd no longer exists")
+
+        let missing = meta("sid", dir, .Some(std.path.join(dir, "absent.jsonl")))
+        assert recording_defect(missing) == Option<str>.Some("session file could not be opened")
+
+        put(path, "{\"type\":\"session\",\"id\":\"other\"}\n")?
+        assert recording_defect(good) == Option<str>.Some("session file header does not match the recorded id")
+
+        // The bool wrapper every caller uses must stay in lockstep.
+        assert !valid_recording(good)
+        assert valid_recording(meta("other", dir, .Some(path.clone())))
+    }
+}
+
+test "extension_installer_writes_the_required_session_hook_idempotently" {
+    provide { std.sys.Host } {
+        let dir = temp()?
+        let extensions = std.path.join(dir, "extensions")
+
+        let _ = install_extension_in(extensions)?
+
+        let path = std.path.join(extensions, "amber-hook.ts")
+        let first = text_of(path)?
+        assert first == EXTENSION_TS
+        assert first.starts_with("// amber-owned-extension:v10\n")
+        let present: Vec<str> = [
+            "amber-ide-$${uid}",
+            "metadata.isSymbolicLink()",
+            "[\"ctl\", \"browser-host\", \"ensure\", \"--root\", state]",
+            "shell: false",
+            "ExtensionAPI",
+            "@earendil-works/pi-coding-agent",
+            "session_start",
+            "AMBER_SESSION",
+            "getSessionId",
+            "getSessionFile",
+            "session_shutdown",
+            "event.reason === \"quit\"",
+            "AMBER_BIN",
+            "agent_kind: \"pi\"",
+            "session_id",
+            "session_file",
+            "pid: process.pid",
+            "cwd",
+            "browser_open",
+            "browser_status",
+            "browser_navigate",
+            "browser_stop",
+            "browser_snapshot",
+            "browser_find",
+            "browser_inspect",
+            "browser_screenshot",
+            "browser_console",
+            "browser_network",
+            "browser_wait",
+            "browser_reload",
+            "browser_back",
+            "browser_forward",
+            "browser_set_viewport",
+            "browser_click",
+            "browser_double_click",
+            "browser_hover",
+            "browser_fill",
+            "browser_type",
+            "browser_press",
+            "browser_select",
+            "browser_check",
+            "browser_uncheck",
+            "browser_scroll",
+            "browser_drag",
+            "binary-frame",
+            "UNTRUSTED BROWSER CONTENT",
+            "type: \"image\" as const",
+            "browser-host-token",
+            "BROWSER_TOKEN_MAX_BYTES",
+            "new TextDecoder(\"utf-8\", { fatal: true })",
+            "constants.O_NOFOLLOW",
+            "clientInstanceId: browserClientInstanceId",
+            "sequence: ++browserSequence",
+            "ACTION_FAILED_NO_ROLLBACK",
+            "snapshotHint",
+            "nextStep: \"Call browser_snapshot",
+            "AMBER_SOCK",
+            "PiBridgeHello",
+            "PiEvent",
+            "PiBridgeCommand",
+            "sendUserMessage",
+            "setThinkingLevel",
+            "MAX_BUFFERED",
+            "const MAX_TEXT = 64 * 1024",
+            "UPDATE_INTERVAL_MS = 80",
+            "lastUpdateAt: number | undefined",
+            "UPDATE_INTERVAL_MS - elapsed",
+            "getBranch().slice(-200)",
+            "signature|encrypted",
+            "image body omitted",
+            "(this as Record<string, unknown>).type === \"image\"",
+            "flushUpdate(() => observe(\"message_end\"",
+        ]
+        for needle in present {
+            assert first.contains(needle) // "missing from the installed extension"
+        }
+        let absent: Vec<str> = [
+            "Runtime.evaluate",
+            "Network.getResponseBody",
+            "document.cookie",
+            "sendCommand",
+            // The bridge must use public Pi APIs only.
+            "prototype",
+        ]
+        for needle in absent {
+            assert !first.contains(needle)
+        }
+        let image_guard = first.find("(this as Record<string, unknown>).type === \"image\"")?
+        let text_guard = first.find("typeof item === \"string\" && item.length > MAX_TEXT")?
+        assert image_guard < text_guard // "raw image bodies must be omitted before text clipping"
+
+        let _ = install_extension_in(extensions)?
+        assert text_of(path)? == first
+    }
+}
+
+test "extension_installer_repairs_a_marker_owned_prior_browser_version" {
+    provide { std.sys.Host } {
+        let dir = temp()?
+        let extensions = std.path.join(dir, "extensions")
+        std.sys.Fs.make_dir_all(extensions)?
+        let owned = std.path.join(extensions, "amber-hook.ts")
+        put(owned, "// amber-owned-extension:v2\n// locally drifted old Amber payload\n")?
+
+        let _ = install_extension_in(extensions)?
+        assert text_of(owned)? == EXTENSION_TS
+    }
+}
+
+test "extension_installer_migrates_exact_owned_legacy_without_temp_residue" {
+    provide { std.sys.Host } {
+        let dir = temp()?
+        let extensions = std.path.join(dir, "extensions")
+        std.sys.Fs.make_dir_all(extensions)?
+        let other = std.path.join(extensions, "neighbor.ts")
+        put(other, "export default 42\n")?
+        let owned = std.path.join(extensions, "amber-hook.ts")
+        put(owned, LEGACY_EXTENSION_TS)?
+
+        let _ = install_extension_in(extensions)?
+
+        assert text_of(owned)? == EXTENSION_TS
+        assert text_of(other)? == "export default 42\n"
+        for name in names_in(extensions)? {
+            assert !name.contains(".amber-tmp")
+        }
+    }
+}
+
+test "extension_installer_preserves_modified_or_unowned_legacy_file" {
+    provide { std.sys.Host } {
+        let dir = temp()?
+        let extensions = std.path.join(dir, "extensions")
+        std.sys.Fs.make_dir_all(extensions)?
+        let path = std.path.join(extensions, EXTENSION_FILE)
+        put(path, "// user-owned extension\n")?
+        match try install_extension_in(extensions) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.message.contains("modified/unowned"),
+        }
+        assert text_of(path)? == "// user-owned extension\n"
+    }
+}
+
+test "extension_installer_refuses_a_future_owned_version" {
+    provide { std.sys.Host } {
+        let dir = temp()?
+        let extensions = std.path.join(dir, "extensions")
+        std.sys.Fs.make_dir_all(extensions)?
+        let path = std.path.join(extensions, EXTENSION_FILE)
+        let future = "// amber-owned-extension:v11\n// future payload\n"
+        put(path, future)?
+
+        assert (try install_extension_in(extensions)).is_err()
+        assert text_of(path)? == future
+    }
+}
+
+test "fallible_extension_installer_reports_an_unusable_destination" {
+    // The explicit repair command must be able to distinguish a verified
+    // install from an extension directory that cannot be created.
+    provide { std.sys.Host } {
+        let dir = temp()?
+        let blocked = std.path.join(dir, "not-a-directory")
+        put(blocked, "file blocks extension directory")?
+
+        assert (try install_extension_in(blocked)).is_err()
+    }
+}
+
+test "embedded extension text is the Rust constant" {
+    provide { std.sys.Host } {
+        let source = text_of("../crates/amber/src/pi.rs")?
+        assert source.contains("const EXTENSION_TS: &str = r#\"${EXTENSION_TS}\"#;") // "run daemon/gen_embedded.py"
+        assert source.contains("const LEGACY_EXTENSION_TS: &str = r#\"${LEGACY_EXTENSION_TS}\"#;")
+    }
+}

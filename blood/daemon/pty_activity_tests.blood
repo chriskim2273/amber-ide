@@ -1,0 +1,140 @@
+//! crates/amber/tests/activity.rs, with the sessions made here and the watcher
+//! on one end of a socket pair instead of a listening daemon.
+namespace amber.pty
+
+linear struct Watch {
+    fd: std.os.Fd
+    decoder: amber.proto.Decoder
+}
+
+/// Names of every `Activity` seen within `ms`.
+fn Watch.collect(mut w: Watch, ms: u64) -> Vec<str> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let names: Vec<str> = []
+    let timer = std.time.Timer.start()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        loop {
+            let got: Option<amber.proto.Frame> = match try w.decoder.next_frame() {
+                .Ok(found) => found,
+                .Err(_) => .None,
+            }
+            let Some(frame) = got else { break }
+            if frame is .Control(msg) {
+                if msg is .Activity { name } {
+                    names.push(name.clone())
+                }
+            }
+        }
+        if timer.elapsed_ms() >= ms {
+            return names
+        }
+        chunk.clear()
+        match try std.sys.Net.recv_upto(w.fd, mut chunk, 8192u64) {
+            .Ok(0) => return names,
+            .Ok(_) => w.decoder.feed(chunk.view_of()),
+            .Err(_) => pause_ms(5),
+        }
+    }
+}
+
+/// Until no `Activity` arrives for a whole `quiet` gap, at most 10 s.
+fn Watch.drain_until_quiet(mut w: Watch, quiet: u64) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    for _ in 0..14 {
+        if w.collect(quiet).is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+fn Watch.close(move w: Watch) needs { std.sys.Net } {
+    let Watch { fd, decoder: _ } = move w
+    let _ = try std.sys.Net.close(move fd)
+}
+
+fn count_of(names: Vec<str>, want: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..names.len() {
+        if names[i] == want {
+            n += 1
+        }
+    }
+    n
+}
+
+/// A connected pair with the first end non-blocking.
+fn socket_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
+    match try std.sys.Unix.pair() {
+        .Ok(ends) => {
+            let (client, server) = move ends
+            let set: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(client, true)
+            assert set is .Ok(_)
+            (move client, move server)
+        },
+        .Err(_) => {
+            assert false
+            (std.os.from_raw(-1i32), std.os.from_raw(-1i32))
+        },
+    }
+}
+
+fn no_sessions() -> Vec<amber.proto.SessionInfo> {
+    []
+}
+
+test "output_broadcasts_rate_limited_activity_and_silence_stays_silent" {
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live, amber.host.Native, std.os.Libc, pty.PtySys } {
+            let h = Harness.start()?
+            errdefer h.stop()
+            // Two shells; only "busy" is driven.
+            let busy = h.spawn(program("/bin/sh"), 65536)?
+            errdefer release(move busy)
+            let silent = h.spawn(program("/bin/sh"), 65536)?
+            errdefer release(move silent)
+            let started: std.sync.Channel<amber.crew.Started> = std.sync.Channel.unbounded()
+            let sink = started.sink()
+            let watchers = std.sync.Shared.new(amber.watchers.Watchers.new())
+            let (client, server) = socket_pair()
+            let conn = amber.watchers.Conn.open(1, move server)
+            amber.watchers.Watchers.register_sessions(watchers, conn, sink, no_sessions)
+            let w = Watch { fd: move client, decoder: amber.proto.Decoder.new() }
+
+            std.sync.Shared.with(busy, { p => p.set_activity(watchers.share(), "busy") })
+            std.sync.Shared.with(silent, { p => p.set_activity(watchers.share(), "silent") })
+
+            // Wait out the prompts and the window that follows them.
+            let settled = w.drain_until_quiet(700)
+            let wrote = type_in(busy, b"printf hi\n")
+            let first = w.collect(400)
+            let settled_again = w.drain_until_quiet(700)
+            // 20 writes, about 200 ms in all: one event, or two across a window.
+            for _ in 0..20 {
+                let _ = type_in(busy, b"printf x\n")
+                pause_ms(10)
+            }
+            let burst = w.collect(300)
+
+            release(move busy)
+            release(move silent)
+            h.stop()
+            std.sync.Shared.with(watchers, { x => x.forget(1) })
+            let members: Vec<amber.crew.Started> = []
+            let joined = amber.crew.join_all(started, mut members, 20000)
+            sink.release()
+            started.release()
+            amber.watchers.Watchers.release(move watchers)
+            std.sync.Shared.with(conn, { c => c.close() })
+            amber.watchers.Conn.release(move conn)
+            w.close()
+
+            assert settled && settled_again
+            assert wrote
+            assert count_of(first, "busy") >= 1
+            assert count_of(first, "silent") == 0
+            let n = count_of(burst, "busy")
+            assert n >= 1 && n <= 2
+            assert joined
+        }
+    }
+}

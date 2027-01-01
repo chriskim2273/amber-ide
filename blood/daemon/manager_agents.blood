@@ -1,0 +1,150 @@
+/// Agent recordings from hooks: the Pi extension's exact session file.
+namespace amber.manager
+
+/// The hook's pid and start time are untrusted claims: check both against a
+/// fresh process table, and require that process to be the nearest supported
+/// agent below the pane's child.
+fn validate_pi_hook_process(table: [amber.procinfo.ProcEntry], root_pid: u32, hook_pid: u32, hook_start_time: u64, cwd: str) needs { std.os.Libc } fails { amber.Error } {
+    if hook_start_time == 0 {
+        fail amber.Error { message: "Pi hook has no process start identity" }
+    }
+    let index = amber.procinfo.ProcessIndex.new(table)
+    let .Some(root) = index.get(root_pid) else {
+        fail amber.Error { message: "Pi hook pty child is no longer present" }
+    }
+    let root_is_pi: bool = root.comm == "pi"
+    if !root_is_pi && has_name(AGENT_PROCESS_NAMES, root.comm) {
+        fail amber.Error { message: "Pi hook belongs to another primary agent" }
+    }
+    let nearest: Option<(u32, str)> = if root_is_pi {
+        .Some((root_pid, "pi"))
+    } else {
+        amber.procinfo.nearest_named_descendant(table, root_pid, AGENT_PROCESS_NAMES)
+    }
+    let .Some(found) = nearest else {
+        fail amber.Error { message: "Pi hook has no supported agent ancestor" }
+    }
+    let (nearest_pid, nearest_name) = found
+    if nearest_pid != hook_pid || nearest_name != "pi" {
+        fail amber.Error { message: "Pi hook is not from the primary Pi process" }
+    }
+    let .Some(entry) = index.get(hook_pid) else {
+        fail amber.Error { message: "Pi hook process is no longer present" }
+    }
+    if entry.comm != "pi" {
+        fail amber.Error { message: "Pi hook process identity is not Pi" }
+    }
+    let .Some(actual) = amber.procinfo.process_start_time(hook_pid) else {
+        fail amber.Error { message: "Pi hook process start identity is unavailable" }
+    }
+    if actual != hook_start_time {
+        fail amber.Error { message: "Pi hook process identity is stale" }
+    }
+    let .Some(actual_cwd) = amber.procinfo.cwd_of(hook_pid) else {
+        fail amber.Error { message: "Pi hook process cwd is unavailable" }
+    }
+    if actual_cwd != std.path.OsPath.from_str(cwd) {
+        fail amber.Error { message: "Pi hook cwd does not match the live Pi process" }
+    }
+}
+
+/// Record an exact Pi session file after proving that the hook came from this
+/// pane's primary Pi process. The only way a plain shell becomes a Pi pane on
+/// reboot.
+pub fn SessionManager.record_pi_hook(m: SessionManager, name: str, event: str, session_id: str, session_file: Option<str>, cwd: str, pid: u32, start_time: u64) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.os.FdAtSys, std.sys.Process } fails { amber.Error } {
+    m.maintenance.with { mut _g => m.record_pi_locked(name, event, session_id, session_file, cwd, pid, start_time)? }
+}
+
+fn SessionManager.record_pi_locked(m: SessionManager, name: str, event: str, session_id: str, session_file: Option<str>, cwd: str, pid: u32, start_time: u64) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.os.FdAtSys, std.sys.Process } fails { amber.Error } {
+    let found: Option<std.sync.Shared<amber.pty.PtySession>> = m.session(name)
+    let root_pid: Option<u32> = .None
+    match move found {
+        .Some(session) => {
+            root_pid = std.sync.Shared.with(session, { p => p.pid() })
+            release_handle(move session)
+        }
+        .None => fail amber.Error { message: "$PI_HOOK_NOT_REGISTERED: $name" },
+    }
+    let .Some(root) = root_pid else {
+        fail amber.Error { message: "Pi hook session has no live pty child" }
+    }
+    let table: Vec<amber.procinfo.ProcEntry> = amber.procinfo.process_table_lite()
+    validate_pi_hook_process(table.view_of(), root, pid, start_time, cwd)?
+    let .Some(stored) = m.store.read_session(name)? else {
+        fail amber.Error { message: "$PI_HOOK_NOT_REGISTERED: $name" }
+    }
+    m.apply_pi_event(name, event, session_id, session_file, cwd, stored)?
+}
+
+/// What an accepted hook changes in the store.
+fn SessionManager.apply_pi_event(m: SessionManager, name: str, event: str, session_id: str, session_file: Option<str>, cwd: str, stored: amber.state.SessionMeta) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { amber.Error } {
+    let meta: amber.state.SessionMeta = stored.clone()
+    if meta.kind != .Shell && meta.kind != .Pi {
+        fail amber.Error { message: "Pi hook belongs to a non-Pi session kind" }
+    }
+    let .Some(path) = session_file else {
+        fail amber.Error { message: "Pi hook has no exact session file" }
+    }
+    if !amber.pi.is_session_file(path) {
+        fail amber.Error { message: "Pi hook session file is not an absolute JSONL path" }
+    }
+    if !cwd.starts_with("/") {
+        fail amber.Error { message: "Pi hook cwd is not absolute" }
+    }
+    if !amber.pi.is_session_id(session_id) {
+        fail amber.Error { message: "Pi hook session id is invalid" }
+    }
+    if event == "start" {
+        let recording = amber.state.ClaudeMeta {
+            session_id: session_id.clone(),
+            cwd: cwd.clone(),
+            updated: now(),
+            session_file: .Some(path.clone()),
+            agent_kind: .Some(.Pi),
+        }
+        // The recording first: if the daemon dies before the record below, the
+        // restore still recovers the Pi kind and cwd from it.
+        m.store.write_claude(name, recording)?
+        // The live pane becomes Pi too, not only after a restart.
+        let changed: bool = false
+        if meta.kind == .Shell {
+            meta.kind = .Pi
+            // A stale hand-started-claude flag must not resurrect it as Claude.
+            meta.resume_as_claude = false
+            changed = true
+        }
+        if meta.cwd != cwd {
+            meta.cwd = cwd.clone()
+            changed = true
+        }
+        if changed {
+            meta.updated = now()
+            m.store.write_session(meta)?
+        }
+    } else if event == "quit" {
+        let .Some(current) = m.store.read_claude(name)? else {
+            fail amber.Error { message: "Pi hook quit has no existing recording" }
+        }
+        if current.agent_kind != .Some(.Pi) || current.session_file != .Some(path.clone()) || current.session_id != session_id {
+            fail amber.Error { message: "Pi hook quit does not match the current recording" }
+        }
+        let cleared = amber.state.ClaudeMeta {
+            session_id: current.session_id.clone(),
+            cwd: current.cwd.clone(),
+            updated: now(),
+            session_file: .None,
+            agent_kind: .None,
+        }
+        m.store.write_claude(name, cleared)?
+        if meta.kind == .Pi || meta.resume_as_claude {
+            meta.resume_as_claude = false
+            // The pty falls back to a shell. Marking it now keeps the next
+            // boot from resurrecting a deliberately quit conversation.
+            meta.kind = .Shell
+            meta.updated = now()
+            m.store.write_session(meta)?
+        }
+    } else {
+        fail amber.Error { message: "unknown Pi hook event" }
+    }
+}

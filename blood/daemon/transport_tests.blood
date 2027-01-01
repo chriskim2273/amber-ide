@@ -1,0 +1,91 @@
+namespace amber.transport
+
+test "nonblocking_write_returns_would_block_on_zero_progress" {
+    let calls: u64 = 0
+    let result: Result<u64, RetryFailure> = try classify_nonblocking_write(true, { =>
+        calls += 1
+        0u64
+    })
+    assert result is .Err(.WouldBlock)
+    assert calls == 1 // "Write::write must not retry internally"
+}
+
+test "nonblocking_write_preserves_partial_progress" {
+    let partial: Vec<u64> = [2u64]
+    let result: Result<u64, RetryFailure> = try classify_nonblocking_write(true, { => partial.pop() ?? 99u64 })
+    assert result is .Ok(2) // "a short successful write is returned for the caller to continue"
+}
+
+test "bounded_nonblocking_read_retries_until_data_arrives" {
+    // Popped from the end.
+    let times: Vec<u64> = [0u64, 0, 0]
+    let attempts: Vec<Result<u64, RetryFailure>> = [Result.Ok(7u64), Result.Err(RetryFailure.WouldBlock)]
+    let sleeps: Vec<u64> = []
+    let read: Result<u64, RetryFailure> = try retry_nonblocking_read(
+        2000,
+        { => times.pop() ?? 999_999u64 },
+        { ms => sleeps.push(ms) },
+        { => attempts.pop() ?? Result.Err(RetryFailure.Failed) },
+    )
+    assert read is .Ok(7)
+    assert sleeps == [1u64]
+}
+
+test "bounded_nonblocking_read_stops_at_wall_clock_deadline" {
+    let times: Vec<u64> = [5u64, 0]
+    let attempts: u64 = 0
+    let sleeps: u64 = 0
+    let read: Result<u64, RetryFailure> = try retry_nonblocking_read(
+        5,
+        { => times.pop() ?? 999_999u64 },
+        { _ms => sleeps += 1 },
+        { =>
+            attempts += 1
+            let blocked: Result<u64, RetryFailure> = Result.Err(RetryFailure.WouldBlock)
+            blocked
+        },
+    )
+    assert read is .Err(.TimedOut)
+    assert attempts == 1
+    assert sleeps == 0 // "deadline leaves no time to sleep"
+}
+
+test "busy_connect_waits_then_retries_an_available_instance" {
+    let times: Vec<u64> = [0u64, 0, 0]
+    let attempts: Vec<u64> = [1u64, 0]
+    let waits: Vec<u64> = []
+    let result: Result<u64, RetryFailure> = try retry_busy_connect(
+        200,
+        { => times.pop() ?? 999_999u64 },
+        { =>
+            if (attempts.pop() ?? 0u64) == 0 { ConnectAttempt.Busy } else { ConnectAttempt.Connected { value: 7u64 } }
+        },
+        { ms =>
+            waits.push(ms)
+            WaitOutcome.Ready
+        },
+    )
+    assert result is .Ok(7)
+    assert waits == [50u64]
+}
+
+test "busy_connect_stops_at_its_deadline" {
+    let times: Vec<u64> = [200u64, 0, 0]
+    let waits: Vec<u64> = []
+    let attempts: u64 = 0
+    let result: Result<u64, RetryFailure> = try retry_busy_connect(
+        200,
+        { => times.pop() ?? 999_999u64 },
+        { =>
+            attempts += 1
+            ConnectAttempt.Busy
+        },
+        { ms =>
+            waits.push(ms)
+            WaitOutcome.TimedOut
+        },
+    )
+    assert result is .Err(.TimedOut)
+    assert waits == [50u64]
+    assert attempts == 1 // "deadline must be checked before retrying CreateFileW"
+}

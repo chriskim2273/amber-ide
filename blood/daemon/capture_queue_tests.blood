@@ -1,0 +1,507 @@
+namespace amber.capture_queue
+
+/// A handle that answers nothing, for the arms a test has already failed in.
+fn dead_handle() -> WaitHandle {
+    WaitHandle { generation: 0, signals: std.sync.Channel.unbounded() }
+}
+
+fn enroll_waiter(q: CaptureQueue, distinct: str) -> WaitHandle needs { std.sys.Clock } {
+    enroll_waiter_as(q, distinct, 1)
+}
+
+fn enroll_waiter_as(q: CaptureQueue, distinct: str, incarnation: u64) -> WaitHandle needs { std.sys.Clock } {
+    let payload = CapturePayload { name: distinct.clone() }
+    match move try q.enroll(distinct, incarnation, move payload) {
+        .Ok(entered) => match move entered {
+            Enroll.Waiter { handle } => move handle,
+            Enroll.Leader { batch, handle } => {
+                assert false // "expected waiter enrollment"
+                batch.abandon(q)
+                move handle
+            }
+        },
+        .Err(_) => {
+            assert false // "enrollment refused"
+            dead_handle()
+        }
+    }
+}
+
+fn enroll_leader(q: CaptureQueue, distinct: str, incarnation: u64) -> (Batch, WaitHandle) needs { std.sys.Clock } {
+    let payload = CapturePayload { name: distinct.clone() }
+    match move try q.enroll(distinct, incarnation, move payload) {
+        .Ok(entered) => match move entered {
+            Enroll.Leader { batch, handle } => (move batch, move handle),
+            Enroll.Waiter { handle } => {
+                assert false // "first enrollment must lead"
+                (Batch { id: 0, leader_generation: 0 }, move handle)
+            }
+        },
+        .Err(_) => {
+            assert false // "enrollment refused"
+            (Batch { id: 0, leader_generation: 0 }, dead_handle())
+        }
+    }
+}
+
+/// `done-<generation>` for every item.
+fn done_results(items: [CapturedItem]) -> Map<u64, Result<str, str>> {
+    let results: Map<u64, Result<str, str>> = Map.new()
+    for i in 0..items.len() {
+        let g: u64 = items[i].key.generation
+        results.insert(g, .Ok("done-$g"))
+    }
+    results
+}
+
+fn one_result(generation: u64, value: str) -> Map<u64, Result<str, str>> {
+    let results: Map<u64, Result<str, str>> = Map.new()
+    results.insert(generation, .Ok(value.clone()))
+    results
+}
+
+/// What a wait said: `ok:<value>`, `err:<message>` or `lead`.
+fn answer(q: CaptureQueue, move outcome: WaitOutcome) -> str needs { std.sys.Clock } {
+    match move outcome {
+        WaitOutcome.Done { result } => match result {
+            .Ok(v) => "ok:$v",
+            .Err(e) => "err:$e",
+        },
+        WaitOutcome.Lead { batch } => {
+            batch.abandon(q)
+            "lead"
+        }
+    }
+}
+
+fn led(q: CaptureQueue, h: WaitHandle) -> Batch needs { std.sys.Clock } {
+    match move h.wait(q) {
+        WaitOutcome.Lead { batch } => move batch,
+        WaitOutcome.Done { result } => {
+            assert false // "waiter must lead, not be done"
+            Batch { id: 0, leader_generation: 0 }
+        }
+    }
+}
+
+fn payloads(items: [CapturedItem]) -> Vec<str> {
+    let names: Vec<str> = []
+    for i in 0..items.len() {
+        names.push(items[i].payload.name.clone())
+    }
+    names
+}
+
+fn distinct_keys(items: [CapturedItem]) -> u64 {
+    let seen: Set<str> = Set.new()
+    for i in 0..items.len() {
+        let _ = seen.insert(items[i].distinct.clone())
+    }
+    seen.len()
+}
+
+fn release_queue(move q: std.sync.Shared<CaptureQueue>) {
+    std.sync.Shared.release_with(move q) { move inner => inner.close() }
+}
+
+struct Joiner {
+    q: std.sync.Shared<CaptureQueue>
+    distinct: str
+}
+
+/// Enrolls, waits, leads if asked to, and says `<generation> <answer>`.
+fn join_batch(move j: Joiner) -> str needs { std.sys.Clock } {
+    let Joiner { q, distinct } = move j
+    let said: str = std.sync.Shared.with(q, { inner =>
+        let handle = enroll_waiter_as(inner, distinct, 7)
+        let generation: u64 = handle.generation()
+        let text: str = match move handle.wait(inner) {
+            WaitOutcome.Done { result } => shown(result),
+            WaitOutcome.Lead { batch } => {
+                let items = batch.collect_window(inner, 0)
+                batch.finish(inner, done_results(items))
+                answer(inner, handle.wait(inner))
+            }
+        }
+        handle.release()
+        "$generation $text"
+    })
+    release_queue(move q)
+    said
+}
+
+fn shown(result: Result<str, str>) -> str {
+    match result {
+        .Ok(v) => "ok:$v",
+        .Err(e) => "err:$e",
+    }
+}
+
+test "burst_each_waiter_gets_its_own_result" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let q = std.sync.Shared.new(CaptureQueue.new())
+        let threads = Vec.new_linear<std.sys.Thread<str>>()
+        std.sync.Shared.with(q, { inner => run_burst(inner, q, mut threads) })
+        assert threads.len_linear() == 8
+        threads.drain_with { move thread =>
+            let said: str = thread.join()
+            let words = said.split(" ")
+            assert words.len() == 2
+            assert words[1] == "ok:done-${words[0]}"
+        }
+        release_queue(move q)
+    }
+}
+
+fn run_burst(inner: CaptureQueue, q: std.sync.Shared<CaptureQueue>, mut threads: Vec<std.sys.Thread<str>>) needs { std.sys.Clock, std.sys.Threads } {
+        let (batch, leader_handle) = enroll_leader(inner, "a", 7)
+        // Real concurrent waiters: seven distinct rotations plus a duplicate of
+        // the leader's own session.
+        for distinct in ["b", "c", "d", "e", "f", "g", "h", "a"] {
+            let job = Joiner { q: q.share(), distinct: distinct.clone() }
+            match std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, { move j => join_batch(move j) }) {
+                .Ok(thread) => threads.push_linear(move thread),
+                .Err(e) => {
+                    let std.sys.Thread.SpawnError { arg, error } = move e
+                    assert false // "could not start a thread"
+                    let Joiner { q: held, distinct: unused } = move arg
+                    release_queue(move held)
+                }
+            }
+        }
+        let items = batch.collect_window(inner, 500)
+        assert items.len() == 9 // leader + 8 joiners in one batch
+        assert distinct_keys(items) == 8
+        let cutoff: u64 = max_generation(items)
+        for i in 0..items.len() {
+            assert items[i].key.incarnation == 7 && items[i].key.generation <= cutoff
+        }
+        batch.finish(inner, done_results(items))
+        let generation: u64 = leader_handle.generation()
+        assert answer(inner, leader_handle.wait(inner)) == "ok:done-$generation"
+        leader_handle.release()
+}
+
+fn max_generation(items: [CapturedItem]) -> u64 {
+    let max: u64 = 0
+    for i in 0..items.len() {
+        max = std.num.max(max, items[i].key.generation)
+    }
+    max
+}
+
+struct Late {
+    q: std.sync.Shared<CaptureQueue>
+    handle: WaitHandle
+    said: std.sync.Sink<str>
+    gate: std.sync.Channel<str>
+}
+
+fn run_late(move late: Late) needs { std.sys.Clock } {
+    let Late { q, handle, said, gate } = move late
+    std.sync.Shared.with(q, { inner =>
+        loop {
+            match move handle.wait(inner) {
+                WaitOutcome.Lead { batch } => {
+                    let _ = said.try_send("lead")
+                    let opened: bool = std.sync.Channel.recv_timeout(gate, 5_000_000_000).is_ok()
+                    assert opened
+                    let items = batch.collect_window(inner, 0)
+                    assert items.len() == 1
+                    assert items[0].payload.name == "s"
+                    batch.finish(inner, one_result(items[0].key.generation, "pass-2"))
+                }
+                WaitOutcome.Done { result } => {
+                    let _ = said.try_send("done:${shown(result)}")
+                    break
+                }
+            }
+        }
+    })
+    release_late(Late { q: move q, handle: move handle, said: move said, gate: move gate })
+}
+
+fn release_late(move late: Late) {
+    let Late { q, handle, said, gate } = move late
+    handle.release()
+    std.sync.Sink.release(move said)
+    std.sync.Channel.release(move gate)
+    release_queue(move q)
+}
+
+fn heard(ch: std.sync.Channel<str>, millis: u64) -> str needs { std.sys.Clock } {
+    match std.sync.Channel.recv_timeout(ch, millis * 1_000_000) {
+        .Ok(text) => text,
+        .Err(_) => "nothing",
+    }
+}
+
+test "rotation_after_cutoff_needs_next_pass" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let q = std.sync.Shared.new(CaptureQueue.new())
+        let said: std.sync.Channel<str> = std.sync.Channel.unbounded()
+        let gate: std.sync.Channel<str> = std.sync.Channel.unbounded()
+        let open: std.sync.Sink<str> = gate.sink()
+        let threads = Vec.new_linear<std.sys.Thread<()>>()
+        let late = std.sync.Shared.with(q, { inner => rotate_past_cutoff(inner) })
+        // The late waiter was NOT acked by pass 1: it leads pass 2 and is
+        // resolved only when pass 2 executes.
+        let job = Late { q: q.share(), handle: move late, said: said.sink(), gate: move gate }
+        match std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, { move j => run_late(move j) }) {
+            .Ok(thread) => threads.push_linear(move thread),
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, error } = move e
+                assert false // "could not start a thread"
+                release_late(move arg)
+            }
+        }
+        assert heard(said, 2000) == "lead"
+        assert heard(said, 30) == "nothing" // rotation after the cutoff was acked without its own pass
+        let _ = open.try_send("go")
+        assert heard(said, 2000) == "done:ok:pass-2"
+        threads.drain_with { move thread => thread.join() }
+        std.sync.Sink.release(move open)
+        std.sync.Channel.release(move said)
+        release_queue(move q)
+    }
+}
+
+fn rotate_past_cutoff(inner: CaptureQueue) -> WaitHandle needs { std.sys.Clock } {
+    let (batch, leader) = enroll_leader(inner, "s", 1)
+    let items = batch.collect_window(inner, 0)
+    assert items.len() == 1
+    let cutoff: u64 = items[0].key.generation
+    // A second rotation of the same session lands after the cutoff.
+    let late = enroll_waiter(inner, "s")
+    assert late.generation() > cutoff
+    batch.finish(inner, one_result(cutoff, "pass-1"))
+    leader.release()
+    move late
+}
+
+fn active_len(q: CaptureQueue) -> u64 {
+    q.state.with { mut st => if st.active.len_linear() == 0 { 0 } else { st.active[0].items.len_linear() } }
+}
+
+fn active_distinct(q: CaptureQueue) -> u64 {
+    q.state.with { mut st => if st.active.len_linear() == 0 { 0 } else { distinct_count(st.active[0].items) } }
+}
+
+fn pending_len(q: CaptureQueue) -> u64 {
+    q.state.with { mut st => st.pending.len_linear() }
+}
+
+fn unresolved(q: CaptureQueue) -> u64 {
+    q.state.with { mut st => st.unresolved }
+}
+
+fn release_all(move handles: Vec<WaitHandle>) {
+    handles.drain_with { move h => h.release() }
+}
+
+test "distinct_cap_spills_and_busy_bound_is_explicit" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let q = CaptureQueue.new()
+        let handles = Vec.new_linear<WaitHandle>()
+        let (batch, leader) = enroll_leader(q, "d0", 1)
+        for i in 1..MAX_DISTINCT_PER_BATCH {
+            handles.push_linear(enroll_waiter(q, "d$i"))
+        }
+        // Batch full: a new distinct key pends; a duplicate still joins.
+        handles.push_linear(enroll_waiter(q, "overflow"))
+        handles.push_linear(enroll_waiter(q, "d0"))
+        assert active_distinct(q) == MAX_DISTINCT_PER_BATCH
+        assert active_len(q) == MAX_DISTINCT_PER_BATCH + 1
+        assert pending_len(q) == 1
+        assert unresolved(q) == MAX_DISTINCT_PER_BATCH + 2
+        // Fill to the waiter bound; the next enrollment is busy, not queued.
+        let pending_now: u64 = unresolved(q)
+        for i in 0..(MAX_WAITERS - pending_now) {
+            handles.push_linear(enroll_waiter(q, "x$i"))
+        }
+        let refused: str = match move try q.enroll("one-too-many", 1, CapturePayload { name: "x" }) {
+            .Ok(entered) => {
+                drop_enroll(q, move entered)
+                "enrolled"
+            }
+            .Err(e) => e.message,
+        }
+        assert refused == "capture queue busy (256 captures pending)"
+        batch.abandon(q)
+        leader.release()
+        release_all(move handles)
+        q.close()
+    }
+}
+
+fn drop_enroll(q: CaptureQueue, move e: Enroll) needs { std.sys.Clock } {
+    match move e {
+        Enroll.Leader { batch, handle } => {
+            batch.abandon(q)
+            handle.release()
+        }
+        Enroll.Waiter { handle } => handle.release(),
+    }
+}
+
+fn pending_names(q: CaptureQueue) -> Vec<str> {
+    q.state.with { mut st =>
+        let names: Vec<str> = []
+        for i in 0..st.pending.len_linear() {
+            names.push(st.pending[i].payload.name.clone())
+        }
+        names
+    }
+}
+
+fn active_names(q: CaptureQueue) -> Vec<str> {
+    q.state.with { mut st =>
+        let names: Vec<str> = []
+        if st.active.len_linear() > 0 {
+            for i in 0..st.active[0].items.len_linear() {
+                names.push(st.active[0].items[i].payload.name.clone())
+            }
+        }
+        names
+    }
+}
+
+fn leader_present(q: CaptureQueue) -> bool {
+    q.state.with { mut st => st.active.len_linear() > 0 && st.active[0].leader_present }
+}
+
+fn is_ok(q: CaptureQueue, h: WaitHandle) -> bool needs { std.sys.Clock } {
+    answer(q, h.wait(q)).starts_with("ok:")
+}
+
+test "promotion_caps_distinct_and_keeps_fifo_remainder_with_duplicates" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let q = CaptureQueue.new()
+        let joined = Vec.new_linear<WaitHandle>()
+        let (batch, leader_handle) = enroll_leader(q, "d0", 1)
+        // d1..d63 join the active batch; a duplicate of d0 still joins the full batch.
+        for i in 1..MAX_DISTINCT_PER_BATCH {
+            joined.push_linear(enroll_waiter(q, "d$i"))
+        }
+        let dup_full = enroll_waiter(q, "d0")
+        // Seventy new distinct keys pend in FIFO order, then a duplicate of p0 and
+        // a duplicate of overflow key p65.
+        let first = enroll_waiter(q, "p0")
+        for i in 1..64 {
+            joined.push_linear(enroll_waiter(q, "p$i"))
+        }
+        let over64 = enroll_waiter(q, "p64")
+        for i in 65..70 {
+            joined.push_linear(enroll_waiter(q, "p$i"))
+        }
+        let dup_promoted = enroll_waiter(q, "p0")
+        let dup_overflow = enroll_waiter(q, "p65")
+        assert active_distinct(q) == MAX_DISTINCT_PER_BATCH
+        assert active_len(q) == MAX_DISTINCT_PER_BATCH + 1
+        assert pending_len(q) == 72
+        assert unresolved(q) == MAX_DISTINCT_PER_BATCH + 1 + 72
+        // Finish the first batch: promotion caps the next one at 64 distinct keys,
+        // p0..p63 plus the later duplicate of p0, and leaves the rest pending FIFO.
+        let items = batch.collect_window(q, 0)
+        assert items.len() == MAX_DISTINCT_PER_BATCH + 1
+        batch.finish(q, done_results(items))
+        assert !leader_present(q)
+        assert active_distinct(q) == MAX_DISTINCT_PER_BATCH
+        assert active_len(q) == MAX_DISTINCT_PER_BATCH + 1
+        let names = active_names(q)
+        assert names[0] == "p0"
+        assert names[63] == "p63"
+        assert names[64] == "p0" // duplicate of promoted key included
+        assert pending_names(q) == ["p64", "p65", "p66", "p67", "p68", "p69", "p65"]
+        assert unresolved(q) == MAX_DISTINCT_PER_BATCH + 1 + 7
+        // The promoted batch leads from its first waiter, executes its capped head,
+        // and promotes the FIFO remainder next.
+        let batch2 = led(q, first)
+        let items2 = batch2.collect_window(q, 0)
+        assert items2.len() == MAX_DISTINCT_PER_BATCH + 1
+        assert distinct_keys(items2) == MAX_DISTINCT_PER_BATCH
+        batch2.finish(q, done_results(items2))
+        assert is_ok(q, first)
+        assert is_ok(q, dup_promoted)
+        // Following batch: the remainder, still FIFO.
+        let batch3 = led(q, over64)
+        let items3 = batch3.collect_window(q, 0)
+        assert payloads(items3) == ["p64", "p65", "p66", "p67", "p68", "p69", "p65"]
+        batch3.finish(q, done_results(items3))
+        assert is_ok(q, over64)
+        assert is_ok(q, dup_overflow)
+        assert is_ok(q, dup_full)
+        assert is_ok(q, leader_handle)
+        first.release()
+        over64.release()
+        dup_promoted.release()
+        dup_overflow.release()
+        dup_full.release()
+        leader_handle.release()
+        release_all(move joined)
+        q.close()
+    }
+}
+
+// Also stands for the leader that panics: Blood's batch has no destructor, so
+// both are an explicit `abandon`.
+test "dropped_leader_resolves_errors_and_promotes_pending" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let q = CaptureQueue.new()
+        let (batch, leader_handle) = enroll_leader(q, "a", 1)
+        let dup = enroll_waiter(q, "a")
+        let items = batch.collect_window(q, 0)
+        assert items.len() == 2
+        let pending_b = enroll_waiter(q, "b")
+        let pending_c = enroll_waiter(q, "c")
+        // Abandon the batch after collection: no finish call.
+        batch.abandon(q)
+        // Its waiters resolve as explicit errors, never success and never a wedge.
+        assert answer(q, leader_handle.wait(q)) == "err:capture leader abandoned its batch"
+        assert answer(q, dup.wait(q)) == "err:capture leader abandoned its batch"
+        assert !leader_present(q)
+        assert active_len(q) == 2
+        assert unresolved(q) == 2
+        // A pending waiter claims leadership and completes normally.
+        let batch2 = led(q, pending_b)
+        let items2 = batch2.collect_window(q, 0)
+        assert payloads(items2) == ["b", "c"]
+        batch2.finish(q, done_results(items2))
+        assert is_ok(q, pending_b)
+        assert is_ok(q, pending_c)
+        // The queue is idle again, so the next enrollment leads a fresh batch.
+        let (batch3, handle3) = enroll_leader(q, "d", 1)
+        let items3 = batch3.collect_window(q, 0)
+        assert items3.len() == 1
+        batch3.finish(q, one_result(items3[0].key.generation, "pass-3"))
+        assert answer(q, handle3.wait(q)) == "ok:pass-3"
+        leader_handle.release()
+        dup.release()
+        pending_b.release()
+        pending_c.release()
+        handle3.release()
+        q.close()
+    }
+}
+
+/// A leader that never comes back is replaced by the next enrollment, and its
+/// late `finish` changes nothing.
+test "a_leader_that_is_gone_is_replaced_by_the_next_enrollment" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let q = CaptureQueue.new()
+        let (batch, leader_handle) = enroll_leader(q, "a", 1)
+        // As if the batch were older than the limit.
+        q.state.with { mut st => st.active[0].started_ms = 0 }
+        let (batch2, handle2) = enroll_leader(q, "b", 1)
+        assert answer(q, leader_handle.wait(q)) == "err:capture leader abandoned its batch"
+        batch.finish(q, one_result(1, "late"))
+        assert active_len(q) == 1
+        let items = batch2.collect_window(q, 0)
+        assert payloads(items) == ["b"]
+        batch2.finish(q, done_results(items))
+        assert is_ok(q, handle2)
+        leader_handle.release()
+        handle2.release()
+        q.close()
+    }
+}

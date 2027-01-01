@@ -1,0 +1,280 @@
+/// The threads a connection starts for work that must stay off its read loop,
+/// and their one entry for `host.Work`.
+namespace amber.daemon
+
+pub enum ConnJob {
+    Reader { ctx: Ctx }
+    Forwarder { args: ForwardJob }
+    InputWriter { args: InputWriterArgs }
+    Dump { args: DumpArgs }
+    Search { args: SearchArgs }
+    TaskQuery { args: TaskQueryArgs }
+    TaskAction { args: TaskActionArgs }
+    PiCommands { args: PiCommandArgs }
+    Snapshot { args: SnapshotArgs }
+}
+
+pub fn conn_discard(move job: ConnJob) needs { std.os.Libc, amber.host.Native } {
+    match move job {
+        .Reader { ctx } => ctx.close(),
+        .Forwarder { args } => forward_discard(move args),
+        .InputWriter { args } => input_writer_discard(move args),
+        .Dump { args } => dump_discard(move args),
+        .Search { args } => search_discard(move args),
+        .TaskQuery { args } => task_query_discard(move args),
+        .TaskAction { args } => task_action_discard(move args),
+        .PiCommands { args } => pi_commands_discard(move args),
+        .Snapshot { args } => snapshot_discard(move args),
+    }
+}
+
+pub fn conn_main(move job: ConnJob, scope: amber.host.Scope) -> u32 needs {
+    amber.memory_guard.Guard,
+    pty.PtySys, std.sys.Fs, std.sys.Threads, std.sys.Clock, std.sys.Net, std.sys.Env, std.sys.Process, std.sys.ProcSys,
+    std.sys.Random, std.sys.Stdio, std.os.Libc, std.os.FdAtSys, amber.cgroup.Sys, amber.host.Native,
+} {
+    match move job {
+        .Reader { ctx } => run_reader(move ctx),
+        .Forwarder { args } => forward(move args),
+        .InputWriter { args } => {
+            let _ = input_writer_main(move args)
+        }
+        .Dump { args } => dump(move args),
+        .Search { args } => search(move args),
+        .TaskQuery { args } => task_query(move args),
+        .TaskAction { args } => task_action(move args),
+        .PiCommands { args } => pi_commands(move args),
+        .Snapshot { args } => event_snapshot(move args),
+    }
+    0u32
+}
+
+/// Starts one of a connection's threads; `.Err` is the reason it did not start.
+/// The job is released either way.
+pub fn start_job(
+    kind: str,
+    conn: view std.sync.Shared<amber.watchers.Conn>,
+    move job: ConnJob,
+    started: std.sync.Sink<amber.crew.Started>,
+) -> bool needs { std.sys.Threads, std.os.Libc, std.sys.Fs, std.sys.Stdio, amber.host.Native } {
+    let id: u64 = conn.with { c => c.id }
+    match try amber.crew.launch(
+        "$kind-$id",
+        amber.host.Work.Conn { job: move job },
+        [],
+        amber.crew.OnTrap.Connection { id },
+        started,
+    ) {
+        .Ok(_) => true,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("amber daemon: could not serve a connection: ${e.message}")
+            false
+        }
+    }
+}
+
+// --- event snapshot -----------------------------------------------------------
+
+pub linear struct SnapshotArgs {
+    pub manager: std.sync.Shared<amber.manager.SessionManager>
+    pub name: str
+}
+
+pub fn snapshot_discard(move args: SnapshotArgs) needs { std.os.Libc } {
+    let SnapshotArgs { manager, name: _ } = move args
+    amber.manager.SessionManager.release(move manager)
+}
+
+/// A persist can write a full scrollback ring, so it never runs on a read loop.
+priv fn event_snapshot(move args: SnapshotArgs) needs {
+    pty.PtySys, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio,
+    std.os.Libc, std.os.FdAtSys, amber.cgroup.Sys, amber.host.Native,
+} {
+    let done: Result<(), amber.Error> = args.manager.with { m => try m.snapshot_session(args.name) }
+    if done is .Err(e) {
+        std.sys.Stdio.eprintln("amber daemon: event snapshot failed for ${args.name}: ${e.message}")
+    }
+    snapshot_discard(move args)
+}
+
+// --- dump ---------------------------------------------------------------------
+
+pub linear struct DumpArgs {
+    pub conn: std.sync.Shared<amber.watchers.Conn>
+    pub session: std.sync.Shared<amber.pty.PtySession>
+    pub name: str
+}
+
+pub fn dump_discard(move args: DumpArgs) needs { std.os.Libc } {
+    let DumpArgs { conn, session, name: _ } = move args
+    amber.watchers.Conn.release(move conn)
+    amber.pty.PtySession.release(move session)
+}
+
+/// One binary frame, not a control message: as JSON the bytes would be a
+/// numeric array, four times the size.
+priv fn dump(move args: DumpArgs) needs {
+    pty.PtySys, std.sys.Clock, std.sys.Net, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.os.FdAtSys,
+    amber.cgroup.Sys, amber.host.Native,
+} {
+    let bytes: Vec<u8> = args.session.with { s => s.scrollback() }
+    let frame: amber.proto.Frame = amber.proto.Frame.Backlog { session: args.name.clone(), bytes: move bytes }
+    let _ = args.conn.with { c => write_frame(c, move frame.clone()) }
+    dump_discard(move args)
+}
+
+// --- search -------------------------------------------------------------------
+
+pub linear struct SearchArgs {
+    pub daemon: std.sync.Shared<Daemon>
+    pub conn: std.sync.Shared<amber.watchers.Conn>
+    pub request_id: u32
+    pub query: str
+    pub names: Vec<str>
+    pub limit: u16
+    pub permit: u64
+    pub cancel: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+pub fn search_discard(move args: SearchArgs) needs {
+    amber.host.Native, std.os.Libc,
+} {
+    let SearchArgs { daemon, conn, request_id: _, query: _, names: _, limit: _, permit, cancel } = move args
+    daemon.with { d => d.search_gate.release(permit) }
+    amber.watchers.Conn.release(move conn)
+    drop_flag(move cancel)
+    Daemon.release(move daemon)
+}
+
+priv fn search_reply(args: SearchArgs, d: Daemon, cancel: std.sync.Atomic<bool>) -> Option<amber.proto.ControlMsg> needs { std.os.Libc } {
+    let found: Result<Option<Vec<amber.proto.SearchResult>>, amber.Error> = d.manager.with { m =>
+        try m.search_scrollback(args.query, args.names.clone(), args.limit, cancel)
+    }
+    match found {
+        .Ok(results) => match results {
+            .Some(hits) => .Some(amber.proto.ControlMsg.SearchResults { request_id: args.request_id, query: args.query.clone(), results: hits.clone() }),
+            .None => .None,
+        },
+        .Err(e) => .Some(amber.proto.ControlMsg.Error { msg: e.message.clone() }),
+    }
+}
+
+priv fn search(move args: SearchArgs) needs {
+    std.os.Libc, pty.PtySys, std.sys.Clock, std.sys.Net, std.sys.ProcSys, std.sys.Stdio, std.os.FdAtSys,
+    amber.cgroup.Sys, amber.host.Native,
+} {
+    // Wait for a scan slot, giving up at once if superseded meanwhile.
+    let running: bool = args.daemon.with { d =>
+        args.cancel.with { cancel => d.search_gate.acquire_running(args.permit, cancel) }
+    }
+    if running {
+        let answer: Option<amber.proto.ControlMsg> = args.daemon.with { d =>
+            args.cancel.with { cancel => search_reply(args, d, cancel) }
+        }
+        // A scan that finished as a newer request arrived says nothing.
+        let superseded: bool = args.cancel.with { cancel => cancel.load(.SeqCst) }
+        if !superseded {
+            if answer is .Some(msg) {
+                // The slot goes back before the write, which may block.
+                args.daemon.with { d => d.search_gate.release(args.permit) }
+                reply(args.conn, msg.clone())
+            }
+        }
+    }
+    search_discard(move args)
+}
+
+// --- tasks --------------------------------------------------------------------
+
+pub linear struct TaskQueryArgs {
+    pub daemon: std.sync.Shared<Daemon>
+    pub conn: std.sync.Shared<amber.watchers.Conn>
+    pub request_id: u64
+    pub open: Vec<str>
+    pub history: bool
+    pub permit: amber.pane_tasks.Permit
+}
+
+priv fn give_back(daemon: view std.sync.Shared<Daemon>, move permit: amber.pane_tasks.Permit) {
+    let carried: Vec<amber.pane_tasks.Permit> = Vec.new_linear<amber.pane_tasks.Permit>()
+    carried.push_linear(move permit)
+    daemon.with { d => d.take_back(mut carried) }
+    // Empty unless there is no collector, and then there is no permit either.
+    carried.drain_with { move _permit => {} }
+}
+
+priv fn Daemon.take_back(d: Daemon, mut carried: Vec<amber.pane_tasks.Permit>) {
+    if d.tasks is .Some(tasks) {
+        tasks.with { t =>
+            while !carried.is_empty() {
+                let taken: Result<amber.pane_tasks.Permit, std.NotFound> = try carried.pop()
+                match move taken {
+                    .Ok(permit) => t.done(move permit),
+                    .Err(_) => break,
+                }
+            }
+        }
+    }
+}
+
+pub fn task_query_discard(move args: TaskQueryArgs) needs {
+    amber.host.Native, std.os.Libc,
+} {
+    let TaskQueryArgs { daemon, conn, request_id: _, open: _, history: _, permit } = move args
+    give_back(daemon, move permit)
+    amber.watchers.Conn.release(move conn)
+    Daemon.release(move daemon)
+}
+
+priv fn task_query(move args: TaskQueryArgs) needs {
+    pty.PtySys, std.sys.Fs, std.sys.Threads, std.sys.Clock, std.sys.Net, std.sys.ProcSys, std.sys.Stdio,
+    std.os.Libc, std.os.FdAtSys, amber.cgroup.Sys, amber.host.Native,
+} {
+    let report: Option<amber.tasks.TasksReport> = args.daemon.with { d =>
+        match d.tasks {
+            .Some(tasks) => .Some(tasks.with { t => t.answer(args.open.clone(), args.history) }),
+            .None => .None,
+        }
+    }
+    if report is .Some(r) {
+        reply(args.conn, amber.proto.ControlMsg.Tasks { request_id: args.request_id, report: r.clone() })
+    }
+    task_query_discard(move args)
+}
+
+pub linear struct TaskActionArgs {
+    pub daemon: std.sync.Shared<Daemon>
+    pub conn: std.sync.Shared<amber.watchers.Conn>
+    pub request_id: u64
+    pub request: amber.task_actions.Request
+    pub permit: amber.pane_tasks.Permit
+}
+
+pub fn task_action_discard(move args: TaskActionArgs) needs {
+    amber.host.Native, std.os.Libc,
+} {
+    let TaskActionArgs { daemon, conn, request_id: _, request: _, permit } = move args
+    give_back(daemon, move permit)
+    amber.watchers.Conn.release(move conn)
+    Daemon.release(move daemon)
+}
+
+priv fn task_action(move args: TaskActionArgs) needs {
+    amber.memory_guard.Guard, pty.PtySys, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.ProcSys,
+    std.sys.Stdio, std.os.Libc, std.os.FdAtSys, amber.cgroup.Sys, amber.host.Native,
+} {
+    let acted: Result<amber.task_actions.Done, amber.Error> = args.daemon.with { d =>
+        d.manager.with { m => try amber.task_actions.act(m, args.request.clone()) }
+    }
+    let msg: amber.proto.ControlMsg = match acted {
+        .Ok(done) => amber.proto.ControlMsg.TaskActionDone { request_id: args.request_id, reached: done.reached, error: done.advice.clone() },
+        .Err(e) => amber.proto.ControlMsg.TaskActionDone { request_id: args.request_id, reached: 0u32, error: .Some(e.message.clone()) },
+    }
+    args.daemon.with { d =>
+        if d.tasks is .Some(tasks) {
+            tasks.with { t => t.look_again() }
+        }
+    }
+    reply(args.conn, move msg)
+    task_action_discard(move args)
+}

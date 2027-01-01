@@ -1,0 +1,181 @@
+/// Pseudo-terminals: the POSIX half of the official `pty` package of Blood
+/// 0.0.29, vendored with its two faults fixed (see README.md). `pty.c` does the
+/// fork and exec; amber reads and writes the master itself, on one thread.
+///
+/// Linux and macOS only. Deferred: the Windows ConPTY backend of the package.
+namespace pty
+
+/// Terminal dimensions in character cells.
+@derive(Copy)
+pub struct WinSize {
+    pub rows: u16
+    pub cols: u16
+}
+
+@derive(Copy)
+pub enum ExitStatus {
+    Exited(u32)
+    Signaled(u32)
+    Unknown
+}
+
+/// What `Pty.spawn` runs. `env` is added to the caller's own environment.
+pub struct SpawnOptions {
+    /// The child starts in HOME if this is empty or no directory.
+    pub cwd: str
+    pub env: Vec<(str, str)>
+    pub size: WinSize
+}
+
+pub shareable extern service PtySys {
+    fn spawn(argv: [u8], cwd: [u8], env: [u8], unset: [u8], clear_env: i32, size_cells: u32, size_pixels: u32, mut out_fd: i32, mut out_pid: i32) -> i32 = "blood_pty_spawn"
+    /// TIOCSWINSZ on a master descriptor. 0 or errno.
+    fn resize(fd: i32, size_cells: u32, size_pixels: u32) -> i32 = "blood_pty_resize"
+    /// TIOCGWINSZ on a master descriptor, rows above cols. 0 or errno.
+    fn get_size(fd: i32, mut out_cells: u32) -> i32 = "blood_pty_get_size"
+    /// 1 once the child is reaped, by this call or earlier.
+    fn try_wait(pid: i32, mut out_kind: i32, mut out_val: u32) -> i32 = "blood_pty_try_wait"
+    fn reap(pid: i32, force: i32, grace_ms: i32, mut out_kind: i32, mut out_val: u32) -> i32 = "blood_pty_reap"
+    fn kill_tree(pid: i32, reaped: i32) -> i32 = "blood_pty_kill_tree"
+    fn kill(pid: i32, sig: i32) -> i32 = "blood_pty_kill"
+    fn pidfd(pid: i32) -> i32 = "blood_pty_pidfd"
+    /// F_DUPFD_CLOEXEC, or -1.
+    fn dup(fd: i32) -> i32 = "blood_pty_dup"
+    fn now_ms() -> u64 = "blood_pty_now_ms"
+}
+
+/// Keeps `Pty` linear while its other fields stay plain.
+priv linear struct Guard {}
+
+/// A child on a pseudo-terminal. Consume with `close` or `kill_and_close`.
+pub struct Pty {
+    priv guard: Guard
+    priv master: i32
+    priv child: i32
+    priv reaped: Option<ExitStatus>
+}
+
+fn status_of(kind: i32, val: u32) -> ExitStatus {
+    if kind == 1i32 {
+        .Exited(val)
+    } else if kind == 2i32 {
+        .Signaled(val)
+    } else {
+        .Unknown
+    }
+}
+
+fn pack(hi: u16, lo: u16) -> u32 {
+    (hi.to_u32() << 16u32) | lo.to_u32()
+}
+
+/// A NUL inside a string would cut it, or split it into two.
+fn push_word(mut out: std.bytes.Bytes, word: str) -> bool {
+    if std.bytes.of_str(word).contains(0u8) {
+        return false
+    }
+    out.push_str(word)
+    true
+}
+
+/// `program` is also `argv[0]`. The child leads a new session with the terminal
+/// on 0, 1 and 2, has no signal blocked and inherits no other descriptor, and
+/// has a SHELL even if this program has none.
+/// Fails with the errno of what went wrong.
+pub fn Pty.spawn(program: str, args: [str], options: SpawnOptions) -> Pty needs { PtySys } fails { std.os.Errno } {
+    let invalid: std.os.Errno = std.os.Errno { code: 22i32 }
+    if program.is_empty() {
+        fail std.os.Errno { code: 2i32 }
+    }
+    let argv: std.bytes.Bytes = std.bytes.Bytes.new()
+    if !push_word(mut argv, program) {
+        fail move invalid
+    }
+    argv.push_byte(0u8)
+    for arg in args {
+        if !push_word(mut argv, arg) {
+            fail std.os.Errno { code: 22i32 }
+        }
+        argv.push_byte(0u8)
+    }
+    let cwd: std.bytes.Bytes = std.bytes.Bytes.new()
+    if !options.cwd.is_empty() {
+        if !push_word(mut cwd, options.cwd) {
+            fail std.os.Errno { code: 22i32 }
+        }
+        cwd.push_byte(0u8)
+    }
+    let env: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..options.env.len() {
+        let key: str = options.env[i].0
+        if key.is_empty() || key.contains("=") || !push_word(mut env, key) {
+            fail std.os.Errno { code: 22i32 }
+        }
+        env.push_byte('=')
+        if !push_word(mut env, options.env[i].1) {
+            fail std.os.Errno { code: 22i32 }
+        }
+        env.push_byte(0u8)
+    }
+    let none: std.bytes.Bytes = std.bytes.Bytes.new()
+    let master: i32 = -1i32
+    let child: i32 = -1i32
+    let err: i32 = PtySys.spawn(argv.view_of(), cwd.view_of(), env.view_of(), none.view_of(), 0i32, pack(options.size.rows, options.size.cols), 0u32, mut master, mut child)
+    if err != 0i32 || master < 0i32 || child <= 0i32 {
+        fail std.os.Errno { code: if err != 0i32 { err } else { 5i32 } }
+    }
+    Pty { guard: Guard {}, master, child, reaped: .None }
+}
+
+/// The master descriptor. Owned by the `Pty`.
+pub fn Pty.fd(p: Pty) -> i32 {
+    p.master
+}
+
+pub fn Pty.pid(p: Pty) -> u32 {
+    if p.child > 0i32 { p.child.to_u32() } else { 0u32 }
+}
+
+/// Without blocking. The first answer is kept, so a recycled pid is never asked.
+pub fn Pty.try_wait(mut p: Pty) -> Option<ExitStatus> needs { PtySys } {
+    if p.reaped is .Some(_) {
+        return match p.reaped {
+            .Some(status) => .Some(status),
+            .None => .None,
+        }
+    }
+    let kind: i32 = 0i32
+    let val: u32 = 0u32
+    if PtySys.try_wait(p.child, mut kind, mut val) == 0i32 {
+        return .None
+    }
+    p.reaped = .Some(status_of(kind, val))
+    .Some(status_of(kind, val))
+}
+
+/// Closes the master of a child that `try_wait` has reaped.
+pub fn Pty.close(move p: Pty) needs { PtySys, std.os.Libc } {
+    let Pty { guard, master, child, reaped } = move p
+    let Guard {} = guard
+    if reaped is .None {
+        // Closed before the child ended: kill it rather than leave a zombie.
+        let kind: i32 = 0i32
+        let val: u32 = 0u32
+        let _: i32 = PtySys.reap(child, 1i32, 500i32, mut kind, mut val)
+    }
+    std.os.close_quiet(std.os.from_raw(master))
+}
+
+/// Drop the handle without touching the descriptor or the child. Only for a
+/// value that can't exist, such as one left in a channel nobody could send on.
+pub fn Pty.abandon(move p: Pty) {
+    let Pty { guard, master, child, reaped } = move p
+    let Guard {} = guard
+    let _ = master + child
+    let _ = reaped
+}
+
+/// SIGKILL to the session, reap, close. Waits up to about half a second.
+pub fn Pty.kill_and_close(move p: Pty) needs { PtySys, std.os.Libc } {
+    p.close()
+}

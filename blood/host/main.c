@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -29,9 +30,31 @@ static void open_std_fds(void) {
 
 static void ignore_by_handler(int sig) { (void)sig; }
 
+// Blood's std starts a process with posix_spawnp, which hands the child the
+// caller's signal mask; Rust's Command gives it an empty one. build.sh links
+// with --wrap so that every such child gets the empty one.
+typedef int spawnp_fn(pid_t *, const char *, const posix_spawn_file_actions_t *, const posix_spawnattr_t *,
+                      char *const[], char *const[]);
+spawnp_fn __real_posix_spawnp, __wrap_posix_spawnp;
+int __wrap_posix_spawnp(pid_t *pid, const char *file, const posix_spawn_file_actions_t *actions,
+                        const posix_spawnattr_t *attr, char *const argv[], char *const envp[]) {
+    posix_spawnattr_t own;
+    short flags = 0;
+    sigset_t none;
+    sigemptyset(&none);
+    int error = 0;
+    // Both glibc and musl keep the attributes in the struct, so a copy will do.
+    if (attr) own = *attr;
+    else error = posix_spawnattr_init(&own);
+    if (!error) error = posix_spawnattr_getflags(&own, &flags);
+    if (!error) error = posix_spawnattr_setflags(&own, (short)(flags | POSIX_SPAWN_SETSIGMASK));
+    if (!error) error = posix_spawnattr_setsigmask(&own, &none);
+    return error ? error : __real_posix_spawnp(pid, file, actions, &own, argv, envp);
+}
+
 // Before the first thread, so that every thread inherits the mask and a signal
 // can only be taken from a signalfd. A child inherits the mask too: whoever
-// spawns one must give it an empty mask.
+// forks one must give it an empty mask (the wrapper above does it for std).
 static void setup_signals(const char *command) {
     // A write to a closed pipe must return EPIPE. A handler does that like
     // SIG_IGN, but exec resets it, so children get the default back.

@@ -1,0 +1,478 @@
+/// Starting the daemon, the main thread's watch over the others, and shutdown.
+namespace amber
+
+const TICK_NS: u64 = 200000000
+/// A periodic thread that ends by a trap is started again this often, then left off.
+const MAX_RESTARTS: u64 = 3
+
+/// What the main thread keeps in order to start the periodic threads again.
+priv linear struct Running {
+    daemon: std.sync.Shared<amber.daemon.Daemon>
+    manager: std.sync.Shared<amber.manager.SessionManager>
+    watchers: std.sync.Shared<amber.watchers.Watchers>
+    usage: std.sync.Shared<amber.usage.UsageCache>
+    tasks: std.sync.Shared<amber.pane_tasks.Tasks>
+    /// Absent once the guard has been given up. At most one.
+    pausing: Vec<amber.memory_guard.PauseSwitch>
+    stop: std.sync.Shared<std.sync.Atomic<bool>>
+    started: std.sync.Sink<amber.crew.Started>
+    meminfo: str
+    codex_path: Option<str>
+    memory_config: amber.state.MemoryConfig
+    pressure_config: amber.state.PressureConfig
+    restarts: Vec<(amber.crew.Periodic, u64)>
+}
+
+priv fn never<T: ?Discard>() -> T { never<T>() }
+
+/// A start that fails ends the process, as Rust's `main` does with an error.
+/// Not `?`: the handles already made are linear and the process is ending.
+priv fn or_quit<T: ?Discard>(move outcome: Result<T, amber.Error>) -> T needs { std.sys.Stdio, amber.host.Native } {
+    match move outcome {
+        .Ok(value) => move value,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("Error: ${e.message}")
+            amber.host.Native.exit(1i32)
+            never<T>()
+        }
+    }
+}
+
+priv fn warn_start(what: str, outcome: Result<(), amber.Error>) needs { std.sys.Stdio } {
+    if outcome is .Err(e) {
+        std.sys.Stdio.eprintln("amber daemon: could not start $what: ${e.message}")
+    }
+}
+
+/// Start the long-lived Amber session daemon.
+pub fn daemon_main(move root: Option<str>, move socket: Option<str>, meminfo: str) needs {
+    std.sys.Unix, std.sys.Poll, std.sys.Signals, pty.PtySys, std.sys.Fs, std.sys.Threads, std.sys.Clock,
+    std.sys.Net, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.os.FdAtSys,
+    amber.cgroup.Sys, amber.host.Native,
+} fails { amber.Error } {
+    let (state_root, socket_path) = amber.platform.resolve_paths(move root, move socket)
+    make_dirs(state_root)?
+    let parent: Result<str, std.NotFound> = try std.path.parent(socket_path)
+    if parent is .Ok(dir) {
+        make_dirs(dir)?
+    }
+
+    // Claim the socket BEFORE touching any session state:
+    //  - a second `amber daemon` must lose here having restored nothing, not
+    //    after spawning another pty and agent for every saved session;
+    //  - restore takes seconds, and while the socket is unbound a client sees
+    //    no daemon at all. Connects made until the accept loop runs queue in the
+    //    backlog, so a client waits for the restore.
+    let listener: i32 = std.os.into_raw(amber.daemon.prepare_socket(socket_path)?)
+
+    let watchers: std.sync.Shared<amber.watchers.Watchers> = std.sync.Shared.new(amber.watchers.Watchers.new())
+    let store: amber.state.StateStore = amber.state.StateStore.new(state_root)
+    let (config, pressure_was_normalized) = or_quit(move try store.load_config_with_diagnostics())
+    if pressure_was_normalized {
+        std.sys.Stdio.eprintln("amber daemon: warning: configured [pressure] values were normalized to safe limits/defaults")
+    }
+    let unusable: Vec<str> = store.unusable_memory_settings()
+    for i in 0..unusable.len() {
+        std.sys.Stdio.eprintln("amber daemon: warning: ${unusable[i]}")
+    }
+    let cgroups: amber.cgroup.CgroupManager = amber.cgroup.CgroupManager.activate()
+    let limit: Result<Option<u64>, amber.cgroup.Error> = try cgroups.lowest_finite_limit_kb()
+    let cgroup_limit_kb: Option<u64> = match limit {
+        .Ok(found) => found,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("amber daemon: could not read cgroup memory limits: ${e}")
+            .None
+        }
+    }
+    let budget_kb: Option<u64> = config.memory.budget_kb(amber.procinfo.total_memory_kb(), cgroup_limit_kb)
+    let codex_path: Option<str> = config.codex_path.clone()
+    let memory_config: amber.state.MemoryConfig = config.memory
+    let pressure_config: amber.state.PressureConfig = config.pressure
+    let refresh_pi_extension: bool = or_quit(move try wants_pi_extension(store, config.pi_path))
+
+    let rx: std.sync.Channel<amber.crew.Started> = std.sync.Channel.unbounded()
+    let started = rx.sink()
+    let host: amber.pty.PtyHost = or_quit(move try amber.pty.PtyHost.start(started))
+    let manager: std.sync.Shared<amber.manager.SessionManager> = std.sync.Shared.new(
+        or_quit(move try amber.manager.SessionManager.new_with_cgroups(state_root, move config, move cgroups))
+            .with_socket(socket_path)
+            .with_watchers(watchers.share())
+            .with_pty_host(move host),
+    )
+    manager.with { m => m.store_effective_budget_kb(budget_kb) }
+    let exe: Result<str, amber.Error> = try amber.manager.resolve_command_exe()
+    if exe is .Ok(path) {
+        install_hooks(store, path)
+    }
+    if refresh_pi_extension {
+        amber.pi.ensure_global_pi_extension()
+    }
+    store.close()
+    // A daemon that was killed can leave a pane paused, and whatever starts in
+    // a paused group never runs.
+    manager.with { m => m.thaw_all_workloads() }
+    let restored: Result<(), amber.Error> = manager.with { m => try m.restore() }
+    or_quit(move restored)
+
+    let stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new(std.sync.Atomic.new(false))
+    let usage: std.sync.Shared<amber.usage.UsageCache> = amber.usage.UsageCache.new()
+    warn_start("the snapshot timer", try start_snapshot_timer(manager, watchers, stop, started))
+    warn_start("the memory guardian", try amber.memory_guardian.start(manager, watchers, started, memory_config, pressure_config))
+    let tasks: std.sync.Shared<amber.pane_tasks.Tasks> = or_quit(move try amber.pane_tasks.Tasks.start(manager, meminfo, started))
+    let pausing: Vec<amber.memory_guard.PauseSwitch> = Vec.new_linear<amber.memory_guard.PauseSwitch>()
+    start_guard(mut pausing, manager, watchers, started, meminfo)
+
+    // Main hears the signals between two looks at its threads.
+    let wanted: Vec<std.sys.Signal> = [std.sys.Signal.Term, std.sys.Signal.Int]
+    let opened: Result<std.sys.SignalWatcher, std.sys.IoError> = try std.sys.Signals.open(wanted)
+    let signals: Vec<std.sys.SignalWatcher> = Vec.new_linear<std.sys.SignalWatcher>()
+    match move opened {
+        .Ok(w) => signals.push_linear(move w),
+        // Without it the daemon could not make its final snapshot.
+        .Err(e) => amber.host.die("cannot watch signals: ${e}"),
+    }
+
+    std.sys.Stdio.eprintln("amber daemon: listening on $socket_path")
+    // Agent plan quota: its own 60 s thread, never a connection read thread.
+    warn_start("the usage poller", try amber.usage.start(usage, codex_path.clone(), started))
+    let daemon: std.sync.Shared<amber.daemon.Daemon> = amber.daemon.Daemon.new(
+        manager.share(), watchers.share(), usage.share(), .Some(tasks.share()),
+    )
+    let accept_args: amber.daemon.AcceptArgs = amber.daemon.AcceptArgs.new(daemon.share(), listener, started.share())
+    or_quit(move try amber.crew.launch("accept", amber.host.Work.Accept { args: move accept_args }, [listener], .Die, started))
+
+    let running: Running = Running {
+        daemon: move daemon,
+        manager: move manager,
+        watchers: move watchers,
+        usage: move usage,
+        tasks: move tasks,
+        pausing: move pausing,
+        stop: move stop,
+        started: move started,
+        meminfo: meminfo.clone(),
+        codex_path: move codex_path,
+        memory_config,
+        pressure_config,
+        restarts: [],
+    }
+    let members: Vec<amber.crew.Started> = []
+    let running_on: bool = true
+    while running_on {
+        let heard: Result<Option<std.sys.Signal>, std.sys.IoError> = try std.sys.Signals.wait(signals.view_linear()[0u64], .Some(TICK_NS))
+        match heard {
+            .Ok(found) => if found is .Some(_) {
+                shut_down(running)
+            },
+            .Err(_) => std.time.sleep(std.time.nanos(TICK_NS)),
+        }
+        watch(mut running, rx, mut members)
+    }
+    // Never reached: the loop ends only with the process.
+    signals.drain_with { move watcher => let _closed = try watcher.close() }
+    release_running(move running)
+    let left: Vec<amber.crew.Started> = []
+    amber.crew.take_in(rx, mut left)
+    while !left.is_empty() {
+        let member: amber.crew.Started = left.pop() catch { NotFound {} => break }
+        join_member(move member)
+    }
+    rx.release()
+}
+
+priv fn release_running(move running: Running) needs {
+    amber.host.Native, std.os.Libc } {
+    let Running {
+        daemon, manager, watchers, usage, tasks, pausing, stop, started, meminfo: _, codex_path: _,
+        memory_config: _, pressure_config: _, restarts: _,
+    } = move running
+    stop_guard(mut pausing)
+    pausing.drain_with { move switch => switch.release() }
+    amber.daemon.Daemon.release(move daemon)
+    amber.manager.SessionManager.release(move manager)
+    amber.watchers.Watchers.release(move watchers)
+    amber.usage.UsageCache.release(move usage)
+    amber.pane_tasks.Tasks.release(move tasks)
+    stop.release_with { move v => let _ = v.into_inner() }
+    started.release()
+}
+
+/// `""` is the folder of a bare file name; Rust's `create_dir_all` accepts it.
+fn make_dirs(path: str) needs { std.sys.Fs } fails { amber.Error } {
+    if path.is_empty() {
+        return
+    }
+    let made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(path)
+    if made is .Err(e) {
+        fail amber.Error { message: "${e}" }
+    }
+}
+
+priv fn wants_pi_extension(store: amber.state.StateStore, configured: Option<str>) -> bool needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env,
+} fails { amber.Error } {
+    if configured is .Some(path) {
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok() {
+            return true
+        }
+    }
+    if amber.pi.resolve_pi().is_some() {
+        return true
+    }
+    let sessions: Vec<amber.state.SessionMeta> = store.list_sessions()?
+    for i in 0..sessions.len() {
+        if sessions[i].kind == .Pi {
+            return true
+        }
+    }
+    false
+}
+
+priv fn install_hooks(store: amber.state.StateStore, exe: str) needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc,
+} {
+    let hook: str = amber.manager.hook_command(exe)
+    amber.claude.ensure_global_claude_hook(hook)
+    // A failed Codex hook install is also journalled, so that the recovery view
+    // still shows it after the log line is gone.
+    let codex_outcome: amber.codex.HookInstallOutcome = amber.codex.ensure_global_codex_hook_checked(hook)
+    amber.codex.record_hook_install_failure(store, codex_outcome, .None)
+    amber.opencode.ensure_global_opencode_plugin()
+    if amber.hermes.resolve_hermes() is .Some(path) {
+        amber.hermes.ensure_global_hermes_plugin(path)
+    }
+}
+
+priv fn start_guard(
+    mut pausing: Vec<amber.memory_guard.PauseSwitch>,
+    manager: view std.sync.Shared<amber.manager.SessionManager>,
+    watchers: view std.sync.Shared<amber.watchers.Watchers>,
+    started: std.sync.Sink<amber.crew.Started>,
+    meminfo: str,
+) needs {
+    std.os.Libc, std.sys.Fs, std.sys.Threads, std.sys.Stdio, amber.host.Native } {
+    let guard: Result<amber.memory_guard.PauseSwitch, amber.Error> = try amber.memory_guard.start(manager, watchers, started, meminfo)
+    match move guard {
+        .Ok(switch) => pausing.push_linear(move switch),
+        .Err(e) => std.sys.Stdio.eprintln("amber daemon: could not start the memory guard: ${e.message}"),
+    }
+}
+
+priv fn stop_guard(mut pausing: Vec<amber.memory_guard.PauseSwitch>) {
+    while !pausing.is_empty() {
+        let taken: Result<amber.memory_guard.PauseSwitch, std.NotFound> = try pausing.pop()
+        match move taken {
+            .Ok(switch) => {
+                switch.stop()
+                switch.release()
+            }
+            .Err(_) => break,
+        }
+    }
+}
+
+// --- the snapshot timer -------------------------------------------------------
+
+pub linear struct TimerArgs {
+    manager: std.sync.Shared<amber.manager.SessionManager>
+    watchers: std.sync.Shared<amber.watchers.Watchers>
+    stop: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+pub fn timer_discard(move args: TimerArgs) needs { std.os.Libc } {
+    let TimerArgs { manager, watchers, stop } = move args
+    amber.manager.SessionManager.release(move manager)
+    amber.watchers.Watchers.release(move watchers)
+    stop.release_with { move v => let _ = v.into_inner() }
+}
+
+priv fn start_snapshot_timer(
+    manager: view std.sync.Shared<amber.manager.SessionManager>,
+    watchers: view std.sync.Shared<amber.watchers.Watchers>,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+    started: std.sync.Sink<amber.crew.Started>,
+) needs { std.sys.Threads, std.sys.Fs, std.os.Libc, amber.host.Native } fails { amber.Error } {
+    let args: TimerArgs = TimerArgs { manager: manager.share(), watchers: watchers.share(), stop: stop.share() }
+    amber.crew.launch("snapshot", amber.host.Work.SnapshotTimer { args: move args }, [], .Restart { which: .Snapshot }, started)?
+}
+
+/// Sleeps in steps, so that shutdown is seen.
+priv fn sleep_unless_stopped(stop: std.sync.Atomic<bool>, seconds: u64) -> bool needs { std.sys.Clock } {
+    let timer: std.time.Timer = std.time.Timer.start()
+    let limit: u64 = seconds.saturating_mul(1000u64)
+    while timer.elapsed_ms() < limit {
+        if stop.load(.SeqCst) {
+            return false
+        }
+        std.time.sleep(std.time.millis(std.num.min(100u64, limit - std.num.min(limit, timer.elapsed_ms())).to_i64()))
+    }
+    !stop.load(.SeqCst)
+}
+
+priv fn tick(args: TimerArgs) needs {
+    pty.PtySys, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio,
+    std.os.Libc, std.os.FdAtSys, amber.cgroup.Sys, amber.host.Native,
+} {
+    let reaped: Result<Vec<str>, amber.Error> = args.manager.with { m => try m.reap() }
+    match reaped {
+        .Ok(names) => {
+            if !names.is_empty() {
+                for i in 0..names.len() {
+                    std.sys.Stdio.eprintln("amber daemon: session ${names[i]} ended; reaped")
+                }
+                let msg: amber.proto.ControlMsg = amber.proto.ControlMsg.SessionsChanged { added: [], removed: names.clone() }
+                args.watchers.with { w => w.broadcast(msg.clone()) }
+            }
+        }
+        .Err(e) => std.sys.Stdio.eprintln("amber daemon: reap failed: ${e.message}"),
+    }
+    let saved: Result<(), amber.Error> = args.manager.with { m => try m.snapshot() }
+    if saved is .Err(e) {
+        std.sys.Stdio.eprintln("amber daemon: periodic snapshot failed: ${e.message}")
+    }
+}
+
+pub fn timer_main(move args: TimerArgs) -> u32 needs {
+    pty.PtySys, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio,
+    std.os.Libc, std.os.FdAtSys, amber.cgroup.Sys, amber.host.Native,
+} {
+    let interval: u64 = std.num.max(args.manager.with { m => m.snapshot_interval_secs() }, 1u64)
+    while (args.stop.with { stop => sleep_unless_stopped(stop, interval) }) {
+        tick(args)
+    }
+    timer_discard(move args)
+    0u32
+}
+
+// --- main's watch -------------------------------------------------------------
+
+priv fn restarts_so_far(mut restarts: Vec<(amber.crew.Periodic, u64)>, which: amber.crew.Periodic) -> u64 {
+    for i in 0..restarts.len() {
+        let (kind, count) = restarts[i]
+        if kind == which {
+            restarts[i] = (kind, count + 1u64)
+            return count
+        }
+    }
+    restarts.push((which, 1u64))
+    0u64
+}
+
+priv fn restart(mut running: Running, which: amber.crew.Periodic) needs {
+    pty.PtySys, std.sys.Fs, std.sys.Threads, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.os.FdAtSys,
+    amber.cgroup.Sys, amber.host.Native,
+} {
+    // The pause guard is two threads with one switch: the other one ends too.
+    if which == .Guard || which == .PaneWatch {
+        stop_guard(mut running.pausing)
+    }
+    let so_far: u64 = restarts_so_far(mut running.restarts, which)
+    if so_far >= MAX_RESTARTS {
+        std.sys.Stdio.eprintln("amber daemon: a periodic task keeps failing; leaving it off")
+        return
+    }
+    match which {
+        .Snapshot => warn_start("the snapshot timer", try start_snapshot_timer(running.manager, running.watchers, running.stop, running.started)),
+        .Guardian => warn_start("the memory guardian", try amber.memory_guardian.start(running.manager, running.watchers, running.started, running.memory_config, running.pressure_config)),
+        .Guard => start_guard(mut running.pausing, running.manager, running.watchers, running.started, running.meminfo),
+        .PaneWatch => start_guard(mut running.pausing, running.manager, running.watchers, running.started, running.meminfo),
+        // Not `Tasks.start`: the connections hold the collector there is.
+        .TaskRecorder => warn_start("the task recorder", try amber.pane_tasks.record_in_background(running.tasks, running.started)),
+        .Usage => warn_start("the usage poller", try amber.usage.start(running.usage, running.codex_path.clone(), running.started)),
+    }
+}
+
+/// A connection thread ended by a trap: nothing it held was released.
+priv fn clean_up(running: Running, name: str, id: u64) needs {
+    pty.PtySys, std.sys.ProcSys, std.os.Libc, std.os.FdAtSys, amber.cgroup.Sys, amber.host.Native,
+} {
+    if name.starts_with("reader-") {
+        running.daemon.with { d => d.end_connection(id) }
+    } else {
+        if name.starts_with("tasks-") || name.starts_with("action-") {
+            running.daemon.with { d =>
+                if d.tasks is .Some(tasks) {
+                    tasks.with { t => t.give_back_one(id) }
+                }
+            }
+        }
+        if amber.daemon.permit_in_name(name) is .Some(permit) {
+            running.daemon.with { d => d.search_gate.release(permit) }
+        }
+        // Its reader sees the shutdown and does the rest.
+        running.daemon.with { d => d.shut_connection(id) }
+    }
+}
+
+priv fn poisoned(d: amber.daemon.Daemon) -> Option<str> {
+    if (d.manager.with { m => m.poisoned() }) {
+        return .Some("session manager")
+    }
+    if (d.watchers.with { w => w.poisoned() }) {
+        return .Some("watcher registry")
+    }
+    if (d.usage.with { u => u.poisoned() }) {
+        return .Some("usage cache")
+    }
+    if d.pi_bridges.poisoned() {
+        return .Some("pi bridges")
+    }
+    if d.tasks is .Some(tasks) {
+        if (tasks.with { t => t.poisoned() }) {
+            return .Some("task collector")
+        }
+    }
+    .None
+}
+
+/// One turn of main: joins what has ended, acts on how it ended, and looks for
+/// a poisoned lock, which nothing can recover from.
+priv fn watch(mut running: Running, rx: std.sync.Channel<amber.crew.Started>, mut members: Vec<amber.crew.Started>) needs {
+    pty.PtySys, std.sys.Fs, std.sys.Threads, std.sys.ProcSys, std.sys.Stdio, std.os.Libc, std.os.FdAtSys,
+    amber.cgroup.Sys, amber.host.Native,
+} {
+    amber.crew.take_in(rx, mut members)
+    let ended: Vec<amber.crew.Ended> = amber.crew.reap(mut members)
+    for i in 0..ended.len() {
+        if ended[i].outcome is .Trapped { code: _ } {
+            let name: str = ended[i].name.clone()
+            std.sys.Stdio.eprintln("amber daemon: thread $name failed")
+            match ended[i].on_trap {
+                .Nothing => {}
+                .Die => amber.host.die("thread $name failed"),
+                .Restart { which } => restart(mut running, which),
+                .Connection { id } => clean_up(running, name, id),
+            }
+        }
+    }
+    if (running.daemon.with { d => poisoned(d) } is .Some(what)) {
+        amber.host.die("a lock of the $what is poisoned")
+    }
+}
+
+/// SIGTERM or SIGINT. Nothing here waits on a client or a worker except for the
+/// manager's own maintenance; the unit allows 10 s.
+priv fn shut_down(running: Running) needs {
+    pty.PtySys, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio,
+    std.os.Libc, std.os.FdAtSys, amber.cgroup.Sys, amber.host.Native,
+} {
+    // First: a paused process can't act on being asked to stop.
+    for i in 0..running.pausing.len() {
+        running.pausing.view_linear()[i].stop()
+    }
+    running.stop.with { stop => stop.store(true, .SeqCst) }
+    running.manager.with { m => m.thaw_all_workloads() }
+    // A clean marker ONLY after a successful final capture: after a partial one
+    // the next boot must see an incomplete shutdown.
+    let saved: Result<(), amber.Error> = running.manager.with { m => try m.shutdown_after_final_snapshot() }
+    if saved is .Err(e) {
+        std.sys.Stdio.eprintln("amber daemon: final snapshot did not fully succeed; not marking clean shutdown: ${e.message}")
+    }
+    // As Rust's process::exit: nothing is joined or released.
+    amber.host.Native.exit(0i32)
+}
+
+priv fn join_member(move member: amber.crew.Started) needs { amber.host.Native } {
+    let amber.crew.Started { worker, on_trap: _ } = move member
+    let _ = amber.host.join(move worker)
+}

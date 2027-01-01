@@ -1,0 +1,209 @@
+//! The rules of Rust's `Path` and of its text parsers that the containment code
+//! relies on. Everything here is a pure function of text.
+namespace amber.cgroup
+
+const SLASH: u8 = '/'
+const DOT: u8 = '.'
+const LF: u8 = '\n'
+const CR: u8 = '\r'
+const PLUS: u8 = '+'
+const ZERO: u8 = '0'
+const NINE: u8 = '9'
+
+/// Whether `path` starts at the root.
+pub fn has_root(path: str) -> bool {
+    path.starts_with("/")
+}
+
+/// The byte ranges of `path`'s components, as `Path::components` yields them
+/// after the root: empty ones are dropped, and "." except at the start of a
+/// relative path.
+priv fn components(path: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let start: u64 = 0
+    let len: u64 = path.len()
+    for i in 0..=len {
+        if i == len || path.byte(i) == SLASH {
+            if i > start {
+                let dot = i == start + 1 && path.byte(start) == DOT
+                if !dot || start == 0 {
+                    out.push((start, i))
+                }
+            }
+            start = i + 1
+        }
+    }
+    out
+}
+
+priv fn part(path: str, range: (u64, u64)) -> str {
+    path[range.0..range.1].clone()
+}
+
+/// The names of `path`'s components.
+pub fn path_parts(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for range in components(path) {
+        out.push(part(path, range))
+    }
+    out
+}
+
+/// `Path::starts_with`: whole components, never a partial name.
+pub fn path_starts_with(path: str, base: str) -> bool {
+    if has_root(base) && !has_root(path) {
+        return false
+    }
+    // "" is a prefix of every path; a relative one is not a prefix of a rooted one.
+    if !has_root(base) && has_root(path) {
+        return base.is_empty()
+    }
+    let all = path_parts(path)
+    let wanted = path_parts(base)
+    if wanted.len() > all.len() {
+        return false
+    }
+    for i in 0..wanted.len() {
+        if all[i] != wanted[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// `Path::file_name`: the last component, if it is a name.
+pub fn path_file_name(path: str) -> Option<str> {
+    let parts = path_parts(path)
+    if parts.is_empty() {
+        return .None
+    }
+    let last = parts[parts.len() - 1].clone()
+    if last == ".." || last == "." {
+        .None
+    } else {
+        .Some(last)
+    }
+}
+
+/// `Path::parent`.
+pub fn path_parent(path: str) -> Option<str> {
+    let ranges = components(path)
+    if ranges.is_empty() {
+        return .None
+    }
+    if ranges.len() == 1 {
+        return .Some(if has_root(path) { "/" } else { "" })
+    }
+    .Some(path[0..ranges[ranges.len() - 2].1].clone())
+}
+
+/// An absolute path without "..".
+pub fn validate_absolute(path: str) fails { Error } {
+    if !has_root(path) || path_parts(path).contains("..") {
+        fail error_of(.InvalidData, "unsafe cgroup path: $path")
+    }
+}
+
+/// A relative path of plain names only.
+pub fn validate_relative(path: str) fails { Error } {
+    let parts = path_parts(path)
+    if has_root(path) || parts.contains("..") || parts.contains(".") {
+        fail error_of(.InvalidData, "unsafe relative cgroup path: $path")
+    }
+}
+
+/// `str::lines`: a carriage return is dropped only before a line feed.
+pub fn text_lines(body: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let len: u64 = body.len()
+    for i in 0..len {
+        if body.byte(i) == LF {
+            let end = if i > start && body.byte(i - 1) == CR { i - 1 } else { i }
+            out.push(body[start..end].clone())
+            start = i + 1
+        }
+    }
+    if start < len {
+        out.push(body[start..len].clone())
+    }
+    out
+}
+
+/// Why `str::parse` of an unsigned number failed, in its own words.
+@derive(Eq, Copy)
+pub enum NumberError {
+    Empty
+    Digit
+    TooLarge
+}
+
+pub fn NumberError.text(e: NumberError) -> str {
+    match e {
+        .Empty => "cannot parse integer from empty string",
+        .Digit => "invalid digit found in string",
+        .TooLarge => "number too large to fit in target type",
+    }
+}
+
+/// `str::parse` of an unsigned integer no larger than `max`: digits, with an
+/// optional "+" in front.
+pub fn parse_unsigned(s: str, max: u64) -> Result<u64, NumberError> {
+    if s.is_empty() {
+        return .Err(.Empty)
+    }
+    let from: u64 = 0
+    if s.byte(0) == PLUS {
+        if s.len() == 1 {
+            return .Err(.Digit)
+        }
+        from = 1
+    }
+    let value: u64 = 0
+    for i in from..s.len() {
+        let byte: u8 = s.byte(i)
+        if byte < ZERO || byte > NINE {
+            return .Err(.Digit)
+        }
+        let digit: u64 = (byte - ZERO).to_u64()
+        if value > (max - digit) / 10 {
+            return .Err(.TooLarge)
+        }
+        value = value * 10 + digit
+    }
+    .Ok(value)
+}
+
+pub fn parse_u64_text(s: str) -> Option<u64> {
+    parse_unsigned(s, std.u64.MAX).ok()
+}
+
+pub fn parse_u32_text(s: str) -> Option<u32> {
+    match parse_unsigned(s, 4294967295) {
+        .Ok(v) => .Some(v.to_u32()),
+        .Err(e) => .None,
+    }
+}
+
+/// `str::split_whitespace`. std's splits at ASCII white space only.
+pub fn white_space_fields(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    let len: u64 = s.len()
+    while at < len {
+        let decoded = std.text.decode_char(s, at)
+        let next = at + decoded.len
+        if std.text.is_whitespace(decoded.c) {
+            if at > from {
+                out.push(s[from..at].clone())
+            }
+            from = next
+        }
+        at = next
+    }
+    if len > from {
+        out.push(s[from..len].clone())
+    }
+    out
+}

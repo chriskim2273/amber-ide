@@ -1,0 +1,727 @@
+/// Freeze, resume, focus and the supervisor's reports. Every decision here is
+/// taken under the pane's `transition`, on the incarnation the table holds.
+namespace amber.manager
+
+/// The phases a supervisor reports. Spelled `claude*` for every agent: they
+/// name the phase, not the program.
+const RUN_STATES: [str; 5] = ["claude", "claude-retrying", "shell-fallback", "suspended", "suspend-failed"]
+
+@derive(Copy, Eq)
+enum Recency {
+    /// The memory guardian protects recent output too.
+    Memory
+    /// Host pressure protects only direct focus and terminal input.
+    Host
+}
+
+fn origin_name(origin: amber.pty.SuspendOrigin) -> str {
+    match origin {
+        .None => "None",
+        .Manual => "Manual",
+        .Pressure => "Pressure",
+    }
+}
+
+fn state_is(state: Option<str>, want: str) -> bool {
+    match state {
+        .Some(s) => s == want,
+        .None => false,
+    }
+}
+
+/// The incarnation `p` is still the one installed under `name`, and alive.
+fn SessionManager.ensure_current_session(m: SessionManager, name: str, p: amber.pty.PtySession) fails { amber.Error } {
+    if !m.holds(name, p.id()) || !p.is_alive() {
+        fail amber.Error { message: "no such session: $name" }
+    }
+}
+
+fn SessionManager.meta_of(m: SessionManager, name: str, p: amber.pty.PtySession) -> amber.state.SessionMeta needs { std.sys.Fs } fails { amber.Error } {
+    let .Some(meta) = m.effective_meta_for(name, p.id())? else {
+        fail amber.Error { message: "session $name vanished from the store" }
+    }
+    meta.clone()
+}
+
+fn SessionManager.is_agent_session(m: SessionManager, name: str, p: amber.pty.PtySession) -> bool needs { std.sys.Fs } fails { amber.Error } {
+    match m.effective_meta_for(name, p.id())? {
+        .Some(meta) => meta.kind.is_agent(),
+        .None => false,
+    }
+}
+
+fn SessionManager.has_resume_id(m: SessionManager, name: str) -> bool needs { std.sys.Fs } fails { amber.Error } {
+    match m.store.read_claude(name)? {
+        .Some(recorded) => !recorded.session_id.is_empty(),
+        .None => false,
+    }
+}
+
+// ---- Signals ----
+
+/// The only signals sent to a supervisor: our own child's pid, never 0, 1 or a
+/// group.
+fn SessionManager.signal_supervisor(m: SessionManager, name: str, p: amber.pty.PtySession, signal: i32) needs { amber.cgroup.Sys } fails { amber.Error } {
+    let .Some(pid) = p.pid() else {
+        fail amber.Error { message: "session $name has no child pid" }
+    }
+    if pid <= 1u32 || pid > 2147483647u32 {
+        fail amber.Error { message: "session $name has no child pid" }
+    }
+    let sent: Result<i32, std.os.Errno> = try amber.cgroup.Sys.kill(pid.to_i64().to_i32(), signal)
+    if sent is .Err(errno) {
+        fail amber.Error { message: "failed to signal session $name: ${errno}" }
+    }
+}
+
+fn SessionManager.suspend_supervisor(m: SessionManager, name: str, p: amber.pty.PtySession) needs { amber.cgroup.Sys } fails { amber.Error } {
+    m.signal_supervisor(name, p, std.os.SIGUSR1)?
+    // A paused pane is no longer just paused. Its group stays frozen until the
+    // supervisor has emptied it, so that nothing grows meanwhile.
+    p.paused.with { mut pause => pause = .None }
+}
+
+fn SessionManager.resume_supervisor(m: SessionManager, name: str, p: amber.pty.PtySession) needs { amber.cgroup.Sys } fails { amber.Error } {
+    m.signal_supervisor(name, p, std.os.SIGUSR2)?
+}
+
+/// Tell `amber run` that its agent is about to be ended on purpose. Every
+/// other program ignores this signal.
+pub fn SessionManager.announce_agent_end(m: SessionManager, p: amber.pty.PtySession) needs { std.sys.Stdio, amber.cgroup.Sys } {
+    let told: Result<(), amber.Error> = try m.signal_supervisor("of this agent", p, SIGURG)
+    if told is .Err(error) {
+        std.sys.Stdio.eprintln("amber daemon: ending an agent will look like a crash: ${error}")
+    }
+}
+
+const SIGURG: i32 = 23
+
+// ---- The manual-freeze marker ----
+
+/// A manual freeze is the only run state that survives a restart.
+fn manual_restore_suspension(meta: amber.state.SessionMeta) -> bool {
+    meta.kind.is_agent() && state_is(meta.run_state, "suspended")
+}
+
+/// Record or clear the manual-freeze marker. A failure is logged: the pane is
+/// suspended in memory all the same.
+fn SessionManager.persist_user_suspended(m: SessionManager, name: str, suspended: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let read: Result<Option<amber.state.SessionMeta>, amber.Error> = try m.store.read_session(name)
+    let .Ok(found) = read else { return }
+    let .Some(stored) = found else { return }
+    if !stored.kind.is_agent() {
+        return
+    }
+    let marked: bool = state_is(stored.run_state, "suspended")
+    if suspended == marked {
+        return
+    }
+    let meta: amber.state.SessionMeta = stored.clone()
+    meta.run_state = if suspended { .Some("suspended") } else { .None }
+    let written: Result<(), amber.Error> = try m.store.write_session(meta)
+    if written is .Err(error) {
+        std.sys.Stdio.eprintln("amber daemon: could not persist suspend state for $name: ${error}")
+    }
+}
+
+// ---- Supervisor reports ----
+
+pub fn SessionManager.set_run_state(m: SessionManager, name: str, state: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } fails { amber.Error } {
+    let _ = m.set_run_state_report(name, state, 0)?
+}
+
+/// Apply an ordered supervisor report. A stale or duplicate sequence is
+/// acknowledged without overwriting newer state; unsequenced reports stay
+/// accepted until a sequenced one has arrived.
+pub fn SessionManager.set_run_state_report(m: SessionManager, name: str, state: str, seq: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } fails { amber.Error } {
+    if !has_name(RUN_STATES, state) {
+        fail amber.Error { message: "invalid run_state: $state" }
+    }
+    let session: std.sync.Shared<amber.pty.PtySession> = m.require(name)?
+    let applied: Result<bool, amber.Error> = std.sync.Shared.with(session, { p => try m.report_to(name, p, state, seq) })
+    release_handle(move session)
+    applied?
+}
+
+fn SessionManager.report_to(m: SessionManager, name: str, p: amber.pty.PtySession, state: str, seq: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } fails { amber.Error } {
+    p.transition.with { mut _g => m.report_locked(name, p, state, seq)? }
+}
+
+fn SessionManager.report_locked(m: SessionManager, name: str, p: amber.pty.PtySession, state: str, seq: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } fails { amber.Error } {
+    let agent: Result<bool, amber.Error> = try m.is_agent_session(name, p)
+    if !(match agent {
+        .Ok(found) => found,
+        .Err(_) => false,
+    }) {
+        fail amber.Error { message: "run_state applies only to agent sessions: $name" }
+    }
+    let current: u64 = p.run_state_seq()
+    if (seq == 0 && current > 0) || (seq > 0 && seq <= current) {
+        return false
+    }
+    // A renamed parked session inherits its suspension before the replacement
+    // supervisor confirmed it parked its child. A fallback there means nothing
+    // is left to resume, so the inherited gate is released instead of blocking
+    // input for ever. `suspend-failed` is the same for a failed reclaim.
+    let release_suspension: bool = state == "suspend-failed"
+        || (state == "shell-fallback" && !p.initial_suspend_ready())
+    let projected: str = if state == "suspend-failed" { "claude" } else { state.clone() }
+    let previous: Option<str> = p.run_state()
+    p.set_run_state(.Some(projected.clone()))
+    // The program behind the pty changed: bytes still queued for the old one
+    // must not reach the new reader. The first report cancels nothing, or input
+    // typed at spawn would be eaten by its own report.
+    if previous is .Some(before) {
+        if before != projected {
+            p.cancel_pending_input("supervisor phase changed")
+        }
+    }
+    if seq > 0 {
+        p.set_run_state_seq(seq)
+    }
+    if state == "suspended" {
+        p.mark_initial_suspend_ready()
+        // A second suspend can race a failed reclaim after the origin was
+        // already rolled back. Keep the parked agent recoverable, as Manual:
+        // focus must never wake work the user may have parked.
+        if p.suspend_origin() == amber.pty.SuspendOrigin.None {
+            let _ = p.claim_suspend(amber.pty.SuspendOrigin.Manual)
+        }
+        if p.take_pending_resume() {
+            let was_manual: bool = p.suspend_origin() == amber.pty.SuspendOrigin.Manual
+            let resumed: Result<(), amber.Error> = try m.resume_supervisor(name, p)
+            if resumed is .Err(error) {
+                p.restore_pending_resume()
+                fail amber.Error { message: error.message.clone() }
+            }
+            p.clear_suspend_origin()
+            p.set_memory_suspend_started_ms(0)
+            if was_manual {
+                m.persist_user_suspended(name, false)
+            }
+        }
+    } else if release_suspension {
+        p.mark_initial_suspend_ready()
+        let _ = p.take_pending_resume()
+        p.clear_suspend_origin()
+        p.set_memory_suspend_started_ms(0)
+    }
+    true
+}
+
+// ---- Manual and pressure freeze ----
+
+/// Refuse, without waiting, while input accepted before this freeze has not
+/// reached the child. Waiting under `transition` would let the child exit and
+/// its pid be reused before the signal.
+fn ensure_input_drained(name: str, p: amber.pty.PtySession) fails { amber.Error } {
+    let outstanding: u64 = p.input_outstanding_bytes()
+    if outstanding != 0 {
+        fail amber.Error { message: "cannot suspend session $name: $outstanding queued input bytes have not drained" }
+    }
+}
+
+/// The identity a signal is about to be sent to, captured while the session is
+/// proved current and alive.
+struct SignalTarget {
+    pid: Option<u32>
+    start_time: Option<u64>
+}
+
+fn signal_target(p: amber.pty.PtySession) -> SignalTarget needs { std.os.Libc } {
+    let pid: Option<u32> = p.pid()
+    SignalTarget { pid, start_time: start_time_of(pid) }
+}
+
+/// Alive, and still that process. Run directly before the signal.
+fn ensure_same_target(name: str, p: amber.pty.PtySession, target: SignalTarget) needs { std.os.Libc } fails { amber.Error } {
+    if !p.is_alive() {
+        fail amber.Error { message: "session $name no longer has a running agent" }
+    }
+    let pid: Option<u32> = p.pid()
+    if pid != target.pid || (target.start_time.is_some() && target.start_time != start_time_of(pid)) {
+        fail amber.Error { message: "session $name changed incarnation since selection" }
+    }
+}
+
+pub fn SessionManager.suspend(m: SessionManager, name: str, origin: amber.pty.SuspendOrigin) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } fails { amber.Error } {
+    if origin == amber.pty.SuspendOrigin.None {
+        fail amber.Error { message: "invalid suspend origin for session $name" }
+    }
+    let session: std.sync.Shared<amber.pty.PtySession> = m.require(name)?
+    let done: Result<(), amber.Error> = std.sync.Shared.with(session, { p => try m.suspend_pane(name, p, origin) })
+    release_handle(move session)
+    done?
+}
+
+fn SessionManager.suspend_pane(m: SessionManager, name: str, p: amber.pty.PtySession, origin: amber.pty.SuspendOrigin) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } fails { amber.Error } {
+    p.transition.with { mut _g => m.suspend_locked(name, p, origin)? }
+}
+
+fn SessionManager.suspend_locked(m: SessionManager, name: str, p: amber.pty.PtySession, origin: amber.pty.SuspendOrigin) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } fails { amber.Error } {
+    m.ensure_current_session(name, p)?
+    let meta: amber.state.SessionMeta = m.meta_of(name, p)?
+    if !meta.kind.is_agent() {
+        fail amber.Error { message: "suspend applies only to agent sessions: $name" }
+    }
+    let state: Option<str> = p.run_state()
+    if state is .Some(phase) {
+        if phase == "claude-retrying" || phase == "shell-fallback" {
+            fail amber.Error { message: "cannot suspend session $name while it is $phase" }
+        }
+    }
+    if !state_is(state, "claude") && !state_is(state, "suspended") {
+        fail amber.Error { message: "cannot suspend session $name without a running agent" }
+    }
+    let current: amber.pty.SuspendOrigin = p.suspend_origin()
+    let target: SignalTarget = signal_target(p)
+    if current == amber.pty.SuspendOrigin.Manual && origin == amber.pty.SuspendOrigin.Manual {
+        if state_is(state, "suspended") {
+            m.persist_user_suspended(name, true)
+            return
+        }
+        // Signalling an in-flight freeze again obeys the same gates.
+        ensure_input_drained(name, p)?
+        m.revalidate_manual(name, p, amber.pty.SuspendOrigin.Manual, target)?
+        m.suspend_supervisor(name, p)?
+        return
+    }
+    if current != amber.pty.SuspendOrigin.None
+        && !(current == amber.pty.SuspendOrigin.Pressure && origin == amber.pty.SuspendOrigin.Manual) {
+        fail amber.Error { message: "session $name is already suspended by ${origin_name(current)}" }
+    }
+    if current == amber.pty.SuspendOrigin.None && !state_is(state, "claude") {
+        fail amber.Error { message: "cannot newly suspend session $name while it is suspended" }
+    }
+    // Taking over a finished pressure park needs no drain gate: admission was
+    // closed by its claim. Every other path refuses before claiming or writing.
+    let takeover: bool = current == amber.pty.SuspendOrigin.Pressure
+        && origin == amber.pty.SuspendOrigin.Manual && state_is(state, "suspended")
+    if !takeover {
+        ensure_input_drained(name, p)?
+    }
+    let .Some(previous) = p.claim_suspend(origin) else {
+        fail amber.Error { message: "session $name is already suspended by ${origin_name(p.suspend_origin())}" }
+    }
+    let previous_started: u64 = p.memory_suspend_started_ms()
+    if origin == amber.pty.SuspendOrigin.Pressure {
+        p.set_memory_suspend_started_ms(std.num.max(amber.pty.monotonic_ms(), 1u64))
+    } else {
+        p.set_memory_suspend_started_ms(0)
+        m.persist_user_suspended(name, true)
+    }
+    if previous == amber.pty.SuspendOrigin.Pressure && state_is(state, "suspended") {
+        return
+    }
+    // The claim and the write are a delay after the checks: prove the target
+    // again right before the signal, and undo both if anything changed.
+    let signalled: Result<(), amber.Error> = try m.revalidate_and_signal(name, p, origin, target)
+    if signalled is .Err(error) {
+        p.restore_suspend_origin(origin, previous)
+        p.set_memory_suspend_started_ms(previous_started)
+        if origin == amber.pty.SuspendOrigin.Manual {
+            m.persist_user_suspended(name, false)
+        }
+        fail amber.Error { message: error.message.clone() }
+    }
+}
+
+fn SessionManager.revalidate_and_signal(m: SessionManager, name: str, p: amber.pty.PtySession, origin: amber.pty.SuspendOrigin, target: SignalTarget) needs { std.sys.Fs, std.os.Libc, amber.cgroup.Sys } fails { amber.Error } {
+    m.revalidate_manual(name, p, origin, target)?
+    m.suspend_supervisor(name, p)?
+}
+
+/// Manual freeze keeps its own rules: protection, foreground and recency do
+/// not stop an explicit user freeze. Liveness and identity are checked last.
+fn SessionManager.revalidate_manual(m: SessionManager, name: str, p: amber.pty.PtySession, expected: amber.pty.SuspendOrigin, target: SignalTarget) needs { std.sys.Fs, std.os.Libc } fails { amber.Error } {
+    m.ensure_current_session(name, p)?
+    let meta: amber.state.SessionMeta = m.meta_of(name, p)?
+    if !meta.kind.is_agent() {
+        fail amber.Error { message: "suspend applies only to agent sessions: $name" }
+    }
+    if !state_is(p.run_state(), "claude") {
+        fail amber.Error { message: "session $name no longer has a running agent" }
+    }
+    if p.suspend_origin() != expected {
+        fail amber.Error { message: "session $name is already suspended by ${origin_name(p.suspend_origin())}" }
+    }
+    ensure_input_drained(name, p)?
+    ensure_same_target(name, p, target)?
+}
+
+// ---- Resume and focus ----
+
+fn SessionManager.resume_locked(m: SessionManager, name: str, p: amber.pty.PtySession, cause: ResumeCause) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } fails { amber.Error } {
+    let origin: amber.pty.SuspendOrigin = p.suspend_origin()
+    let eligible: bool = match cause {
+        .Manual => origin != amber.pty.SuspendOrigin.None,
+        .Focus => origin == amber.pty.SuspendOrigin.Pressure,
+    }
+    if !eligible {
+        return false
+    }
+    if !m.is_agent_session(name, p)? {
+        fail amber.Error { message: "resume applies only to agent sessions: $name" }
+    }
+    if !p.initial_suspend_ready() || !state_is(p.run_state(), "suspended") {
+        p.queue_pending_resume()
+        return true
+    }
+    m.resume_supervisor(name, p)?
+    p.clear_suspend_origin()
+    p.set_memory_suspend_started_ms(0)
+    if origin == amber.pty.SuspendOrigin.Manual {
+        m.persist_user_suspended(name, false)
+    }
+    true
+}
+
+pub fn SessionManager.resume(m: SessionManager, name: str, cause: ResumeCause) -> bool needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } fails { amber.Error } {
+    let session: std.sync.Shared<amber.pty.PtySession> = m.require(name)?
+    let done: Result<bool, amber.Error> = std.sync.Shared.with(session, { p => try m.resume_pane(name, p, cause) })
+    release_handle(move session)
+    done?
+}
+
+fn SessionManager.resume_pane(m: SessionManager, name: str, p: amber.pty.PtySession, cause: ResumeCause) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } fails { amber.Error } {
+    p.transition.with { mut _g => m.resume_checked(name, p, cause)? }
+}
+
+fn SessionManager.resume_checked(m: SessionManager, name: str, p: amber.pty.PtySession, cause: ResumeCause) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } fails { amber.Error } {
+    m.ensure_current_session(name, p)?
+    p.mark_user_activity()
+    m.resume_locked(name, p, cause)?
+}
+
+/// The user looks at this pane: protect it, and wake a pressure park.
+pub fn SessionManager.focus_session(m: SessionManager, name: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } fails { amber.Error } {
+    let session: std.sync.Shared<amber.pty.PtySession> = m.require(name)?
+    let changed: bool = false
+    let done: Result<bool, amber.Error> = std.sync.Shared.with(session, { p => try m.focus_pane(name, p, mut changed) })
+    release_handle(move session)
+    if changed {
+        m.reconcile_cpu_weights()
+    }
+    done?
+}
+
+fn SessionManager.focus_pane(m: SessionManager, name: str, p: amber.pty.PtySession, mut changed: bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } fails { amber.Error } {
+    p.transition.with { mut _g => m.focus_locked(name, p, mut changed)? }
+}
+
+fn SessionManager.focus_locked(m: SessionManager, name: str, p: amber.pty.PtySession, mut changed: bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } fails { amber.Error } {
+    m.ensure_current_session(name, p)?
+    changed = m.set_foreground_locked(name, p.id())?
+    p.mark_user_activity()
+    m.resume_locked(name, p, .Focus)?
+}
+
+// ---- Input and size ----
+
+/// Admit `bytes` to the input queue of the current incarnation of `name`. The
+/// transition guard covers only validation and admission; the blocking write
+/// happens on the queue's side. A refusal accepts none of the bytes.
+pub fn SessionManager.admit_input(m: SessionManager, name: str, bytes: [u8], move notify: Option<amber.input_queue.Notify>) -> u64 needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } fails { amber.Error } {
+    let found: Option<std.sync.Shared<amber.pty.PtySession>> = m.session(name)
+    match move found {
+        .Some(session) => {
+            let changed: bool = false
+            let waiting: Option<amber.input_queue.Notify> = move notify
+            let done: Result<u64, amber.Error> = std.sync.Shared.with(session, { p => try m.admit_pane(name, p, bytes, mut waiting, mut changed) })
+            amber.input_queue.release_notify(move waiting)
+            release_handle(move session)
+            if changed {
+                m.reconcile_cpu_weights()
+            }
+            done?
+        }
+        .None => {
+            amber.input_queue.release_notify(move notify)
+            fail amber.Error { message: "no such session: $name" }
+        }
+    }
+}
+
+fn SessionManager.admit_pane(m: SessionManager, name: str, p: amber.pty.PtySession, bytes: [u8], mut notify: Option<amber.input_queue.Notify>, mut changed: bool) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } fails { amber.Error } {
+    p.transition.with { mut _g => m.admit_locked(name, p, bytes, mut notify, mut changed)? }
+}
+
+fn SessionManager.admit_locked(m: SessionManager, name: str, p: amber.pty.PtySession, bytes: [u8], mut notify: Option<amber.input_queue.Notify>, mut changed: bool) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } fails { amber.Error } {
+    m.ensure_current_session(name, p)?
+    changed = m.set_foreground_locked(name, p.id())?
+    p.mark_user_activity()
+    let _ = m.resume_locked(name, p, .Focus)?
+    // Any suspend left after the focus resume refuses: these bytes would cross
+    // the freeze into the next program.
+    if p.pause_info().is_some() {
+        fail amber.Error { message: "session is paused: the machine is low on memory" }
+    }
+    match p.suspend_origin() {
+        .Manual => fail amber.Error { message: "session is manually suspended: $name" },
+        .Pressure => fail amber.Error { message: "session $name is suspended; input refused during suspend transition" },
+        .None => {}
+    }
+    let sink: Option<amber.input_queue.Notify> = std.mem.replace(mut notify, .None)
+    p.enqueue_input(bytes, name, move sink)?
+}
+
+/// Admit, then wait for the frame's outcome, holding no lock. Partial or
+/// cancelled delivery is an error, never a silent retry.
+pub fn SessionManager.write(m: SessionManager, name: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } fails { amber.Error } {
+    let reports: std.sync.Channel<amber.input_queue.Report> = std.sync.Channel.new(1)
+    let notify: amber.input_queue.Notify = amber.input_queue.Notify.new(reports.sink(), std.sync.Shared.new(std.sync.Atomic.new(0u64)))
+    let admitted: Result<u64, amber.Error> = try m.admit_input(name, bytes, .Some(move notify))
+    let failure: Option<str> = .None
+    match admitted {
+        .Ok(_) => {
+            loop {
+                match std.sync.Channel.recv_timeout(reports, 1_000_000_000u64) {
+                    .Ok(report) => {
+                        failure = write_failure(name, report.outcome, bytes.len())
+                        break
+                    }
+                    .Err(error) => {
+                        if !(error is .Timeout) {
+                            failure = .Some("input for session $name cancelled before delivery")
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        .Err(error) => failure = .Some(error.message.clone()),
+    }
+    std.sync.Channel.release(move reports)
+    if failure is .Some(message) {
+        fail amber.Error { message: message.clone() }
+    }
+}
+
+fn write_failure(name: str, outcome: amber.input_queue.Outcome, total: u64) -> Option<str> {
+    match outcome {
+        .Written => .None,
+        .Failed { error } => .Some("input write failed for session $name: $error"),
+        .Partial { written, error } => .Some("input write for session $name partially delivered ($written of $total bytes): $error"),
+        .Cancelled => .Some("input for session $name cancelled before delivery"),
+    }
+}
+
+pub fn SessionManager.resize(m: SessionManager, name: str, rows: u16, cols: u16) needs { pty.PtySys, std.os.Libc } fails { amber.Error } {
+    let session: std.sync.Shared<amber.pty.PtySession> = m.require(name)?
+    let done: Result<(), amber.Error> = std.sync.Shared.with(session, { p => try m.resize_pane(name, p, rows, cols) })
+    release_handle(move session)
+    done?
+}
+
+/// On the incarnation current under `transition`, never on one a rename or
+/// kill is about to swap out.
+fn SessionManager.resize_pane(m: SessionManager, name: str, p: amber.pty.PtySession, rows: u16, cols: u16) needs { pty.PtySys, std.os.Libc } fails { amber.Error } {
+    p.transition.with { mut _g => m.resize_locked(name, p, rows, cols)? }
+}
+
+fn SessionManager.resize_locked(m: SessionManager, name: str, p: amber.pty.PtySession, rows: u16, cols: u16) needs { pty.PtySys, std.os.Libc } fails { amber.Error } {
+    m.ensure_current_session(name, p)?
+    p.resize(rows, cols)?
+}
+
+// ---- Automatic freeze ----
+
+/// The nth reading of the clock: the script's, its last one for ever after, or
+/// the real monotonic clock. Only tests pass a script.
+fn clock_at(script: [u64], n: u64) -> u64 needs { std.sys.Clock } {
+    if script.is_empty() {
+        amber.pty.monotonic_ms()
+    } else {
+        script[std.num.min(n, script.len() - 1)]
+    }
+}
+
+pub fn SessionManager.suspend_for_memory(m: SessionManager, name: str, now_ms: u64) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } fails { amber.Error } {
+    let _ = m.suspend_for_automatic(name, .Memory, .None, [now_ms])?
+}
+
+pub fn SessionManager.suspend_for_memory_bound(m: SessionManager, bound: amber.memory_guardian.BoundCandidate, now_ms: u64) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } fails { amber.Error } {
+    let _ = m.suspend_for_automatic(bound.name, .Memory, .Some(bound.clone()), [now_ms])?
+}
+
+pub fn SessionManager.suspend_for_pressure(m: SessionManager, name: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } fails { amber.Error } {
+    m.suspend_for_automatic(name, .Host, .None, [])?
+}
+
+pub fn SessionManager.suspend_for_pressure_bound(m: SessionManager, bound: amber.memory_guardian.BoundCandidate) -> u64 needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } fails { amber.Error } {
+    m.suspend_for_automatic(bound.name, .Host, .Some(bound.clone()), [])?
+}
+
+pub fn SessionManager.suspend_for_pressure_with_clock(m: SessionManager, name: str, script: [u64]) -> u64 needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } fails { amber.Error } {
+    m.suspend_for_automatic(name, .Host, .None, script)?
+}
+
+pub fn SessionManager.suspend_for_pressure_bound_with_clock(m: SessionManager, bound: amber.memory_guardian.BoundCandidate, script: [u64]) -> u64 needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } fails { amber.Error } {
+    m.suspend_for_automatic(bound.name, .Host, .Some(bound.clone()), script)?
+}
+
+fn SessionManager.suspend_for_automatic(
+    m: SessionManager,
+    name: str,
+    recency: Recency,
+    bound: Option<amber.memory_guardian.BoundCandidate>,
+    script: [u64],
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } fails { amber.Error } {
+    let session: std.sync.Shared<amber.pty.PtySession> = m.require(name)?
+    let done: Result<u64, amber.Error> = std.sync.Shared.with(session, { p => try m.automatic_pane(name, p, recency, bound, script) })
+    release_handle(move session)
+    done?
+}
+
+fn SessionManager.automatic_pane(
+    m: SessionManager,
+    name: str,
+    p: amber.pty.PtySession,
+    recency: Recency,
+    bound: Option<amber.memory_guardian.BoundCandidate>,
+    script: [u64],
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.os.Libc, amber.cgroup.Sys } fails { amber.Error } {
+    p.transition.with { mut _g => m.automatic_locked(name, p, recency, bound, script)? }
+}
+
+/// A bound selection must still name the incarnation it was taken from: the
+/// ring epoch is unique per process, and the start time refuses a reused pid.
+/// An unbound (`incarnation == 0`) selection never parks anything.
+fn revalidate_bound(name: str, p: amber.pty.PtySession, slot: u32, bound: Option<amber.memory_guardian.BoundCandidate>) needs { std.os.Libc } fails { amber.Error } {
+    let .Some(b) = bound else { return }
+    let pid: Option<u32> = p.pid()
+    let start: Option<u64> = start_time_of(pid)
+    if b.slot != slot || b.incarnation == 0 || b.incarnation != p.scrollback_epoch() || b.pid != pid
+        || (b.pid_start_time.is_some() && b.pid_start_time != start) {
+        fail amber.Error { message: "session $name changed incarnation since selection" }
+    }
+}
+
+fn last_activity(p: amber.pty.PtySession, recency: Recency) -> u64 {
+    match recency {
+        .Memory => p.last_used_ms(),
+        .Host => p.last_user_ms(),
+    }
+}
+
+/// What both the selection and the final check require of a pane.
+fn SessionManager.ensure_parkable(m: SessionManager, name: str, p: amber.pty.PtySession, meta: amber.state.SessionMeta) needs { std.sys.Fs } fails { amber.Error } {
+    if !meta.kind.is_agent() {
+        fail amber.Error { message: "automatic pressure suspend applies only to agent sessions: $name" }
+    }
+    if meta.protected {
+        fail amber.Error { message: "session $name is protected from automatic suspend" }
+    }
+    // Focusing a pane while a snapshot runs rescues it from either policy.
+    if meta.slot != 0u32 && meta.slot == m.foreground_slot() {
+        fail amber.Error { message: "session $name is the foreground session" }
+    }
+}
+
+fn SessionManager.automatic_locked(
+    m: SessionManager,
+    name: str,
+    p: amber.pty.PtySession,
+    recency: Recency,
+    bound: Option<amber.memory_guardian.BoundCandidate>,
+    script: [u64],
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.os.Libc, amber.cgroup.Sys } fails { amber.Error } {
+    m.ensure_current_session(name, p)?
+    let meta: amber.state.SessionMeta = m.meta_of(name, p)?
+    revalidate_bound(name, p, meta.slot, bound)?
+    if !meta.kind.is_agent() {
+        fail amber.Error { message: "automatic pressure suspend applies only to agent sessions: $name" }
+    }
+    if meta.protected {
+        fail amber.Error { message: "session $name is protected from automatic suspend" }
+    }
+    if !state_is(p.run_state(), "claude") {
+        fail amber.Error { message: "session $name no longer has a running agent" }
+    }
+    if !m.has_resume_id(name)? {
+        fail amber.Error { message: "session $name has no recorded resume id" }
+    }
+    if p.suspend_origin() != amber.pty.SuspendOrigin.None {
+        fail amber.Error { message: "session $name is already suspended" }
+    }
+    m.ensure_parkable(name, p, meta)?
+    // Read the clock only after the reads that may block on storage.
+    let pending_started: u64 = std.num.max(clock_at(script, 0), 1u64)
+    if pending_started.saturating_sub(last_activity(p, recency)) < amber.memory_guardian.RECENT_USE_MS {
+        fail amber.Error { message: "session $name received recent activity" }
+    }
+    if !p.is_alive() {
+        fail amber.Error { message: "session $name no longer has a running agent" }
+    }
+    let target: SignalTarget = signal_target(p)
+    ensure_input_drained(name, p)?
+    if p.claim_suspend(amber.pty.SuspendOrigin.Pressure) is .None {
+        fail amber.Error { message: "session $name is already suspended by ${origin_name(p.suspend_origin())}" }
+    }
+    let previous_started: u64 = p.memory_suspend_started_ms()
+    p.set_memory_suspend_started_ms(pending_started)
+    let signalled: Result<(), amber.Error> = try m.park_claimed(name, p, recency, bound, script, target)
+    if signalled is .Err(error) {
+        p.restore_suspend_origin(amber.pty.SuspendOrigin.Pressure, amber.pty.SuspendOrigin.None)
+        p.set_memory_suspend_started_ms(previous_started)
+        fail amber.Error { message: error.message.clone() }
+    }
+    std.num.max(clock_at(script, 2), pending_started)
+}
+
+/// The claim and the stamp write are a delay: prove everything again right
+/// before the signal.
+fn SessionManager.park_claimed(
+    m: SessionManager,
+    name: str,
+    p: amber.pty.PtySession,
+    recency: Recency,
+    bound: Option<amber.memory_guardian.BoundCandidate>,
+    script: [u64],
+    target: SignalTarget,
+) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, amber.cgroup.Sys } fails { amber.Error } {
+    m.ensure_current_session(name, p)?
+    let meta: amber.state.SessionMeta = m.meta_of(name, p)?
+    m.ensure_parkable(name, p, meta)?
+    revalidate_bound(name, p, meta.slot, bound)?
+    if !state_is(p.run_state(), "claude") {
+        fail amber.Error { message: "session $name no longer has a running agent" }
+    }
+    if p.suspend_origin() != amber.pty.SuspendOrigin.Pressure {
+        fail amber.Error { message: "session $name is already suspended" }
+    }
+    if !m.has_resume_id(name)? {
+        fail amber.Error { message: "session $name has no recorded resume id" }
+    }
+    if std.num.max(clock_at(script, 1), 1u64).saturating_sub(last_activity(p, recency)) < amber.memory_guardian.RECENT_USE_MS {
+        fail amber.Error { message: "session $name received recent activity" }
+    }
+    ensure_input_drained(name, p)?
+    ensure_same_target(name, p, target)?
+    m.suspend_supervisor(name, p)?
+}
+
+/// Start of the oldest pressure park the supervisor has not confirmed.
+pub fn SessionManager.pressure_suspend_pending_since(m: SessionManager) -> Option<u64> needs { std.os.Libc } {
+    let live: Vec<Entry> = m.handles()
+    let oldest: Option<u64> = .None
+    for i in 0..live.len_linear() {
+        let started: u64 = std.sync.Shared.with(live[i].session, { p =>
+            if p.suspend_origin() == amber.pty.SuspendOrigin.Pressure && !state_is(p.run_state(), "suspended") {
+                p.memory_suspend_started_ms()
+            } else {
+                0u64
+            }
+        })
+        if started != 0 {
+            oldest = .Some(std.num.min(oldest ?? started, started))
+        }
+    }
+    release_entries(move live)
+    oldest
+}
+
+/// Automatic suspension is shared by the memory budget and host pressure.
+pub fn SessionManager.memory_suspend_pending_since(m: SessionManager) -> Option<u64> needs { std.os.Libc } {
+    m.pressure_suspend_pending_since()
+}

@@ -1,0 +1,488 @@
+namespace amber.manager
+
+/// Where the outcome of one admitted frame arrives; nothing there is "pending".
+linear struct Ticket {
+    rx: std.sync.Channel<amber.input_queue.Report>
+}
+
+fn admit(m: SessionManager, name: str, bytes: [u8], mut tickets: Vec<Ticket>) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } {
+    let rx: std.sync.Channel<amber.input_queue.Report> = std.sync.Channel.unbounded()
+    let dropped = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+    let notify = amber.input_queue.Notify.new(rx.sink(), move dropped)
+    let sent: Result<u64, amber.Error> = try m.admit_input(name, bytes, .Some(move notify))
+    assert sent is .Ok(_)
+    tickets.push_linear(Ticket { rx: move rx })
+}
+
+fn refusal(m: SessionManager, name: str, text: str) -> str needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } {
+    let sent: Result<u64, amber.Error> = try m.admit_input(name, std.bytes.of_str(text).view_of(), .None)
+    match sent {
+        .Ok(_) => "accepted",
+        .Err(e) => "$e",
+    }
+}
+
+fn pending(t: Ticket) -> bool {
+    t.rx.try_recv() is .Err(_)
+}
+
+/// The outcome, waited for at most 10 s.
+fn outcome(t: Ticket) -> amber.input_queue.Outcome needs { std.sys.Clock } {
+    match std.sync.Channel.recv_timeout(t.rx, 10_000_000_000) {
+        .Ok(report) => report.outcome.clone(),
+        .Err(_) => { assert false }
+    }
+}
+
+fn release_tickets(move tickets: Vec<Ticket>) {
+    tickets.drain_with { move t =>
+        let Ticket { rx } = move t
+        std.sync.Channel.release(move rx)
+    }
+}
+
+fn outstanding(m: SessionManager, name: str) -> u64 needs { std.os.Libc } {
+    m.on_pane(name, { p => p.input_outstanding_bytes() })
+}
+
+fn screen_has(m: SessionManager, name: str, needle: str) -> bool needs { std.os.Libc } {
+    let text: Vec<u8> = m.on_pane(name, { p => p.scrollback() })
+    holds_bytes(text.view_of(), std.bytes.of_str(needle).view_of())
+}
+
+fn big_line(fill: u8, n: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.filled(n, fill)
+    bytes.push(10u8)
+    move bytes
+}
+
+fn claim(m: SessionManager, name: str, origin: amber.pty.SuspendOrigin) needs { std.os.Libc } {
+    assert m.on_pane(name, { p => p.claim_suspend(origin) }).is_some()
+}
+
+fn park(m: SessionManager, name: str, origin: amber.pty.SuspendOrigin) needs { std.os.Libc } {
+    m.on_pane(name, { p => p.set_run_state(.Some("suspended")) })
+    claim(m, name, origin)
+}
+
+/// A fake agent whose terminal is raw: a stopped reader then leaves the write
+/// parked, which is the only sure way to wedge the queue.
+fn raw_agent(rig: Rig, m: SessionManager, name: str) needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, amber.host.Native } {
+    // Rust keeps 4 KiB here, which the echo of the long line can flush the
+    // signal banners out of.
+    rig.fake_supervisor_keeping(m, name, 1, "stty raw -echo || exit 99;", 1048576)
+}
+
+fn signal_child(m: SessionManager, name: str, signal: i32) needs { std.os.Libc, amber.cgroup.Sys } {
+    let pid: u32 = root_pid(m, name)
+    // Only ever a child this test started.
+    assert pid > 1 && pid < 2147483647
+    let sent: Result<i32, std.os.Errno> = try amber.cgroup.Sys.kill(pid.to_i32(), signal)
+    assert sent is .Ok(0)
+}
+
+fn stop_and_wait_stopped(m: SessionManager, name: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, amber.cgroup.Sys } {
+    signal_child(m, name, 19)
+    let pid: u32 = root_pid(m, name)
+    let waited = std.time.Timer.start()
+    loop {
+        let stat: str = file_text("/proc/$pid/stat")
+        assert !stat.is_empty()
+        if stat.contains(") T ") || stat.contains(") t ") {
+            break
+        }
+        assert waited.elapsed_ns() < 5_000_000_000u64
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+/// Every frame stays pending and every byte outstanding for 300 ms.
+fn assert_wedged_pending(m: SessionManager, name: str, expected: u64, tickets: [Ticket]) needs { std.sys.Clock, std.os.Libc } {
+    let settle = std.time.Timer.start()
+    loop {
+        for i in 0..tickets.len() {
+            assert pending(tickets[i])
+        }
+        assert outstanding(m, name) == expected
+        if settle.elapsed_ns() >= 300_000_000u64 {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+test "focus_resumes_memory_origin_but_not_manual_origin" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        rig.fake_agent(m, "agent")
+        park(m, "agent", .Pressure)
+        assert focus(m, "agent") == .Some(true)
+        m.await_output("agent", "RESUME_SIGNAL")
+        assert origin_of(m, "agent") == .None
+        claim(m, "agent", .Manual)
+        assert focus(m, "agent") == .Some(false)
+        assert origin_of(m, "agent") == .Manual
+        m.close()
+        rig.finish()
+    }
+}
+
+test "input_resumes_memory_but_is_rejected_while_manual" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        rig.fake_agent(m, "agent")
+        park(m, "agent", .Pressure)
+        assert m.send("agent", "memory-input\n")
+        m.await_output("agent", "RESUME_SIGNAL")
+        m.await_output("agent", "INPUT:memory-input")
+        claim(m, "agent", .Manual)
+        assert refusal(m, "agent", "forbidden-input\n").contains("manually suspended")
+        assert !screen_has(m, "agent", "forbidden-input")
+        m.close()
+        rig.finish()
+    }
+}
+
+test "pressure_pending_rejects_input_instead_of_crossing_the_freeze" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        rig.fake_agent(m, "agent")
+        claim(m, "agent", .Pressure)
+        let message: str = refusal(m, "agent", "too-early\n")
+        assert message.contains("suspended")
+        assert !message.contains("manually")
+        assert outstanding(m, "agent") == 0
+        m.close()
+        rig.finish()
+    }
+}
+
+test "suspend_refuses_while_input_queued_and_preserves_future_input" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        raw_agent(rig, m, "agent")
+        stop_and_wait_stopped(m, "agent")
+        let big: Vec<u8> = big_line(120u8, 128 * 1024)
+        let tickets: Vec<Ticket> = Vec.new_linear()
+        admit(m, "agent", big.view_of(), mut tickets)
+        assert outstanding(m, "agent") == big.len()
+        assert_wedged_pending(m, "agent", big.len(), tickets.view_of())
+        assert (suspend(m, "agent", .Manual) ?? "").contains("queued input")
+        assert origin_of(m, "agent") == .None
+        assert m.on_pane("agent", { p => p.run_state() }) == .Some("claude")
+        signal_child(m, "agent", 18)
+        assert outcome(tickets[0]) is .Written
+        assert suspend(m, "agent", .Manual) == .None
+        m.await_output("agent", "SUSPEND_SIGNAL")
+        assert origin_of(m, "agent") == .Manual
+        let confirmed: Result<bool, amber.Error> = try m.set_run_state_report("agent", "suspended", 1)
+        assert confirmed is .Ok(true)
+        assert resume(m, "agent", .Manual) == .Some(true)
+        m.await_output("agent", "RESUME_SIGNAL")
+        assert m.send("agent", "after-resume\n")
+        m.await_output("agent", "INPUT:after-resume")
+        release_tickets(move tickets)
+        m.close()
+        rig.finish()
+    }
+}
+
+test "manual_suspend_refuses_fast_while_input_busy_without_claim_or_write" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        rig.fake_agent(m, "agent")
+        let big: Vec<u8> = big_line(120u8, 512 * 1024 - 1)
+        let tickets: Vec<Ticket> = Vec.new_linear()
+        admit(m, "agent", big.view_of(), mut tickets)
+        assert outstanding(m, "agent") > 0
+        let started = std.time.Timer.start()
+        let error: Option<str> = suspend(m, "agent", .Manual)
+        let elapsed: u64 = started.elapsed_ns()
+        assert (error ?? "").contains("queued input")
+        assert elapsed < 1_000_000_000u64
+        assert origin_of(m, "agent") == .None
+        assert m.on_pane("agent", { p => p.memory_suspend_started_ms() }) == 0
+        assert m.meta_named("agent").run_state == .None
+        assert !screen_has(m, "agent", "SUSPEND_SIGNAL")
+        assert outcome(tickets[0]) is .Written
+        assert suspend(m, "agent", .Manual) == .None
+        assert origin_of(m, "agent") == .Manual
+        release_tickets(move tickets)
+        m.close()
+        rig.finish()
+    }
+}
+
+fn pressure_at(m: SessionManager, name: str, at: u64) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } {
+    let done: Result<u64, amber.Error> = try m.suspend_for_pressure_with_clock(name, [at, at, at])
+    match done {
+        .Ok(_) => .None,
+        .Err(e) => .Some("$e"),
+    }
+}
+
+fn eligible_by_user(m: SessionManager, name: str) -> u64 needs { std.os.Libc } {
+    m.on_pane(name, { p => p.last_user_ms() }) + amber.memory_guardian.RECENT_USE_MS
+}
+
+test "automatic_suspend_refuses_fast_while_input_busy_without_claim" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        rig.fake_agent(m, "agent")
+        m.record_resume_id("agent", rig.dir())
+        assert m.make("shell", rig.dir(), .Shell)
+        assert focus(m, "shell").is_some()
+        let big: Vec<u8> = big_line(120u8, 512 * 1024 - 1)
+        let tickets: Vec<Ticket> = Vec.new_linear()
+        admit(m, "agent", big.view_of(), mut tickets)
+        assert outstanding(m, "agent") > 0
+        assert focus(m, "shell").is_some()
+        let at: u64 = eligible_by_user(m, "agent")
+        let started = std.time.Timer.start()
+        let error: Option<str> = pressure_at(m, "agent", at)
+        let elapsed: u64 = started.elapsed_ns()
+        assert (error ?? "").contains("queued input")
+        assert elapsed < 1_000_000_000u64
+        assert origin_of(m, "agent") == .None
+        assert m.on_pane("agent", { p => p.memory_suspend_started_ms() }) == 0
+        assert !screen_has(m, "agent", "SUSPEND_SIGNAL")
+        assert outcome(tickets[0]) is .Written
+        assert pressure_at(m, "agent", at) == .None
+        assert origin_of(m, "agent") == .Pressure
+        release_tickets(move tickets)
+        m.close()
+        rig.finish()
+    }
+}
+
+fn pressure_bound(m: SessionManager, bound: amber.memory_guardian.BoundCandidate, at: u64) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } {
+    let done: Result<u64, amber.Error> = try m.suspend_for_pressure_bound_with_clock(bound.clone(), [at, at, at])
+    match done {
+        .Ok(_) => .None,
+        .Err(e) => .Some("$e"),
+    }
+}
+
+test "host_candidate_identity_binds_incarnation_and_pid_start" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        rig.fake_agent(m, "agent")
+        m.record_resume_id("agent", rig.dir())
+        let at: u64 = eligible_by_user(m, "agent")
+        let found: Vec<amber.host_pressure.HostPressureCandidate> = m.host_pressure_candidates(at, charge("agent", 10))
+        assert found.len() == 1
+        assert found[0].incarnation == m.on_pane("agent", { p => p.scrollback_epoch() })
+        assert found[0].incarnation != 0
+        assert found[0].pid == m.on_pane("agent", { p => p.pid() })
+        assert found[0].pid_start_time == amber.procinfo.process_start_time(root_pid(m, "agent"))
+        let bound = amber.memory_guardian.BoundCandidate {
+            name: found[0].name.clone(),
+            slot: found[0].slot,
+            incarnation: found[0].incarnation,
+            pid: found[0].pid,
+            pid_start_time: found[0].pid_start_time,
+        }
+        let stale = bound.clone()
+        stale.pid_start_time = match found[0].pid_start_time {
+            .Some(start) => .Some(start.wrapping_add(1)),
+            .None => .Some(1),
+        }
+        assert (pressure_bound(m, stale, at) ?? "").contains("incarnation")
+        assert origin_of(m, "agent") == .None
+        let unbound = bound.clone()
+        unbound.incarnation = 0
+        assert (pressure_bound(m, unbound, at) ?? "").contains("incarnation")
+        assert origin_of(m, "agent") == .None
+        assert pressure_bound(m, bound, at) == .None
+        assert origin_of(m, "agent") == .Pressure
+        m.close()
+        rig.finish()
+    }
+}
+
+test "phase_change_cancels_queued_suffix_but_keeps_queue_open" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        raw_agent(rig, m, "agent")
+        let first: Result<bool, amber.Error> = try m.set_run_state_report("agent", "claude", 1)
+        assert first is .Ok(true)
+        stop_and_wait_stopped(m, "agent")
+        let big: Vec<u8> = big_line(121u8, 256 * 1024)
+        let tickets: Vec<Ticket> = Vec.new_linear()
+        admit(m, "agent", big.view_of(), mut tickets)
+        admit(m, "agent", std.bytes.of_str("pending-suffix\n").view_of(), mut tickets)
+        assert_wedged_pending(m, "agent", big.len() + "pending-suffix\n".len(), tickets.view_of())
+        let changed: Result<bool, amber.Error> = try m.set_run_state_report("agent", "shell-fallback", 2)
+        assert changed is .Ok(true)
+        assert outcome(tickets[1]) is .Cancelled
+        signal_child(m, "agent", 18)
+        match outcome(tickets[0]) {
+            .Partial { written, error } => {
+                assert written > 0
+                assert written < big.len()
+            }
+            _ => assert false
+        }
+        assert m.send("agent", "phase-after\n")
+        m.await_output("agent", "phase-after")
+        assert !screen_has(m, "agent", "pending-suffix")
+        release_tickets(move tickets)
+        m.close()
+        rig.finish()
+    }
+}
+
+test "failed_signal_restores_the_previous_origin_and_pending_clock" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        rig.fake_agent(m, "agent")
+        claim(m, "agent", .Pressure)
+        m.on_pane("agent", { p => p.set_memory_suspend_started_ms(77) })
+        m.on_pane("agent", { p =>
+            let killed: Result<(), amber.Error> = try p.kill()
+            assert killed is .Ok(_)
+        })
+        m.await_dead("agent", 5_000)
+        assert resume(m, "agent", .Manual) == .None
+        assert origin_of(m, "agent") == .Pressure
+        assert m.on_pane("agent", { p => p.memory_suspend_started_ms() }) == 77
+        m.on_pane("agent", { p => p.set_run_state(.Some("claude")) })
+        assert suspend(m, "agent", .Manual).is_some()
+        assert origin_of(m, "agent") == .Pressure
+        assert m.on_pane("agent", { p => p.memory_suspend_started_ms() }) == 77
+        m.close()
+        rig.finish()
+    }
+}
+
+struct Focuser {
+    m: std.sync.Shared<SessionManager>
+    done: std.sync.Sink<bool>
+    go: std.sync.Channel<bool>
+}
+
+fn run_focuser(move job: Focuser) needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, amber.cgroup.Sys } {
+    let Focuser { m, done, go } = move job
+    let started: bool = std.sync.Channel.recv_timeout(go, 5_000_000_000).is_ok()
+    let changed: bool = std.sync.Shared.with(m, { manager =>
+        let focused: Result<bool, amber.Error> = try manager.focus_session("agent")
+        focused is .Ok(true)
+    })
+    std.sync.Shared.release_with(move m) { move manager => manager.close() }
+    let _ = done.try_send(started && changed)
+    std.sync.Sink.release(move done)
+    std.sync.Channel.release(move go)
+}
+
+test "focus_waits_for_an_in_progress_suspend_transition" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let first: SessionManager = rig.quiet()
+        rig.fake_agent(first, "agent")
+        park(first, "agent", .Pressure)
+        let m = std.sync.Shared.new(move first)
+        let done: std.sync.Channel<bool> = std.sync.Channel.unbounded()
+        let go: std.sync.Channel<bool> = std.sync.Channel.unbounded()
+        let open: std.sync.Sink<bool> = go.sink()
+        let job = Focuser { m: m.share(), done: done.sink(), go: move go }
+        let threads = Vec.new_linear<std.sys.Thread<()>>()
+        match std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, { move j => run_focuser(move j) }) {
+            .Ok(thread) => threads.push_linear(move thread),
+            .Err(e) => { assert false }
+        }
+        std.sync.Shared.with(m, { manager =>
+            manager.on_pane("agent", { p =>
+                p.transition.with { mut _g =>
+                    let _ = open.try_send(true)
+                    assert std.sync.Channel.recv_timeout(done, 100_000_000).is_err()
+                }
+            })
+        })
+        assert std.sync.Channel.recv_timeout(done, 5_000_000_000) is .Ok(true)
+        threads.drain_with { move thread => thread.join() }
+        std.sync.Channel.release(move done)
+        std.sync.Sink.release(move open)
+        std.sync.Shared.release_with(move m) { move manager => manager.close() }
+        rig.finish()
+    }
+}
+
+test "session_infos_distinguishes_memory_from_manual_suspension" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        rig.fake_agent(m, "agent")
+        park(m, "agent", .Pressure)
+        assert infos_of(m)[0].run_state == .Some("resource-suspended")
+        claim(m, "agent", .Manual)
+        assert infos_of(m)[0].run_state == .Some("suspended")
+        m.close()
+        rig.finish()
+    }
+}
+
+test "restore_skips_a_poison_session_and_restores_the_healthy_ones" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        for name in ["good-a", "poison", "good-b"] {
+            let meta: amber.state.SessionMeta = base_meta(name, "/tmp", .Shell, 0)
+            m.put_meta(meta)
+        }
+        put_history(m, "good-a", std.bytes.of_str("history-a").view_of())
+        make_dir(rig.path("scrollback/poison.bin"))
+        assert restored(m)
+        assert m.names() == ["good-a", "good-b"]
+        assert screen_has(m, "good-a", "history-a")
+        m.close()
+        rig.finish()
+    }
+}
+
+test "restore_skips_windows_unsafe_persisted_session_name_before_slot_repair" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        m.put_meta(base_meta("CON", "/tmp", .Shell, 0))
+        assert restored(m)
+        assert m.names().is_empty()
+        assert m.meta_named("CON").slot == 0
+        m.close()
+        rig.finish()
+    }
+}
+
+test "set_run_state_stores_on_claude_and_surfaces_in_session_infos" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        assert m.make("amber-1-1-0-c", rig.dir(), .Claude)
+        assert report(m, "amber-1-1-0-c", "claude-retrying")
+        assert infos_of(m)[0].run_state == .Some("claude-retrying")
+        m.close()
+        rig.finish()
+    }
+}
+
+test "set_run_state_rejects_shell_unknown_and_bad_state" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys } {
+        let rig: Rig = Rig.start()
+        let m: SessionManager = rig.quiet()
+        assert m.make("amber-1-1-0-s", "/tmp", .Shell)
+        assert m.make("amber-1-1-1-c", rig.dir(), .Claude)
+        assert !report(m, "amber-1-1-0-s", "claude")
+        assert !report(m, "nope", "claude")
+        assert !report(m, "amber-1-1-1-c", "bogus")
+        m.close()
+        rig.finish()
+    }
+}

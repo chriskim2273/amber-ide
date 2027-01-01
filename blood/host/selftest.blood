@@ -50,7 +50,7 @@ fn trap_now(kind: u64, x: u64) -> u64 {
     }
 }
 
-fn run_probe(move probe: Probe, scope: Scope) -> u32 needs { std.sys.Stdio, std.sys.Fs, std.sys.Threads, std.sys.Clock, Native } {
+fn run_probe(move probe: Probe, scope: Scope) -> u32 needs { std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.Threads, std.sys.Clock, Native } {
     match move probe {
         Probe.Trap { kind, words } => {
             open_one(scope)
@@ -85,7 +85,7 @@ fn run_probe(move probe: Probe, scope: Scope) -> u32 needs { std.sys.Stdio, std.
     }
 }
 
-fn run_one(name: str, move probe: Probe) -> Outcome needs { std.sys.Threads, std.sys.Stdio, Native } {
+fn run_one(name: str, move probe: Probe) -> Outcome needs { std.os.Libc, std.sys.Fs, std.sys.Threads, std.sys.Stdio, Native } {
     try {
         join(spawn(name, Work.Probe { probe: move probe }, [])?)
     } catch {
@@ -160,7 +160,7 @@ fn print_state(label: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
 
 /// `n` workers one after the other; `kind` 0 cycles through all four traps.
 /// Answers how many did not trap with the expected code.
-fn trap_row(n: u64, kind: u64, words: u64) -> u64 needs { std.sys.Threads, std.sys.Stdio, Native } {
+fn trap_row(n: u64, kind: u64, words: u64) -> u64 needs { std.os.Libc, std.sys.Fs, std.sys.Threads, std.sys.Stdio, Native } {
     let wrong: u64 = 0u64
     for i in 0..n {
         let k: u64 = if kind == 0u64 { 1u64 + i % 4u64 } else { kind }
@@ -184,7 +184,7 @@ fn trap_row(n: u64, kind: u64, words: u64) -> u64 needs { std.sys.Threads, std.s
 }
 
 /// `n` workers alive at once, every second one trapping, reaped as they end.
-fn crowd(n: u64) needs { std.sys.Threads, std.sys.Stdio, std.sys.Clock, Native } {
+fn crowd(n: u64) needs { std.os.Libc, std.sys.Fs, std.sys.Threads, std.sys.Stdio, std.sys.Clock, Native } {
     let workers: Vec<Worker> = []
     for i in 0..n {
         let probe: Probe = if i % 2u64 == 0u64 {
@@ -212,6 +212,19 @@ fn crowd(n: u64) needs { std.sys.Threads, std.sys.Stdio, std.sys.Clock, Native }
     std.sys.Stdio.eprintln("crowd trapped=$trapped done=$done")
 }
 
+/// Fills the runtime's table of boxes, then gives `free` of them back.
+fn fill_boxes(free: u64) -> Vec<u64> {
+    let held: Vec<u64> = []
+    while (std.hot.try_box_new_shared(0u64)) is .Ok(id) {
+        held.push(id)
+    }
+    for _n in 0..free {
+        let id: u64 = held.pop() catch { NotFound {} => break }
+        let _ = std.hot.try_box_into_inner<u64>(id)
+    }
+    held
+}
+
 fn number(args: Vec<std.bytes.Bytes>, i: u64) -> u64 {
     if i >= args.len() {
         return 0u64
@@ -235,7 +248,7 @@ fn word(args: Vec<std.bytes.Bytes>, i: u64) -> str {
     }
 }
 
-fn selftest(args: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Threads, std.sys.Stdio, std.sys.Fs, std.sys.Clock, Native } {
+fn selftest(args: Vec<std.bytes.Bytes>) -> u8 needs { std.os.Libc, std.sys.Threads, std.sys.Stdio, std.sys.Fs, std.sys.Clock, Native } {
     let what: str = word(args, 0u64)
     if what == "args" {
         // Each remaining argument as hex, one per line.
@@ -289,7 +302,9 @@ fn selftest(args: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Threads, std.sys.S
         let scope: Scope = Scope.open([])
         match std.sys.Thread.spawn(1u64, { move x => trap_now(1u64, x) }) {
             .Ok(thread) => {
-                let raw: Worker = Worker { name: "raw", thread: keep(move thread), scope }
+                let handle: u64 = new_handle() ?? 0u64
+                keep(handle, move thread)
+                let raw: Worker = Worker { name: "raw", thread: handle, scope }
                 for i in 0..2000u64 {
                     if finished(raw) {
                         break
@@ -351,6 +366,22 @@ fn selftest(args: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Threads, std.sys.S
             std.sys.Stdio.eprintln("ended ${ended.name}")
         }
         0u8
+    } else if what == "full" {
+        // A full table of boxes must refuse the one thread, not end the
+        // program: a client that asks for enough threads would take every
+        // session with it. It fills the process's table, so it runs here.
+        for free in 0u64..4u64 {
+            let held: Vec<u64> = fill_boxes(free)
+            let started: Result<Worker, amber.Error> = try spawn("echo", Work.Probe { probe: Probe.Echo { value: 7u32 } }, [])
+            for id in held {
+                let _ = std.hot.try_box_into_inner<u64>(id)
+            }
+            match move started {
+                .Ok(worker) => std.sys.Stdio.eprintln("full free=$free ${outcome_text(join(move worker))}"),
+                .Err(e) => std.sys.Stdio.eprintln("full free=$free ${e.message}"),
+            }
+        }
+        0u8
     } else if what == "lock" {
         let lock: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(1u64)
         abort_if_poisoned(lock, "healthy")
@@ -375,7 +406,7 @@ fn selftest(args: Vec<std.bytes.Bytes>) -> u8 needs { std.sys.Threads, std.sys.S
 
 @export("amber_selftest")
 pub fn amber_selftest(args: [u8]) -> i32 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         provide { std.sys.Threads.Live, Native } {
             1i32 + selftest(split_args(args)).to_i32()
         }

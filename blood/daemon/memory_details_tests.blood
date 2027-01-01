@@ -1,0 +1,279 @@
+namespace amber.memory_details
+
+fn key(name: str, slot: u32, incarnation: u64) -> ObservationKey {
+    ObservationKey { name: name.clone(), slot, incarnation, pid: .Some(100u32), pid_start_time: .Some(42u64) }
+}
+
+fn sample_of(names: [str], values: [u64], current_kib: Option<u64>) -> amber.cgroup.SessionMemorySample {
+    let stat: Map<str, u64> = Map.new()
+    for i in 0..names.len {
+        stat.insert(names[i].clone(), values[i])
+    }
+    amber.cgroup.SessionMemorySample { current_kib, stat: move stat }
+}
+
+/// All four counters, each of `anon`/`file`/`kernel` being `bytes`.
+fn even_row(k: ObservationKey, bytes: u64, current_kib: u64) -> amber.proto.MemoryDetail {
+    detail_from_cgroup_sample(k, sample_of(["anon", "file", "kernel", "swap"], [bytes, bytes, bytes, 0u64], .Some(current_kib)))
+}
+
+test "partial_sample_never_zeroes_missing_values" {
+    // swap absent (inaccessible counter): stays None, row partial — a missing
+    // counter must never read as a measured zero.
+    let row = detail_from_cgroup_sample(
+        key("s", 1, 7),
+        sample_of(["anon", "file", "kernel"], [1048576u64, 2097152u64, 524288u64], .Some(4096u64)),
+    )
+    assert row.charged_kib == .Some(4096u64)
+    assert row.anon_kib == .Some(1024u64)
+    assert row.file_kib == .Some(2048u64)
+    assert row.kernel_kib == .Some(512u64)
+    assert row.swap_kib == .None
+    assert row.partial
+    assert row.source == amber.proto.MEMORY_SOURCE_CGROUP2
+
+    // A present zero is a measurement: Some(0), not partial for swap.
+    let full = detail_from_cgroup_sample(
+        key("s", 1, 7),
+        sample_of(["anon", "file", "kernel", "swap"], [0u64, 0u64, 0u64, 0u64], .Some(0u64)),
+    )
+    assert full.swap_kib == .Some(0u64)
+    assert !full.partial
+}
+
+test "reused_slot_discards_old_sample" {
+    // Same name + slot, new incarnation (slot reused by a new session): the old
+    // observation must not validate against the live one.
+    let old = key("amber-1-1-0-a", 3, 100)
+    let reused = key("amber-1-1-0-a", 3, 101)
+    assert !same_observation(old, reused)
+    assert same_observation(old, old)
+    // Same incarnation but the pid was recycled (different start time).
+    let recycled = copy_key(old)
+    recycled.pid_start_time = .Some(43u64)
+    assert !same_observation(old, recycled)
+    // And a different slot under the same name never matches either.
+    let other_slot = copy_key(old)
+    other_slot.slot = 4
+    assert !same_observation(old, other_slot)
+}
+
+test "aggregate_without_double_counting" {
+    // Two cgroup rows plus a duplicate of the first row, plus one RSS-fallback
+    // row. Charged total = 3000 + 2000 + 500 — the duplicate contributes nothing.
+    let r1 = even_row(key("a", 1, 10), 1048576, 3000)
+    let r2 = even_row(key("b", 2, 20), 1048576, 2000)
+    let fallback = detail_from_rss(key("c", 3, 30), .Some(500u64))
+    let dup = even_row(key("a", 1, 10), 1048576, 3000)
+    r1.rss_kib = .Some(9999u64) // even a both-carrying row charges once
+    let report = assemble_report([move r1, move r2, move fallback, move dup], 3, 123, false)
+    assert report.sessions.len() == 3
+    assert report.charged_kib == .Some(5500u64)
+    assert report.anon_kib == .Some(2048u64)
+    assert report.swap_kib == .Some(0u64)
+    assert report.rss_kib == .Some(10499u64)
+    assert report.source == amber.proto.MEMORY_SOURCE_CGROUP2
+    assert report.partial // "mixed sources + fallback row are partial"
+    assert report.sampled_at_ms == 123
+}
+
+test "aggregate_empty_and_rss_only_reports" {
+    let empty = assemble_report([], 0, 0, false)
+    assert empty.source == amber.proto.MEMORY_SOURCE_UNAVAILABLE
+    assert empty.charged_kib == .None
+    assert !empty.partial
+
+    let rss_only = assemble_report([detail_from_rss(key("a", 1, 1), .Some(64u64))], 1, 0, false)
+    assert rss_only.source == amber.proto.MEMORY_SOURCE_PROCESS_TREE_RSS
+    assert rss_only.charged_kib == .Some(64u64)
+    assert rss_only.anon_kib == .None
+    assert rss_only.partial
+}
+
+fn fake_entry(pid: u32, ppid: u32) -> amber.procinfo.ProcEntry {
+    amber.procinfo.ProcEntry { pid, ppid, comm: "", rss_kb: 0 }
+}
+
+/// 100 -> {101 -> 103, 102}: a four-process subtree.
+fn fake_tree() -> Vec<amber.procinfo.ProcEntry> {
+    [fake_entry(100, 1), fake_entry(101, 100), fake_entry(102, 100), fake_entry(103, 101)]
+}
+
+fn fake_rss(pid: u32) -> Option<u64> {
+    if pid >= 100 && pid <= 103 { .Some((pid - 99).to_u64() * 10) } else { .None }
+}
+
+fn far_deadline() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() + 10_000_000_000
+}
+
+test "bounded_subtree_rss_sums_a_complete_walk_within_budget" {
+    provide { std.sys.Host } {
+        let table = fake_tree()
+        let index = amber.procinfo.ProcessIndex.new(table.view_of())
+        let remaining = MAX_INSPECTED_PROCS
+        let outcome = bounded_subtree_rss(index, 100, mut remaining, far_deadline(), { p => fake_rss(p) })
+        assert outcome.rss_kib == .Some(100u64)
+        assert outcome.complete
+        assert remaining == MAX_INSPECTED_PROCS - 4
+    }
+}
+
+test "bounded_subtree_rss_truncation_is_unknown_not_a_partial_sum" {
+    provide { std.sys.Host } {
+        let table = fake_tree()
+        let index = amber.procinfo.ProcessIndex.new(table.view_of())
+        // Budget exhausted before the first read: no RSS read may happen.
+        let calls: u64 = 0
+        let remaining: u64 = 0
+        let outcome = bounded_subtree_rss(index, 100, mut remaining, far_deadline(), { p =>
+            calls += 1
+            fake_rss(p)
+        })
+        assert outcome.rss_kib == .None
+        assert !outcome.complete
+        assert calls == 0
+        // Budget for two of four processes: still unknown, never a truncated
+        // sum presented as the subtree total.
+        let two: u64 = 2
+        let outcome = bounded_subtree_rss(index, 100, mut two, far_deadline(), { p => fake_rss(p) })
+        assert outcome.rss_kib == .None
+        assert !outcome.complete
+        assert two == 0
+    }
+}
+
+test "bounded_subtree_rss_missing_or_unreadable_is_unknown" {
+    provide { std.sys.Host } {
+        let table = fake_tree()
+        let index = amber.procinfo.ProcessIndex.new(table.view_of())
+        // Missing root (process gone between snapshot and walk): unknown, and
+        // no inspection budget is spent.
+        let remaining = MAX_INSPECTED_PROCS
+        let outcome = bounded_subtree_rss(index, 999, mut remaining, far_deadline(), { p => fake_rss(p) })
+        assert outcome.rss_kib == .None
+        assert !outcome.complete
+        assert remaining == MAX_INSPECTED_PROCS
+        // One unreadable descendant poisons the total: unknown, not a sum that
+        // silently omits the unreadable process.
+        let outcome = bounded_subtree_rss(index, 100, mut remaining, far_deadline(), { p =>
+            if p == 102 { .None } else { fake_rss(p) }
+        })
+        assert outcome.rss_kib == .None
+        assert !outcome.complete
+        // Deadline already passed: unknown before any read.
+        let fresh = MAX_INSPECTED_PROCS
+        let now = std.sys.Clock.now()
+        let outcome = bounded_subtree_rss(index, 100, mut fresh, now, { p => fake_rss(p) })
+        assert outcome.rss_kib == .None
+        assert !outcome.complete
+        assert fresh == MAX_INSPECTED_PROCS
+    }
+}
+
+fn full_cgroup_row(k: ObservationKey, charged_kib: u64) -> amber.proto.MemoryDetail {
+    detail_from_cgroup_sample(k, sample_of(["anon", "file", "kernel", "swap"], [1048576u64, 0u64, 0u64, 0u64], .Some(charged_kib)))
+}
+
+fn cached_fixture() -> CachedReport {
+    CachedReport {
+        owner: "",
+        at_ns: 0,
+        sampled_at_ms: 555,
+        rows: [
+            Row { key: key("a", 1, 10), row: full_cgroup_row(key("a", 1, 10), 3000) },
+            Row { key: key("b", 2, 20), row: full_cgroup_row(key("b", 2, 20), 2000) },
+        ],
+    }
+}
+
+fn row_named(report: amber.proto.MemoryDetailsReport, name: str) -> u64 {
+    for i in 0..report.sessions.len() {
+        if report.sessions[i].name == name {
+            return i
+        }
+    }
+    assert false // "no row named $name"
+    0
+}
+
+test "cache_hit_keeps_current_rows_and_preserves_age" {
+    let cached = cached_fixture()
+    let live: Vec<ObservationKey> = [key("a", 1, 10), key("b", 2, 20)]
+    let report = revalidated_report(cached, live.view_of(), { _k => true })
+    assert report.sampled_at_ms == 555
+    assert report.sessions_total == 2
+    assert report.sessions.len() == 2
+    assert report.charged_kib == .Some(5000u64)
+    assert !report.partial
+}
+
+test "cache_hit_drops_killed_session_and_recomputes_totals" {
+    let cached = cached_fixture()
+    let live: Vec<ObservationKey> = [key("a", 1, 10)]
+    let report = revalidated_report(cached, live.view_of(), { _k => true })
+    assert report.sampled_at_ms == 555
+    assert report.sessions_total == 1
+    assert report.sessions.len() == 1
+    assert report.sessions[0].name == "a"
+    assert report.charged_kib == .Some(3000u64)
+    assert report.partial // "a dropped row makes the sample partial"
+}
+
+test "cache_hit_changed_incarnation_same_name_is_unknown_not_stale" {
+    let cached = cached_fixture()
+    // Same name/slot/pid, new incarnation: the slot was recreated.
+    let live: Vec<ObservationKey> = [key("a", 1, 11), key("b", 2, 20)]
+    let report = revalidated_report(cached, live.view_of(), { _k => true })
+    let at = row_named(report, "a")
+    assert report.sessions[at].incarnation == .Some(amber.proto.Epoch { value: 11 })
+    assert report.sessions[at].charged_kib == .None // "never the dead incarnation's charge"
+    assert report.sessions[at].source == amber.proto.MEMORY_SOURCE_UNAVAILABLE
+    assert report.sessions[at].partial
+    assert report.charged_kib == .Some(2000u64) // "only the surviving row totals"
+    assert report.sampled_at_ms == 555
+    assert report.partial
+}
+
+test "cache_hit_renamed_and_recycled_pid_are_unknown" {
+    let cached = cached_fixture()
+    // Rename: identical incarnation/slot/pid, new name.
+    let live: Vec<ObservationKey> = [key("a-renamed", 1, 10), key("b", 2, 20)]
+    let report = revalidated_report(cached, live.view_of(), { _k => true })
+    for i in 0..report.sessions.len() {
+        assert report.sessions[i].name != "a"
+    }
+    let at = row_named(report, "a-renamed")
+    assert report.sessions[at].charged_kib == .None
+    assert report.sessions[at].source == amber.proto.MEMORY_SOURCE_UNAVAILABLE
+    // PID reuse: same name/incarnation, different start identity.
+    let recycled = key("a", 1, 10)
+    recycled.pid_start_time = .Some(43u64)
+    let live: Vec<ObservationKey> = [move recycled, key("b", 2, 20)]
+    let report = revalidated_report(cached, live.view_of(), { _k => true })
+    let at = row_named(report, "a")
+    assert report.sessions[at].charged_kib == .None
+    assert report.sessions[at].source == amber.proto.MEMORY_SOURCE_UNAVAILABLE
+    assert report.charged_kib == .Some(2000u64)
+}
+
+test "cache_hit_new_session_and_stale_identity_are_unavailable" {
+    let cached = cached_fixture()
+    // A session created after the sample: unknown, totals unchanged.
+    let live: Vec<ObservationKey> = [key("a", 1, 10), key("b", 2, 20), key("c", 3, 30)]
+    let report = revalidated_report(cached, live.view_of(), { _k => true })
+    assert report.sessions_total == 3
+    assert report.charged_kib == .Some(5000u64)
+    assert report.partial
+    let at = row_named(report, "c")
+    assert report.sessions[at].source == amber.proto.MEMORY_SOURCE_UNAVAILABLE
+    assert report.sessions[at].charged_kib == .None
+    // Live in the snapshot but no longer current (killed mid-request): its
+    // cached numbers must not be served.
+    let live: Vec<ObservationKey> = [key("a", 1, 10), key("b", 2, 20)]
+    let report = revalidated_report(cached, live.view_of(), { k => k.name != "a" })
+    let at = row_named(report, "a")
+    assert report.sessions[at].charged_kib == .None
+    assert report.charged_kib == .Some(2000u64)
+    assert report.partial
+}

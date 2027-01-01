@@ -1,0 +1,329 @@
+/// Shared setup of the manager tests: a private state directory, one pty thread
+/// and stand-in shells. Nothing here reaches the user's amber.
+namespace amber.manager
+
+pub linear struct Rig {
+    dir: str
+    host: Vec<amber.pty.PtyHost>
+    worker: Vec<amber.host.Worker>
+}
+
+pub fn Rig.start() -> Rig needs { std.sys.Env, std.sys.Fs, std.sys.Threads, std.sys.Poll, std.os.Libc, amber.host.Native } {
+    let made: Result<std.r#test.TempDir, std.sys.IoError> = try std.r#test.TempDir.with_prefix("amber-mgr")
+    let dir: str = match move made {
+        .Ok(temp) => std.r#test.TempDir.keep(move temp),
+        .Err(_) => "",
+    }
+    assert !dir.is_empty()
+    let hosts: Vec<amber.pty.PtyHost> = Vec.new_linear()
+    let workers: Vec<amber.host.Worker> = Vec.new_linear()
+    let started: std.sync.Channel<amber.crew.Started> = std.sync.Channel.unbounded()
+    let sink: std.sync.Sink<amber.crew.Started> = started.sink()
+    let begun: Result<amber.pty.PtyHost, amber.Error> = try amber.pty.PtyHost.start(sink)
+    match move begun {
+        .Ok(host) => hosts.push_linear(move host),
+        .Err(_) => {}
+    }
+    loop {
+        match started.try_recv() {
+            .Ok(s) => {
+                let amber.crew.Started { worker, on_trap } = move s
+                let _ = on_trap
+                workers.push_linear(move worker)
+            }
+            .Err(_) => break,
+        }
+    }
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move started)
+    assert hosts.len_linear() == 1 && workers.len_linear() == 1
+    Rig { dir: dir, host: hosts, worker: workers }
+}
+
+pub fn Rig.dir(r: Rig) -> str {
+    r.dir.clone()
+}
+
+pub fn Rig.path(r: Rig, name: str) -> str {
+    std.path.join(r.dir.clone(), name)
+}
+
+/// A manager on `root` that spawns on this rig's pty thread.
+pub fn Rig.attach(r: Rig, move m: SessionManager) -> SessionManager {
+    m.with_pty_host(r.host[0].share())
+}
+
+/// A manager over the rig's own directory, running `body` as every shell.
+pub fn Rig.manager(r: Rig, body: str) -> SessionManager needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    r.manager_at(r.dir, r.script("shell.sh", body))
+}
+
+pub fn Rig.manager_at(r: Rig, root: str, shell: str) -> SessionManager needs { std.sys.Fs, std.sys.Clock } {
+    r.attach(open_manager(root)).with_test_shell(shell)
+}
+
+/// A manager whose shells are a quiet stand-in.
+pub fn Rig.quiet(r: Rig) -> SessionManager needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    r.manager("printf 'READY\\n'\nsleep 60")
+}
+
+pub fn Rig.script(r: Rig, name: str, body: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    write_script(r.path(name), body)
+}
+
+/// Stop the pty thread, which kills what is left, and remove the directory.
+pub fn Rig.finish(move r: Rig) needs { std.sys.Fs, amber.host.Native } {
+    let Rig { dir, host, worker } = move r
+    host.drain_with { move h => h.release() }
+    worker.drain_with { move w =>
+        let outcome: amber.host.Outcome = amber.host.join(move w)
+        assert outcome is .Done { status: 0 }
+    }
+    let _ = try std.sys.Fs.remove_tree(dir)
+}
+
+pub fn open_manager(root: str) -> SessionManager needs { std.sys.Fs, std.sys.Clock } {
+    let made: Result<SessionManager, amber.Error> = try SessionManager.new(root)
+    match move made {
+        .Ok(m) => move m,
+        .Err(error) => {
+            // A trap is the only way out: there is no manager to hand back.
+            assert false
+        }
+    }
+}
+
+pub fn write_script(path: str, body: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let text: str = "#!/bin/sh\n"
+    text.push(body)
+    text.push("\n")
+    let wrote: Result<(), std.sys.IoError> = try amber.platform.write_file(path, std.bytes.of_str(text))
+    assert wrote is .Ok(_)
+    let command = std.sys.command("chmod")
+    command.args = ["755", path.clone()]
+    let mode: Option<std.sys.Output> = try std.sys.Process.run(command)
+    assert mode.is_some()
+    path.clone()
+}
+
+pub fn make_dir(path: str) needs { std.sys.Fs } {
+    let made: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(path)
+    assert made is .Ok(_)
+}
+
+pub fn file_text(path: str) -> str needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    read ?? ""
+}
+
+pub fn write_text_file(path: str, body: str) needs { std.sys.Fs } {
+    let wrote: Result<(), std.sys.IoError> = try amber.platform.write_file(path, std.bytes.of_str(body))
+    assert wrote is .Ok(_)
+}
+
+pub fn holds_bytes(all: [u8], needle: [u8]) -> bool {
+    if needle.len() > all.len() {
+        return false
+    }
+    for i in 0..all.len() - needle.len() + 1 {
+        if all[i..i + needle.len()] == needle {
+            return true
+        }
+    }
+    false
+}
+
+pub fn scrollback_of(s: std.sync.Shared<amber.pty.PtySession>) -> Vec<u8> {
+    std.sync.Shared.with(s, { p => p.scrollback() })
+}
+
+/// Wait at most 5 s for `needle` in the history.
+pub fn wait_for_output(s: std.sync.Shared<amber.pty.PtySession>, needle: str) needs { std.sys.Clock } {
+    let waited = std.time.Timer.start()
+    while !holds_bytes(scrollback_of(s).view_of(), std.bytes.of_str(needle).view_of()) {
+        assert waited.elapsed_ns() < 5_000_000_000u64
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+/// The history of the live pane `name`, once `needle` is in it.
+pub fn SessionManager.await_output(m: SessionManager, name: str, needle: str) needs { std.sys.Clock, std.os.Libc } {
+    match move m.session(name) {
+        .Some(session) => {
+            wait_for_output(session, needle)
+            amber.pty.PtySession.release(move session)
+        }
+        .None => assert false,
+    }
+}
+
+/// Run `body` on the live pane `name`.
+pub fn SessionManager.on_pane<T>(m: SessionManager, name: str, body: |amber.pty.PtySession| -> T) -> T needs { std.os.Libc } {
+    match move m.session(name) {
+        .Some(session) => {
+            let out: T = std.sync.Shared.with(session, { p => body(p) })
+            amber.pty.PtySession.release(move session)
+            out
+        }
+        .None => {
+            assert false
+        }
+    }
+}
+
+/// `create`, releasing the handle.
+pub fn SessionManager.make(m: SessionManager, name: str, cwd: str, kind: amber.state.SessionKind) -> bool needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, amber.host.Native, amber.cgroup.Sys } {
+    let made: Result<std.sync.Shared<amber.pty.PtySession>, amber.Error> = try m.create(name, cwd, kind)
+    match move made {
+        .Ok(session) => {
+            amber.pty.PtySession.release(move session)
+            true
+        }
+        .Err(error) => false,
+    }
+}
+
+pub fn stored_meta(name: str, cwd: str, kind: amber.state.SessionKind, title: Option<str>) -> amber.state.SessionMeta {
+    amber.state.SessionMeta {
+        name: name.clone(),
+        cwd: cwd.clone(),
+        kind,
+        updated: 1,
+        title: title.clone(),
+        resume_as_claude: false,
+        resume_as_muse: false,
+        resume_as_codex: false,
+        run_state: .None,
+        slot: 4,
+        protected: false,
+        memory_limit_mb: .None,
+    }
+}
+
+pub fn SessionManager.put_meta(m: SessionManager, meta: amber.state.SessionMeta) needs { std.sys.Fs, std.sys.Process } {
+    let wrote: Result<(), amber.Error> = try m.store.write_session(meta)
+    assert wrote is .Ok(_)
+}
+
+pub fn SessionManager.meta_named(m: SessionManager, name: str) -> amber.state.SessionMeta needs { std.sys.Fs } {
+    let read: Result<Option<amber.state.SessionMeta>, amber.Error> = try m.store.read_session(name)
+    match read {
+        .Ok(found) => match found {
+            .Some(meta) => meta.clone(),
+            .None => { assert false }
+        },
+        .Err(_) => { assert false }
+    }
+}
+
+pub fn SessionManager.record_of(m: SessionManager, name: str) -> Option<amber.state.ClaudeMeta> needs { std.sys.Fs } {
+    let read: Result<Option<amber.state.ClaudeMeta>, amber.Error> = try m.store.read_claude(name)
+    match read {
+        .Ok(found) => match found {
+            .Some(c) => .Some(c.clone()),
+            .None => .None,
+        },
+        .Err(_) => { assert false }
+    }
+}
+
+pub fn SessionManager.put_record(m: SessionManager, name: str, record: amber.state.ClaudeMeta) needs { std.sys.Fs, std.sys.Process } {
+    let wrote: Result<(), amber.Error> = try m.store.write_claude(name, record)
+    assert wrote is .Ok(_)
+}
+
+pub fn SessionManager.record_resume_id(m: SessionManager, name: str, cwd: str) needs { std.sys.Fs, std.sys.Process } {
+    m.put_record(name, amber.state.ClaudeMeta {
+        session_id: "resume-$name",
+        cwd: cwd.clone(),
+        updated: 1,
+        session_file: .None,
+        agent_kind: .None,
+    })
+}
+
+/// Stands in for `amber run`. `start` runs first, for its child processes.
+pub fn Rig.fake_supervisor(r: Rig, m: SessionManager, name: str, slot: u32, start: str) needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, amber.host.Native } {
+    r.fake_supervisor_keeping(m, name, slot, start, 4096)
+}
+
+/// `fake_supervisor` with a chosen amount of history.
+pub fn Rig.fake_supervisor_keeping(r: Rig, m: SessionManager, name: str, slot: u32, start: str, cap: u64) needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, amber.host.Native } {
+    let script: str = "trap 'printf RESUME_SIGNAL\\n' USR2; trap 'printf SUSPEND_SIGNAL\\n' USR1; "
+    script.push(start)
+    script.push(" printf 'READY\\n'; while :; do if IFS= read -r line; then printf 'INPUT:%s\\n' \"$$line\"; else sleep 0.05; fi; done")
+    let spec = amber.pty.SpawnSpec { program: "/bin/sh", args: ["-c", script], env: [], cwd: .None }
+    let spawned: Result<std.sync.Shared<amber.pty.PtySession>, amber.Error> = try amber.pty.PtySession.spawn(r.host[0], move spec, 24, 80, cap)
+    match move spawned {
+        .Ok(session) => {
+            wait_for_output(session, "READY")
+            let meta: amber.state.SessionMeta = stored_meta(name, "/tmp", .Claude, .None)
+            meta.slot = slot
+            m.put_meta(meta)
+            std.sync.Shared.with(session, { p => p.set_run_state(.Some("claude")) })
+            m.insert(name, move session)
+        }
+        .Err(_) => assert false,
+    }
+}
+
+pub fn Rig.fake_agent(r: Rig, m: SessionManager, name: str) needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, amber.host.Native } {
+    r.fake_supervisor(m, name, 1, "")
+}
+
+/// Run `body` while nobody can use the session table.
+pub fn SessionManager.while_sessions_are_locked(m: SessionManager, body: || -> ()) {
+    m.sessions.with { mut _table => body() }
+}
+
+/// Wait at most `limit_ms` for the child of `name` to be gone.
+pub fn SessionManager.await_dead(m: SessionManager, name: str, limit_ms: u64) needs { std.sys.Clock, std.os.Libc } {
+    let waited = std.time.Timer.start()
+    while m.on_pane(name, { p => p.is_alive() }) {
+        assert waited.elapsed_ns() < limit_ms * 1_000_000
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+/// Wait at most 5 s for the child of `name` to be in `dir`.
+pub fn SessionManager.await_cwd(m: SessionManager, name: str, dir: str) needs { std.sys.Clock, std.os.Libc, std.sys.Fs } {
+    let waited = std.time.Timer.start()
+    while m.on_pane(name, { p => p.live_cwd() }) != .Some(dir.clone()) {
+        assert waited.elapsed_ns() < 5_000_000_000u64
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+/// Wait until nothing has been written to `name` for `quiet_ms` (20 s limit).
+pub fn SessionManager.await_quiet(m: SessionManager, name: str, quiet_ms: u64) needs { std.sys.Clock, std.os.Libc } {
+    m.await_output(name, "READY")
+    let waited = std.time.Timer.start()
+    let last: u64 = m.on_pane(name, { p => p.scrollback_written() })
+    loop {
+        std.sys.Clock.sleep(std.time.millis(quiet_ms.to_i64()))
+        let now: u64 = m.on_pane(name, { p => p.scrollback_written() })
+        if now == last {
+            break
+        }
+        last = now
+        assert waited.elapsed_ns() < 20_000_000_000u64
+    }
+}
+
+pub fn SessionManager.send(m: SessionManager, name: str, text: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Stdio, std.sys.Random, amber.cgroup.Sys } {
+    let sent: Result<(), amber.Error> = try m.write(name, std.bytes.of_str(text).view_of())
+    sent is .Ok(_)
+}
+
+/// The journal a rename leaves when it stops halfway. `source` is the old name's
+/// metadata.
+pub fn write_rename_journal(root: str, from: str, to: str, source: amber.state.SessionMeta) needs { std.sys.Fs } {
+    let old: amber.state.SessionMeta = source.clone()
+    old.name = from.clone()
+    write_text_file(std.path.join(root, "rename.json"), "{\"from\":\"$from\",\"to\":\"$to\",\"source\":${std.json.encode(old)}}")
+}
+
+pub fn SessionManager.record_exists(m: SessionManager, name: str) -> bool needs { std.sys.Fs } {
+    let read: Result<Option<amber.state.SessionMeta>, amber.Error> = try m.store.read_session(name)
+    read is .Ok(.Some(_))
+}

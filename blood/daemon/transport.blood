@@ -1,0 +1,108 @@
+/// The local byte-stream transport: Unix domain sockets. The rules for reading
+/// and writing an accepted socket are in conn_io.blood.
+///
+/// The named-pipe transport for Windows is not ported; only its pure retry
+/// rules are, because their tests run on every system in the Rust build.
+namespace amber.transport
+
+pub fn bind(path: str) -> std.os.Fd needs { std.sys.Unix } fails { std.sys.IoError } {
+    // The kernel's largest backlog, as Rust asks for: clients queue here while
+    // the sessions are restored.
+    std.sys.Unix.listen(path, 2147483647i32)?
+}
+
+pub fn accept(listener: std.os.Fd) -> std.os.Fd needs { std.sys.Unix } fails { std.sys.IoError } {
+    std.sys.Unix.accept(listener)?
+}
+
+pub fn connect(path: str) -> std.os.Fd needs { std.sys.Unix } fails { std.sys.IoError } {
+    std.sys.Unix.connect(path)?
+}
+
+const CONNECT_WAIT_SLICE_MS: u64 = 50
+
+@derive(Copy)
+pub enum ConnectAttempt {
+    Connected { value: u64 }
+    Busy
+}
+
+@derive(Copy)
+pub enum WaitOutcome {
+    Ready
+    TimedOut
+}
+
+@derive(Copy, Eq)
+pub enum RetryFailure {
+    TimedOut
+    WouldBlock
+    Failed
+}
+
+/// Apply Microsoft's `CreateFileW`, `ERROR_PIPE_BUSY`, `WaitNamedPipeW` client
+/// sequence with a busy-wait deadline. Fifty-millisecond waits retry
+/// availability races without an uninterruptible wait. After the first attempt
+/// the deadline is checked before every further connect, so no retry starts
+/// once the budget is used up. Times are in milliseconds.
+pub fn retry_busy_connect(
+    timeout_ms: u64,
+    now: || -> u64 from { now },
+    connect_once: || -> ConnectAttempt from { connect_once },
+    wait_once: |u64| -> WaitOutcome from { wait_once },
+) -> u64 fails { RetryFailure } {
+    let deadline: u64 = now().saturating_add(timeout_ms)
+    let first_attempt: bool = true
+    loop {
+        if !first_attempt && now() >= deadline {
+            fail .TimedOut
+        }
+        first_attempt = false
+        match connect_once() {
+            .Connected { value } => return value,
+            .Busy => {
+                let remaining: u64 = deadline.saturating_sub(now())
+                if remaining == 0 {
+                    fail .TimedOut
+                }
+                let _ = wait_once(std.num.min(remaining, CONNECT_WAIT_SLICE_MS))
+            }
+        }
+    }
+}
+
+/// Reads with `read_once` until it no longer would block, for at most
+/// `timeout_ms`.
+pub fn retry_nonblocking_read(
+    timeout_ms: u64,
+    now: || -> u64 from { now },
+    sleep: |u64| -> () from { sleep },
+    read_once: || -> Result<u64, RetryFailure> from { read_once },
+) -> u64 fails { RetryFailure } {
+    let deadline: u64 = now().saturating_add(timeout_ms)
+    loop {
+        match read_once() {
+            .Ok(n) => return n,
+            .Err(error) => {
+                if !(error == RetryFailure.WouldBlock) {
+                    fail error
+                }
+                let remaining: u64 = deadline.saturating_sub(now())
+                if remaining == 0 {
+                    fail .TimedOut
+                }
+                sleep(std.num.min(remaining, 1u64))
+            }
+        }
+    }
+}
+
+/// A non-blocking byte-mode pipe write may report success with nothing written.
+/// That is "would block"; a positive short write is passed on unchanged.
+pub fn classify_nonblocking_write(nonempty: bool, write_once: || -> u64 from { write_once }) -> u64 fails { RetryFailure } {
+    let written: u64 = write_once()
+    if written == 0 && nonempty {
+        fail .WouldBlock
+    }
+    written
+}

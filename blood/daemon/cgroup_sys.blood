@@ -1,0 +1,84 @@
+//! The four libc calls std does not have, and the error type of this module.
+namespace amber.cgroup
+
+/// Callers hold this next to `std.os.Libc`; tests and the program provide it.
+/// package.blood admits the four symbols.
+pub shareable extern service Sys {
+    fn setxattr(@ptr path: [u8], @ptr name: [u8], value: [u8], flags: i32) -> i32 fails { std.os.Errno } = "setxattr"
+    fn getxattr(@ptr path: [u8], @ptr name: [u8], mut value: [u8]) -> i64 fails { std.os.Errno } = "getxattr"
+    fn kill(pid: i32, sig: i32) -> i32 fails { std.os.Errno } = "kill"
+    fn chmod(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "chmod"
+}
+
+/// The `io::ErrorKind`s the callers tell apart.
+@derive(Eq, Copy)
+pub enum ErrorKind {
+    NotFound
+    AlreadyExists
+    InvalidInput
+    InvalidData
+    Unsupported
+    TimedOut
+    Other
+}
+
+pub struct Error {
+    pub kind: ErrorKind
+    pub message: str
+    /// The OS error number, 0 when this module made the error itself.
+    pub code: i32
+}
+
+impl std.Show for Error {
+    fn show(x: Error, mut out: str) {
+        out.push(x.message)
+    }
+}
+
+pub fn error_of(kind: ErrorKind, message: str) -> Error {
+    Error { kind, message: message.clone(), code: 0 }
+}
+
+/// The error Rust would report for `errno`. A cgroup that was just removed
+/// answers ENODEV to an open file, which means the same as ENOENT.
+pub fn os_error(code: i32) -> Error {
+    let kind: ErrorKind = match code {
+        2 | 19 => .NotFound,
+        17 => .AlreadyExists,
+        22 => .InvalidInput,
+        38 | 95 => .Unsupported,
+        110 => .TimedOut,
+        _ => .Other,
+    }
+    let text = std.os.Errno { code }.message()
+    Error { kind, message: "$text (os error $code)", code }
+}
+
+pub fn fs_error(e: std.sys.IoError) -> Error {
+    let code: i32 = match e.kind {
+        .NotFound => 2,
+        .NotPermitted => 1,
+        .Denied => 13,
+        .Exists => 17,
+        .NotDir => 20,
+        .IsDir => 21,
+        .Invalid => 22,
+        .NotEmpty => 39,
+        .BrokenPipe => 32,
+        .TimedOut => 110,
+        .WouldBlock => 11,
+        .UnexpectedEof => return error_of(.Other, "failed to fill whole buffer"),
+        .Other { code } => code,
+    }
+    os_error(code)
+}
+
+/// `path` with a final NUL, for the calls above.
+pub fn c_path(path: str) -> Vec<u8> fails { Error } {
+    let bytes = std.bytes.of_str(path)
+    if bytes.contains(0u8) {
+        fail error_of(.InvalidInput, "file name contained an unexpected NUL byte")
+    }
+    bytes.push(0u8)
+    bytes
+}

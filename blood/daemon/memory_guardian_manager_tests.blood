@@ -1,0 +1,265 @@
+namespace amber.memory_guardian
+
+/// A shell pane whose stored metadata says it is a Claude agent with a recorded
+/// conversation. Spawning an agent kind from a test would start `amber run`.
+fn race_agent(m: amber.manager.SessionManager, dir: str, name: str) needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, amber.host.Native, amber.cgroup.Sys } fails { amber.Error } {
+    let session = m.create(name, dir, amber.state.SessionKind.Shell)?
+    // Output counts as use: let the shell say all it will before anyone reads
+    // when the pane was last used.
+    amber.manager.wait_for_output(session, "READY")
+    std.sync.Shared.with(session, { s => s.set_run_state(.Some("claude")) })
+    amber.pty.PtySession.release(move session)
+    let store = amber.state.StateStore.new(dir)
+    let written: Result<(), amber.Error> = try record_agent(store, dir, name)
+    store.close()
+    if move written is .Err(error) {
+        fail error
+    }
+}
+
+fn record_agent(store: amber.state.StateStore, dir: str, name: str) needs { std.sys.Fs, std.sys.Process } fails { amber.Error } {
+    let .Some(meta) = store.read_session(name)? else { assert false }
+    meta.kind = amber.state.SessionKind.Claude
+    store.write_session(meta)?
+    store.write_claude(name, amber.state.ClaudeMeta {
+        session_id: "resume-id",
+        cwd: dir.clone(),
+        updated: 1,
+        session_file: .None,
+        agent_kind: .None,
+    })?
+}
+
+fn succeeded<T>(move result: Result<T, amber.Error>) {
+    assert result is .Ok(_)
+}
+
+fn session_of(manager: view std.sync.Shared<amber.manager.SessionManager>, name: str) -> std.sync.Shared<amber.pty.PtySession> {
+    let found: Option<std.sync.Shared<amber.pty.PtySession>> = std.sync.Shared.with(manager, { m => m.session(name) })
+    let .Some(session) = move found else { assert false }
+    move session
+}
+
+fn sizes_of(name: str) -> Map<str, u64> {
+    let sizes: Map<str, u64> = Map.new()
+    sizes.insert(name.clone(), 10)
+    sizes
+}
+
+fn origin_is_none(origin: amber.pty.SuspendOrigin) -> bool {
+    origin is .None
+}
+
+fn origin_is_manual(origin: amber.pty.SuspendOrigin) -> bool {
+    origin is .Manual
+}
+
+test "delayed_sampling_snapshot_and_signal_use_fresh_guardian_timestamps" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live } {
+        let rig = amber.manager.Rig.start()
+        let name = "timed-agent"
+        let manager = std.sync.Shared.new(rig.quiet())
+        succeeded(std.sync.Shared.with(manager, { m => try race_agent(m, rig.dir(), name) }))
+
+        let session = session_of(manager, name)
+        let base_ms: u64 = std.sync.Shared.with(session, { s => s.last_user_ms() })
+        let clock = std.sync.Atomic.new(base_ms)
+        let policy = new_policy()
+
+        let (started_at, first) = sample_host_pressure(
+            mut policy,
+            || {
+                // Simulate slow memory work before PSI is finally sampled.
+                clock.store(base_ms + 60_000, std.sync.Ordering.SeqCst)
+                .Some(cpu_sample())
+            },
+            || clock.load(std.sync.Ordering.SeqCst),
+        )
+        assert started_at == base_ms + 60_000
+        assert first == cpu_critical(false)
+
+        clock.store(base_ms + 179_999, std.sync.Ordering.SeqCst)
+        let (early_at, early) = sample_host_pressure(mut policy, || .Some(cpu_sample()), || clock.load(std.sync.Ordering.SeqCst))
+        assert early_at == base_ms + 179_999
+        assert early == cpu_critical(false)
+
+        clock.store(base_ms + 180_000, std.sync.Ordering.SeqCst)
+        let (ready_at, ready) = sample_host_pressure(mut policy, || .Some(cpu_sample()), || clock.load(std.sync.Ordering.SeqCst))
+        // Select through the manager so the bound candidate carries the live
+        // incarnation the final recheck will verify.
+        let live: Vec<amber.host_pressure.HostPressureCandidate> = std.sync.Shared.with(manager, { m => m.host_pressure_candidates(ready_at, sizes_of(name)) })
+        let action = host_step(ready_at, move ready, .None, live.view_of())
+        assert host_name(action) == name
+
+        // Snapshot latency (to +210 s) and the successful signal (+215 s) must
+        // not be backdated to the PSI sample at +180 s.
+        let applied: Result<Option<u64>, amber.Error> = try apply_host_action(
+            mut action,
+            || {
+                clock.store(base_ms + 210_000, std.sync.Ordering.SeqCst)
+                .Ok(())
+            },
+            |bound| std.sync.Shared.with(manager, { m =>
+                try m.suspend_for_pressure_with_clock(bound.name, [base_ms + 210_000, base_ms + 215_000])
+            }),
+        )
+        let .Ok(signaled) = move applied else { assert false }
+        let .Some(signaled_at) = signaled else { assert false }
+        assert std.sync.Shared.with(session, { s => s.memory_suspend_started_ms() }) == base_ms + 210_000
+        assert signaled_at == base_ms + 215_000
+        policy.record_parked(signaled_at)
+
+        let pending = std.sync.Shared.with(session, { s => s.memory_suspend_started_ms() })
+        let other = [host_candidate("other")]
+        assert !host_step(base_ms + 219_999, cpu_critical(true), .Some(pending), other[..]).blocked
+        assert host_step(base_ms + 220_000, cpu_critical(true), .Some(pending), other[..]).blocked
+
+        assert policy.step(base_ms + 224_999, .Some(cpu_sample())) == cpu_critical(false)
+        assert policy.step(base_ms + 225_000, .Some(cpu_sample())) == cpu_critical(true)
+        amber.pty.PtySession.release(move session)
+
+        succeeded(std.sync.Shared.with(manager, { m => try m.remove(name) }))
+        amber.manager.SessionManager.release(move manager)
+        rig.finish()
+    }
+}
+
+test "host_focus_after_selection_fails_the_managers_final_eligibility_recheck" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live } {
+        let rig = amber.manager.Rig.start()
+        let name = "race-agent"
+        let manager = std.sync.Shared.new(rig.quiet())
+        succeeded(std.sync.Shared.with(manager, { m => try race_agent(m, rig.dir(), name) }))
+
+        let session = session_of(manager, name)
+        let selected_at: u64 = std.sync.Shared.with(session, { s => s.last_user_ms() }) + RECENT_USE_MS
+        let live: Vec<amber.host_pressure.HostPressureCandidate> = std.sync.Shared.with(manager, { m => m.host_pressure_candidates(selected_at, sizes_of(name)) })
+        assert live.len() == 1
+        assert live[0].name == name
+
+        let focused: Result<bool, amber.Error> = std.sync.Shared.with(manager, { m => try m.focus_session(name) })
+        let .Ok(changed) = move focused else { assert false }
+        assert !changed
+        let parked: Result<u64, amber.Error> = std.sync.Shared.with(manager, { m => try m.suspend_for_pressure(name) })
+        let .Err(error) = move parked else { assert false }
+        assert error.message.contains("foreground")
+        assert std.sync.Shared.with(session, { s => origin_is_none(s.suspend_origin()) })
+        amber.pty.PtySession.release(move session)
+        succeeded(std.sync.Shared.with(manager, { m => try m.remove(name) }))
+        amber.manager.SessionManager.release(move manager)
+        rig.finish()
+    }
+}
+
+/// Selects `race-agent` through the manager, then runs `interleave` as the
+/// snapshot between that selection and the manager's final recheck. Answers the
+/// recheck's refusal.
+fn parked_anyway(
+    manager: view std.sync.Shared<amber.manager.SessionManager>,
+    interleave: |amber.manager.SessionManager| -> Result<(), amber.Error> from { interleave },
+) -> str needs { pty.PtySys, std.sys.Fs, std.sys.Clock, std.os.Libc, std.os.FdAtSys, std.sys.Env, std.sys.Process, std.sys.Stdio, amber.host.Native, amber.cgroup.Sys } {
+    let session = session_of(manager, "race-agent")
+    let selected_at: u64 = std.sync.Shared.with(session, { s => s.last_used_ms() }) + RECENT_USE_MS
+    amber.pty.PtySession.release(move session)
+    let candidates: Vec<Candidate> = std.sync.Shared.with(manager, { m => m.memory_candidates(sizes_of("race-agent")) })
+    let decision = step(PressureLevel.Normal, selected_at, 900, 1000, .None, candidates.view_of())
+    assert chosen_name(decision) == "race-agent"
+    let applied: Result<(), amber.Error> = try apply_action(
+        mut decision,
+        || std.sync.Shared.with(manager, { m => interleave(m) }),
+        |bound| std.sync.Shared.with(manager, { m => try m.suspend_for_memory_bound(bound, selected_at) }),
+    )
+    match move applied {
+        .Ok(done) => "",
+        .Err(error) => error.message.clone(),
+    }
+}
+
+test "recheck_after_snapshot" {
+    // Interleave the snapshot that runs between selection and the manager's
+    // final recheck with a focus change, a rename and a protection. No race may
+    // park the pane the user just acted on.
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, pty.PtySys, amber.host.Native, amber.cgroup.Sys, std.sys.Threads.Live } {
+        let rig = amber.manager.Rig.start()
+        let manager = std.sync.Shared.new(rig.quiet())
+        succeeded(std.sync.Shared.with(manager, { m => try race_agent(m, rig.dir(), "race-agent") }))
+        let session = std.sync.Shared.with(manager, { m => m.session("race-agent") })
+        let .Some(held) = move session else { assert false }
+        let error = parked_anyway(manager, |m| {
+            let focused: Result<bool, amber.Error> = try m.focus_session("race-agent")
+            match move focused {
+                .Ok(done) => .Ok(()),
+                .Err(error) => .Err(error),
+            }
+        })
+        assert error.contains("foreground")
+        assert std.sync.Shared.with(held, { s => origin_is_none(s.suspend_origin()) })
+        assert std.sync.Shared.with(held, { s => s.memory_suspend_started_ms() }) == 0
+        amber.pty.PtySession.release(move held)
+        succeeded(std.sync.Shared.with(manager, { m => try m.remove("race-agent") }))
+        amber.manager.SessionManager.release(move manager)
+        rig.finish()
+
+        let again = amber.manager.Rig.start()
+        let manager = std.sync.Shared.new(again.quiet())
+        succeeded(std.sync.Shared.with(manager, { m => try race_agent(m, again.dir(), "race-agent") }))
+        let session = std.sync.Shared.with(manager, { m => m.session("race-agent") })
+        let .Some(held) = move session else { assert false }
+        let error = parked_anyway(manager, |m| {
+            let renamed: Result<amber.proto.SessionInfo, amber.Error> = try m.rename("race-agent", "renamed-agent")
+            match move renamed {
+                .Ok(info) => .Ok(()),
+                .Err(error) => .Err(error),
+            }
+        })
+        assert error.contains("no such session") // not the replacement
+        assert std.sync.Shared.with(held, { s => origin_is_none(s.suspend_origin()) })
+        amber.pty.PtySession.release(move held)
+        succeeded(std.sync.Shared.with(manager, { m => try m.remove("renamed-agent") }))
+        amber.manager.SessionManager.release(move manager)
+        again.finish()
+
+        // Protection granted while the snapshot runs must rescue the pane.
+        let third_rig = amber.manager.Rig.start()
+        let manager = std.sync.Shared.new(third_rig.quiet())
+        succeeded(std.sync.Shared.with(manager, { m => try race_agent(m, third_rig.dir(), "race-agent") }))
+        let session = std.sync.Shared.with(manager, { m => m.session("race-agent") })
+        let .Some(held) = move session else { assert false }
+        let error = parked_anyway(manager, |_m| {
+            let store = amber.state.StateStore.new(third_rig.dir())
+            let stored: Result<(), amber.Error> = try {
+                let .Some(meta) = store.read_session("race-agent")? else { assert false }
+                meta.protected = true
+                store.write_session(meta)?
+            }
+            store.close()
+            stored
+        })
+        assert error.contains("protected") // protected after selection: not parked
+        assert std.sync.Shared.with(held, { s => origin_is_none(s.suspend_origin()) })
+        assert std.sync.Shared.with(held, { s => s.memory_suspend_started_ms() }) == 0
+        amber.pty.PtySession.release(move held)
+        succeeded(std.sync.Shared.with(manager, { m => try m.remove("race-agent") }))
+        amber.manager.SessionManager.release(move manager)
+        third_rig.finish()
+
+        // A manual freeze while the snapshot runs is the user's choice: the
+        // automatic path fails at the recheck and leaves the manual origin.
+        let fourth_rig = amber.manager.Rig.start()
+        let manager = std.sync.Shared.new(fourth_rig.quiet())
+        succeeded(std.sync.Shared.with(manager, { m => try race_agent(m, fourth_rig.dir(), "race-agent") }))
+        let session = std.sync.Shared.with(manager, { m => m.session("race-agent") })
+        let .Some(held) = move session else { assert false }
+        let error = parked_anyway(manager, |m| {
+            let frozen: Result<(), amber.Error> = try m.suspend("race-agent", amber.pty.SuspendOrigin.Manual)
+            frozen
+        })
+        assert error.contains("running agent") || error.contains("already suspended")
+        assert std.sync.Shared.with(held, { s => origin_is_manual(s.suspend_origin()) })
+        assert std.sync.Shared.with(held, { s => s.memory_suspend_started_ms() }) == 0
+        amber.pty.PtySession.release(move held)
+        succeeded(std.sync.Shared.with(manager, { m => try m.remove("race-agent") }))
+        amber.manager.SessionManager.release(move manager)
+        fourth_rig.finish()
+    }
+}

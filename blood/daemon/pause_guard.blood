@@ -1,0 +1,572 @@
+/// The thread that pauses a pane before the machine runs out of memory.
+///
+/// It has to work when everything else is stuck waiting for memory. So it takes
+/// no manager lock, looks nothing up and writes nothing to disk: the pane
+/// watcher (`memory_guard`) hands it open files once a second, and does the
+/// explaining afterwards. A warm tick allocates nothing.
+namespace amber.pause_guard
+
+const IDLE_MS: i64 = 1_000
+/// How many events may wait for the pane watcher. Room for them is set aside
+/// up front: a channel that grows needs memory just when a pane is paused.
+pub const EVENTS_WAITING: u64 = 256
+const BUF_BYTES: u64 = 16 * 1024
+
+/// The control files of one pane, opened while there was memory to do so.
+pub struct PaneFiles {
+    priv stat: std.os.Fd
+    /// Missing when the kernel doesn't account swap.
+    priv swap: Option<std.os.Fd>
+    priv freeze: std.os.Fd
+}
+
+priv fn open_file(dir: str, name: str, flags: i32) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.open(std.path.join(dir, name), flags | std.os.O_CLOEXEC, 0u32)?
+}
+
+pub fn PaneFiles.open(workload: str) -> std.sync.Shared<PaneFiles> needs { std.os.Libc } fails { std.os.Errno } {
+    let stat = open_file(workload, "memory.stat", std.os.O_RDONLY)?
+    errdefer std.os.close_quiet(move stat)
+    let freeze = open_file(workload, "cgroup.freeze", std.os.O_WRONLY)?
+    let swap: Option<std.os.Fd> = try open_file(workload, "memory.swap.current", std.os.O_RDONLY)
+    std.sync.Shared.new(PaneFiles { stat: move stat, swap: move swap, freeze: move freeze })
+}
+
+fn PaneFiles.close(move f: PaneFiles) needs { std.os.Libc } {
+    let PaneFiles { stat, swap, freeze } = move f
+    std.os.close_quiet(move stat)
+    if move swap is .Some(file) {
+        std.os.close_quiet(move file)
+    }
+    std.os.close_quiet(move freeze)
+}
+
+pub fn PaneFiles.release(move f: std.sync.Shared<PaneFiles>) needs { std.os.Libc } {
+    std.sync.Shared.release_with(move f, { move files => files.close() })
+}
+
+/// What only goes away when the pane gives it up. Cached files don't count.
+fn PaneFiles.private_kb(f: PaneFiles, mut buf: Vec<u8>) -> Option<u64> needs { std.os.Libc } {
+    let .Some(n) = read_again(f.stat, mut buf) else { return .None }
+    let stat = buf.view_of()[0..n]
+    let .Some(anon) = stat_value(stat, "anon") else { return .None }
+    let total = anon.saturating_add(stat_value(stat, "shmem") ?? 0)
+    if f.swap is .Some(file) {
+        if read_again(file, mut buf) is .Some(len) {
+            if only_number(buf.view_of()[0..len]) is .Some(swapped) {
+                total = total.saturating_add(swapped)
+            }
+        }
+    }
+    .Some(total / 1024)
+}
+
+fn PaneFiles.set_frozen(f: PaneFiles, frozen: bool) needs { std.os.Libc } fails { std.os.Errno } {
+    let byte: [u8; 1] = [if frozen { 49u8 } else { 48u8 }]
+    let _ = f.freeze.pwrite(byte[0..1], 0)?
+}
+
+/// Read a file that changes in place, reusing the buffer. Answers its length.
+priv fn read_again(file: std.os.Fd, mut buf: Vec<u8>) -> Option<u64> needs { std.os.Libc } {
+    let total: u64 = 0
+    loop {
+        if total == buf.len() {
+            // Only for a file far larger than any of these.
+            if total >= 1024 * 1024 {
+                return .None
+            }
+            std.Vec.resize_u8(mut buf, total * 2 + 64, 0u8)
+        }
+        let end = buf.len()
+        let got: Result<u64, std.os.Errno> = try file.pread(mut buf.items.slice_mut(total, end), total)
+        let .Ok(n) = got else { return .None }
+        if n == 0 {
+            return .Some(total)
+        }
+        total += n
+    }
+}
+
+/// The value of the line `<key> <number>`, without allocating.
+priv fn stat_value(text: [u8], key: str) -> Option<u64> {
+    let at: u64 = 0
+    loop {
+        let .Some((start, end)) = amber.procinfo.next_line(text, mut at) else { return .None }
+        let line = text[start..end]
+        if line.len > key.len() && line[key.len()] == ' ' && amber.procinfo.has_prefix(line, key) {
+            return only_number(line[key.len() + 1..line.len])
+        }
+    }
+}
+
+/// `text.trim().parse()`: one number and nothing else.
+priv fn only_number(text: [u8]) -> Option<u64> {
+    let at: u64 = 0
+    let .Some((a, b)) = amber.procinfo.next_word(text, mut at) else { return .None }
+    if amber.procinfo.next_word(text, mut at).is_some() {
+        return .None
+    }
+    amber.procinfo.parse_u64(text[a..b])
+}
+
+/// `headroom.parse_meminfo` on bytes, so that it needs no memory.
+priv fn parse_host(text: [u8]) -> Option<amber.headroom.HostMemory> {
+    let .Some(total_kb) = meminfo_value(text, "MemTotal:") else { return .None }
+    if total_kb == 0 {
+        return .None
+    }
+    let .Some(available_kb) = meminfo_value(text, "MemAvailable:") else { return .None }
+    .Some(amber.headroom.HostMemory { total_kb, available_kb })
+}
+
+priv fn meminfo_value(text: [u8], key: str) -> Option<u64> {
+    let at: u64 = 0
+    loop {
+        let .Some((start, end)) = amber.procinfo.next_line(text, mut at) else { return .None }
+        let line = text[start..end]
+        if amber.procinfo.has_prefix(line, key) {
+            let rest = line[key.len()..line.len]
+            let cursor: u64 = 0
+            let .Some((a, b)) = amber.procinfo.next_word(rest, mut cursor) else { return .None }
+            return amber.procinfo.parse_u64(rest[a..b])
+        }
+    }
+}
+
+pub struct Pane {
+    pub slot: u32
+    /// Tells a pane apart from an earlier one in the same slot.
+    pub epoch: u64
+    pub session: std.sync.Shared<amber.pty.PtySession>
+    pub files: std.sync.Shared<PaneFiles>
+    pub can_freeze: bool
+    pub protected: bool
+}
+
+pub fn Pane.release(move p: Pane) needs { std.os.Libc } {
+    let Pane { slot, epoch, session, files, can_freeze, protected } = move p
+    amber.pty.PtySession.release(move session)
+    PaneFiles.release(move files)
+}
+
+pub struct Table {
+    /// Pause below, and resume above, these percentages of free memory. `None`
+    /// when pausing is switched off.
+    pub lines: Option<(u8, u8)>
+    pub panes: Vec<Pane>
+}
+
+pub fn Table.empty() -> Table {
+    Table { lines: .None, panes: Vec.new_linear() }
+}
+
+fn Table.drop_panes(move t: Table) needs { std.os.Libc } {
+    let Table { lines, panes } = move t
+    Vec.drain_with(move panes) { move pane => pane.release() }
+}
+
+pub fn Table.release(move t: std.sync.Shared<Table>) needs { std.os.Libc } {
+    std.sync.Shared.release_with(move t, { move table => table.drop_panes() })
+}
+
+/// Replaced as a whole once a second, so the lock is only ever held briefly.
+pub struct SharedTable {
+    priv current: std.sync.Shared<std.sync.Mutex<std.sync.Shared<Table>>>
+}
+
+pub fn SharedTable.new() -> SharedTable {
+    SharedTable { current: std.sync.Shared.new_mutex(std.sync.Shared.new(Table.empty())) }
+}
+
+pub fn SharedTable.share(t: SharedTable) -> SharedTable {
+    SharedTable { current: t.current.share() }
+}
+
+/// The table as it is now. Release it with `Table.release`.
+pub fn SharedTable.load(t: SharedTable) -> std.sync.Shared<Table> {
+    std.sync.Shared.with_mutex(t.current, { mut table => table.share() })
+}
+
+/// The old table is dropped, and its files closed, outside the lock.
+pub fn SharedTable.store(t: SharedTable, move table: Table) needs { std.os.Libc } {
+    let next = std.sync.Shared.new(move table)
+    let old = std.sync.Shared.with_mutex(t.current, { mut current => std.mem.replace(mut current, move next) })
+    Table.release(move old)
+}
+
+pub fn SharedTable.release(move t: SharedTable) needs { std.os.Libc } {
+    let SharedTable { current } = move t
+    std.sync.Shared.release_mutex_with(move current, { move table => Table.release(move table) })
+}
+
+pub fn SharedTable.poisoned(t: SharedTable) -> bool {
+    amber.host.poisoned(t.current)
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum PauseError {
+    /// The daemon is stopping, so nothing is paused any more.
+    Stopping,
+    Os { code: i32 }
+}
+
+/// What the pane watcher has to tell the user about.
+@derive(Copy, std.Eq, std.Show)
+pub enum PauseEvent {
+    Paused { slot: u32, epoch: u64 }
+    Resumed { slot: u32, epoch: u64 }
+    Outside,
+    Failed { slot: u32, epoch: u64, error: PauseError }
+}
+
+/// Whether the pane is paused. `PtySession.paused` is the one record of it.
+pub fn is_paused(session: amber.pty.PtySession) -> bool {
+    std.sync.Mutex.with(session.paused, { mut paused => paused.is_some() })
+}
+
+/// Let a paused pane go on. `.Ok(false)`, without calling `thaw`, when it isn't
+/// paused: whoever comes first does it, and only once. `thaw` answers what went
+/// wrong, and then the pane stays paused.
+pub fn resume_with(session: amber.pty.PtySession, thaw: || -> Option<PauseError>) -> Result<bool, PauseError> {
+    std.sync.Mutex.with(session.paused, { mut paused =>
+        if paused.is_none() {
+            .Ok(false)
+        } else {
+            match thaw() {
+                .Some(error) => .Err(error),
+                .None => {
+                    paused = .None
+                    .Ok(true)
+                }
+            }
+        }
+    })
+}
+
+/// The job to offer to stop. Ignored once the pane goes on.
+pub fn set_pause_job(session: amber.pty.PtySession, job: amber.pane_jobs.JobTree) {
+    std.sync.Mutex.with(session.paused, { mut paused =>
+        if paused.is_none() {
+            return
+        }
+        let pids: Vec<(u32, u64)> = []
+        for pid in job.pids {
+            pids.push(pid)
+        }
+        match move std.mem.replace(mut paused, .None) {
+            .Some(pause) => {
+                let info = pause.info
+                paused = .Some(amber.pty.Pause {
+                    info: amber.proto.PauseInfo {
+                        since: info.since,
+                        grew_kb: info.grew_kb,
+                        over_ms: info.over_ms,
+                        current_kb: info.current_kb,
+                        biggest: .Some(amber.proto.JobInfo { label: job.label.clone(), rss_kb: job.rss_kb, certain: true }),
+                        can_freeze: info.can_freeze,
+                        auto_resume: info.auto_resume,
+                    },
+                    job: .Some(amber.pane_jobs.JobTree { label: job.label.clone(), rss_kb: job.rss_kb, pids: move pids }),
+                })
+            }
+            .None => {}
+        }
+    })
+}
+
+pub struct PauseGuard {
+    priv table: SharedTable
+    priv meminfo_path: str
+    priv meminfo: Option<std.os.Fd>
+    priv policy: amber.headroom.HeadroomGuard
+    /// Whether `policy` is in use; `lines` are the ones it was made for.
+    priv active: bool
+    priv lines: (u8, u8)
+    /// The panes the policy knows, by slot.
+    priv epochs: Vec<(u32, u64)>
+    priv samples: Vec<amber.headroom.PaneSample>
+    priv buf: Vec<u8>
+    priv events: std.sync.Sink<PauseEvent>
+    priv switch: amber.memory_guard.PauseSwitch
+}
+
+pub fn PauseGuard.new(
+    move table: SharedTable,
+    meminfo_path: str,
+    move events: std.sync.Sink<PauseEvent>,
+    move switch: amber.memory_guard.PauseSwitch,
+) -> PauseGuard {
+    PauseGuard {
+        table: move table,
+        meminfo_path: meminfo_path.clone(),
+        meminfo: .None,
+        policy: amber.headroom.HeadroomGuard.new(0u8, 0u8),
+        active: false,
+        lines: (0u8, 0u8),
+        epochs: Vec.with_capacity(256),
+        samples: Vec.with_capacity(256),
+        buf: Vec.filled(BUF_BYTES, 0u8),
+        events: move events,
+        switch: move switch,
+    }
+}
+
+pub fn PauseGuard.release(move g: PauseGuard) needs { std.os.Libc } {
+    let PauseGuard { table, meminfo_path, meminfo, policy, active, lines, epochs, samples, buf, events, switch } = move g
+    table.release()
+    if move meminfo is .Some(file) {
+        std.os.close_quiet(move file)
+    }
+    events.release()
+    switch.release()
+}
+
+/// Look once and act. Returns how long to wait before looking again.
+pub fn PauseGuard.tick(mut g: PauseGuard, now_ms: u64) -> std.time.Duration needs { std.os.Libc, std.sys.Clock } {
+    let table = g.table.load()
+    let wait = std.sync.Shared.with(table, { t => g.look(t, now_ms) })
+    Table.release(move table)
+    wait
+}
+
+fn PauseGuard.look(mut g: PauseGuard, table: Table, now_ms: u64) -> std.time.Duration needs { std.os.Libc, std.sys.Clock } {
+    let idle = std.time.millis(IDLE_MS)
+    let lines: (u8, u8) = (0u8, 0u8)
+    let on = false
+    if table.lines is .Some(found) {
+        lines = found
+        on = !g.switch.is_stopped()
+    }
+    if !on {
+        g.active = false
+        for i in 0..table.panes.len() {
+            g.resume(table.panes[i])
+        }
+        return idle
+    }
+    let .Some(host) = g.host_memory() else { return idle }
+    let (pause_below, clear_above) = lines
+    let (was_below, was_above) = g.lines
+    if !g.active || pause_below != was_below || clear_above != was_above {
+        g.policy = amber.headroom.HeadroomGuard.new(pause_below, clear_above)
+        g.active = true
+        g.lines = lines
+        g.epochs.clear()
+    }
+
+    g.forget_closed(table)
+    g.samples.clear()
+    for i in 0..table.panes.len() {
+        let slot = table.panes[i].slot
+        // Unreadable: the pane is being closed.
+        let read: Option<u64> = std.sync.Shared.with(table.panes[i].files, { files => files.private_kb(mut g.buf) })
+        let .Some(private_kb) = read else { continue }
+        g.remember(slot, table.panes[i].epoch)
+        if std.sync.Shared.with(table.panes[i].session, { s => s.take_continued() }) {
+            g.policy.user_continued(slot, now_ms)
+        }
+        let paused = std.sync.Shared.with(table.panes[i].session, { s => is_paused(s) })
+        g.samples.push(amber.headroom.PaneSample { slot, private_kb, paused, protected: table.panes[i].protected })
+    }
+
+    let action = g.policy.tick(now_ms, host, g.samples.view_of())
+    let wait = g.policy.poll_interval(host)
+    match action {
+        .None => {}
+        .Outside => g.tell(.Outside),
+        .Resume { slot } => {
+            if pane_in(table, slot) is .Some(i) {
+                g.resume(table.panes[i])
+            }
+        }
+        .Pause { slot, grew_kb, over_ms } => {
+            let current_kb: u64 = 0
+            for sample in g.samples {
+                if sample.slot == slot {
+                    current_kb = sample.private_kb
+                    break
+                }
+            }
+            if pane_in(table, slot) is .Some(i) {
+                let info = amber.proto.PauseInfo {
+                    since: amber.memory_guard.unix_now(),
+                    grew_kb,
+                    over_ms,
+                    current_kb,
+                    biggest: .None,
+                    can_freeze: table.panes[i].can_freeze,
+                    auto_resume: g.policy.will_auto_resume(slot),
+                }
+                g.pause(table.panes[i], info)
+            }
+        }
+    }
+    wait
+}
+
+priv fn pane_in(table: Table, slot: u32) -> Option<u64> {
+    for i in 0..table.panes.len() {
+        if table.panes[i].slot == slot {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Drop what the policy knows of panes that are gone, without allocating for
+/// the ones that stay.
+fn PauseGuard.forget_closed(mut g: PauseGuard, table: Table) {
+    let kept: u64 = 0
+    for i in 0..g.epochs.len() {
+        let (slot, epoch) = g.epochs[i]
+        let same = false
+        for p in 0..table.panes.len() {
+            if table.panes[p].slot == slot && table.panes[p].epoch == epoch {
+                same = true
+                break
+            }
+        }
+        if same {
+            g.epochs[kept] = (slot, epoch)
+            kept += 1
+        } else {
+            g.policy.forget(slot)
+        }
+    }
+    g.epochs.truncate(kept)
+}
+
+fn PauseGuard.remember(mut g: PauseGuard, slot: u32, epoch: u64) {
+    for i in 0..g.epochs.len() {
+        let (known, _) = g.epochs[i]
+        if known == slot {
+            g.epochs[i] = (slot, epoch)
+            return
+        }
+    }
+    g.epochs.push((slot, epoch))
+}
+
+fn PauseGuard.host_memory(mut g: PauseGuard) -> Option<amber.headroom.HostMemory> needs { std.os.Libc } {
+    if g.meminfo.is_none() {
+        let opened: Result<std.os.Fd, std.os.Errno> = try std.os.open(g.meminfo_path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0u32)
+        if move opened is .Ok(file) {
+            let old = std.mem.replace(mut g.meminfo, .Some(move file))
+            if move old is .Some(previous) {
+                std.os.close_quiet(move previous)
+            }
+        }
+    }
+    let n: u64 = 0
+    match g.meminfo {
+        .Some(file) => {
+            let .Some(len) = read_again(file, mut g.buf) else { return .None }
+            n = len
+        }
+        .None => return .None,
+    }
+    parse_host(g.buf.view_of()[0..n])
+}
+
+fn PauseGuard.pause(g: PauseGuard, pane: Pane, info: amber.proto.PauseInfo) needs { std.os.Libc } {
+    let slot = pane.slot
+    let epoch = pane.epoch
+    let failed: Option<PauseError> = std.sync.Shared.with(pane.session, { s =>
+        std.sync.Mutex.with(s.paused, { mut paused =>
+            // Under the pane's lock: whoever stops the guard resumes the panes
+            // after this, so nothing can slip through in between.
+            if g.switch.is_stopped() {
+                .Some(PauseError.Stopping)
+            } else {
+                let error = freeze(pane, true)
+                if error.is_none() {
+                    paused = .Some(amber.pty.Pause {
+                        info: amber.proto.PauseInfo {
+                            since: info.since,
+                            grew_kb: info.grew_kb,
+                            over_ms: info.over_ms,
+                            current_kb: info.current_kb,
+                            biggest: .None,
+                            can_freeze: info.can_freeze,
+                            auto_resume: info.auto_resume,
+                        },
+                        job: .None,
+                    })
+                }
+                error
+            }
+        })
+    })
+    match failed {
+        .None => g.tell(.Paused { slot, epoch }),
+        .Some(error) => g.tell(.Failed { slot, epoch, error }),
+    }
+}
+
+priv fn freeze(pane: Pane, frozen: bool) -> Option<PauseError> needs { std.os.Libc } {
+    std.sync.Shared.with(pane.files, { files =>
+        let done: Result<(), std.os.Errno> = try files.set_frozen(frozen)
+        match done {
+            .Ok(ok) => .None,
+            .Err(e) => .Some(PauseError.Os { code: e.code }),
+        }
+    })
+}
+
+fn PauseGuard.resume(g: PauseGuard, pane: Pane) needs { std.os.Libc } {
+    let slot = pane.slot
+    let epoch = pane.epoch
+    let resumed: Result<bool, PauseError> = std.sync.Shared.with(pane.session, { s =>
+        resume_with(s) { freeze(pane, false) }
+    })
+    match resumed {
+        .Ok(done) => {
+            if done {
+                g.tell(.Resumed { slot, epoch })
+            }
+        }
+        .Err(error) => g.tell(.Failed { slot, epoch, error }),
+    }
+}
+
+fn PauseGuard.tell(g: PauseGuard, event: PauseEvent) {
+    // Nobody listens any more when the watcher has died or hangs. Panes still
+    // have to be paused and resumed.
+    let _ = g.events.try_send(event)
+}
+
+/// Run until the switch is stopped (a daemon on its way out, or a new pair of
+/// guard threads taking over), on a thread that `locked` kept in memory: the
+/// answer of `Guard.lock_memory`. Without that it still works, only slower when
+/// memory is short.
+pub fn PauseGuard.run(move g: PauseGuard, locked: i64) needs { std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    if locked < 0 {
+        std.sys.Stdio.eprintln("amber daemon: could not keep the memory guard in memory: os error ${0 - locked}")
+    }
+    loop {
+        // Read before the tick: the tick after a stop resumes every pane.
+        let stopped = g.switch.is_stopped()
+        let wait = g.tick(amber.pty.monotonic_ms())
+        if stopped {
+            break
+        }
+        std.time.sleep(wait)
+    }
+    g.release()
+}
+
+pub struct GuardArgs {
+    pub guard: PauseGuard
+}
+
+pub fn guard_main(move args: GuardArgs, scope: amber.host.Scope) -> u32 needs { std.os.Libc, std.sys.Clock, std.sys.Stdio, amber.memory_guard.Guard } {
+    let GuardArgs { guard } = move args
+    guard.run(amber.memory_guard.Guard.lock_memory())
+    0u32
+}
+
+pub fn guard_discard(move args: GuardArgs) needs { std.os.Libc } {
+    let GuardArgs { guard } = move args
+    guard.release()
+}
+

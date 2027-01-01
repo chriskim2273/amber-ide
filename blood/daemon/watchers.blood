@@ -1,0 +1,543 @@
+/// Client connections and the registry of those that opted in to pushed events.
+///
+/// # Design: broadcast must never block the caller
+///
+/// `broadcast` is called from connection read threads (Create, Kill) and from
+/// the snapshot timer. A write to a wedged watcher socket from those threads
+/// would stall control handling behind one slow client and silently halt
+/// persistence. So delivery is asynchronous:
+///
+/// - Each watcher has its own forwarder thread fed by a bounded queue of
+///   encoded frames. `broadcast` only `try_send`s into those queues.
+/// - A watcher whose queue is full is wedged and is evicted: its entry is
+///   dropped, closing the queue; the forwarder then severs the connection.
+///   Losing a wedged watcher's subscription is acceptable; blocking the daemon
+///   is not.
+/// - A forwarder write is bounded by `WATCHER_WRITE_TIMEOUT_MS`. The write lock
+///   of the connection is shared with its control replies, so the bound is also
+///   the longest a watcher can delay them. A timed-out write may have left a
+///   partial frame, so the socket is shut down.
+/// - Nobody holds the write lock and the registry lock at once.
+namespace amber.watchers
+
+/// Bounded per-watcher event queue depth.
+///
+/// The memory guardian broadcasts one `MemoryStat` per live session in one
+/// tight loop, and `try_send` does not yield, so the forwarder can't drain a
+/// slot mid-sweep. Depth 32 evicted every client as soon as the host had more
+/// sessions than that. 1024 holds a sweep well past that.
+pub const WATCHER_QUEUE_DEPTH: u64 = 1024
+
+/// Upper bound on one forwarder write.
+pub const WATCHER_WRITE_TIMEOUT_MS: u64 = 1000
+
+/// One client connection. `out` holds 0 while the descriptor is open and 1 once
+/// it is closed; every write checks it under the lock, so that nothing writes
+/// into whatever reuses the number.
+pub struct Conn {
+    pub id: u64
+    pub fd: i32
+    pub out: std.sync.Mutex<u8>
+}
+
+/// Takes over an accepted socket.
+pub fn Conn.open(id: u64, move fd: std.os.Fd) -> std.sync.Shared<Conn> needs { std.sys.Net, std.os.Libc } {
+    // A socket that stays blocking is still bounded by nothing worse than its
+    // own client, so a failure here is not worth dropping the client for.
+    let _kept_blocking = try std.sys.Net.set_nonblocking(fd, true)
+    std.sync.Shared.new(Conn { id, fd: std.os.into_raw(move fd), out: std.sync.Mutex.new(0u8) })
+}
+
+priv fn dispose(move c: Conn) {
+    let Conn { id: _, fd: _, out } = move c
+    let _ = out.into_inner()
+}
+
+/// Gives up a handle. The descriptor is closed by `Conn.close`, not here.
+pub fn Conn.release(move c: std.sync.Shared<Conn>) {
+    c.release_with { move v => dispose(move v) }
+}
+
+@derive(Copy, std.Eq)
+pub enum Written {
+    Ok
+    /// The subscription had been cancelled; not one byte went out.
+    Skipped
+    /// The connection is closed or the write failed and it was shut down.
+    Failed
+}
+
+/// Writes one encoded frame within `timeout_ms`. `who` only names the session
+/// in the log.
+pub fn Conn.write(c: Conn, bytes: std.bytes.Bytes, timeout_ms: u64, who: str) -> Written needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    let never: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    c.write_unless(bytes, timeout_ms, never, who)
+}
+
+/// As `write`, but writes nothing once `cancelled` is set. It is looked at
+/// under the write lock, which is held only for this one frame, so a superseded
+/// forwarder can't slip a stale frame behind its replacement's announcement.
+pub fn Conn.write_unless(
+    c: Conn,
+    bytes: std.bytes.Bytes,
+    timeout_ms: u64,
+    cancelled: std.sync.Atomic<bool>,
+    who: str,
+) -> Written needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    if c.out.is_poisoned() {
+        amber.daemon.shut_socket(c.fd)
+        return .Failed
+    }
+    c.out.with { mut closed =>
+        if cancelled.load(.SeqCst) {
+            Written.Skipped
+        } else if closed != 0u8 {
+            Written.Failed
+        } else {
+            match try amber.daemon.write_bounded(c.fd, bytes, timeout_ms) {
+                .Ok(_) => Written.Ok,
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("amber daemon: dropping client$who: write failed: ${e.message}")
+                    amber.daemon.shut_socket(c.fd)
+                    Written.Failed
+                }
+            }
+        }
+    }
+}
+
+/// Shuts both directions down unless the descriptor is already closed. Waits for
+/// a write that is under way.
+pub fn Conn.shutdown(c: Conn) needs { std.os.Libc } {
+    if c.out.is_poisoned() {
+        // Nobody closes a descriptor with a poisoned lock, so the number is
+        // still this connection's.
+        amber.daemon.shut_socket(c.fd)
+        return
+    }
+    c.out.with { mut closed =>
+        if closed == 0u8 {
+            amber.daemon.shut_socket(c.fd)
+        }
+    }
+}
+
+/// Closes the descriptor. Only the connection's reader does this, or main if the
+/// reader trapped.
+pub fn Conn.close(c: Conn) needs { std.os.Libc, amber.host.Native } {
+    amber.daemon.shut_socket(c.fd)
+    if c.out.is_poisoned() {
+        return
+    }
+    c.out.with { mut closed =>
+        if closed == 0u8 {
+            closed = 1u8
+            amber.host.Native.close(c.fd)
+        }
+    }
+}
+
+priv enum Queued {
+    Frame { bytes: Vec<u8> }
+    /// The next frame is the full snapshot, which comes on the second queue.
+    Initial
+}
+
+priv linear struct Entry {
+    id: u64
+    conn: u64
+    session_events: bool
+    pressure_version: u16
+    pi_version: u16
+    guard_version: u16
+    tx: std.sync.Sink<Queued>
+    initial: std.sync.Sink<Vec<u8>>
+}
+
+pub struct Watchers {
+    priv entries: std.sync.Mutex<Vec<Entry>>
+    priv next_id: std.sync.Atomic<u64>
+}
+
+pub fn Watchers.new() -> Watchers {
+    Watchers { entries: std.sync.Mutex.new(Vec.new_linear<Entry>()), next_id: std.sync.Atomic.new(0u64) }
+}
+
+priv fn release_entry(move e: Entry) {
+    let Entry { id: _, conn: _, session_events: _, pressure_version: _, pi_version: _, guard_version: _, tx, initial } = move e
+    tx.release()
+    initial.release()
+}
+
+priv fn drop_watchers(move w: Watchers) {
+    let Watchers { entries, next_id: _ } = move w
+    entries.into_inner().drain_with { move e => release_entry(move e) }
+}
+
+pub fn Watchers.release(move w: std.sync.Shared<Watchers>) {
+    w.release_with { move v => drop_watchers(move v) }
+}
+
+pub fn Watchers.poisoned(w: Watchers) -> bool {
+    w.entries.is_poisoned()
+}
+
+priv fn index_by(entries: Vec<Entry>, value: u64, by_conn: bool) -> Option<u64> {
+    let all = entries.view_linear()
+    for i in 0..all.len() {
+        let key: u64 = if by_conn { all[i].conn } else { all[i].id }
+        if key == value {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn remove_at(mut entries: Vec<Entry>, i: u64) {
+    let taken: Result<Entry, std.NotFound> = try entries.swap_remove(i)
+    match move taken {
+        .Ok(e) => release_entry(move e),
+        .Err(_) => {}
+    }
+}
+
+/// Removes the watcher of a connection that has ended; its forwarder then ends.
+pub fn Watchers.forget(w: Watchers, conn: u64) {
+    w.entries.with { mut entries =>
+        if index_by(entries, conn, true) is .Some(i) {
+            remove_at(mut entries, i)
+        }
+    }
+}
+
+priv fn remove_id(w: Watchers, id: u64) {
+    w.entries.with { mut entries =>
+        if index_by(entries, id, false) is .Some(i) {
+            remove_at(mut entries, i)
+        }
+    }
+}
+
+/// Removes every watcher, so that every forwarder ends.
+pub fn Watchers.clear(w: Watchers) {
+    w.entries.with { mut entries =>
+        while entries.len() > 0 {
+            remove_at(mut entries, 0u64)
+        }
+    }
+}
+
+/// Number of watchers still registered.
+pub fn Watchers.watcher_count(w: Watchers) -> u64 {
+    w.entries.with { mut entries => entries.len() }
+}
+
+/// What a connection opts in to.
+@derive(Copy)
+pub enum Grant {
+    Sessions
+    Pressure { version: u16 }
+    Pi { version: u16 }
+    Guard { version: u16 }
+}
+
+priv fn apply(mut e: Entry, grant: Grant) {
+    match grant {
+        .Sessions => e.session_events = true,
+        .Pressure { version } => e.pressure_version = std.num.max(e.pressure_version, version),
+        .Pi { version } => e.pi_version = std.num.max(e.pi_version, version),
+        .Guard { version } => e.guard_version = std.num.max(e.guard_version, version),
+    }
+}
+
+/// What a forwarder thread owns.
+pub linear struct ForwardArgs {
+    priv id: u64
+    priv rx: std.sync.Channel<Queued>
+    priv initial: std.sync.Channel<Vec<u8>>
+    /// Told once, when the forwarder reaches the first initial snapshot.
+    priv entered: std.sync.Sink<u8>
+    priv conn: std.sync.Shared<Conn>
+    priv watchers: std.sync.Shared<Watchers>
+}
+
+priv fn release_queued(move q: Queued) {
+    match move q {
+        .Frame { bytes: _ } => {}
+        .Initial => {}
+    }
+}
+
+pub fn watcher_discard(move args: ForwardArgs) {
+    let ForwardArgs { id: _, rx, initial, entered, conn, watchers } = move args
+    rx.close_drain { move q => release_queued(move q) }
+    initial.close_drain { move _frame => {} }
+    entered.release()
+    Conn.release(move conn)
+    Watchers.release(move watchers)
+}
+
+/// The channels of a new watcher; the caller keeps `first` to wait on.
+priv linear struct Made {
+    args: ForwardArgs
+    first: std.sync.Channel<u8>
+    /// A second handle on the snapshot queue of the entry.
+    initial: std.sync.Sink<Vec<u8>>
+}
+
+priv fn make_entry(mut entries: Vec<Entry>, id: u64, w: view std.sync.Shared<Watchers>, conn: view std.sync.Shared<Conn>, grant: Grant, first_is_snapshot: bool) -> Made {
+    let key: u64 = conn.with { c => c.id }
+    let rx: std.sync.Channel<Queued> = std.sync.Channel.new(WATCHER_QUEUE_DEPTH)
+    let initial: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+    let first: std.sync.Channel<u8> = std.sync.Channel.new(1u64)
+    let tx = rx.sink()
+    let initial_tx = initial.sink()
+    let mine = initial_tx.share()
+    if first_is_snapshot {
+        // The queue is new and empty.
+        let _ = tx.try_send(Queued.Initial)
+    }
+    let entry = Entry {
+        id,
+        conn: key,
+        session_events: false,
+        pressure_version: 0u16,
+        pi_version: 0u16,
+        guard_version: 0u16,
+        tx: move tx,
+        initial: move initial_tx,
+    }
+    apply(mut entry, grant)
+    entries.push_linear(move entry)
+    let entered = first.sink()
+    Made {
+        args: ForwardArgs {
+            id,
+            rx: move rx,
+            initial: move initial,
+            entered: move entered,
+            conn: conn.share(),
+            watchers: w.share(),
+        },
+        first: move first,
+        initial: move mine,
+    }
+}
+
+/// Starts the forwarder. Without a thread there is no watcher: the entry goes
+/// and the client, told nothing, would wait for ever, so its socket is shut.
+priv fn start_forwarder(
+    w: view std.sync.Shared<Watchers>,
+    conn: view std.sync.Shared<Conn>,
+    move args: ForwardArgs,
+    started: std.sync.Sink<amber.crew.Started>,
+) needs { std.sys.Threads, amber.host.Native, std.os.Libc, std.sys.Fs, std.sys.Stdio } {
+    let id: u64 = args.id
+    let key: u64 = conn.with { c => c.id }
+    match try amber.crew.launch(
+        "watcher-$key",
+        amber.host.Work.Watcher { args: move args },
+        [],
+        amber.crew.OnTrap.Connection { id: key },
+        started,
+    ) {
+        .Ok(_) => {}
+        .Err(e) => {
+            std.sys.Stdio.eprintln("amber daemon: could not serve a watcher: ${e.message}")
+            w.with { inner => remove_id(inner, id) }
+            conn.with { c => c.shutdown() }
+        }
+    }
+}
+
+/// Opts a connection in, spawning its forwarder if it has none.
+pub fn Watchers.register(
+    w: view std.sync.Shared<Watchers>,
+    conn: view std.sync.Shared<Conn>,
+    grant: Grant,
+    started: std.sync.Sink<amber.crew.Started>,
+) needs { std.sys.Threads, amber.host.Native, std.os.Libc, std.sys.Fs, std.sys.Stdio } {
+    let key: u64 = conn.with { c => c.id }
+    let made: Vec<Made> = w.with { inner =>
+        inner.entries.with { mut entries =>
+            let out: Vec<Made> = Vec.new_linear<Made>()
+            match index_by(entries, key, true) {
+                .Some(i) => {
+                    let taken: Result<Entry, std.NotFound> = try entries.swap_remove(i)
+                    match move taken {
+                        .Ok(e) => {
+                            let e = move e
+                            apply(mut e, grant)
+                            entries.push_linear(move e)
+                        }
+                        .Err(_) => {}
+                    }
+                }
+                .None => out.push_linear(make_entry(mut entries, inner.next_id.fetch_add(1u64, .Relaxed), w, conn, grant, false)),
+            }
+            move out
+        }
+    }
+    let left: Vec<Made> = move made
+    left.drain_with { move m =>
+        let Made { args, first, initial } = move m
+        first.release()
+        initial.release()
+        start_forwarder(w, conn, move args, started)
+    }
+}
+
+priv linear struct Plan {
+    /// Set when the entry is new and its forwarder still has to be started.
+    made: Vec<Made>
+    /// The snapshot queue of an entry that already had a forwarder.
+    old: Vec<std.sync.Sink<Vec<u8>>>
+}
+
+/// Registers a session watcher before building its full snapshot. Its forwarder
+/// waits for that snapshot, so every delta queued meanwhile is delivered after
+/// it, and the registry lock isn't held across manager or disk work.
+pub fn Watchers.register_sessions(
+    w: view std.sync.Shared<Watchers>,
+    conn: view std.sync.Shared<Conn>,
+    started: std.sync.Sink<amber.crew.Started>,
+    snapshot: || -> Vec<amber.proto.SessionInfo> from { snapshot },
+) needs { std.sys.Threads, amber.host.Native, std.os.Libc, std.sys.Fs, std.sys.Stdio } {
+    let key: u64 = conn.with { c => c.id }
+    let plan: Plan = w.with { inner =>
+        inner.entries.with { mut entries =>
+            let made: Vec<Made> = Vec.new_linear<Made>()
+            let old: Vec<std.sync.Sink<Vec<u8>>> = Vec.new_linear<std.sync.Sink<Vec<u8>>>()
+            match index_by(entries, key, true) {
+                .Some(i) => {
+                    if entries.view_linear()[i].tx.try_send(Queued.Initial).is_ok() {
+                        let taken: Result<Entry, std.NotFound> = try entries.swap_remove(i)
+                        match move taken {
+                            .Ok(e) => {
+                                let e = move e
+                                e.session_events = true
+                                old.push_linear(e.initial.share())
+                                entries.push_linear(move e)
+                            }
+                            .Err(_) => {}
+                        }
+                    } else {
+                        // It could not be told to wait, so it must resynchronise.
+                        remove_at(mut entries, i)
+                    }
+                }
+                .None => made.push_linear(make_entry(mut entries, inner.next_id.fetch_add(1u64, .Relaxed), w, conn, Grant.Sessions, true)),
+            }
+            Plan { made: move made, old: move old }
+        }
+    }
+    let Plan { made, old } = move plan
+    let sinks: Vec<std.sync.Sink<Vec<u8>>> = move old
+    made.drain_with { move m =>
+        let Made { args, first, initial } = move m
+        start_forwarder(w, conn, move args, started)
+        // Until then the marker takes one of the queue's places.
+        let _ = first.recv_timeout(5_000_000_000u64)
+        first.release()
+        sinks.push_linear(move initial)
+    }
+    sinks.drain_with { move sink =>
+        let sessions: Vec<amber.proto.SessionInfo> = snapshot()
+        let frame: Vec<u8> = amber.proto.encode(amber.proto.Frame.Control(amber.proto.ControlMsg.Sessions { sessions: move sessions }))
+        let _ = sink.send(move frame)
+        sink.release()
+    }
+}
+
+priv fn wants(e: Entry, filter: Grant) -> bool {
+    match filter {
+        .Sessions => e.session_events,
+        .Pressure { version } => e.pressure_version >= version,
+        .Pi { version } => e.pi_version >= version,
+        .Guard { version } => e.guard_version >= version,
+    }
+}
+
+/// Encodes `msg` once and queues it to every watcher `filter` names. Never
+/// blocks. A watcher whose queue is full or whose forwarder is gone is evicted.
+priv fn broadcast_where(w: Watchers, msg: amber.proto.ControlMsg, filter: Grant) {
+    let frame: Vec<u8> = amber.proto.encode(amber.proto.Frame.Control(msg.clone()))
+    w.entries.with { mut entries =>
+        let i: u64 = 0
+        while i < entries.len() {
+            let keep: bool = !wants(entries.view_linear()[i], filter)
+                || entries.view_linear()[i].tx.try_send(Queued.Frame { bytes: frame.clone() }).is_ok()
+            if keep {
+                i += 1
+            } else {
+                remove_at(mut entries, i)
+            }
+        }
+    }
+}
+
+pub fn Watchers.broadcast(w: Watchers, msg: amber.proto.ControlMsg) {
+    broadcast_where(w, msg, Grant.Sessions)
+}
+
+/// Only for clients that asked for pressure events: a legacy session watcher
+/// must never get a variant it can't decode.
+pub fn Watchers.broadcast_pressure(w: Watchers, msg: amber.proto.ControlMsg) {
+    broadcast_where(w, msg, Grant.Pressure { version: 1u16 })
+}
+
+/// Version 1 clients know only `MemoryPressure`.
+pub fn Watchers.broadcast_resource_pressure(w: Watchers, msg: amber.proto.ControlMsg) {
+    broadcast_where(w, msg, Grant.Pressure { version: 2u16 })
+}
+
+/// Pi bridge events and status, only for explicitly compatible clients.
+pub fn Watchers.broadcast_pi(w: Watchers, msg: amber.proto.ControlMsg) {
+    broadcast_where(w, msg, Grant.Pi { version: 1u16 })
+}
+
+/// Memory guard events, only for clients that asked.
+pub fn Watchers.broadcast_guard(w: Watchers, msg: amber.proto.ControlMsg) {
+    broadcast_where(w, msg, Grant.Guard { version: 1u16 })
+}
+
+/// The forwarder of one watcher: drains its queue onto the connection. Ends,
+/// removing itself, when a write fails or the entry is gone.
+pub fn watcher_main(move args: ForwardArgs, scope: amber.host.Scope) -> u32 needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    let ForwardArgs { id, rx, initial, entered, conn, watchers } = move args
+    let announced: bool = false
+    let queue_closed: bool = loop {
+        let received = try rx.recv()
+        let queued: Queued = match move received {
+            .Ok(q) => move q,
+            .Err(_) => break true,
+        }
+        let frame: Vec<u8> = match move queued {
+            .Frame { bytes } => move bytes,
+            .Initial => {
+                if !announced {
+                    announced = true
+                    let _ = entered.try_send(1u8)
+                }
+                let built = try initial.recv()
+                match move built {
+                    .Ok(snapshot) => move snapshot,
+                    .Err(_) => break true,
+                }
+            }
+        }
+        let bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(move frame)
+        let sent: bool = conn.with { c => c.write(bytes, WATCHER_WRITE_TIMEOUT_MS, "") is .Ok }
+        if !sent {
+            break false
+        }
+    }
+    // An evicted queue has lost its last sender. The client missed the frame
+    // that caused it and needs a full resync, so the connection is closed.
+    if queue_closed {
+        conn.with { c => c.shutdown() }
+    }
+    watchers.with { w => remove_id(w, id) }
+    watcher_discard(ForwardArgs { id, rx: move rx, initial: move initial, entered: move entered, conn: move conn, watchers: move watchers })
+    0u32
+}

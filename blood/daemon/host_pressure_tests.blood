@@ -1,0 +1,129 @@
+namespace amber.host_pressure
+
+fn sample(cpu_some_percent: f64, io_full_percent: f64, memory_full_percent: f64) -> HostPressureSample {
+    HostPressureSample { cpu_some_percent, io_full_percent, memory_full_percent }
+}
+
+fn critical(decision: HostPressureDecision, move causes: Vec<HostPressureCause>, can_park: bool) {
+    assert decision == HostPressureDecision.Critical { causes, can_park }
+}
+
+fn fresh() -> HostPressureState {
+    HostPressureState.new(amber.state.PressureConfig.default())
+}
+
+fn cpu() -> Vec<HostPressureCause> {
+    [HostPressureCause.Cpu]
+}
+
+test "parses_avg10_from_valid_psi_rows" {
+    // A parser that selects avg60 or a total value would delay or invent a
+    // policy action; only PSI's avg10 window is the configured signal.
+    assert parse_psi_avg10("some avg10=25.50 avg60=12.25 avg300=5.00 total=12") == .Some(25.5)
+    assert parse_psi_avg10("full avg10=2.00 avg60=1.00 avg300=0.50 total=3") == .Some(2.0)
+}
+
+test "host_psi_polling_matches_compile_time_platform_support" {
+    // Only the Linux build exists.
+    assert polling_supported()
+}
+
+test "rejects_psi_rows_without_a_finite_avg10" {
+    // A malformed PSI read must be unavailable, never quietly treated as normal
+    // and allowed to erase a live pressure episode.
+    for row in [
+        "some avg60=12.25 avg300=5.00 total=12",
+        "some avg10=not-a-number avg60=12.25 total=12",
+        "some avg10=NaN avg60=12.25 total=12",
+        "some avg10=inf avg60=12.25 total=12",
+    ] {
+        assert parse_psi_avg10(row) == .None
+    }
+}
+
+test "critical_causes_reflect_each_crossed_threshold" {
+    // Cause labels feed the client banner; omitting a crossed input would leave
+    // operators with a misleading explanation for an action.
+    let state = fresh()
+    critical(
+        state.step(0, .Some(sample(25.0, 20.0, 2.0))),
+        [HostPressureCause.Cpu, HostPressureCause.Io, HostPressureCause.Memory],
+        false,
+    )
+}
+
+test "pressure_cannot_park_before_the_sustain_interval" {
+    // An off-by-one timestamp could park a user-visible session one millisecond
+    // before the promised 120 consecutive seconds.
+    let state = fresh()
+    critical(state.step(0, .Some(sample(25.0, 0.0, 0.0))), cpu(), false)
+    critical(state.step(119_999, .Some(sample(25.0, 0.0, 0.0))), cpu(), false)
+}
+
+test "pressure_becomes_eligible_at_the_sustain_interval" {
+    // The first exactly eligible sample must permit one action rather than
+    // requiring an extra polling interval.
+    let state = fresh()
+    let _ = state.step(0, .Some(sample(25.0, 0.0, 0.0)))
+    critical(state.step(120_000, .Some(sample(25.0, 0.0, 0.0))), cpu(), true)
+}
+
+test "clearing_every_cause_cancels_the_live_episode" {
+    // Returning to normal before eligibility must reset the start time;
+    // otherwise disjoint pressure bursts accumulate into a false action.
+    let state = fresh()
+    let _ = state.step(0, .Some(sample(25.0, 0.0, 0.0)))
+    assert state.step(119_999, .Some(sample(0.0, 0.0, 0.0))) == HostPressureDecision.Normal
+    critical(state.step(120_000, .Some(sample(25.0, 0.0, 0.0))), cpu(), false)
+}
+
+test "unavailable_samples_preserve_but_cannot_trigger_an_episode" {
+    // A transient /proc read failure must neither clear sustained pressure nor
+    // manufacture a parking action from data it did not observe.
+    let state = fresh()
+    let _ = state.step(0, .Some(sample(25.0, 0.0, 0.0)))
+    assert state.step(120_000, .None) == HostPressureDecision.Unavailable
+    critical(state.step(120_001, .Some(sample(25.0, 0.0, 0.0))), cpu(), true)
+}
+
+test "cooldown_starts_only_after_a_park_is_recorded" {
+    // Eligibility alone may be blocked by the manager. The cooldown starts only
+    // after a real park, so a transiently unavailable candidate does not
+    // suppress the next valid action for ten seconds.
+    let state = fresh()
+    let _ = state.step(0, .Some(sample(25.0, 0.0, 0.0)))
+    critical(state.step(120_000, .Some(sample(25.0, 0.0, 0.0))), cpu(), true)
+    critical(state.step(120_001, .Some(sample(25.0, 0.0, 0.0))), cpu(), true)
+    state.record_parked(120_001)
+    critical(state.step(130_000, .Some(sample(25.0, 0.0, 0.0))), cpu(), false)
+    critical(state.step(130_001, .Some(sample(25.0, 0.0, 0.0))), cpu(), true)
+}
+
+fn host_candidate(name: str, foreground: bool, protected: bool) -> HostPressureCandidate {
+    HostPressureCandidate {
+        name: name.clone(),
+        memory_kb: 10,
+        last_user_ms: 0,
+        protected,
+        slot: 1,
+        incarnation: 0,
+        pid: .None,
+        pid_start_time: .None,
+        foreground,
+    }
+}
+
+test "host_selection_skips_foreground_and_protected_panes" {
+    // The manager snapshot already excludes the foreground slot; the pure
+    // selector must refuse it too so no caller can park the pane the user is
+    // looking at, however the candidate list was built.
+    let candidates: Vec<HostPressureCandidate> = [
+        host_candidate("foreground", true, false),
+        host_candidate("protected", false, true),
+        host_candidate("eligible", false, false),
+    ]
+    let .Some(chosen) = select_candidate(candidates.view_of()) else { assert false
+        return }
+    assert chosen.name == "eligible"
+    assert select_candidate(candidates.view_of()[0..2]).is_none()
+}

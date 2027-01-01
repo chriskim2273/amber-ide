@@ -1,0 +1,897 @@
+/// Keeps one pane from taking the machine down: marks each pane's jobs so that
+/// Linux kills them before the agent, says what was killed, records who uses the
+/// memory, and follows changed settings.
+namespace amber.memory_guard
+
+const WATCH_EVERY_NS: u64 = 1_000_000_000
+const CONFIG_CHECK_MS: u64 = 5_000
+const MARK_EVERY_MS: u64 = 2_000
+/// An agent that dies twice within this time won't fit: stop restarting it.
+const AGENT_DEATH_WINDOW_MS: u64 = 600_000
+/// Parking only works while an agent runs, and it is being restarted.
+const PARK_PATIENCE_MS: u64 = 10_000
+/// How often to record who uses the memory while there is enough of it.
+const HISTORY_EVERY_MS: u64 = 30_000
+/// How many apps outside Amber a record names.
+const OUTSIDE_GROUPS: u64 = 5
+/// How long a pane may say it is paused while it is running, as when its
+/// supervisor just started a new agent.
+const STALE_PAUSE_MS: u64 = 1_000
+/// How long a pane may be paused without saying so. Freezing an agent leaves it
+/// like that until its supervisor has stopped everything.
+const STRAY_FREEZE_MS: u64 = 5_000
+
+/// One live pane, as the guard threads see it.
+pub struct PaneRef {
+    pub slot: u32
+    pub name: str
+    pub session: std.sync.Shared<amber.pty.PtySession>
+    /// The limit in force. `None` when the pane runs without one.
+    pub limit_kb: Option<u64>
+    /// An agent whose conversation can be resumed later.
+    pub can_freeze: bool
+    /// The user said to leave this pane alone.
+    pub protected: bool
+    pub workload: Option<str>
+}
+
+pub fn PaneRef.release(move p: PaneRef) needs { std.os.Libc } {
+    let PaneRef { slot, name, session, limit_kb, can_freeze, protected, workload } = move p
+    amber.pty.PtySession.release(move session)
+}
+
+pub fn release_panes(move panes: Vec<PaneRef>) needs { std.os.Libc } {
+    Vec.drain_with(move panes) { move pane => pane.release() }
+}
+
+/// Stops the guard for good, so that a daemon on its way out can resume every
+/// pane without one being paused again behind its back.
+pub struct PauseSwitch {
+    priv stopped: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+pub fn PauseSwitch.new() -> PauseSwitch {
+    PauseSwitch { stopped: std.sync.Shared.new_atomic(false) }
+}
+
+pub fn PauseSwitch.share(p: PauseSwitch) -> PauseSwitch {
+    PauseSwitch { stopped: p.stopped.share() }
+}
+
+pub fn PauseSwitch.stop(p: PauseSwitch) {
+    std.sync.Shared.with(p.stopped, { flag => flag.store(true, std.sync.Ordering.SeqCst) })
+}
+
+pub fn PauseSwitch.is_stopped(p: PauseSwitch) -> bool {
+    std.sync.Shared.with(p.stopped, { flag => flag.load(std.sync.Ordering.SeqCst) })
+}
+
+pub fn PauseSwitch.release(move p: PauseSwitch) {
+    let PauseSwitch { stopped } = move p
+    std.sync.Shared.release_atomic(move stopped)
+}
+
+/// Start the guard threads. Does nothing where panes can't be contained. A
+/// thread that can't be started is logged; the other one still runs.
+pub fn start(
+    manager: view std.sync.Shared<amber.manager.SessionManager>,
+    watchers: view std.sync.Shared<amber.watchers.Watchers>,
+    started: view std.sync.Sink<amber.crew.Started>,
+    meminfo: str,
+) -> PauseSwitch needs { std.sys.Fs, std.sys.Threads, std.os.Libc, std.sys.Stdio, amber.host.Native } fails { amber.Error } {
+    let switch = PauseSwitch.new()
+    if !std.sync.Shared.with(manager, { m => m.cgroup_memory_enabled() }) {
+        return switch
+    }
+    let (watch, guard, job) = connect(manager.share(), watchers.share(), meminfo, switch.share())
+    let failure: Option<str> = .None
+    let writing: Result<(), amber.Error> = try start_thread(started, "history", amber.host.Work.MemoryHistory { job: move job }, amber.crew.OnTrap.Nothing)
+    if writing is .Err(e) {
+        failure = .Some(e.message.clone())
+    }
+    let watching: Result<(), amber.Error> = try start_thread(started, "pane-watch", amber.host.Work.PaneWatch { args: PaneWatchArgs { watch: move watch } }, amber.crew.OnTrap.Restart { which: .PaneWatch })
+    if watching is .Err(e) {
+        failure = .Some(e.message.clone())
+    }
+    let guarding: Result<(), amber.Error> = try start_thread(started, "guard", amber.host.Work.Guard { args: amber.pause_guard.GuardArgs { guard: move guard } }, amber.crew.OnTrap.Restart { which: .Guard })
+    if guarding is .Err(e) {
+        failure = .Some(e.message.clone())
+    }
+    if failure is .Some(message) {
+        std.sys.Stdio.eprintln("amber daemon: could not start a memory guard thread: $message")
+    }
+    switch
+}
+
+/// The two halves joined up but not running, and the writer of the history:
+/// `start` gives them threads, the tests drive them by hand.
+fn connect(
+    move manager: std.sync.Shared<amber.manager.SessionManager>,
+    move watchers: std.sync.Shared<amber.watchers.Watchers>,
+    meminfo: str,
+    move switch: PauseSwitch,
+) -> (PaneWatch, amber.pause_guard.PauseGuard, amber.memory_history.HistoryJob) needs { std.os.Libc } {
+    let table = amber.pause_guard.SharedTable.new()
+    let events: std.sync.Channel<amber.pause_guard.PauseEvent> = std.sync.Channel.new(amber.pause_guard.EVENTS_WAITING)
+    let guard = amber.pause_guard.PauseGuard.new(table.share(), meminfo, events.sink(), switch.share())
+    let history_dir = std.path.join(std.sync.Shared.with(manager, { m => m.root() }), "memory-history")
+    let (history, job) = amber.memory_history.HistoryThread.new(history_dir)
+    let watch = PaneWatch.new(move manager, move watchers, meminfo, move table, move events, move history, move switch)
+    (move watch, move guard, move job)
+}
+
+priv fn start_thread(started: std.sync.Sink<amber.crew.Started>, name: str, move work: amber.host.Work, on_trap: amber.crew.OnTrap) needs { std.sys.Threads, std.sys.Fs, std.os.Libc, amber.host.Native } fails { amber.Error } {
+    let worker = amber.host.spawn(name, move work, [])?
+    match started.send(amber.crew.Started { worker: move worker, on_trap }) {
+        .Ok(done) => {}
+        .Err(back) => {
+            // Main is gone, and with it the daemon.
+            amber.host.die("nobody to hand a guard thread to")
+            let item = match move back {
+                .Full { item } => move item,
+                .Closed { item } => move item,
+            }
+            let amber.crew.Started { worker: unreachable, on_trap: trap } = move item
+            let _ = amber.host.join(move unreachable)
+        }
+    }
+}
+
+priv fn copy_process(p: amber.pane_jobs.JobProcess) -> amber.pane_jobs.JobProcess {
+    amber.pane_jobs.JobProcess { pid: p.pid, ppid: p.ppid, start_time: p.start_time, comm: p.comm.clone(), rss_kb: p.rss_kb }
+}
+
+/// What was killed, and the limit it was killed for (0: the whole machine).
+struct Kill {
+    job: amber.proto.JobInfo
+    limit_kb: u64
+}
+
+/// What the watcher remembers about one pane between looks.
+struct Seen {
+    slot: u32
+    /// Tells a pane apart from an earlier one in the same slot.
+    epoch: u64
+    /// `None` until the first look: earlier kills are old news.
+    kills: Option<(u64, u64)>
+    /// The pane's processes a second ago, kept only while it is getting full.
+    members: Vec<amber.pane_jobs.JobProcess>
+    /// So that a refusal is logged once.
+    mark_failed: bool
+    /// The agent that `amber run` started, while it is running.
+    agent: Option<amber.pane_jobs.JobProcess>
+    last_agent_death_ms: Option<u64>
+    /// The agent died again. Give up parking its pane at this time.
+    park: Option<(u64, Kill)>
+    /// Since when the pane has been saying "paused" (`true`) or "running" while
+    /// the opposite was true.
+    contradiction: Option<(bool, u64)>
+    pause_failed: bool
+}
+
+fn Seen.new(slot: u32, epoch: u64) -> Seen {
+    Seen {
+        slot,
+        epoch,
+        kills: .None,
+        members: [],
+        mark_failed: false,
+        agent: .None,
+        last_agent_death_ms: .None,
+        park: .None,
+        contradiction: .None,
+        pause_failed: false,
+    }
+}
+
+/// Handed to the guard thread, which can't open files when it matters.
+struct Opened {
+    slot: u32
+    epoch: u64
+    files: std.sync.Shared<amber.pause_guard.PaneFiles>
+}
+
+fn Opened.release(move o: Opened) needs { std.os.Libc } {
+    let Opened { slot, epoch, files } = move o
+    amber.pause_guard.PaneFiles.release(move files)
+}
+
+/// The half that prepares and explains; `amber.pause_guard` is the one that acts.
+pub struct PaneWatch {
+    priv manager: std.sync.Shared<amber.manager.SessionManager>
+    priv watchers: std.sync.Shared<amber.watchers.Watchers>
+    priv table: amber.pause_guard.SharedTable
+    priv events: std.sync.Channel<amber.pause_guard.PauseEvent>
+    priv next_config_check_ms: u64
+    priv next_mark_ms: u64
+    priv seen: Vec<Seen>
+    priv opened: Vec<Opened>
+    priv meminfo: str
+    priv history: amber.memory_history.HistoryThread
+    priv next_history_ms: u64
+    priv switch: PauseSwitch
+}
+
+pub fn PaneWatch.new(
+    move manager: std.sync.Shared<amber.manager.SessionManager>,
+    move watchers: std.sync.Shared<amber.watchers.Watchers>,
+    meminfo: str,
+    move table: amber.pause_guard.SharedTable,
+    move events: std.sync.Channel<amber.pause_guard.PauseEvent>,
+    move history: amber.memory_history.HistoryThread,
+    move switch: PauseSwitch,
+) -> PaneWatch {
+    PaneWatch {
+        manager: move manager,
+        watchers: move watchers,
+        table: move table,
+        events: move events,
+        next_config_check_ms: 0,
+        next_mark_ms: 0,
+        seen: [],
+        opened: Vec.new_linear(),
+        meminfo: meminfo.clone(),
+        history: move history,
+        next_history_ms: 0,
+        switch: move switch,
+    }
+}
+
+pub fn PaneWatch.release(move w: PaneWatch) needs { std.os.Libc, std.sys.Fs } {
+    let PaneWatch { manager, watchers, table, events, next_config_check_ms, next_mark_ms, seen, opened, meminfo, history, next_history_ms, switch } = move w
+    Vec.drain_with(move opened) { move entry => entry.release() }
+    table.release()
+    events.release()
+    history.close()
+    switch.release()
+    amber.manager.SessionManager.release(move manager)
+    amber.watchers.Watchers.release(move watchers)
+}
+
+/// Once a second, and whenever the guard thread has something to say.
+fn PaneWatch.run(move w: PaneWatch) needs { pty.PtySys, std.sys.Process, std.os.Libc, std.os.FdAtSys, std.sys.Fs, std.sys.Clock, std.sys.Stdio, amber.cgroup.Sys } {
+    let next = amber.pty.monotonic_ms().saturating_add(WATCH_EVERY_NS / 1_000_000)
+    while !w.switch.is_stopped() {
+        let now = amber.pty.monotonic_ms()
+        let wait_ns = next.saturating_sub(now).saturating_mul(1_000_000)
+        match w.events.recv_timeout(wait_ns) {
+            .Ok(event) => {
+                w.explain(event)
+                continue
+            }
+            .Err(error) => {
+                if error is .Closed {
+                    std.time.sleep(std.time.millis(std.u64.cast_signed(wait_ns / 1_000_000)))
+                }
+            }
+        }
+        next = amber.pty.monotonic_ms().saturating_add(WATCH_EVERY_NS / 1_000_000)
+        w.tick(amber.pty.monotonic_ms())
+    }
+    w.release()
+}
+
+pub struct PaneWatchArgs {
+    pub watch: PaneWatch
+}
+
+pub fn pane_watch_main(move args: PaneWatchArgs, scope: amber.host.Scope) -> u32 needs { pty.PtySys, std.sys.Process, std.os.Libc, std.os.FdAtSys, std.sys.Fs, std.sys.Clock, std.sys.Stdio, amber.cgroup.Sys } {
+    let PaneWatchArgs { watch } = move args
+    watch.run()
+    0u32
+}
+
+pub fn pane_watch_discard(move args: PaneWatchArgs) needs { std.os.Libc, std.sys.Fs } {
+    let PaneWatchArgs { watch } = move args
+    watch.release()
+}
+
+pub fn history_main(move job: amber.memory_history.HistoryJob, scope: amber.host.Scope) -> u32 needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, amber.cgroup.Sys } {
+    job.run()
+    0u32
+}
+
+pub fn history_discard(move job: amber.memory_history.HistoryJob) needs { std.sys.Fs } {
+    job.discard()
+}
+
+fn PaneWatch.guard_panes(w: PaneWatch) -> Vec<PaneRef> needs { std.os.Libc, std.sys.Fs } {
+    std.sync.Shared.with(w.manager, { m => m.guard_panes() })
+}
+
+fn PaneWatch.seen_index(w: PaneWatch, slot: u32) -> Option<u64> {
+    for i in 0..w.seen.len() {
+        if w.seen[i].slot == slot {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Forget what belongs to panes that are gone.
+fn PaneWatch.retain(mut w: PaneWatch, panes: Vec<PaneRef>) needs { std.os.Libc } {
+    let kept: Vec<Seen> = []
+    while !w.seen.is_empty() {
+        let seen = w.seen.pop() catch { NotFound {} => break }
+        if has_slot(panes, seen.slot) {
+            kept.push(move seen)
+        }
+    }
+    w.seen = move kept
+    let i: u64 = 0
+    while i < w.opened.len() {
+        if has_slot(panes, w.opened[i].slot) {
+            i += 1
+        } else {
+            w.forget_opened(i)
+        }
+    }
+}
+
+/// Close one set of files. The order of the others doesn't matter.
+fn PaneWatch.forget_opened(mut w: PaneWatch, at: u64) needs { std.os.Libc } {
+    let old = std.mem.replace(mut w.opened, Vec.new_linear())
+    let n: u64 = 0
+    Vec.drain_with(move old) { move entry =>
+        if n == at {
+            entry.release()
+        } else {
+            w.opened.push_linear(move entry)
+        }
+        n += 1
+    }
+}
+
+priv fn has_slot(panes: Vec<PaneRef>, slot: u32) -> bool {
+    for i in 0..panes.len() {
+        if panes[i].slot == slot {
+            return true
+        }
+    }
+    false
+}
+
+pub fn PaneWatch.tick(mut w: PaneWatch, now_ms: u64) needs { pty.PtySys, std.sys.Process, std.os.Libc, std.os.FdAtSys, std.sys.Fs, std.sys.Clock, std.sys.Stdio, amber.cgroup.Sys } {
+    if now_ms >= w.next_config_check_ms {
+        w.next_config_check_ms = now_ms.saturating_add(CONFIG_CHECK_MS)
+        std.sync.Shared.with(w.manager, { m => m.reload_memory_settings() })
+    }
+    let mark_due = now_ms >= w.next_mark_ms
+    if mark_due {
+        w.next_mark_ms = now_ms.saturating_add(MARK_EVERY_MS)
+    }
+    let panes = w.guard_panes()
+    w.retain(panes)
+    loop {
+        match w.events.try_recv() {
+            .Ok(event) => w.explain(event),
+            .Err(e) => break,
+        }
+    }
+    for i in 0..panes.len() {
+        w.look_at(panes[i], mark_due, now_ms)
+        w.settle_contradiction(panes[i], now_ms)
+    }
+    w.prepare_guard(panes)
+    w.record_history(panes, now_ms)
+    release_panes(move panes)
+}
+
+/// Give the guard thread what it needs for the next second.
+fn PaneWatch.prepare_guard(mut w: PaneWatch, panes: Vec<PaneRef>) needs { std.os.Libc } {
+    let settings = std.sync.Shared.with(w.manager, { m => m.memory_settings() }).normalized()
+    let table = amber.pause_guard.Table.empty()
+    if settings.emergency_pause {
+        table.lines = .Some((settings.pause_below_pct, settings.clear_above_pct))
+    }
+    for i in 0..panes.len() {
+        let .Some(at) = w.seen_index(panes[i].slot) else { continue }
+        let epoch = w.seen[at].epoch
+        let found: Option<u64> = w.opened_index(panes[i].slot, epoch)
+        if found.is_none() {
+            if panes[i].workload is .Some(workload) {
+                let opened: Result<std.sync.Shared<amber.pause_guard.PaneFiles>, std.os.Errno> = try amber.pause_guard.PaneFiles.open(workload)
+                match move opened {
+                    .Ok(files) => {
+                        found = .Some(w.opened.len())
+                        w.opened.push_linear(Opened { slot: panes[i].slot, epoch, files: move files })
+                    }
+                    .Err(error) => {}
+                }
+            }
+        }
+        let .Some(file_at) = found else { continue }
+        table.panes.push_linear(amber.pause_guard.Pane {
+            slot: panes[i].slot,
+            epoch,
+            session: panes[i].session.share(),
+            files: w.opened[file_at].files.share(),
+            can_freeze: panes[i].can_freeze,
+            protected: panes[i].protected,
+        })
+    }
+    w.table.store(move table)
+}
+
+/// The open files of this very pane; ones left from an earlier pane in the same
+/// slot are closed.
+fn PaneWatch.opened_index(mut w: PaneWatch, slot: u32, epoch: u64) -> Option<u64> needs { std.os.Libc } {
+    for i in 0..w.opened.len() {
+        if w.opened[i].slot == slot {
+            if w.opened[i].epoch == epoch {
+                return .Some(i)
+            }
+            w.forget_opened(i)
+            return .None
+        }
+    }
+    .None
+}
+
+/// Whatever goes wrong, no pane may stay paused without the user knowing, or say
+/// that it is paused when it isn't.
+fn PaneWatch.settle_contradiction(mut w: PaneWatch, pane: PaneRef, now_ms: u64) needs { pty.PtySys, std.sys.Process, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let .Some(at) = w.seen_index(pane.slot) else { return }
+    let says_paused = std.sync.Shared.with(pane.session, { s => amber.pause_guard.is_paused(s) })
+    if says_paused == std.sync.Shared.with(w.manager, { m => m.pane_frozen(pane.slot) }) {
+        w.seen[at].contradiction = .None
+        return
+    }
+    let since = now_ms
+    if w.seen[at].contradiction is .Some((said, at_ms)) {
+        if said == says_paused {
+            since = at_ms
+        }
+    }
+    w.seen[at].contradiction = .Some((says_paused, since))
+    let patience = if says_paused { STALE_PAUSE_MS } else { STRAY_FREEZE_MS }
+    if now_ms.saturating_sub(since) < patience {
+        return
+    }
+    w.seen[at].contradiction = .None
+    if says_paused {
+        let resumed = std.sync.Shared.with(pane.session, { s => amber.pause_guard.resume_with(s) { .None } })
+        if resumed is .Ok(true) {
+            w.tell_resumed(pane.name, "continued: it was resumed from outside")
+        }
+    } else {
+        let result: Result<(), amber.Error> = std.sync.Shared.with(w.manager, { m => try m.thaw_stray(pane.slot) })
+        let outcome: str = match result {
+            .Ok(done) => "done",
+            .Err(error) => error.message.clone(),
+        }
+        std.sys.Stdio.eprintln("amber daemon: resumed ${pane.name}, paused for no known reason: $outcome")
+    }
+}
+
+/// Tell the user what the guard thread did.
+pub fn PaneWatch.explain(mut w: PaneWatch, event: amber.pause_guard.PauseEvent) needs { pty.PtySys, std.sys.Process, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let (slot, epoch) = match event {
+        .Outside => {
+            w.tell_outside_pressure()
+            return
+        }
+        .Paused { slot, epoch } => (slot, epoch),
+        .Resumed { slot, epoch } => (slot, epoch),
+        .Failed { slot, epoch, error } => (slot, epoch),
+    }
+    let panes = w.guard_panes()
+    for i in 0..panes.len() {
+        // Closed in the meantime: nothing left to explain.
+        if panes[i].slot != slot || std.sync.Shared.with(panes[i].session, { s => s.scrollback_epoch() }) != epoch {
+            continue
+        }
+        match event {
+            .Paused { slot: p, epoch: e } => w.tell_paused(panes[i]),
+            .Resumed { slot: r, epoch: e } => {
+                let why: str = if panes[i].protected {
+                    "continued: the pane is protected"
+                } else {
+                    "continued: there is enough memory again"
+                }
+                w.tell_resumed(panes[i].name, why)
+            }
+            .Failed { slot: f, epoch: e, error } => {
+                let at: u64 = w.seen.len()
+                if w.seen_index(slot) is .Some(known) {
+                    at = known
+                } else {
+                    w.seen.push(Seen.new(slot, 0))
+                }
+                if !std.mem.replace(mut w.seen[at].pause_failed, true) {
+                    let what: str = match error {
+                        .Stopping => "the daemon is stopping",
+                        .Os { code } => "os error $code",
+                    }
+                    std.sys.Stdio.eprintln("amber daemon: could not pause or resume ${panes[i].name}: $what")
+                }
+            }
+            .Outside => {}
+        }
+        break
+    }
+    release_panes(move panes)
+}
+
+fn PaneWatch.tell_paused(w: PaneWatch, pane: PaneRef) needs { pty.PtySys, std.sys.Stdio, std.sys.Process, std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let pids = std.sync.Shared.with(w.manager, { m => m.pane_pids(pane.slot) })
+    let members = amber.pane_jobs.sample(pids.view_of())
+    if std.sync.Shared.with(pane.session, { s => s.pid() }) is .Some(pid) {
+        if amber.pane_jobs.principal_pid(pid, members.view_of()) is .Some(principal) {
+            if amber.pane_jobs.biggest_job(principal, members.view_of()) is .Some(job) {
+                let found: amber.pane_jobs.JobTree = move job
+                std.sync.Shared.with(pane.session, { s => amber.pause_guard.set_pause_job(s, found) })
+            }
+        }
+    }
+    // Already going again.
+    let .Some(info) = std.sync.Shared.with(pane.session, { s => s.pause_info() }) else { return }
+    let grew = amber.pane_limit.format_memory(info.grew_kb)
+    let seconds = info.over_ms / 1_000 + (if info.over_ms % 1_000 > 0 { 1u64 } else { 0u64 })
+    let holds = amber.pane_limit.format_memory(info.current_kb)
+    let detail = "paused because the machine is almost out of memory: it grew $grew in $seconds s and holds $holds"
+    let biggest: Option<amber.proto.JobInfo> = .None
+    if info.biggest is .Some(job) {
+        detail.push("; biggest job ${job.label}, ${amber.pane_limit.format_memory(job.rss_kb)}")
+        biggest = .Some(copy_job(job))
+    }
+    std.sync.Shared.with(w.manager, { m =>
+        m.record_recovery_event("warning", "memory.paused", .Some(pane.name.clone()), detail, .None)
+    })
+    w.publish(pane.name, .Paused, biggest)
+}
+
+priv fn copy_job(j: amber.proto.JobInfo) -> amber.proto.JobInfo {
+    amber.proto.JobInfo { label: j.label.clone(), rss_kb: j.rss_kb, certain: j.certain }
+}
+
+fn PaneWatch.tell_resumed(w: PaneWatch, name: str, detail: str) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    std.sync.Shared.with(w.manager, { m =>
+        m.record_recovery_event("info", "memory.resumed", .Some(name.clone()), detail, .None)
+    })
+    w.publish(name, .Resumed, .None)
+}
+
+fn PaneWatch.publish(w: PaneWatch, name: str, kind: amber.proto.MemoryGuardKind, job: Option<amber.proto.JobInfo>) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    std.sync.Shared.with(w.manager, { m =>
+        std.sync.Shared.with(w.watchers, { x => publish_pause_change(m, x, name, .Some(kind), job) })
+    })
+}
+
+fn PaneWatch.tell_outside_pressure(w: PaneWatch) needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let job: Option<amber.proto.JobInfo> = .None
+    if std.sync.Shared.with(w.manager, { m => m.cgroup_location() }) is .Some((mount, own)) {
+        let largest = amber.memory_history.outside_groups(mount, own, current_uid(), 1)
+        if !largest.is_empty() {
+            // The largest is only the most likely cause.
+            job = .Some(amber.proto.JobInfo { label: largest[0].label.clone(), rss_kb: largest[0].kb, certain: false })
+        }
+    }
+    let detail: str = "the machine is almost out of memory because of something outside Amber"
+    if job is .Some(found) {
+        detail.push("; the largest is ${found.label}, ${amber.pane_limit.format_memory(found.rss_kb)}")
+    }
+    std.sync.Shared.with(w.manager, { m =>
+        m.record_recovery_event("warning", "memory.outside_pressure", .None, detail, .None)
+    })
+    let event = guard_event(.OutsidePressure, .None, move job)
+    std.sync.Shared.with(w.watchers, { x => x.broadcast_guard(event) })
+}
+
+/// Every 30 s, and every second while less than a fifth of the memory is free:
+/// that is when it matters who took it.
+fn PaneWatch.record_history(mut w: PaneWatch, panes: Vec<PaneRef>, now_ms: u64) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    if !std.sync.Shared.with(w.manager, { m => m.memory_settings() }).history {
+        return
+    }
+    let read: Result<str, std.sys.IoError> = try read_text(w.meminfo)
+    let .Ok(meminfo) = read else { return }
+    let .Some(total_kb) = amber.procinfo.parse_meminfo_kb(meminfo, "MemTotal") else { return }
+    let .Some(available_kb) = amber.procinfo.parse_meminfo_kb(meminfo, "MemAvailable") else { return }
+    let low = available_kb < total_kb / 5
+    if !low && now_ms < w.next_history_ms {
+        return
+    }
+    w.next_history_ms = now_ms.saturating_add(HISTORY_EVERY_MS)
+
+    let records: Vec<amber.memory_history.PaneRecord> = []
+    for i in 0..panes.len() {
+        let state = std.sync.Shared.with(panes[i].session, { s => s.run_state() })
+        if state == .Some("suspended") {
+            continue
+        }
+        let slot = panes[i].slot
+        let .Some((kb, swap_kb)) = std.sync.Shared.with(w.manager, { m => m.pane_usage_kb(slot) }) else { continue }
+        records.push(amber.memory_history.PaneRecord { slot, name: panes[i].name.clone(), kb, swap_kb })
+    }
+    let outside: Vec<amber.memory_history.GroupSample> = []
+    if std.sync.Shared.with(w.manager, { m => m.cgroup_location() }) is .Some((mount, own)) {
+        outside = amber.memory_history.outside_groups(mount, own, current_uid(), OUTSIDE_GROUPS)
+    }
+    w.history.append(
+        amber.memory_history.HistoryRecord {
+            at: unix_now(),
+            total_kb,
+            available_kb,
+            swap_free_kb: amber.procinfo.parse_meminfo_kb(meminfo, "SwapFree") ?? 0,
+            memory_full_avg10: amber.host_pressure.memory_full_avg10(),
+            panes: move records,
+            outside: move outside,
+        },
+        low,
+    )
+}
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+fn PaneWatch.sample(w: PaneWatch, slot: u32) -> Vec<amber.pane_jobs.JobProcess> needs { std.os.Libc, std.sys.Fs } {
+    let pids = std.sync.Shared.with(w.manager, { m => m.pane_pids(slot) })
+    amber.pane_jobs.sample(pids.view_of())
+}
+
+fn PaneWatch.look_at(mut w: PaneWatch, pane: PaneRef, mark_due: bool, now_ms: u64) needs { std.sys.Process, amber.cgroup.Sys, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let slot = pane.slot
+    let epoch = std.sync.Shared.with(pane.session, { s => s.scrollback_epoch() })
+    let at: u64 = w.seen.len()
+    if w.seen_index(slot) is .Some(known) {
+        at = known
+        if w.seen[at].epoch != epoch {
+            w.seen[at] = Seen.new(slot, epoch)
+        }
+    } else {
+        w.seen.push(Seen.new(slot, epoch))
+    }
+
+    let kills = std.sync.Shared.with(w.manager, { m => m.pane_kills(slot) })
+    if w.seen[at].kills is .Some((before, hits_before)) {
+        if kills is .Some((now, hits)) {
+            if now > before {
+                let limit_kb: u64 = if hits > hits_before { pane.limit_kb ?? 0 } else { 0 }
+                let after = w.sample(slot)
+                let gone: Option<amber.pane_jobs.JobProcess> = .None
+                if w.seen[at].agent is .Some(agent) {
+                    if !is_among(agent, after.view_of()) {
+                        gone = .Some(copy_process(agent))
+                    }
+                }
+                match move gone {
+                    .Some(agent) => {
+                        w.seen[at].agent = .None
+                        // The last sample knows best how large it had become.
+                        let rss_kb = agent.rss_kb
+                        for i in 0..w.seen[at].members.len() {
+                            if w.seen[at].members[i].pid == agent.pid {
+                                rss_kb = w.seen[at].members[i].rss_kb
+                                break
+                            }
+                        }
+                        let job = amber.proto.JobInfo { label: agent.comm.clone(), rss_kb, certain: true }
+                        let kill = Kill { job: move job, limit_kb }
+                        let earlier = std.mem.replace(mut w.seen[at].last_agent_death_ms, .Some(now_ms))
+                        let again: bool = if earlier is .Some(then) {
+                            now_ms.saturating_sub(then) < AGENT_DEATH_WINDOW_MS
+                        } else {
+                            false
+                        }
+                        if again {
+                            w.seen[at].park = .Some((now_ms.saturating_add(PARK_PATIENCE_MS), move kill))
+                        } else {
+                            w.report(pane, .AgentKilled, move kill)
+                        }
+                    }
+                    .None => {
+                        let job = amber.pane_jobs.killed_job(w.seen[at].members.view_of(), after.view_of(), now - before)
+                        w.report(pane, .JobKilled, Kill { job: move job, limit_kb })
+                    }
+                }
+            }
+        }
+    }
+    w.seen[at].kills = kills
+    if std.mem.replace(mut w.seen[at].park, .None) is .Some((deadline_ms, kill)) {
+        let parked: Result<(), amber.Error> = std.sync.Shared.with(w.manager, { m => try m.suspend(pane.name, .Pressure) })
+        match move parked {
+            .Ok(done) => w.report(pane, .AgentParked, move kill),
+            .Err(error) => {
+                if now_ms < deadline_ms {
+                    w.seen[at].park = .Some((deadline_ms, move kill))
+                } else {
+                    // `amber run` stops restarting it after a few more tries.
+                    let detail = "could not freeze the pane: ${error.message}"
+                    std.sync.Shared.with(w.manager, { m =>
+                        m.record_recovery_event("warning", "memory.park_failed", .Some(pane.name.clone()), detail, .None)
+                    })
+                    w.report(pane, .AgentKilled, move kill)
+                }
+            }
+        }
+    }
+    if std.sync.Shared.with(pane.session, { s => s.run_state() }) == .Some("claude") {
+        let running = false
+        if w.seen[at].agent is .Some(agent) {
+            let one: [u32; 1] = [agent.pid]
+            running = is_among(agent, amber.pane_jobs.sample(one[0..1]).view_of())
+        }
+        if !running {
+            let pid = std.sync.Shared.with(pane.session, { s => s.pid() })
+            let members = w.sample(slot)
+            let found: Option<amber.pane_jobs.JobProcess> = .None
+            if pid is .Some(p) {
+                found = amber.pane_jobs.supervised_agent(p, members.view_of())
+            }
+            w.seen[at].agent = move found
+        }
+    }
+
+    // Processes are only worth reading in a pane that is getting full.
+    let .Some(limit_kb) = pane.limit_kb else {
+        w.seen[at].members.clear()
+        return
+    }
+    let held_kb = std.sync.Shared.with(w.manager, { m => m.pane_held_kb(slot) }) ?? 0
+    let mark = mark_due && held_kb >= limit_kb / 4
+    let remember = held_kb >= limit_kb / 2
+    let members: Vec<amber.pane_jobs.JobProcess> = []
+    if mark || remember {
+        members = w.sample(slot)
+    }
+    if mark {
+        if std.sync.Shared.with(pane.session, { s => s.pid() }) is .Some(pid) {
+            if amber.pane_jobs.principal_pid(pid, members.view_of()) is .Some(principal) {
+                let marked: Result<(), std.sys.IoError> = try apply_marks(principal, members.view_of(), limit_kb)
+                if marked is .Err(error) {
+                    if !std.mem.replace(mut w.seen[at].mark_failed, true) {
+                        std.sys.Stdio.eprintln("amber daemon: could not mark jobs in ${pane.name}: $error")
+                    }
+                }
+            }
+        }
+    }
+    if remember {
+        w.seen[at].members = move members
+    } else {
+        w.seen[at].members.clear()
+    }
+}
+
+priv fn is_among(process: amber.pane_jobs.JobProcess, others: [amber.pane_jobs.JobProcess]) -> bool {
+    for i in 0..others.len {
+        if others[i].pid == process.pid && others[i].start_time == process.start_time {
+            return true
+        }
+    }
+    false
+}
+
+/// A guard event that has nothing to do with a pane's own limit.
+priv fn guard_event(kind: amber.proto.MemoryGuardKind, move name: Option<str>, move job: Option<amber.proto.JobInfo>) -> amber.proto.ControlMsg needs { std.sys.Clock } {
+    amber.proto.ControlMsg.MemoryGuard {
+        kind,
+        name,
+        job: move job,
+        limit_kb: 0,
+        suggested_limit_kb: 0,
+        at: unix_now(),
+    }
+}
+
+/// Send every client the pane as it is now, and what just happened to it.
+pub fn publish_pause_change(
+    manager: amber.manager.SessionManager,
+    watchers: amber.watchers.Watchers,
+    name: str,
+    kind: Option<amber.proto.MemoryGuardKind>,
+    job: Option<amber.proto.JobInfo>,
+) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let info: Result<amber.proto.SessionInfo, amber.Error> = try manager.session_info(name)
+    if move info is .Ok(found) {
+        let added: Vec<amber.proto.SessionInfo> = []
+        added.push(move found)
+        watchers.broadcast(amber.proto.ControlMsg.SessionsChanged { added: move added, removed: [] })
+    }
+    if kind is .Some(what) {
+        let told: Option<amber.proto.JobInfo> = if job is .Some(found) { .Some(copy_job(found)) } else { .None }
+        watchers.broadcast_guard(guard_event(what, .Some(name.clone()), move told))
+    }
+}
+
+/// Tell the user what was stopped and why.
+fn PaneWatch.report(w: PaneWatch, pane: PaneRef, kind: amber.proto.MemoryGuardKind, move kill: Kill) needs { std.sys.Stdio, std.sys.Process, std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let Kill { job, limit_kb } = move kill
+    let suggested_limit_kb: u64 = 0
+    if limit_kb > 0 {
+        if amber.procinfo.total_memory_kb() is .Some(physical_kb) {
+            suggested_limit_kb = amber.pane_limit.suggested_limit_kb(limit_kb, physical_kb) ?? 0
+        }
+    }
+    let size: str = if job.rss_kb == 0 { "" } else { " (about ${amber.pane_limit.format_memory(job.rss_kb)})" }
+    let reason: str = if limit_kb == 0 {
+        "the machine ran out of memory"
+    } else {
+        "this pane reached its ${amber.pane_limit.format_memory(limit_kb)} limit"
+    }
+    let label = job.label.clone()
+    let event: str = "memory.job_killed"
+    let detail: str = ""
+    match kind {
+        .AgentKilled => {
+            event = "memory.agent_killed"
+            detail = "$label$size was stopped and is being resumed: $reason"
+        }
+        .AgentParked => {
+            event = "memory.agent_parked"
+            detail = "froze the pane because $label$size keeps being stopped: $reason"
+        }
+        _ => {
+            let likely: str = if job.certain || job.rss_kb == 0 { "" } else { "likely " }
+            detail = "stopped $likely$label$size: $reason"
+        }
+    }
+    std.sync.Shared.with(w.manager, { m =>
+        m.record_recovery_event("warning", event, .Some(pane.name.clone()), detail, .None)
+    })
+    let message = amber.proto.ControlMsg.MemoryGuard {
+        kind,
+        name: .Some(pane.name.clone()),
+        job: .Some(move job),
+        limit_kb,
+        suggested_limit_kb,
+        at: unix_now(),
+    }
+    std.sync.Shared.with(w.watchers, { x => x.broadcast_guard(message) })
+}
+
+pub fn unix_now() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns > 0 { std.i64.cast_unsigned(ns / 1_000_000_000) } else { 0 }
+}
+
+/// `/proc/<pid>/oom_score_adj`.
+priv fn adj_path(pid: u32) -> str {
+    amber.procinfo.proc_path(pid, "oom_score_adj")
+}
+
+priv fn read_adj(pid: u32) -> Option<i32> needs { std.sys.Fs } {
+    let read: Result<str, std.sys.IoError> = try read_text(adj_path(pid))
+    let .Ok(text) = read else { return .None }
+    let number = std.num.parse_i32(amber.trim_white_space(text)) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(number)
+}
+
+/// Raise the kill priority of every job above the principal's. Never lowers one:
+/// that needs privileges, and a job may have raised its own.
+pub fn apply_marks(principal: u32, members: [amber.pane_jobs.JobProcess], limit_kb: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(principal_adj) = read_adj(principal) else { return }
+    let rss_kb: u64 = 0
+    for i in 0..members.len {
+        if members[i].pid == principal {
+            rss_kb = members[i].rss_kb
+            break
+        }
+    }
+    let target = amber.pane_limit.job_oom_score_adj(principal_adj, rss_kb, limit_kb)
+    let refused: Option<std.sys.IoError> = .None
+    for job in amber.pane_jobs.jobs(principal, members) {
+        let .Some(current) = read_adj(job.pid) else { continue }
+        if current >= target {
+            continue
+        }
+        let text = "$target"
+        let wrote: Result<(), std.sys.IoError> = try amber.platform.write_file(adj_path(job.pid), std.bytes.of_str(text).view_of())
+        if move wrote is .Err(error) {
+            // Anything else means the job has just ended.
+            if error.kind is .Denied || error.kind is .NotPermitted {
+                refused = .Some(move error)
+            }
+        }
+    }
+    if move refused is .Some(error) {
+        fail error
+    }
+}

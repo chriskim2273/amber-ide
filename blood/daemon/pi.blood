@@ -1,0 +1,306 @@
+//! Pi supervision helpers: build resume/fresh argv and install the global
+//! extension that records the exact session file. The supervisor loop lives in
+//! `supervisor`. The extension text is generated from the Rust constant
+//! (pi_extension_text.blood).
+//!
+//! Windows (`resolve_bin_windows`, pi.rs:2206-2209) is deferred.
+namespace amber.pi
+
+/// How to start Pi: reopen an exact recorded conversation file, or begin a new
+/// one. A bare session id is deliberately not enough: Pi accepts id prefixes and
+/// forked sessions can make that lookup ambiguous.
+@derive(Eq)
+pub enum PiStart {
+    Resume { id: str }
+    Fresh
+}
+
+/// The extension filename amber owns under Pi's global extensions directory.
+priv const EXTENSION_FILE: str = "amber-hook.ts"
+
+/// Build Pi's argument vector (excluding the program itself).
+pub fn pi_argv(start: PiStart) -> Vec<str> {
+    match start {
+        .Fresh => [],
+        .Resume { id } => ["--session", id.clone()],
+    }
+}
+
+priv fn is_ascii_alphanumeric(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+/// Is `id` a conservative Pi session-id token? Kept for diagnostics and legacy
+/// callers; automatic restore uses `is_session_file` instead.
+pub fn is_session_id(id: str) -> bool {
+    if id.len() < 8 {
+        return false
+    }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !is_ascii_alphanumeric(b) && b != '-' {
+            return false
+        }
+    }
+    is_ascii_alphanumeric(id.byte(0)) && is_ascii_alphanumeric(id.byte(id.len() - 1))
+}
+
+/// Is `path` a safe exact Pi session-file argument? Pi's `--session` accepts a
+/// path or an id, but id/prefix lookup is not deterministic across forks. Hook
+/// paths are absolute JSONL files; parent-directory components are rejected so
+/// the persisted value cannot change meaning after a cwd switch.
+pub fn is_session_file(path: str) -> bool {
+    if !path.starts_with("/") || path.contains("\0") {
+        return false
+    }
+    // As `Path::components`: empty and `.` parts do not count in an absolute path.
+    let last = ""
+    for part in path.split("/") {
+        if part == ".." {
+            return false
+        }
+        if !part.is_empty() && part != "." {
+            last = part.clone()
+        }
+    }
+    // The extension is what follows the last dot, when something precedes it.
+    last.ends_with(".jsonl") && last.len() > 6
+}
+
+/// Verify the exact saved file before a restore. Missing or corrupt files must
+/// never turn `pi --session` into a fresh conversation or a prefix search.
+/// Read only a bounded header, never a user's conversation body.
+pub fn valid_recording(recording: amber.state.ClaudeMeta) -> bool needs { std.sys.Fs } {
+    recording_defect(recording).is_none()
+}
+
+priv const HEADER_CAP: u64 = 16384
+
+/// The first line, newline included, of at most `HEADER_CAP` bytes.
+priv fn read_header(fd: std.os.Fd) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let header: Vec<u8> = []
+    let at: u64 = 0
+    while at < HEADER_CAP {
+        let chunk = std.bytes.Bytes.new()
+        let want = std.num.min(4096u64, HEADER_CAP - at)
+        let got: Result<u64, std.sys.IoError> = try std.sys.Fs.read_at(fd, at, want, mut chunk)
+        let .Ok(n) = move got else { return .None }
+        if n == 0 {
+            break
+        }
+        for b in chunk.view_of() {
+            header.push(b)
+            if b == '\n' {
+                return .Some(header)
+            }
+        }
+        at += n
+    }
+    .Some(header)
+}
+
+/// Name the single predicate that makes a Pi recording unresumable, or `None`
+/// when it is valid. Failing this check drops the pane to a bare shell, and the
+/// pane itself keeps no trace of why, so the reason has to be reportable.
+pub fn recording_defect(recording: amber.state.ClaudeMeta) -> Option<str> needs { std.sys.Fs } {
+    if recording.agent_kind != Option<amber.state.SessionKind>.Some(.Pi) {
+        return .Some("recording is not source-tagged for Pi")
+    }
+    let path: str = match recording.session_file {
+        .Some(p) => p.clone(),
+        .None => return .Some("recording has no session file"),
+    }
+    if !is_session_file(path) {
+        return .Some("session file is not a Pi session path")
+    }
+    if !recording.cwd.starts_with("/") {
+        return .Some("recorded cwd is not absolute")
+    }
+    // A deleted git worktree is the realistic way a live pane loses this.
+    let cwd: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(recording.cwd))
+    let cwd_is_dir = match move cwd {
+        .Ok(st) => st.kind is .Dir,
+        .Err(_) => false,
+    }
+    if !cwd_is_dir {
+        return .Some("recorded cwd no longer exists")
+    }
+    // Non-blocking, so that a FIFO planted there cannot hang the restore.
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_os(std.path.OsPath.from_str(path), .ReadNonBlock)
+    match move opened {
+        .Err(_) => .Some("session file could not be opened"),
+        .Ok(fd) => {
+            let defect = header_defect(fd, recording.session_id)
+            std.sys.Fs.close_quiet(move fd)
+            defect
+        }
+    }
+}
+
+priv fn header_defect(fd: std.os.Fd, session_id: str) -> Option<str> needs { std.sys.Fs } {
+    let stat: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_fd(fd)
+    let regular = match move stat {
+        .Ok(st) => st.kind is .File,
+        .Err(_) => false,
+    }
+    if !regular {
+        return .Some("session file is not a regular file")
+    }
+    let .Some(header) = read_header(fd) else {
+        return .Some("session file header could not be read")
+    }
+    std.bytes.validate_utf8(header.view_of()) catch {
+        std.Malformed { .. } => return .Some("session file header could not be read")
+    }
+    let parsed: Result<amber.json.Value, amber.Error> = try amber.json.parse(header.view_of())
+    let .Ok(value) = move parsed else { return .Some("session file header is not JSON") }
+    if member_str(value, "type") != Option<str>.Some("session") {
+        return .Some("session file header is not a session record")
+    }
+    if member_str(value, "id") != Option<str>.Some(session_id.clone()) {
+        return .Some("session file header does not match the recorded id")
+    }
+    .None
+}
+
+priv fn member_str(value: amber.json.Value, key: str) -> Option<str> {
+    match value.get(key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+/// Resolve the Pi binary via the user's login shell, never the daemon PATH.
+pub fn resolve_pi() -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    let none: Vec<(str, str)> = []
+    amber.claude.resolve_bin_with(amber.platform.default_shell(), true, "pi", none.view_of())
+}
+
+/// Pi's agent directory, respecting its non-empty override before `$HOME`.
+pub fn pi_agent_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("PI_CODING_AGENT_DIR") is .Some(dir) {
+        if !dir.is_empty() {
+            return .Some(dir.clone())
+        }
+    }
+    match amber.platform.user_home() {
+        .Some(home) => .Some(std.path.join(std.path.join(home, ".pi"), "agent")),
+        .None => .None,
+    }
+}
+
+/// Install or refresh Amber's global Pi extension and return its verified path.
+/// This fallible form is for explicit repair commands, which must never claim
+/// success if the exact-resume hook was not actually installed.
+pub fn install_global_pi_extension() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { amber.Error } {
+    let .Some(agent_dir) = pi_agent_dir() else {
+        fail amber.Error { message: "Pi extension install requires HOME or PI_CODING_AGENT_DIR" }
+    }
+    install_extension_in(std.path.join(agent_dir, "extensions"))?
+}
+
+/// Best-effort installation for daemon and supervisor launch paths. A broken
+/// extension filesystem must not prevent an otherwise usable interactive Pi
+/// pane from opening, but the exact failure remains visible to the operator.
+pub fn ensure_global_pi_extension() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let installed: Result<str, amber.Error> = try install_global_pi_extension()
+    if installed.err() is .Some(e) {
+        std.sys.Stdio.eprintln("amber: failed to install Pi extension: ${e.message}")
+    }
+}
+
+priv fn is_owned_extension_source(source: str) -> bool {
+    // `str::lines` drops one `\r` before the newline.
+    let end = source.find("\n") catch { std.NotFound { .. } => source.len() }
+    let first = source[0..end]
+    if end < source.len() && first.ends_with("\r") {
+        return is_owned_marker(first[0..first.len() - 1])
+    }
+    is_owned_marker(first)
+}
+
+priv fn is_owned_marker(line: str) -> bool {
+    match line {
+        "// amber-owned-extension:v2" | "// amber-owned-extension:v3" | "// amber-owned-extension:v4" | "// amber-owned-extension:v5" | "// amber-owned-extension:v6" | "// amber-owned-extension:v7" | "// amber-owned-extension:v8" | "// amber-owned-extension:v9" | "// amber-owned-extension:v10" => true,
+        _ => false,
+    }
+}
+
+/// Testable core of `install_global_pi_extension`. Returns the owned file only
+/// after it exists unchanged or has been atomically installed or refreshed.
+pub fn install_extension_in(dir: str) -> str needs { std.sys.Fs, std.sys.Process } fails { amber.Error } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        std.sys.IoError { kind, path: at } => fail amber.Error { message: "${std.sys.IoError { kind, path: at }}" }
+    }
+    let path = std.path.join(dir, EXTENSION_FILE)
+    let existing: Option<str> = read_existing(path)?
+    if existing is .Some(source) {
+        if source == EXTENSION_TS {
+            return path
+        }
+        if source != LEGACY_EXTENSION_TS && !is_owned_extension_source(source) {
+            fail amber.Error { message: "refusing to replace modified/unowned Pi extension $path" }
+        }
+    }
+    atomic_write_extension(dir, path, EXTENSION_TS)?
+    path
+}
+
+priv fn read_existing(path: str) -> Option<str> needs { std.sys.Fs } fails { amber.Error } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, path: at } => {
+            if kind is .NotFound {
+                return .None
+            }
+            fail amber.Error { message: "${std.sys.IoError { kind, path: at }}" }
+        }
+        std.Malformed { .. } => fail amber.Error { message: "stream did not contain valid UTF-8" }
+    }
+    .Some(text)
+}
+
+priv fn write_synced(move fd: std.os.Fd, contents: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    defer {
+        std.sys.Fs.close_quiet(move fd)
+    }
+    let bytes = std.bytes.of_str(contents)
+    std.sys.Fs.write_all(fd, bytes.view_of())?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+/// Atomically replace the owned extension from a unique same-directory file.
+priv fn atomic_write_extension(parent: str, path: str, contents: str) needs { std.sys.Fs, std.sys.Process } fails { amber.Error } {
+    let pid = std.sys.Process.pid()
+    for _ in 0..16 {
+        let sequence = std.sync.next_unique_id()
+        let temporary = std.path.join(parent, ".$EXTENSION_FILE.amber-tmp-$pid-$sequence")
+        // 438 = 0o666, less the umask.
+        let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temporary), .CreateNew, 438)
+        match move opened {
+            .Err(e) => {
+                if !(e.kind is .Exists) {
+                    fail amber.Error { message: "${e}" }
+                }
+            }
+            .Ok(fd) => {
+                let done = false
+                defer {
+                    if !done {
+                        let _ = try std.sys.Fs.remove(temporary)
+                    }
+                }
+                try {
+                    write_synced(move fd, contents)?
+                } catch {
+                    std.sys.IoError { kind, path: at } => fail amber.Error { message: "${std.sys.IoError { kind, path: at }}" }
+                }
+                amber.platform.replace_file(temporary, path)?
+                done = true
+                return ()
+            }
+        }
+    }
+    fail amber.Error { message: "could not allocate a unique Pi extension temporary file" }
+}

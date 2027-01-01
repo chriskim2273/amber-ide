@@ -1,0 +1,7 @@
+namespace amber.codex_skill
+
+test "embedded skill is the file the Rust build embeds" {
+    provide { std.sys.Host } {
+        assert std.sys.Fs.read_text("../infra/codex/skills/claude-handoff/SKILL.md")? == SKILL
+    }
+}

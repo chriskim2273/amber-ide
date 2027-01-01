@@ -1,0 +1,190 @@
+//! `amber hook`: what the agents' session hooks run. It records the
+//! conversation of this pane and must never fail the agent, so nearly every
+//! problem is a line on stderr and exit 0.
+namespace amber.cmd_hook
+
+/// Far more than any hook sends; std needs a bound.
+const STDIN_CAP: u64 = 67108864u64
+const PI_RETRY_WINDOW_MS: u64 = 2000u64
+const PI_RETRY_DELAY_MS: i64 = 25i64
+
+pub struct HookInput {
+    pub event: Option<str>
+    pub agent_kind: Option<str>
+    pub session_id: Option<str>
+    pub session_file: Option<str>
+    pub cwd: Option<str>
+}
+
+fn text_member(value: amber.json.Value, key: str) -> Option<str> fails { amber.Error } {
+    let .Some(member) = value.get(key) else { return .None }
+    match member {
+        .Null => .None,
+        .Str { v } => .Some(v.clone()),
+        _ => fail amber.Error { message: "invalid type for `$key`, expected a string" },
+    }
+}
+
+pub fn parse_hook_input(input: str) -> HookInput fails { amber.Error } {
+    let value = amber.json.parse_str(input)?
+    if !value.is_object() {
+        fail amber.Error { message: "invalid type, expected struct HookInput" }
+    }
+    HookInput {
+        event: text_member(value, "event")?,
+        agent_kind: text_member(value, "agent_kind")?,
+        session_id: text_member(value, "session_id")?,
+        session_file: text_member(value, "session_file")?,
+        cwd: text_member(value, "cwd")?,
+    }
+}
+
+/// Worth another try: the daemon has not entered the new pane in its table yet,
+/// or is not answering right now.
+pub fn pi_error_is_passing(message: str) -> bool {
+    message.contains("Pi hook session is not registered yet")
+        || message.contains("timed out")
+        || message.contains("No such file")
+        || message.contains("Connection refused")
+}
+
+fn try_report_pi_hook(socket: str, move hook: amber.proto.ControlMsg) -> Result<(), str> needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let words = amber.supervisor.Replies {
+        rejected: "daemon rejected Pi hook",
+        timed_out: "timed out waiting for Pi hook acknowledgement",
+        closed: "daemon closed Pi hook connection",
+    }
+    amber.supervisor.ask_daemon(socket, amber.proto.Frame.Control(move hook), 1000i64, 1000i64, words, { message => message is .PiHookAck { .. } })
+}
+
+/// No Pi hook writes state itself: the daemon validates it and owns the file.
+pub fn report_pi_hook(socket: str, input: HookInput, name: str, pid: u32, pid_start_time: u64) -> Result<(), str> needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let clock = std.time.Timer.start()
+    while true {
+        let hook = amber.proto.ControlMsg.PiHook {
+            name: name.clone(),
+            event: input.event.clone() ?? "start",
+            session_id: input.session_id.clone() ?? "",
+            session_file: input.session_file.clone(),
+            cwd: input.cwd.clone() ?? "",
+            pid,
+            pid_start_time,
+        }
+        let reported = try_report_pi_hook(socket, move hook)
+        let .Err(message) = reported else { return .Ok(()) }
+        if !pi_error_is_passing(message) || clock.elapsed_ms() >= PI_RETRY_WINDOW_MS {
+            return .Err(message.clone())
+        }
+        std.time.sleep(std.time.millis(PI_RETRY_DELAY_MS))
+    }
+    .Err("")
+}
+
+/// Asks the daemon to capture this pane now and waits until it says the
+/// snapshot is on disk. Bounded: a hook that hangs holds up the agent's start.
+pub fn report_agent_hook(socket: str, name: str) -> Result<(), str> needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let words = amber.supervisor.Replies {
+        rejected: "daemon rejected agent hook",
+        timed_out: "timed out waiting for agent hook acknowledgement",
+        closed: "daemon closed agent hook connection",
+    }
+    let hook = amber.proto.Frame.Control(amber.proto.ControlMsg.AgentHook { name: name.clone() })
+    amber.supervisor.ask_daemon(socket, move hook, 1000i64, 2000i64, words, { message => message is .SnapshotOk })
+}
+
+fn is_pi_recording(recording: Option<amber.state.ClaudeMeta>) -> bool {
+    let .Some(meta) = recording else { return false }
+    let .Some(kind) = meta.agent_kind else { return false }
+    kind.as_str() == "pi"
+}
+
+/// `input` is the hook's stdin; `parent` the process that started this one,
+/// which a forged `pid` field in the payload cannot change.
+pub fn hook(name: str, input: str, parent: u32) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { amber.Error } {
+    let read: Result<HookInput, amber.Error> = try parse_hook_input(input)
+    let parsed = match move read {
+        .Ok(parsed) => move parsed,
+        .Err(error) => {
+            std.sys.Stdio.eprintln("amber hook: invalid hook JSON: $error")
+            return
+        }
+    }
+    let kind: str = parsed.agent_kind.clone() ?? ""
+    if kind == "pi" {
+        let root = amber.cmd_run.state_root()
+        let started = amber.procinfo.process_start_time(parent) ?? 0u64
+        let socket = amber.cmd_run.daemon_socket(root)
+        if move report_pi_hook(socket, parsed, name, parent, started) is .Err(error) {
+            std.sys.Stdio.eprintln("amber hook: Pi recording rejected: $error")
+        }
+        return
+    }
+    // Old Pi extensions (and hooks inside Pi workers) send untagged JSON. It
+    // must not overwrite a recording that passed the daemon's validation.
+    let parent_name: str = amber.procinfo.argv0_basename(parent) ?? ""
+    if parent_name == "pi" {
+        std.sys.Stdio.eprintln("amber hook: ignored legacy Pi hook; reload the Amber extension")
+        return
+    }
+    let root = amber.cmd_run.state_root()
+    let store = amber.state.StateStore.new(root)
+    let found: Result<Option<amber.state.ClaudeMeta>, amber.Error> = try store.read_claude(name)
+    let recording = match move found {
+        .Ok(recording) => move recording,
+        .Err(e) => {
+            store.close()
+            fail e
+        }
+    }
+    if is_pi_recording(recording) {
+        std.sys.Stdio.eprintln("amber hook: legacy hook cannot replace a validated Pi recording")
+        store.close()
+        return
+    }
+    let recorded: Result<(), amber.Error> = try amber.claude.record_session(store, name, input)
+    store.close()
+    match move recorded {
+        .Ok(_) => {
+            // The file is written, but what a reboot restores is the daemon's
+            // snapshot. Best effort: an older daemon never answers.
+            let socket = amber.cmd_run.daemon_socket(root)
+            if move report_agent_hook(socket, name) is .Err(e) {
+                std.sys.Stdio.eprintln("amber hook: event snapshot not confirmed for $name: $e")
+            }
+        }
+        .Err(e) => std.sys.Stdio.eprintln("amber hook: failed to record session: $e"),
+    }
+}
+
+/// The entry `main` calls.
+pub fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.os.Libc, amber.supervisor.Sys } {
+    let name: str = std.sys.Env.var("AMBER_SESSION") ?? ""
+    // A global hook that fired outside an amber pane.
+    if name.is_empty() {
+        return 0u8
+    }
+    let read: Result<std.bytes.Bytes, std.sys.IoError> = try std.sys.Stdio.read_all_bytes(STDIN_CAP)
+    let input: str = match move read {
+        .Ok(bytes) => {
+            let text = std.text.from_utf8_lossy(bytes.view_of())
+            if std.bytes.of_str(text).view_of() != bytes.view_of() {
+                std.sys.Stdio.eprintln("amber hook: failed to read stdin: stream did not contain valid UTF-8")
+                return 0u8
+            }
+            move text
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("amber hook: failed to read stdin: $e")
+            return 0u8
+        }
+    }
+    let parent = amber.supervisor.Sys.parent_pid()
+    let ran: Result<(), amber.Error> = try hook(name, input, std.num.max(parent, 0i32).to_u32())
+    match move ran {
+        .Ok(_) => 0u8,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("Error: $e")
+            1u8
+        }
+    }
+}

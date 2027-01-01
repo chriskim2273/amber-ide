@@ -1,0 +1,351 @@
+//! Muse (Muse Code CLI) supervision helpers: build resume/fresh argv and
+//! discover the session id from Muse's own session store. The supervisor loop
+//! lives in `supervisor`.
+//!
+//! Muse is Claude-shaped, not Grok-shaped: amber cannot assign the id. The
+//! interactive TUI rejects `--session-id` outright, only `muse exec` accepts
+//! it, and a pane needs the interactive TUI. There is also no `SessionStart`
+//! hook or plugin event amber could tap, so the id has to be DISCOVERED after
+//! launch:
+//!
+//! * fresh: `muse --yolo` (unattended approvals + sandbox off + workspace
+//!   trusted for the run). Muse mints its own UUID session and records it under
+//!   `${XDG_DATA_HOME:-~/.local/share}/muse/sessions/YYYY/MM/DD/<uuid>/`.
+//! * resume: `muse resume <uuid> --yolo`.
+//!
+//! The directory name IS the session id, and the head of `session.jsonl`
+//! carries `runtime.session.metadata` (`workspace_root`) plus
+//! `runtime.session.route_facts` (`pid` — the CLI's own pid, which for a
+//! supervised pane is a descendant of the pty child). Matching on (pid, cwd)
+//! binds a pane to exactly its own conversation even when several Muse panes
+//! share one cwd; a bare newest-for-cwd fallback is deliberately NOT offered.
+//!
+//! Process detection cannot be an exact name: the launcher execs a versioned
+//! `muse-bin-<version>` ELF, so the argv0 basename changes on every update.
+//!
+//! The Windows branch of `resolve_muse` (muse.rs:94-97) is deferred.
+namespace amber.muse
+
+/// How to start `muse`: reopen a recorded conversation, or begin a new one
+/// (Muse mints the id itself — see the module docs).
+@derive(std.Eq)
+pub enum MuseStart {
+    Resume { id: str }
+    Fresh
+}
+
+/// Build muse's argument vector (excluding the program itself).
+///
+/// `--yolo` is muse's unattended equivalent of claude's
+/// `--dangerously-skip-permissions`. It also trusts the workspace for the run,
+/// which is what lets a fresh pane start without an interactive trust gesture.
+pub fn muse_argv(start: MuseStart) -> Vec<str> {
+    let argv: Vec<str> = []
+    match start {
+        .Resume { id } => {
+            argv.push("resume")
+            argv.push(id.clone())
+        }
+        .Fresh => {}
+    }
+    argv.push("--yolo")
+    argv
+}
+
+/// Is `id` a plausible Muse session id (a UUID)?
+///
+/// Guards the `Resume` arm: resuming must name an exact conversation, never
+/// fall through to `resume --last`. A blank or malformed id starts Fresh
+/// rather than being handed to `resume`, whose positional arg is required.
+pub fn is_session_id(id: str) -> bool {
+    if id.len() != 36 {
+        return false
+    }
+    for index in 0..36 {
+        let byte = id.byte(index)
+        let ok = if index == 8 || index == 13 || index == 18 || index == 23 {
+            byte == '-'
+        } else {
+            (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f') || (byte >= 'A' && byte <= 'F')
+        }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// True for a process that IS the Muse CLI: the `muse` launcher or a
+/// versioned `muse-bin-<version>` binary. Plain prefix matching is load
+/// bearing — the version suffix changes on every Muse update.
+pub fn is_muse_process(comm: str) -> bool {
+    comm == "muse" || comm.starts_with("muse-bin")
+}
+
+/// Resolve the muse binary via the user's login shell — never the daemon's
+/// own PATH. This finds the `muse` launcher, which execs the real binary.
+pub fn resolve_muse() -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    amber.claude.resolve_bin("muse")
+}
+
+/// Muse's session store: `$XDG_DATA_HOME/muse/sessions` when set, else
+/// `~/.local/share/muse/sessions`. `None` when no home can be found —
+/// discovery then degrades to "no recording".
+pub fn sessions_base() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
+        if !xdg.is_empty() {
+            return .Some(std.path.join(std.path.join(xdg, "muse"), "sessions"))
+        }
+    }
+    let .Some(home) = amber.platform.user_home() else { return .None }
+    .Some(std.path.join(home, ".local/share/muse/sessions"))
+}
+
+/// One Muse session discovered in the store.
+@derive(std.Eq)
+pub struct MuseSession {
+    /// Directory name = the id `muse resume <id>` takes.
+    pub id: str
+    /// `workspace_root` from the session's metadata record.
+    pub workspace_root: str
+    /// Earliest `recorded_at` seen (microseconds) — the session's birth.
+    pub created_us: u64
+    /// `pid` from the session's route_facts record, when present.
+    pub pid: Option<u32>
+}
+
+/// How many bytes of each `session.jsonl` to parse. The metadata and
+/// route_facts records land within the first lines; the file itself can be
+/// megabytes.
+priv const SESSION_HEAD_BYTES: u64 = 65536
+
+/// Bound on discovered session directories per scan: the store accumulates one
+/// directory per session ever run.
+priv const SCAN_DIR_CAP: u64 = 8192
+
+/// Discover every Muse session in the store. Best-effort: unreadable files
+/// are skipped, never fatal.
+pub fn scan_sessions() -> Vec<MuseSession> needs { std.sys.Env, std.sys.Fs } {
+    match sessions_base() {
+        .Some(base) => scan_sessions_in(base),
+        .None => [],
+    }
+}
+
+priv fn scan_sessions_in(base: str) -> Vec<MuseSession> needs { std.sys.Fs } {
+    let out: Vec<MuseSession> = []
+    // Layout: sessions/YYYY/MM/DD/<uuid>/session.jsonl. Walk the three date
+    // levels explicitly so unrelated files under the data dir can never be
+    // mistaken for sessions.
+    let day_dirs: Vec<str> = []
+    for year in read_dir_names(base) {
+        let year_dir = std.path.join(base, year)
+        for month in read_dir_names(year_dir) {
+            let month_dir = std.path.join(year_dir, month)
+            for day in read_dir_names(month_dir) {
+                day_dirs.push(std.path.join(month_dir, day))
+            }
+        }
+    }
+    for day in day_dirs {
+        for id in read_dir_names(day) {
+            if out.len() >= SCAN_DIR_CAP {
+                return out
+            }
+            let log = std.path.join(std.path.join(day, id), "session.jsonl")
+            if parse_session_head(id, log) is .Some(session) {
+                out.push(session.clone())
+            }
+        }
+    }
+    out
+}
+
+/// The names in `dir`, sorted; none when it cannot be listed. A name that is
+/// not UTF-8 is left out: it is no session id and its path cannot be built.
+priv fn read_dir_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    let listed: Result<std.os.DirListing, std.sys.IoError> = try std.sys.Fs.list_lossless(dir)
+    if move listed is .Ok(listing) {
+        for entry in listing.entries {
+            names.push(entry.name.clone())
+        }
+    }
+    names.sort()
+    names
+}
+
+/// Parse the head of one `session.jsonl`. `None` when the directory name is not
+/// a session id or no workspace root can be found (a partial/corrupt log).
+///
+/// Each line is an event-log envelope; the FIRST line may instead be a
+/// `retained_frame` whose `children[].record_json` strings are the real
+/// envelopes, so both shapes are inspected.
+priv fn parse_session_head(id: str, log: str) -> Option<MuseSession> needs { std.sys.Fs } {
+    if !is_session_id(id) {
+        return .None
+    }
+    let .Some(bytes) = read_head(log, SESSION_HEAD_BYTES) else { return .None }
+    let text = std.text.from_utf8_lossy(bytes.view_of())
+    let found = Found { workspace_root: .None, pid: .None, created_us: .None }
+    // No early exit: the head is bounded and a resumed session appends a
+    // FRESHER route_facts (new pid) after the original — the last pid seen is
+    // the live process, while created_us stays the minimum.
+    for line in text.split("\n") {
+        let parsed: Result<amber.json.Value, amber.Error> = try amber.json.parse_str(line)
+        let .Ok(value) = move parsed else { continue }
+        inspect_record(value, mut found)
+        if value.get("children") is .Some(.List { items }) {
+            for child in items {
+                let .Some(member) = child.get("record_json") else { continue }
+                let .Some(nested) = member.as_str() else { continue }
+                let record: Result<amber.json.Value, amber.Error> = try amber.json.parse_str(nested)
+                let .Ok(inner) = move record else { continue }
+                inspect_record(inner, mut found)
+            }
+        }
+    }
+    let .Some(workspace_root) = found.workspace_root.clone() else { return .None }
+    .Some(MuseSession {
+        id: id.clone(),
+        workspace_root: workspace_root,
+        created_us: found.created_us ?? 0,
+        pid: found.pid,
+    })
+}
+
+/// What the records of one log have told so far.
+priv struct Found {
+    workspace_root: Option<str>
+    pid: Option<u32>
+    created_us: Option<u64>
+}
+
+/// `/payload/record/<key>`.
+priv fn record_member(record: amber.json.Value, key: str) -> Option<amber.json.Value> {
+    let .Some(payload) = record.get("payload") else { return .None }
+    let .Some(inner) = payload.get("record") else { return .None }
+    inner.get(key)
+}
+
+priv fn inspect_record(record: amber.json.Value, mut found: Found) {
+    if record.get("recorded_at") is .Some(stamp) {
+        if stamp.as_u64() is .Some(ts) {
+            found.created_us = .Some(match found.created_us {
+                .Some(min) => if ts < min { ts } else { min },
+                .None => ts,
+            })
+        }
+    }
+    let .Some(kind) = record.get("payload_type") else { return }
+    let .Some(payload_type) = kind.as_str() else { return }
+    if payload_type == "runtime.session.metadata" {
+        if found.workspace_root.is_none() {
+            if record_member(record, "workspace_root") is .Some(root) {
+                found.workspace_root = root.as_str()
+            }
+        }
+    } else if payload_type == "runtime.session.route_facts" {
+        // Last write wins: a `muse resume` appends route_facts for the new
+        // process. A record without a pid must not clobber an earlier one.
+        if record_member(record, "pid") is .Some(member) {
+            if member.as_u64() is .Some(wide) {
+                if wide <= 4294967295 {
+                    found.pid = .Some(wide.to_u32())
+                }
+            }
+        }
+    }
+}
+
+/// The first `max_bytes` of the file. A FIFO in its place reads as empty
+/// instead of blocking the scan.
+priv fn read_head(path: str, max_bytes: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let read: Option<Vec<u8>> = try {
+        let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        let size = std.sys.Fs.size(fd)?
+        let len = if size < max_bytes { size } else { max_bytes }
+        let buffer = std.bytes.Bytes.new()
+        while buffer.len() < len {
+            let got = std.sys.Fs.read_at(fd, buffer.len(), len - buffer.len(), mut buffer)?
+            if got == 0 {
+                break
+            }
+        }
+        if buffer.len() < len {
+            .None
+        } else {
+            .Some(std.bytes.Bytes.into_vec(move buffer))
+        }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    read
+}
+
+priv fn holds(pids: [u32], pid: u32) -> bool {
+    for candidate in pids {
+        if candidate == pid {
+            return true
+        }
+    }
+    false
+}
+
+/// Find the pane's OWN Muse conversation: a session whose recorded CLI pid is
+/// one of `pids` (the Muse descendants of the pty child) and whose workspace
+/// matches the pane cwd. Pid + cwd together are exact. On duplicates the
+/// oldest wins deterministically.
+pub fn find_session_for_pids(cwd: str, pids: [u32]) -> Option<MuseSession> needs { std.sys.Env, std.sys.Fs } {
+    if pids.is_empty() {
+        return .None
+    }
+    let best: Option<MuseSession> = .None
+    for session in scan_sessions() {
+        if !amber.platform.same_path(session.workspace_root, cwd) {
+            continue
+        }
+        let listed = match session.pid {
+            .Some(pid) => holds(pids, pid),
+            .None => false,
+        }
+        if !listed {
+            continue
+        }
+        let replace = match best {
+            .None => true,
+            .Some(current) => session.created_us < current.created_us,
+        }
+        if replace {
+            best = .Some(session.clone())
+        }
+    }
+    best
+}
+
+/// Record a discovered Muse session the way the claude `SessionStart` hook
+/// would have: same `claude/<name>.json` store (rename/kill/adopt already move
+/// and delete that path), tagged with its agent kind.
+pub fn record_session(store: amber.state.StateStore, session_name: str, session: MuseSession) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { amber.Error } {
+    let previous: Option<u64> = match store.read_claude(session_name)? {
+        .Some(meta) => .Some(meta.updated),
+        .None => .None,
+    }
+    let seconds = std.time.wall_ns() / 1000000000
+    let now: u64 = if seconds < 0 { 0 } else { seconds.to_u64() }
+    let updated = match previous {
+        .Some(before) => {
+            let next = if before == std.u64.MAX { before } else { before + 1 }
+            if now > next { now } else { next }
+        }
+        .None => now,
+    }
+    store.write_claude(session_name, amber.state.ClaudeMeta {
+        session_id: session.id.clone(),
+        cwd: session.workspace_root.clone(),
+        updated: updated,
+        session_file: .None,
+        agent_kind: .Some(amber.state.SessionKind.Muse),
+    })?
+}

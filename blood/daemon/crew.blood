@@ -1,0 +1,70 @@
+/// What main does with the threads it was told about.
+namespace amber.crew
+
+/// A thread that has ended and been joined.
+pub struct Ended {
+    pub name: str
+    pub outcome: amber.host.Outcome
+    pub on_trap: OnTrap
+}
+
+/// Takes in every announcement that has arrived. Never blocks.
+pub fn take_in(rx: std.sync.Channel<Started>, mut members: Vec<Started>) {
+    loop {
+        match rx.try_recv() {
+            .Ok(started) => members.push(move started),
+            .Err(_) => break,
+        }
+    }
+}
+
+/// Joins every finished thread and takes it out. Never blocks.
+pub fn reap(mut members: Vec<Started>) -> Vec<Ended> needs { amber.host.Native } {
+    let running: Vec<Started> = []
+    let ended: Vec<Ended> = []
+    loop {
+        let member: Started = members.pop() catch { NotFound {} => break }
+        if amber.host.finished(member.worker) {
+            let Started { worker, on_trap } = move member
+            let name: str = worker.name.clone()
+            ended.push(Ended { name, outcome: amber.host.join(move worker), on_trap })
+        } else {
+            running.push(move member)
+        }
+    }
+    loop {
+        let member: Started = running.pop() catch { NotFound {} => break }
+        members.push(move member)
+    }
+    ended
+}
+
+/// Starts a thread and tells main about it. `fds` are closed with it.
+pub fn launch(
+    name: str,
+    move work: amber.host.Work,
+    move fds: Vec<i32>,
+    on_trap: OnTrap,
+    started: std.sync.Sink<Started>,
+) needs { std.sys.Threads, std.os.Libc, std.sys.Fs, amber.host.Native } fails { amber.Error } {
+    let worker: amber.host.Worker = amber.host.spawn(name, move work, move fds)?
+    // Refused only when main has stopped listening, which is at exit.
+    let _ = started.send(Started { worker, on_trap })
+}
+
+/// For tests and the end of a program: joins everything announced so far,
+/// waiting at most `limit_ms`. False if something was still running.
+pub fn join_all(rx: std.sync.Channel<Started>, mut members: Vec<Started>, limit_ms: u64) -> bool needs { amber.host.Native, std.sys.Clock } {
+    let timer: std.time.Timer = std.time.Timer.start()
+    loop {
+        take_in(rx, mut members)
+        let _ = reap(mut members)
+        if members.is_empty() && rx.len() == 0 {
+            return true
+        }
+        if timer.elapsed_ms() >= limit_ms {
+            return false
+        }
+        std.time.sleep(std.time.millis(5))
+    }
+}
