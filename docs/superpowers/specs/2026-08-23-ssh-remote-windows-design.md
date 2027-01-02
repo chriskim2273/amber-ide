@@ -73,6 +73,7 @@ connection resolves it the way the daemon itself would:
 
 ```sh
 ls ${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/amber-ide/amberd.sock} \
+   "/run/user/$(id -u)/amber-ide/amberd.sock" \
    "$HOME/.local/state/amber-ide/amberd.sock" 2>/dev/null | head -1
 ```
 

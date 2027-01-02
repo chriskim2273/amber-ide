@@ -1,4 +1,7 @@
 import { describe, it, expect } from 'vitest'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { resolveSocketPath } from './socketPath'
 
 describe('resolveSocketPath', () => {
@@ -26,6 +29,27 @@ describe('resolveSocketPath', () => {
   it('falls back to HOME/.local/state when neither set', () => {
     expect(resolveSocketPath({ HOME: '/home/u' }, 'linux'))
       .toBe('/home/u/.local/state/amber-ide/amberd.sock')
+  })
+
+  it('finds the login session daemon when XDG_RUNTIME_DIR is missing', () => {
+    // SSH and agent shells often drop the variable. Same rule as Rust's `login_socket`.
+    const dir = mkdtempSync(join(tmpdir(), 'amber-socket-'))
+    try {
+      const account = { home: join(dir, 'home'), runtimeDir: join(dir, 'run') }
+      const own = join(account.home, '.local/state/amber-ide/amberd.sock')
+      const live = join(account.runtimeDir, 'amber-ide/amberd.sock')
+      expect(resolveSocketPath({ HOME: account.home }, 'linux', account)).toBe(own)
+      mkdirSync(join(account.runtimeDir, 'amber-ide'), { recursive: true })
+      writeFileSync(live, '')
+      expect(resolveSocketPath({ HOME: account.home }, 'linux', account)).toBe(live)
+      expect(resolveSocketPath({ HOME: account.home }, 'darwin', account)).toBe(own)
+      // A run that was sent elsewhere must never reach the user's daemon.
+      expect(resolveSocketPath({ HOME: '/fake' }, 'linux', account)).toBe('/fake/.local/state/amber-ide/amberd.sock')
+      expect(resolveSocketPath({ HOME: account.home, XDG_STATE_HOME: '/x' }, 'linux', account)).toBe('/x/amber-ide/amberd.sock')
+      expect(resolveSocketPath({ HOME: account.home }, 'linux', null)).toBe(own)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   it('uses the exact Windows pipe endpoint accepted by the daemon', () => {

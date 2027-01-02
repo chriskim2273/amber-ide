@@ -139,6 +139,7 @@ describe('sshProbeArgv', () => {
 
   it('quotes complete remote XDG and HOME paths while preserving remote expansion', () => {
     expect(REMOTE_SOCKET_PROBE).toContain('"${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/amber-ide/amberd.sock}"')
+    expect(REMOTE_SOCKET_PROBE).toContain('"/run/user/$(id -u)/amber-ide/amberd.sock"')
     expect(REMOTE_SOCKET_PROBE).toContain('"$HOME/.local/state/amber-ide/amberd.sock"')
     expect(REMOTE_SOCKET_PROBE).toContain('printf "%s\\n" "$p"')
     expect(REMOTE_LAYOUT_PROBE).toContain('"${XDG_STATE_HOME:-$HOME/.local/state}/amber-ide/ui-layout.json"')

@@ -446,7 +446,9 @@ pub fn socket_name() -> anyhow::Result<PathBuf> {
 /// The local transport endpoint paired with `root`.
 ///
 /// Unix falls back to `<root>/amberd.sock` when no runtime directory exists;
-/// Windows always uses Amber's one per-user named-pipe endpoint.
+/// Windows always uses Amber's one per-user named-pipe endpoint. SSH and agent
+/// shells on Linux often lack `XDG_RUNTIME_DIR` while the daemon listens in it,
+/// see [`login_socket`]. Keep `resolveSocketPath` in the app the same.
 pub fn socket_name_for_root(root: &Path) -> anyhow::Result<PathBuf> {
     #[cfg(windows)]
     let _ = root;
@@ -460,6 +462,15 @@ pub fn socket_name_for_root(root: &Path) -> anyhow::Result<PathBuf> {
                 .join("amber-ide")
                 .join("amberd.sock"));
         }
+        #[cfg(target_os = "linux")]
+        {
+            let uid = nix::unistd::getuid();
+            let home = nix::unistd::User::from_uid(uid).ok().flatten().map(|user| user.dir);
+            let runtime = PathBuf::from(format!("/run/user/{uid}"));
+            if let Some(socket) = login_socket(root, home.as_deref(), &runtime) {
+                return Ok(socket);
+            }
+        }
         Ok(root.join("amberd.sock"))
     }
 
@@ -467,6 +478,16 @@ pub fn socket_name_for_root(root: &Path) -> anyhow::Result<PathBuf> {
     {
         Ok(PathBuf::from(r"\\.\pipe\amber-ide"))
     }
+}
+
+/// The running daemon's socket in the login session's runtime directory, if
+/// `root` is the account's own state root. `home` comes from the user database,
+/// not from `HOME`: a test run with its own `HOME`, `XDG_STATE_HOME` or `--root`
+/// must never reach the user's daemon.
+#[cfg(target_os = "linux")]
+fn login_socket(root: &Path, home: Option<&Path>, runtime: &Path) -> Option<PathBuf> {
+    let socket = runtime.join("amber-ide").join("amberd.sock");
+    (root == home?.join(".local/state/amber-ide") && socket.exists()).then_some(socket)
 }
 
 /// Resolve state and local-transport overrides as one coherent pair.
@@ -793,6 +814,8 @@ mod windows_private_file_tests {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    use super::login_socket;
     use super::{resolve_paths, socket_name_for_root, user_home_from, validate_session_name};
     use std::path::{Path, PathBuf};
 
@@ -818,6 +841,27 @@ mod tests {
             .unwrap_or_else(|| root.join("amberd.sock"));
 
         assert_eq!(socket_name_for_root(root).unwrap(), expected);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_missing_runtime_dir_still_finds_the_daemon_of_the_own_state_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let runtime = dir.path().join("run");
+        let own = home.join(".local/state/amber-ide");
+        let socket = runtime.join("amber-ide/amberd.sock");
+
+        assert_eq!(login_socket(&own, Some(&home), &runtime), None, "no daemon there");
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        std::fs::write(&socket, b"").unwrap();
+        assert_eq!(login_socket(&own, Some(&home), &runtime), Some(socket));
+
+        // A run that was sent elsewhere must never reach the user's daemon.
+        for other in [dir.path().join("state/amber-ide"), dir.path().join("fake/.local/state/amber-ide")] {
+            assert_eq!(login_socket(&other, Some(&home), &runtime), None, "{}", other.display());
+        }
+        assert_eq!(login_socket(&own, None, &runtime), None, "unknown account");
     }
 
     #[cfg(windows)]

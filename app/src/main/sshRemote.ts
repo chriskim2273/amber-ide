@@ -19,6 +19,7 @@ import { LAYOUT_FILE_MAX_BYTES } from '../shared/layoutFile'
 /** Where the remote daemon's socket is, per `resolveSocketPath`'s own rules. */
 export const REMOTE_SOCKET_PROBE =
   'for p in "${XDG_RUNTIME_DIR:+$XDG_RUNTIME_DIR/amber-ide/amberd.sock}" ' +
+  '"/run/user/$(id -u)/amber-ide/amberd.sock" ' +
   '"$HOME/.local/state/amber-ide/amberd.sock"; do ' +
   '[ -n "$p" ] && [ -e "$p" ] && printf "%s\\n" "$p" && break; done'
 
