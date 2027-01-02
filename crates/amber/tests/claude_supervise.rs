@@ -2246,6 +2246,45 @@ fn hook_subcommand_records_id() {
     assert_eq!(meta.session_id, "H1");
 }
 
+/// A `codex exec` or `claude -p` that the pane's agent starts in its own folder
+/// inherits `AMBER_SESSION` and fires the same global hook. Recording its id
+/// would make the pane resume the wrong conversation after a reboot.
+#[test]
+fn an_agent_started_by_the_panes_agent_does_not_replace_its_conversation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let bin = root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let hook = |id: &str| {
+        format!(r#"echo '{{"session_id":"{id}","cwd":"/work"}}' | "$HOOK" hook"#)
+    };
+    // Shells under the names of the programs they stand for. `amber` is where
+    // the pane ends; whatever runs this test is above it.
+    for (name, body) in [
+        ("amber", "claude \"$BIN/claude.sh\"; true".to_string()),
+        ("claude", format!("{}; sh -c 'codex \"$BIN/codex.sh\"; true'; true", hook("outer"))),
+        ("codex", format!("{}; true", hook("nested"))),
+    ] {
+        std::os::unix::fs::symlink("/bin/sh", bin.join(name)).unwrap();
+        fs::write(bin.join(format!("{name}.sh")), body).unwrap();
+    }
+    let output = Command::new(bin.join("amber"))
+        .arg(bin.join("amber.sh"))
+        .env("BIN", &bin)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("HOOK", env!("CARGO_BIN_EXE_amber"))
+        .env("AMBER_SESSION", "w")
+        .env("AMBER_STATE_DIR", root)
+        .env("AMBER_SOCK", root.join("none.sock"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+
+    let recorded = StateStore::new(root).read_claude("w").unwrap().unwrap();
+    assert_eq!(recorded.session_id, "outer", "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("started by another agent"));
+}
+
 /// M2 private-fixture experiment: a fake `claude` CLI with counted mock
 /// helper starters. A standard launch starts both mock helpers; a lean
 /// launch (strict empty MCP config) starts none but resumes the exact

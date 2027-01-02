@@ -1897,6 +1897,13 @@ fn run_hook() -> anyhow::Result<()> {
             return Ok(());
         }
     }
+    if amber::pty::started_by_another_agent(
+        &amber::procinfo::process_table_lite(),
+        std::process::id(),
+    ) {
+        eprintln!("amber hook: {name} keeps its conversation; this agent was started by another agent");
+        return Ok(());
+    }
     let root = supervisor_root()?;
     let store = StateStore::new(root.clone());
     if store.read_claude(&name)?.is_some_and(|recording| recording.agent_kind == Some(amber_core::state::SessionKind::Pi)) {

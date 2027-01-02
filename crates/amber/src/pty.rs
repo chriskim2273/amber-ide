@@ -283,6 +283,40 @@ fn deliver_chunk(chunk: Vec<u8>, senders: Subscribers) -> Vec<u64> {
     dead
 }
 
+/// The supported agent that a process name stands for. Muse execs a versioned
+/// `muse-bin-*` binary, so no fixed list can name it.
+fn agent_named(comm: &str) -> Option<&'static str> {
+    const AGENTS: [&str; 6] = ["claude", "pi", "codex", "opencode", "hermes", "grok"];
+    if crate::muse::is_muse_process(comm) {
+        return Some("muse");
+    }
+    AGENTS.into_iter().find(|agent| *agent == comm)
+}
+
+/// Whether the agent above `pid`, a hook it runs, was started by another agent
+/// of the same pane. Such an agent inherits `AMBER_SESSION`, but the pane must
+/// keep resuming the outer one.
+///
+/// The pane ends at the first `amber` process. An agent directly below one of
+/// the same kind counts as its launcher's program: refusing a real agent would
+/// lose its conversation.
+pub fn started_by_another_agent(table: &[crate::procinfo::ProcEntry], pid: u32) -> bool {
+    let index = crate::procinfo::ProcessIndex::new(table);
+    let mut agents = 0;
+    let mut below = None;
+    for entry in index.ancestors_of(pid).into_iter().filter_map(|pid| index.get(pid)) {
+        if matches!(entry.comm.as_str(), "amber" | "amberd") {
+            break;
+        }
+        let agent = agent_named(&entry.comm);
+        if agent.is_some() && agent != below {
+            agents += 1;
+        }
+        below = agent;
+    }
+    agents > 1
+}
+
 impl PtySession {
     /// Spawn `cmd` in a fresh pty of `rows`x`cols`, retaining at most `cap`
     /// bytes of scrollback.
@@ -861,30 +895,10 @@ impl PtySession {
     /// Return the nearest supported agent's process name. The daemon uses the
     /// same ordering for hand-started detection and hook validation.
     pub fn primary_agent_in(&self, table: &[crate::procinfo::ProcEntry]) -> Option<&'static str> {
-        const AGENTS: [&str; 6] = ["claude", "pi", "codex", "opencode", "hermes", "grok"];
         let pid = self.pid?;
-        // Predicate, not a name set: Muse execs a versioned `muse-bin-*`
-        // binary (see `crate::muse::is_muse_process`), so no fixed list can
-        // name it. One walk keeps the nearest-depth/conflict rules identical.
-        crate::procinfo::nearest_matching_descendant(table, pid, |comm| {
-            AGENTS.contains(&comm) || crate::muse::is_muse_process(comm)
-        })
-        .map(|(_, name)| name)
-        .and_then(|name| {
-            if crate::muse::is_muse_process(&name) {
-                Some("muse")
-            } else {
-                match name.as_str() {
-                    "claude" => Some("claude"),
-                    "pi" => Some("pi"),
-                    "codex" => Some("codex"),
-                    "opencode" => Some("opencode"),
-                    "hermes" => Some("hermes"),
-                    "grok" => Some("grok"),
-                    _ => None,
-                }
-            }
-        })
+        // One walk keeps the nearest-depth/conflict rules identical for all.
+        crate::procinfo::nearest_matching_descendant(table, pid, |comm| agent_named(comm).is_some())
+            .and_then(|(_, name)| agent_named(&name))
     }
 
     /// Every Muse CLI process below this pane's pty child (launcher `muse`
@@ -1268,6 +1282,28 @@ mod tests {
     use super::*;
     use portable_pty::CommandBuilder;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn only_an_agent_below_another_agent_of_the_pane_is_nested() {
+        // Nearest first, as in a hook's ancestry.
+        let nested = |names: &[&str]| {
+            let table: Vec<_> = std::iter::once(&"amber").chain(names).enumerate()
+                .map(|(i, name)| crate::procinfo::ProcEntry {
+                    pid: 100 + i as u32, ppid: 101 + i as u32, comm: name.to_string(), rss_kb: 0,
+                })
+                .collect();
+            started_by_another_agent(&table, 100)
+        };
+        assert!(!nested(&["sh", "claude", "amber", "amber", "systemd"]));
+        assert!(!nested(&["sh", "claude", "bash", "amber", "systemd"]), "started by hand");
+        assert!(!nested(&["sh", "claude", "amber", "bash", "claude"]), "above the pane");
+        assert!(!nested(&["muse-bin-1.2", "muse", "amber"]), "a launcher and its program");
+        assert!(!nested(&["sh", "bash", "amber"]));
+        assert!(!nested(&[]));
+        assert!(nested(&["sh", "codex", "bash", "claude", "amber"]));
+        assert!(nested(&["sh", "claude", "bash", "claude", "bash", "amber"]));
+        assert!(nested(&["sh", "claude", "codex", "amber"]), "a shell that exec'd");
+    }
 
     fn wait_for(sess: &PtySession, needle: &[u8]) -> Vec<u8> {
         let deadline = Instant::now() + Duration::from_secs(5);
