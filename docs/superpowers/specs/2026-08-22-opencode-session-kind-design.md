@@ -80,7 +80,8 @@ is an agent arm.
 ## Scope cuts (deliberate)
 
 - No filesystem session-scan fallback.
-- No hand-started-opencode detection (`resume_as_claude` stays claude-only).
+- ~~No hand-started-opencode detection~~ — since 2027-01-02 `resume_as_opencode`
+  restores it as an OpenCode pane, like Claude and Codex.
 - No permission-mode UI (always `--auto`, matching claude/grok/codex yolo).
 - Cleanup dialog conversation labels stay claude-transcript-based.
 - Doctor records opencode path when present; never fails on its absence.

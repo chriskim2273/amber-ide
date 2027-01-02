@@ -160,6 +160,9 @@ pub struct SessionMeta {
     /// Restore promotes it to a supervised Codex pane using its hook-recorded id.
     #[serde(default)]
     pub resume_as_codex: bool,
+    /// The same for a hand-started OpenCode, by the id its plugin recorded.
+    #[serde(default)]
+    pub resume_as_opencode: bool,
     /// Manual user freeze. `Some("suspended")` means the user froze this agent
     /// and restore must spawn it already parked (`AMBER_START_SUSPENDED`).
     /// Any other value, including `None`, starts the agent running. Pressure
@@ -1672,6 +1675,7 @@ mod tests {
             resume_as_claude: false,
             resume_as_muse: false,
             resume_as_codex: false,
+            resume_as_opencode: false,
             run_state: None,
             slot: 1,
             protected: false,
@@ -1855,6 +1859,7 @@ mod tests {
         assert_eq!(meta.run_state, None);
         assert!(!meta.resume_as_claude);
         assert!(!meta.resume_as_codex);
+        assert!(!meta.resume_as_opencode);
         assert_eq!(meta.kind, SessionKind::Claude);
     }
 

@@ -306,6 +306,8 @@ pub struct SessionManager {
     muse_absent: Mutex<HashMap<String, u32>>,
     /// Independent absence streak for hand-started Codex recovery.
     codex_absent: Mutex<HashMap<String, u32>>,
+    /// The same for hand-started OpenCode.
+    opencode_absent: Mutex<HashMap<String, u32>>,
     /// Per-session stamp (ring epoch + byte counter) of the last scrollback
     /// we successfully persisted. Keyed by incarnation, not just byte count:
     /// a recreated session reusing a name with the same byte count must NOT
@@ -632,6 +634,7 @@ impl SessionManager {
             claude_absent: Mutex::new(HashMap::new()),
             muse_absent: Mutex::new(HashMap::new()),
             codex_absent: Mutex::new(HashMap::new()),
+            opencode_absent: Mutex::new(HashMap::new()),
             persisted_scrollback: Mutex::new(HashMap::new()),
             last_snapshot: Mutex::new(HashMap::new()),
             component_snapshot: Mutex::new(HashMap::new()),
@@ -1065,6 +1068,7 @@ impl SessionManager {
             resume_as_claude: false,
             resume_as_muse: false,
             resume_as_codex: false,
+            resume_as_opencode: false,
             run_state: None,
             slot,
             protected: false,
@@ -1279,6 +1283,10 @@ impl SessionManager {
                 .lock()
                 .unwrap()
                 .retain(|k, _| sessions.contains_key(k));
+            self.opencode_absent
+                .lock()
+                .unwrap()
+                .retain(|k, _| sessions.contains_key(k));
             self.persisted_scrollback
                 .lock()
                 .unwrap()
@@ -1357,6 +1365,7 @@ impl SessionManager {
         self.claude_absent.lock().unwrap().remove(name);
         self.muse_absent.lock().unwrap().remove(name);
         self.codex_absent.lock().unwrap().remove(name);
+        self.opencode_absent.lock().unwrap().remove(name);
     }
 
     /// Advance the per-component health clocks from one persist outcome:
@@ -1791,16 +1800,25 @@ impl SessionManager {
         } else {
             update_resume_flag(&self.codex_absent, name, meta.resume_as_codex, primary, "codex")
         };
+        let new_resume_opencode = if is_final {
+            meta.resume_as_opencode
+        } else {
+            update_resume_flag(
+                &self.opencode_absent, name, meta.resume_as_opencode, primary, "opencode",
+            )
+        };
         if new_cwd != meta.cwd
             || new_resume != meta.resume_as_claude
             || new_resume_muse != meta.resume_as_muse
             || new_resume_codex != meta.resume_as_codex
+            || new_resume_opencode != meta.resume_as_opencode
         {
             let updated = SessionMeta {
                 cwd: new_cwd.clone(),
                 resume_as_claude: new_resume,
                 resume_as_muse: new_resume_muse,
                 resume_as_codex: new_resume_codex,
+                resume_as_opencode: new_resume_opencode,
                 updated: Self::now(),
                 ..meta.clone()
             };
@@ -2215,11 +2233,12 @@ impl SessionManager {
         // the supervisor dropped to `shell-fallback`. That agent wins over
         // the stored kind: keeping the old kind would resume the quit agent's
         // recording instead of the replacement the user actually started.
-        // Priority matches the historical order (codex, claude, muse) for a
-        // store that somehow carries more than one flag.
+        // Priority matches the historical order (codex, claude, muse, opencode)
+        // for a store that somehow carries more than one flag.
         let promote_codex = meta.resume_as_codex;
         let promote_claude = meta.resume_as_claude;
         let promote_muse = meta.resume_as_muse;
+        let promote_opencode = meta.resume_as_opencode;
         if promote_codex {
             if meta.kind != SessionKind::Codex {
                 // `codex -C <dir>` can differ from the parent shell's cwd.
@@ -2251,6 +2270,23 @@ impl SessionManager {
                 meta.kind = SessionKind::Muse;
             }
             meta.resume_as_muse = false;
+            changed = true;
+        }
+        if promote_opencode {
+            if meta.kind != SessionKind::OpenCode
+                && !promote_codex && !promote_claude && !promote_muse
+            {
+                // `opencode <dir>` can differ from the parent shell's cwd. The
+                // file may still hold another agent's id, which says nothing.
+                if let Some(recording) = self.store.read_claude(&meta.name)?
+                    .filter(|recording| crate::opencode::is_session_id(&recording.session_id))
+                {
+                    meta.cwd = recording.cwd;
+                }
+                meta.kind = SessionKind::OpenCode;
+                kind_changed = true;
+            }
+            meta.resume_as_opencode = false;
             changed = true;
         }
         if let Some(title) = meta.title.as_deref() {
@@ -5058,6 +5094,7 @@ pub(crate) mod tests {
                 resume_as_claude: false,
                 resume_as_muse: false,
                 resume_as_codex: false,
+                resume_as_opencode: false,
                 run_state: None,
                 slot,
                 protected: false,
@@ -5160,6 +5197,7 @@ pub(crate) mod tests {
                 resume_as_claude: false,
                 resume_as_muse: false,
                 resume_as_codex: false,
+                resume_as_opencode: false,
                 run_state: None,
                 slot: 1,
                 protected: false,
@@ -5508,6 +5546,7 @@ pub(crate) mod tests {
             resume_as_claude: false,
             resume_as_muse: false,
             resume_as_codex: false,
+            resume_as_opencode: false,
             run_state: None,
             slot: 4,
             protected: false,
@@ -6697,6 +6736,7 @@ pub(crate) mod tests {
             resume_as_claude: false,
             resume_as_muse: false,
             resume_as_codex: false,
+            resume_as_opencode: false,
             run_state: Some("suspended".into()),
             slot: 1,
             protected: false,
@@ -6740,6 +6780,7 @@ pub(crate) mod tests {
                 resume_as_claude: false,
                 resume_as_muse: false,
                 resume_as_codex: false,
+                resume_as_opencode: false,
                 run_state: run_state.map(str::to_string),
                 slot,
                 protected: false,
@@ -6780,6 +6821,7 @@ pub(crate) mod tests {
             resume_as_claude: false,
             resume_as_muse: false,
             resume_as_codex: false,
+            resume_as_opencode: false,
             run_state: None,
             slot: 1,
             protected: false,
@@ -6829,6 +6871,7 @@ pub(crate) mod tests {
             resume_as_claude: false,
             resume_as_muse: false,
             resume_as_codex: false,
+            resume_as_opencode: false,
             run_state: None,
             slot: 0,
             protected: false,
@@ -6878,6 +6921,7 @@ pub(crate) mod tests {
             resume_as_claude: false,
             resume_as_muse: false,
             resume_as_codex: false,
+            resume_as_opencode: false,
             run_state: None,
             slot: 1,
             protected: false,
@@ -6942,6 +6986,7 @@ pub(crate) mod tests {
             resume_as_claude: true,
             resume_as_muse: false,
             resume_as_codex: false,
+            resume_as_opencode: false,
             run_state: None,
             slot: 1,
             protected: false,
@@ -7037,6 +7082,7 @@ pub(crate) mod tests {
                 resume_as_claude: true,
                 resume_as_muse: false,
                 resume_as_codex: false,
+                resume_as_opencode: false,
                 run_state: None,
                 slot: 1,
                 protected: false,
@@ -7109,6 +7155,61 @@ pub(crate) mod tests {
         mgr.persist_live_cwd("manual-codex", &sess, false, &nested);
         assert_eq!(flag(), Some(false), "a nested Codex worker must not own the pane");
         mgr.remove("manual-codex").unwrap();
+    }
+
+    #[test]
+    fn restore_normalizes_a_hand_started_opencode_with_its_recorded_cwd() {
+        let dir = tempdir().unwrap();
+        let mgr = SessionManager::new(dir.path()).unwrap();
+        let project = dir.path().join("opencode-project");
+        std::fs::create_dir(&project).unwrap();
+        // An id of another agent says nothing about OpenCode's folder.
+        for (name, id, cwd) in [
+            ("manual-opencode", "ses_fd7e5d02cffefF3GKwbD3I7tSX", project.as_path()),
+            ("older-claude-id", "91b9f942-914d-4ea0-8c29-cef2c8b3b984", dir.path()),
+        ] {
+            let meta: SessionMeta = serde_json::from_value(serde_json::json!({
+                "name": name, "cwd": dir.path(), "kind": "shell",
+                "updated": 1, "resume_as_opencode": true
+            })).unwrap();
+            mgr.store.write_session(&meta).unwrap();
+            mgr.store.write_claude(name, &amber_core::state::ClaudeMeta {
+                session_id: id.into(), cwd: project.clone(),
+                updated: 2, session_file: None, agent_kind: None,
+            }).unwrap();
+            let restored = mgr.normalize_restored_meta(meta, true).unwrap();
+            assert_eq!(restored.kind, SessionKind::OpenCode);
+            assert_eq!(restored.cwd, cwd, "{name}");
+            assert!(!restored.resume_as_opencode);
+            assert_eq!(mgr.store.read_session(name).unwrap(), Some(restored));
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn periodic_snapshot_flags_only_primary_opencode_and_preserves_shutdown_truth() {
+        use crate::procinfo::ProcEntry;
+        let dir = tempdir().unwrap();
+        let mgr = SessionManager::new(dir.path()).unwrap();
+        let sess = mgr.create("manual-opencode", dir.path(), SessionKind::Shell).unwrap();
+        let root = sess.pid().unwrap();
+        let entry = |pid, ppid, comm: &str| ProcEntry { pid, ppid, comm: comm.into(), rss_kb: 0 };
+        let running = vec![entry(root, 1, "bash"), entry(u32::MAX - 1, root, "opencode")];
+        let gone = vec![entry(root, 1, "bash")];
+        let nested = vec![entry(root, 1, "bash"), entry(u32::MAX - 2, root, "claude"),
+            entry(u32::MAX - 1, u32::MAX - 2, "opencode")];
+        let flag = |is_final, table: &[ProcEntry]| {
+            mgr.persist_live_cwd("manual-opencode", &sess, is_final, table);
+            mgr.store.read_session("manual-opencode").unwrap().unwrap().resume_as_opencode
+        };
+        assert!(flag(false, &running), "hand-started OpenCode must survive restart");
+        assert_eq!(mgr.session_kind("manual-opencode"), Some(SessionKind::Shell));
+        assert!(flag(true, &[]), "final snapshot must not redetect dying processes");
+        assert!(flag(false, &gone), "one transient miss must not downgrade");
+        assert!(!flag(false, &gone), "a deliberate exit must return to shell recovery");
+        assert!(flag(false, &running));
+        assert!(!flag(false, &nested), "a nested OpenCode worker must not own the pane");
+        mgr.remove("manual-opencode").unwrap();
     }
 
     #[test]
@@ -7329,6 +7430,7 @@ pub(crate) mod tests {
                     resume_as_claude: false,
                     resume_as_muse: flag,
                     resume_as_codex: false,
+                    resume_as_opencode: false,
                     run_state: None,
                     slot: 1,
                     protected: false,
@@ -7609,6 +7711,7 @@ pub(crate) mod tests {
                 resume_as_claude: true,
                 resume_as_muse: false,
                 resume_as_codex: false,
+                resume_as_opencode: false,
                 run_state: None,
                 slot: 1,
                 protected: false,
@@ -8311,6 +8414,7 @@ pub(crate) mod tests {
                 resume_as_claude: false,
                 resume_as_muse: false,
                 resume_as_codex: false,
+                resume_as_opencode: false,
                 run_state: None,
                 slot: 1,
                 protected: false,
@@ -8863,6 +8967,7 @@ pub(crate) mod tests {
                     resume_as_claude: false,
                     resume_as_muse: false,
                     resume_as_codex: false,
+                    resume_as_opencode: false,
                     run_state: None,
                     slot: 0,
                     protected: false,
@@ -8907,6 +9012,7 @@ pub(crate) mod tests {
                 resume_as_claude: false,
                 resume_as_muse: false,
                 resume_as_codex: false,
+                resume_as_opencode: false,
                 run_state: None,
                 slot: 0,
                 protected: false,
@@ -9882,6 +9988,7 @@ pub(crate) mod tests {
                 resume_as_claude: false,
                 resume_as_muse: false,
                 resume_as_codex: false,
+                resume_as_opencode: false,
                 run_state: None,
                 slot: 1,
                 protected: false,
@@ -9898,6 +10005,7 @@ pub(crate) mod tests {
                 resume_as_claude: false,
                 resume_as_muse: false,
                 resume_as_codex: false,
+                resume_as_opencode: false,
                 run_state: None,
                 slot: 2,
                 protected: false,
@@ -9914,6 +10022,7 @@ pub(crate) mod tests {
                 resume_as_claude: false,
                 resume_as_muse: false,
                 resume_as_codex: false,
+                resume_as_opencode: false,
                 run_state: None,
                 slot: 3,
                 protected: false,
@@ -9952,6 +10061,7 @@ pub(crate) mod tests {
                     resume_as_claude: false,
                     resume_as_muse: false,
                     resume_as_codex: false,
+                    resume_as_opencode: false,
                     run_state: None,
                     slot,
                     protected: false,
